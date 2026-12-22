@@ -35,7 +35,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.OffloadCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedLedgerInfo.LedgerInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
 import org.jspecify.annotations.Nullable;
@@ -620,7 +620,8 @@ public interface ManagedLedger {
     void readyToCreateNewLedger();
 
     /**
-     * Returns managed-ledger's properties.
+     * Returns a snapshot of the managed-ledger's properties.
+     * Changes made to the returned map are not applied to the managed ledger; use the property update methods instead.
      *
      * @return key-values of properties
      */

@@ -19,11 +19,20 @@
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
 import static org.apache.pulsar.functions.source.TopicSchema.DEFAULT_SERDE;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
+import jakarta.ws.rs.core.Response;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -38,19 +47,35 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import org.apache.distributedlog.api.namespace.Namespace;
+import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.broker.authorization.AuthorizationService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.TenantResources;
 import org.apache.pulsar.client.admin.Functions;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.Packages;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.Tenants;
+import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.io.ConnectorDefinition;
+import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.nar.NarClassLoader;
+import org.apache.pulsar.common.policies.data.AuthAction;
+import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.instance.InstanceUtils;
-import org.apache.pulsar.functions.proto.Function;
+import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.runtime.RuntimeFactory;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.LoadedFunctionPackage;
@@ -83,14 +108,16 @@ public abstract class AbstractFunctionsResourceTest {
     protected static final String NAMESPACE = "test-namespace";
     protected static final Map<String, String> TOPICS_TO_SER_DE_CLASS_NAME = new HashMap<>();
     protected static final String SUBSCRIPTION_NAME = "test-subscription";
-    protected static final String CASSANDRA_STRING_SINK = "org.apache.pulsar.io.cassandra.CassandraStringSink";
+    protected static final String DATA_GENERATOR_PRINT_SINK =
+            "org.apache.pulsar.io.datagenerator.DataGeneratorPrintSink";
     protected static final int PARALLELISM = 1;
-    private static final String SYSTEM_PROPERTY_NAME_CASSANDRA_NAR_FILE_PATH = "pulsar-io-cassandra.nar.path";
-    private static final String SYSTEM_PROPERTY_NAME_TWITTER_NAR_FILE_PATH = "pulsar-io-twitter.nar.path";
+    private static final String SYSTEM_PROPERTY_NAME_DATAGEN_NAR_FILE_PATH = "pulsar-io-data-generator.nar.path";
+    private static final String SYSTEM_PROPERTY_NAME_FUNCTIONS_API_EXAMPLES_JAR_FILE_PATH =
+            "pulsar-functions-api-examples.jar.path";
     private static final String SYSTEM_PROPERTY_NAME_INVALID_NAR_FILE_PATH = "pulsar-io-invalid.nar.path";
     private static final String SYSTEM_PROPERTY_NAME_FUNCTIONS_API_EXAMPLES_NAR_FILE_PATH =
             "pulsar-functions-api-examples.nar.path";
-    protected static Map<String, MockedStatic> mockStaticContexts = new HashMap<>();
+    protected static Map<String, MockedStatic<?>> mockStaticContexts = new HashMap<>();
 
     static {
         TOPICS_TO_SER_DE_CLASS_NAME.put("test_src", DEFAULT_SERDE);
@@ -110,23 +137,24 @@ public abstract class AbstractFunctionsResourceTest {
     protected Namespace mockedNamespace;
     protected InputStream mockedInputStream;
     protected FormDataContentDisposition mockedFormData;
-    protected Function.FunctionMetaData mockedFunctionMetaData;
+    protected FunctionMetaData mockedFunctionMetaData;
     protected LeaderService mockedLeaderService;
     protected Packages mockedPackages;
     protected PulsarFunctionTestTemporaryDirectory tempDirectory;
     protected ConnectorsManager connectorsManager = new ConnectorsManager();
     protected FunctionsManager functionsManager = new FunctionsManager();
 
-    public static File getPulsarIOCassandraNar() {
-        return new File(Objects.requireNonNull(System.getProperty(SYSTEM_PROPERTY_NAME_CASSANDRA_NAR_FILE_PATH)
-                , "pulsar-io-cassandra.nar file location must be specified with "
-                        + SYSTEM_PROPERTY_NAME_CASSANDRA_NAR_FILE_PATH + " system property"));
+    public static File getPulsarIODataGenNar() {
+        return new File(Objects.requireNonNull(System.getProperty(SYSTEM_PROPERTY_NAME_DATAGEN_NAR_FILE_PATH)
+                , "pulsar-io-data-generator.nar file location must be specified with "
+                        + SYSTEM_PROPERTY_NAME_DATAGEN_NAR_FILE_PATH + " system property"));
     }
 
-    public static File getPulsarIOTwitterNar() {
-        return new File(Objects.requireNonNull(System.getProperty(SYSTEM_PROPERTY_NAME_TWITTER_NAR_FILE_PATH)
-                , "pulsar-io-twitter.nar file location must be specified with "
-                        + SYSTEM_PROPERTY_NAME_TWITTER_NAR_FILE_PATH + " system property"));
+    public static File getPulsarApiExamplesJar() {
+        return new File(Objects.requireNonNull(
+                System.getProperty(SYSTEM_PROPERTY_NAME_FUNCTIONS_API_EXAMPLES_JAR_FILE_PATH)
+                , "pulsar-functions-api-examples.jar file location must be specified with "
+                        + SYSTEM_PROPERTY_NAME_FUNCTIONS_API_EXAMPLES_JAR_FILE_PATH + " system property"));
     }
 
     public static File getPulsarIOInvalidNar() {
@@ -206,12 +234,144 @@ public abstract class AbstractFunctionsResourceTest {
         doSetup();
     }
 
+    private static final String INPUT_TENANT = "input-tenant";
+    private static final String INPUT_NAMESPACE = INPUT_TENANT + "/input-namespace";
+    private static final String INPUT_TOPIC = "persistent://" + INPUT_NAMESPACE + "/input-topic";
+    private static final String OTHER_INPUT_TOPIC = "persistent://" + INPUT_NAMESPACE + "/other-input-topic";
+    private static final String INPUT_TOPICS_PATTERN = "persistent://" + INPUT_NAMESPACE + "/input-.*";
+    private static final String MISSING_TENANT_INPUT_TOPIC = "persistent://missing-tenant/input-namespace/input-topic";
+    private static final String SUPER_USER = "super-user";
+    /** Has the functions and sinks permissions on the component's namespace only. */
+    private static final String FUNCTIONS_ROLE = "functions-role";
+    /** Also has the consume permission on the input namespace. */
+    private static final String CONSUME_ROLE = "consume-role";
+    /** Also has the consume permission on INPUT_TOPIC, and on INPUT_TOPICS_PATTERN as a topic name. */
+    private static final String TOPIC_CONSUME_ROLE = "topic-consume-role";
+    /** Also has the consume permission on OTHER_INPUT_TOPIC only. */
+    private static final String OTHER_TOPIC_CONSUME_ROLE = "other-topic-consume-role";
+    /** Also has the consume permission on the input namespace, but the subscriptions are limited to other roles. */
+    private static final String OTHER_SUBSCRIPTION_ROLE = "other-subscription-role";
+    /** Also is an admin of the input tenant. */
+    private static final String INPUT_TENANT_ADMIN_ROLE = "input-tenant-admin-role";
+    private static final List<String> ROLES = List.of(SUPER_USER, FUNCTIONS_ROLE, CONSUME_ROLE, TOPIC_CONSUME_ROLE,
+            OTHER_TOPIC_CONSUME_ROLE, OTHER_SUBSCRIPTION_ROLE, INPUT_TENANT_ADMIN_ROLE);
+
+    /**
+     * Registers a component with the given input topics or topics pattern and subscription name (the default
+     * subscription name if null).
+     */
+    @FunctionalInterface
+    protected interface ComponentRegistration {
+        void register(List<String> inputTopics, String topicsPattern, String subscriptionName,
+                      AuthenticationParameters authParams) throws Exception;
+    }
+
+    /**
+     * Enables authorization and checks which roles may register a component with inputs in another tenant's
+     * namespace: only the roles that may consume from every input with the component's subscription.
+     */
+    protected void verifyRegistrationRequiresConsumePermissionOnInputs(String componentName,
+                                                                       ComponentRegistration registration)
+            throws Exception {
+        String defaultSubscriptionName = TENANT + "/" + NAMESPACE + "/" + componentName;
+        enableAuthorization(defaultSubscriptionName);
+        Set<String> consumeAllInputsRoles = Set.of(SUPER_USER, CONSUME_ROLE, INPUT_TENANT_ADMIN_ROLE);
+        verifyRegistration(registration, List.of(INPUT_TOPIC), null, SUBSCRIPTION_NAME, Set.of(SUPER_USER,
+                CONSUME_ROLE, TOPIC_CONSUME_ROLE, INPUT_TENANT_ADMIN_ROLE));
+        // each of the topic roles may consume from one of the inputs only
+        verifyRegistration(registration, List.of(INPUT_TOPIC, OTHER_INPUT_TOPIC), null, SUBSCRIPTION_NAME,
+                consumeAllInputsRoles);
+        verifyRegistration(registration, null, INPUT_TOPICS_PATTERN, SUBSCRIPTION_NAME, consumeAllInputsRoles);
+        // the default subscription is limited to CONSUME_ROLE
+        verifyRegistration(registration, List.of(INPUT_TOPIC), null, null, consumeAllInputsRoles);
+
+        assertThatThrownBy(() -> registration.register(List.of(MISSING_TENANT_INPUT_TOPIC), null, SUBSCRIPTION_NAME,
+                authParams(CONSUME_ROLE)))
+                .isInstanceOfSatisfying(RestException.class, e -> assertThat(e.getResponse().getStatus())
+                        .isEqualTo(Response.Status.NOT_FOUND.getStatusCode()));
+    }
+
+    private void verifyRegistration(ComponentRegistration registration, List<String> inputTopics,
+                                    String topicsPattern, String subscriptionName, Set<String> allowedRoles)
+            throws Exception {
+        for (String role : ROLES) {
+            String description = String.format("role %s, inputs %s, pattern %s, subscription %s", role, inputTopics,
+                    topicsPattern, subscriptionName);
+            if (allowedRoles.contains(role)) {
+                registration.register(inputTopics, topicsPattern, subscriptionName, authParams(role));
+                verify(mockedManager, times(1).description(description))
+                        .updateFunctionOnLeader(any(), eq(false));
+            } else {
+                assertThatThrownBy(() -> registration.register(inputTopics, topicsPattern, subscriptionName,
+                        authParams(role)))
+                        .as(description)
+                        .isInstanceOfSatisfying(RestException.class, e -> assertThat(e.getResponse().getStatus())
+                                .isEqualTo(Response.Status.UNAUTHORIZED.getStatusCode()));
+                verify(mockedManager, never().description(description)).updateFunctionOnLeader(any(), anyBoolean());
+            }
+            clearInvocations(mockedManager);
+        }
+    }
+
+    private void enableAuthorization(String defaultSubscriptionName) throws Exception {
+        WorkerConfig workerConfig = mockedWorkerService.getWorkerConfig();
+        workerConfig.setAuthorizationEnabled(true);
+        workerConfig.setSuperUserRoles(Set.of(SUPER_USER));
+
+        Policies componentNamespacePolicies = new Policies();
+        for (String role : ROLES) {
+            componentNamespacePolicies.auth_policies.getNamespaceAuthentication()
+                    .put(role, Set.of(AuthAction.functions, AuthAction.sinks));
+        }
+        Policies inputNamespacePolicies = new Policies();
+        inputNamespacePolicies.auth_policies.getNamespaceAuthentication()
+                .put(CONSUME_ROLE, Set.of(AuthAction.consume));
+        inputNamespacePolicies.auth_policies.getNamespaceAuthentication()
+                .put(OTHER_SUBSCRIPTION_ROLE, Set.of(AuthAction.consume));
+        inputNamespacePolicies.auth_policies.getTopicAuthentication()
+                .put(INPUT_TOPIC, Map.of(TOPIC_CONSUME_ROLE, Set.of(AuthAction.consume)));
+        inputNamespacePolicies.auth_policies.getTopicAuthentication()
+                .put(INPUT_TOPICS_PATTERN, Map.of(TOPIC_CONSUME_ROLE, Set.of(AuthAction.consume)));
+        inputNamespacePolicies.auth_policies.getTopicAuthentication()
+                .put(OTHER_INPUT_TOPIC, Map.of(OTHER_TOPIC_CONSUME_ROLE, Set.of(AuthAction.consume)));
+        inputNamespacePolicies.auth_policies.getSubscriptionAuthentication()
+                .put(SUBSCRIPTION_NAME, Set.of(CONSUME_ROLE, TOPIC_CONSUME_ROLE, OTHER_TOPIC_CONSUME_ROLE));
+        inputNamespacePolicies.auth_policies.getSubscriptionAuthentication()
+                .put(defaultSubscriptionName, Set.of(CONSUME_ROLE));
+        Map<NamespaceName, Policies> policies = Map.of(
+                NamespaceName.get(TENANT, NAMESPACE), componentNamespacePolicies,
+                NamespaceName.get(INPUT_NAMESPACE), inputNamespacePolicies);
+
+        PulsarResources pulsarResources = mock(PulsarResources.class);
+        TenantResources tenantResources = mock(TenantResources.class);
+        when(pulsarResources.getTenantResources()).thenReturn(tenantResources);
+        when(tenantResources.getTenantAsync(any())).thenAnswer(invocation -> CompletableFuture.completedFuture(
+                TopicName.get(MISSING_TENANT_INPUT_TOPIC).getTenant().equals(invocation.getArgument(0))
+                        ? Optional.empty()
+                        : Optional.of(TenantInfo.builder()
+                                .adminRoles(INPUT_TENANT.equals(invocation.getArgument(0))
+                                        ? Set.of(INPUT_TENANT_ADMIN_ROLE) : Set.of())
+                                .build())));
+        NamespaceResources namespaceResources = mock(NamespaceResources.class);
+        when(pulsarResources.getNamespaceResources()).thenReturn(namespaceResources);
+        when(namespaceResources.getPoliciesAsync(any())).thenAnswer(invocation -> CompletableFuture.completedFuture(
+                Optional.ofNullable(policies.get(invocation.getArgument(0, NamespaceName.class)))));
+
+        AuthorizationService authorizationService = new AuthorizationService(
+                PulsarConfigurationLoader.convertFrom(workerConfig), pulsarResources);
+        when(mockedWorkerService.getAuthorizationService()).thenReturn(authorizationService);
+    }
+
+    private static AuthenticationParameters authParams(String role) {
+        return AuthenticationParameters.builder().clientRole(role).build();
+    }
+
     protected void customizeWorkerConfig(WorkerConfig workerConfig, Method method) {
 
     }
 
     protected File getDefaultNarFile() {
-        return getPulsarIOTwitterNar();
+        return getPulsarIODataGenNar();
     }
 
     protected void doSetup() throws Exception {
@@ -231,8 +391,9 @@ public abstract class AbstractFunctionsResourceTest {
         mockStatic(classStatic, withSettings().defaultAnswer(Mockito.CALLS_REAL_METHODS), consumer);
     }
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
     private <T> void mockStatic(Class<T> classStatic, MockSettings mockSettings, Consumer<MockedStatic<T>> consumer) {
-        final MockedStatic<T> mockedStatic = mockStaticContexts.computeIfAbsent(classStatic.getName(),
+        final MockedStatic<T> mockedStatic = (MockedStatic) mockStaticContexts.computeIfAbsent(classStatic.getName(),
                 name -> Mockito.mockStatic(classStatic, mockSettings));
         consumer.accept(mockedStatic);
     }
@@ -266,7 +427,7 @@ public abstract class AbstractFunctionsResourceTest {
         });
     }
 
-    protected abstract Function.FunctionDetails.ComponentType getComponentType();
+    protected abstract FunctionDetails.ComponentType getComponentType();
 
     public static class LoadedConnector extends Connector {
         public LoadedConnector(ConnectorDefinition connectorDefinition) {

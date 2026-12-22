@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import java.beans.Transient;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -36,6 +38,10 @@ public class Policies {
     public final AuthPolicies auth_policies = AuthPolicies.builder().build();
     @SuppressWarnings("checkstyle:MemberName")
     public Set<String> replication_clusters = new HashSet<>();
+    /**
+     * This field has a unique usage: defines whether a namespace is allowed to access by the current cluster.
+     * Instead of access this field directly, please call {@link BrokerService#isCurrentClusterAllowed}.
+     */
     @SuppressWarnings("checkstyle:MemberName")
     public Set<String> allowed_clusters = new HashSet<>();
     public BundlesData bundles;
@@ -55,6 +61,8 @@ public class Policies {
     public AutoTopicCreationOverride autoTopicCreationOverride = null;
     // If set, it will override the broker settings for allowing auto subscription creation
     public AutoSubscriptionCreationOverride autoSubscriptionCreationOverride = null;
+    // If set, it will override the broker's scalable-topic auto split/merge settings (PIP-483)
+    public AutoScalePolicyOverride scalableTopicAutoScalePolicy = null;
     public Map<String, PublishRate> publishMaxMessageRate = new HashMap<>();
 
     @SuppressWarnings("checkstyle:MemberName")
@@ -113,6 +121,9 @@ public class Policies {
     public Boolean is_allow_auto_update_schema = null;
 
     @SuppressWarnings("checkstyle:MemberName")
+    public Boolean is_allow_auto_update_schema_with_replicator = true;
+
+    @SuppressWarnings("checkstyle:MemberName")
     public boolean schema_validation_enforced = false;
 
     @SuppressWarnings("checkstyle:MemberName")
@@ -122,6 +133,10 @@ public class Policies {
 
     @SuppressWarnings("checkstyle:MemberName")
     public Set<String> subscription_types_enabled = new HashSet<>();
+
+    @SuppressWarnings("checkstyle:MemberName")
+    // Default to null to fallback to broker level configuration
+    public Set<String> allowed_topic_property_keys_for_metrics = null;
 
     public Map<String, String> properties = new HashMap<>();
 
@@ -139,13 +154,44 @@ public class Policies {
     @SuppressWarnings("checkstyle:MemberName")
     public EntryFilters entryFilters = null;
 
+    /**
+     * If set, overrides the broker's {@code enableBrokerSideSubscriptionPatternEvaluation} setting for this namespace.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers stay open on their existing connections so existing consumers are not disrupted.
+     * Note that disabling evaluation can still prevent older clients (e.g. Java 4.0.0 prior to periodic polling
+     * fallback) from re-establishing watchers after a reconnect without falling back to polling, the same as
+     * disabling it in {@code broker.conf} and restarting brokers.
+     *
+     * <p><b>Mixed-version rollout note:</b> Only set this override after all brokers that may write the shared
+     * namespace {@code Policies} record have been upgraded to a version that recognizes this field. Older brokers
+     * ignore unknown fields when deserializing {@code Policies}, so an unrelated policy update (such as changing TTL)
+     * written by an older broker will quietly drop this override.
+     */
+    public Boolean enableBrokerSideSubscriptionPatternEvaluation = null;
+
+    /**
+     * If set, overrides the broker's {@code subscriptionPatternMaxLength} setting for this namespace.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * each registered watcher snapshots its registration-time limit so existing watchers and their reconciliation
+     * remain unaffected while connected. Note that lowering this cap below an existing consumer's pattern can still
+     * cause re-registration on reconnect to be rejected for older clients without polling fallback.
+     *
+     * <p><b>Mixed-version rollout note:</b> Only set this override after all brokers that may write the shared
+     * namespace {@code Policies} record have been upgraded to a version that recognizes this field. Older brokers
+     * ignore unknown fields when deserializing {@code Policies}, so an unrelated policy update (such as changing TTL)
+     * written by an older broker will quietly drop this override.
+     */
+    public Integer subscriptionPatternMaxLength = null;
+
     @Override
     public int hashCode() {
         return Objects.hash(auth_policies, replication_clusters, allowed_clusters,
                 backlog_quota_map, publishMaxMessageRate, clusterDispatchRate,
                 topicDispatchRate, subscriptionDispatchRate, replicatorDispatchRate,
                 clusterSubscribeRate, deduplicationEnabled, autoTopicCreationOverride,
-                autoSubscriptionCreationOverride, persistence,
+                autoSubscriptionCreationOverride, scalableTopicAutoScalePolicy, persistence,
                 bundles, latency_stats_sample_rate,
                 message_ttl_in_seconds, subscription_expiration_time_minutes, retention_policies,
                 encryption_required, delayed_delivery_policies, inactive_topic_policies,
@@ -159,11 +205,15 @@ public class Policies {
                 schema_validation_enforced,
                 schema_compatibility_strategy,
                 is_allow_auto_update_schema,
+                is_allow_auto_update_schema_with_replicator,
                 offload_policies,
                 subscription_types_enabled,
+                allowed_topic_property_keys_for_metrics,
                 properties,
                 resource_group_name, entryFilters, migrated,
-                dispatcherPauseOnAckStatePersistentEnabled);
+                dispatcherPauseOnAckStatePersistentEnabled,
+                enableBrokerSideSubscriptionPatternEvaluation,
+                subscriptionPatternMaxLength);
     }
 
     @Override
@@ -183,6 +233,7 @@ public class Policies {
                     && Objects.equals(deduplicationEnabled, other.deduplicationEnabled)
                     && Objects.equals(autoTopicCreationOverride, other.autoTopicCreationOverride)
                     && Objects.equals(autoSubscriptionCreationOverride, other.autoSubscriptionCreationOverride)
+                    && Objects.equals(scalableTopicAutoScalePolicy, other.scalableTopicAutoScalePolicy)
                     && Objects.equals(persistence, other.persistence) && Objects.equals(bundles, other.bundles)
                     && Objects.equals(latency_stats_sample_rate, other.latency_stats_sample_rate)
                     && Objects.equals(message_ttl_in_seconds,
@@ -207,18 +258,82 @@ public class Policies {
                     && schema_validation_enforced == other.schema_validation_enforced
                     && schema_compatibility_strategy == other.schema_compatibility_strategy
                     && is_allow_auto_update_schema == other.is_allow_auto_update_schema
+                    && Objects.equals(is_allow_auto_update_schema_with_replicator,
+                        other.is_allow_auto_update_schema_with_replicator)
                     && Objects.equals(offload_policies, other.offload_policies)
                     && Objects.equals(subscription_types_enabled, other.subscription_types_enabled)
+                    && Objects.equals(allowed_topic_property_keys_for_metrics,
+                            other.allowed_topic_property_keys_for_metrics)
                     && Objects.equals(properties, other.properties)
                     && Objects.equals(migrated, other.migrated)
                     && Objects.equals(resource_group_name, other.resource_group_name)
                     && Objects.equals(entryFilters, other.entryFilters)
                     && Objects.equals(dispatcherPauseOnAckStatePersistentEnabled,
-                    other.dispatcherPauseOnAckStatePersistentEnabled);
+                    other.dispatcherPauseOnAckStatePersistentEnabled)
+                    && Objects.equals(enableBrokerSideSubscriptionPatternEvaluation,
+                    other.enableBrokerSideSubscriptionPatternEvaluation)
+                    && Objects.equals(subscriptionPatternMaxLength, other.subscriptionPatternMaxLength);
         }
-
         return false;
     }
 
+    /**
+     * Get the cluster that can delete the namespace.
+     */
+    @JsonIgnore
+    @Transient
+    public String getClusterThatCanDeleteNamespace() {
+        if (this.replication_clusters.size() != 1 ||  this.allowed_clusters.size() > 1) {
+            return null;
+        }
+        String cluster = this.replication_clusters.iterator().next();
+        // The namespace can be deleted if the current cluster is the only one cluster who can access it.
+        if (!this.allowed_clusters.isEmpty() && this.allowed_clusters.contains(cluster)) {
+            return cluster;
+        } else {
+            return cluster;
+        }
+    }
 
+    /**
+     * Replication clusters should be included in allowed clusters.
+     */
+    public static boolean checkNewReplicationClusters(Policies oldNsPolicies, Set<String> newReplicationClusters) {
+        if (oldNsPolicies.allowed_clusters.isEmpty()) {
+            return true;
+        }
+        for (String newCluster : newReplicationClusters) {
+            if (!oldNsPolicies.allowed_clusters.contains(newCluster)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Allowed cluster should contain all clusters that are defined in replication clusters.
+     */
+    public static boolean checkNewAllowedClusters(Policies oldNsPolicies, Set<String> newAllowedClusters) {
+        for (String oldReplicationCluster : oldNsPolicies.replication_clusters) {
+            if (!newAllowedClusters.contains(oldReplicationCluster)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Replication clusters should be included in allowed clusters if allowed clusters are not empty.
+     */
+    public boolean checkAllowedAndReplicationClusters() {
+        if (this.allowed_clusters.isEmpty()) {
+            return true;
+        }
+        for (String replicationCluster : this.replication_clusters) {
+            if (!this.allowed_clusters.contains(replicationCluster)) {
+                return false;
+            }
+        }
+        return true;
+    }
 }

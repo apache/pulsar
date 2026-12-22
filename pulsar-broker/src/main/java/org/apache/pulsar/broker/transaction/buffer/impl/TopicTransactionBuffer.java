@@ -19,28 +19,35 @@
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
-import lombok.SneakyThrows;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
@@ -51,6 +58,7 @@ import org.apache.pulsar.broker.transaction.buffer.metadata.TransactionBufferSna
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.apache.pulsar.common.policies.data.TransactionInBufferStats;
 import org.apache.pulsar.common.protocol.Commands;
@@ -64,8 +72,10 @@ import org.jctools.queues.SpscArrayQueue;
 /**
  * Transaction buffer based on normal persistent topic.
  */
-@Slf4j
 public class TopicTransactionBuffer extends TopicTransactionBufferState implements TransactionBuffer, TimerTask {
+
+    private static final Logger LOG = Logger.get(TopicTransactionBuffer.class);
+    private final Logger log;
 
     private final PersistentTopic topic;
 
@@ -89,11 +99,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     private final int takeSnapshotIntervalTime;
 
-
+    // Complete outside the buffer monitor: inline continuations may acquire the topic monitor.
     private final CompletableFuture<Void> transactionBufferFuture = new CompletableFuture<>();
-
-    private CompletableFuture<Position> publishFuture = getTransactionBufferFuture()
-            .thenApply(__ -> PositionFactory.EARLIEST);
 
     /**
      * The map is used to store the lowWaterMarks which key is TC ID and value is lowWaterMark of the TC.
@@ -108,6 +115,17 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     private final AbortedTxnProcessor.SnapshotType snapshotType;
     private final MaxReadPositionCallBack maxReadPositionCallBack;
+    private Future<?> recoveryReplayTask;
+    private final boolean legacyAppend = TransactionBufferTrace.usesLegacyAppend(getClass(),
+            TopicTransactionBuffer.class);
+    /** if the first snapshot is in progress, it will pending following publishing tasks. **/
+    private final LinkedList<PendingAppendTask> pendingAppendingTxnBufferTasks = new LinkedList<>();
+    /**
+     * Set while tasks are queued in {@link #pendingAppendingTxnBufferTasks}, and until a non-transactional publish
+     * finds the queue empty, both under its lock. Volatile so that a non-transactional publish tells without the lock
+     * that no task is queued.
+     */
+    private volatile boolean appendsQueued;
 
     private static AbortedTxnProcessor createSnapshotProcessor(PersistentTopic topic) {
         return topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()
@@ -130,6 +148,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                            AbortedTxnProcessor.SnapshotType snapshotType) {
         super(State.None);
         this.topic = topic;
+        this.log = LOG.with()
+                .attr("topic", topic.getName())
+                .attr("state", () -> getState())
+                .build();
         this.timer = topic.getBrokerService().getPulsar().getTransactionTimer();
         this.takeSnapshotIntervalNumber = topic.getBrokerService().getPulsar()
                 .getConfiguration().getTransactionBufferSnapshotMaxTransactionCount();
@@ -142,43 +164,61 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         this.recover();
     }
 
+    private long recoveryStartNs;
+    private volatile long recoveryEndNs;
+    private volatile long snapshotStartNs;
+    private volatile long snapshotEndNs;
+    private volatile boolean snapshotCompleted;
+
     private void recover() {
+        recoveryStartNs = System.nanoTime();
         recoverTime.setRecoverStartTime(System.currentTimeMillis());
         this.topic.getBrokerService().getPulsar().getTransactionExecutorProvider().getExecutor(this)
                 .execute(new TopicTransactionBufferRecover(new TopicTransactionBufferRecoverCallBack() {
                     @Override
                     public void recoverComplete() {
+                        BrokerServiceException recoveryFailure = null;
                         synchronized (TopicTransactionBuffer.this) {
+                            if (checkIfClosed()) {
+                                return;
+                            }
                             if (ongoingTxns.isEmpty()) {
-                                maxReadPosition = topic.getManagedLedger().getLastConfirmedEntry();
+                                updateMaxReadPositionAfterRecovery();
                             }
                             if (!changeToReadyState()) {
-                                log.error("[{}]Transaction buffer recover fail, current state: {}",
-                                        topic.getName(), getState());
-                                getTransactionBufferFuture().completeExceptionally
-                                        (new BrokerServiceException.ServiceUnitNotReadyException(
-                                                "Transaction buffer recover failed to change the status to Ready,"
-                                                        + "current state is: " + getState()));
+                                log.error("Transaction buffer recover fail");
+                                recoveryFailure = new BrokerServiceException.ServiceUnitNotReadyException(
+                                        "Transaction buffer recover failed to change the status to Ready,"
+                                                + "current state is: " + getState());
                             } else {
                                 timer.newTimeout(TopicTransactionBuffer.this,
                                         takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);
-                                getTransactionBufferFuture().complete(null);
                                 recoverTime.setRecoverEndTime(System.currentTimeMillis());
                             }
+                        }
+                        if (recoveryFailure != null) {
+                            getTransactionBufferFuture().completeExceptionally(recoveryFailure);
+                        } else {
+                            recoveryEndNs = System.nanoTime();
+                            getTransactionBufferFuture().complete(null);
                         }
                     }
 
                     @Override
                     public void noNeedToRecover() {
                         synchronized (TopicTransactionBuffer.this) {
-                            maxReadPosition = topic.getManagedLedger().getLastConfirmedEntry();
-                            if (!changeToNoSnapshotState()) {
-                                log.error("[{}]Transaction buffer recover fail", topic.getName());
-                            } else {
-                                getTransactionBufferFuture().complete(null);
-                                recoverTime.setRecoverEndTime(System.currentTimeMillis());
+                            if (checkIfClosed()) {
+                                return;
                             }
+                            updateMaxReadPositionAfterRecovery();
+                            if (!changeToNoSnapshotState()) {
+                                log.error().log("Transaction buffer recover fail");
+                                return;
+                            }
+                            recoverTime.setRecoverEndTime(System.currentTimeMillis());
                         }
+                        recoveryEndNs = System.nanoTime();
+                        getTransactionBufferFuture().complete(null);
                     }
                     @Override
                     public void handleTxnEntry(Entry entry) {
@@ -192,8 +232,12 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                         if (msgMetadata != null && msgMetadata.hasTxnidMostBits() && msgMetadata.hasTxnidLeastBits()) {
                             TxnID txnID = new TxnID(msgMetadata.getTxnidMostBits(), msgMetadata.getTxnidLeastBits());
                             Position position = PositionFactory.create(entry.getLedgerId(), entry.getEntryId());
+                            boolean isTxnMarker = Markers.isTxnMarker(msgMetadata);
                             synchronized (TopicTransactionBuffer.this) {
-                                if (Markers.isTxnMarker(msgMetadata)) {
+                                if (checkIfClosed()) {
+                                    return;
+                                }
+                                if (isTxnMarker) {
                                     if (Markers.isTxnAbortMarker(msgMetadata)) {
                                         snapshotAbortedTxnProcessor.putAbortedTxnAndPosition(txnID, position);
                                     }
@@ -202,14 +246,14 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                                     handleTransactionMessage(txnID, position);
                                 }
                             }
+                            if (isTxnMarker) {
+                                updateLastDispatchablePosition(null);
+                            }
                         }
                     }
 
                     @Override
                     public void recoverExceptionally(Throwable e) {
-
-                        log.warn("Closing topic {} due to read transaction buffer snapshot while recovering the "
-                                + "transaction buffer throw exception", topic.getName(), e);
                         // when create reader or writer fail throw PulsarClientException,
                         // should close this topic and then reinit this topic
                         if (e instanceof PulsarClientException) {
@@ -222,24 +266,30 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             getTransactionBufferFuture().completeExceptionally(e);
                         }
                         recoverTime.setRecoverEndTime(System.currentTimeMillis());
+                        if (checkIfClosed() || topic.isClosingOrDeleting()) {
+                            return;
+                        }
+                        log.warn()
+                                .exception(e)
+                                .log("Closing topic due to read transaction buffer snapshot while recovering the"
+                                        + " transaction buffer throw exception");
                         topic.close(true);
                     }
                 }, this.topic, this, snapshotAbortedTxnProcessor));
     }
 
+    private synchronized void submitRecoveryReplay(Runnable replay) {
+        if (checkIfClosed()) {
+            return;
+        }
+        // Replay polls for ledger reads, so it must stay off the live transaction executor.
+        recoveryReplayTask = topic.getBrokerService().getPulsar().getTransactionSnapshotRecoverExecutorProvider()
+                .chooseThread(TopicName.get(topic.getName()).getNamespace()).submit(replay);
+    }
+
     @Override
     public CompletableFuture<TransactionMeta> getTransactionMeta(TxnID txnID) {
         return CompletableFuture.completedFuture(null);
-    }
-
-    @VisibleForTesting
-    public void setPublishFuture(CompletableFuture<Position> publishFuture) {
-        this.publishFuture = publishFuture;
-    }
-
-    @VisibleForTesting
-    public CompletableFuture<Position> getPublishFuture() {
-        return publishFuture;
     }
 
     @VisibleForTesting
@@ -267,47 +317,295 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         return this.txnCommittedCounter.sum();
     }
 
+    /**
+     * A publish held back in {@link #pendingAppendingTxnBufferTasks}.
+     */
+    private sealed interface PendingAppendTask permits PendingAppendingTxnBufferTask, PendingAddEntryTask {
+        PublishTrace trace();
+        long enqueued();
+        void fail(Throwable throwable);
+    }
+
+    private record PendingAppendingTxnBufferTask(TxnID txnId, long sequenceId, ByteBuf buffer,
+                                         CompletableFuture<Position> pendingPublishFuture, PublishContext context,
+                                         PublishTrace trace, long enqueued)
+            implements PendingAppendTask {
+
+        @Override
+        public void fail(Throwable throwable) {
+            buffer.release();
+            pendingPublishFuture.completeExceptionally(throwable);
+        }
+    }
+
+    /**
+     * The entry of a non-transactional message, published after the transactional messages held back before it.
+     */
+    private record PendingAddEntryTask(ManagedLedger ledger, ByteBuf buffer, int numberOfMessages,
+                                       AsyncCallbacks.AddEntryCallback callback, Object ctx,
+                                       PublishTrace trace, long enqueued)
+            implements PendingAppendTask {
+
+        void addEntry() {
+            try {
+                ledger.asyncAddEntry(buffer, numberOfMessages, callback, ctx);
+            } catch (RuntimeException e) {
+                // Only this publish fails: the ones behind it still go to the ledger.
+                callback.addFailed(ManagedLedgerException.getManagedLedgerException(e), ctx);
+            } finally {
+                buffer.release();
+            }
+        }
+
+        @Override
+        public void fail(Throwable throwable) {
+            buffer.release();
+            callback.addFailed(ManagedLedgerException.getManagedLedgerException(throwable), ctx);
+        }
+    }
+
     @Override
     public CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer) {
-        // Method `takeAbortedTxnsSnapshot` will be executed in the different thread.
-        // So we need to retain the buffer in this thread. It will be released after message persistent.
-        buffer.retain();
-        CompletableFuture<Position> future = getPublishFuture().thenCompose(ignore -> {
-            if (checkIfNoSnapshot()) {
-                CompletableFuture<Void> completableFuture = new CompletableFuture<>();
-                // `publishFuture` will be completed after message persistent, so there will not be two threads
-                // writing snapshots at the same time.
-                snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition).thenRun(() -> {
-                    if (changeToReadyStateFromNoSnapshot()) {
-                        timer.newTimeout(TopicTransactionBuffer.this,
-                                takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);
-                        completableFuture.complete(null);
-                    } else {
-                        log.error("[{}]Failed to change state of transaction buffer to Ready from NoSnapshot",
-                                topic.getName());
-                        completableFuture.completeExceptionally(new BrokerServiceException.ServiceUnitNotReadyException(
-                                "Transaction Buffer take first snapshot failed, the current state is: " + getState()));
-                    }
-                }).exceptionally(exception -> {
-                    log.error("Topic {} failed to take snapshot", this.topic.getName());
-                    completableFuture.completeExceptionally(exception);
-                    return null;
-                });
-                return completableFuture.thenCompose(__ -> internalAppendBufferToTxn(txnId, buffer));
-            } else if (checkIfReady()) {
-                return internalAppendBufferToTxn(txnId, buffer);
-            } else {
-                // `publishFuture` will be completed after transaction buffer recover completely
-                // during initializing, so this case should not happen.
+        return append(txnId, sequenceId, buffer, null);
+    }
+
+    @Override
+    public String publishTracePath() {
+        return legacyAppend ? "custom_txn" : "topic_v4_txn";
+    }
+
+    @Override
+    public CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer,
+                                                         PublishContext context) {
+        if (legacyAppend) {
+            return TransactionBuffer.super.appendBufferToTxn(txnId, sequenceId, buffer, context);
+        }
+        return append(txnId, sequenceId, buffer, context);
+    }
+
+    private CompletableFuture<Position> append(TxnID txnId, long sequenceId, ByteBuf buffer, PublishContext context) {
+        PublishTrace trace = PublishTrace.from(context);
+        if (trace != null) {
+            trace.path(publishTracePath());
+        }
+        long lockStart = PublishTrace.now(trace);
+        synchronized (pendingAppendingTxnBufferTasks) {
+            PublishTrace.finish(trace, Stage.ADMISSION_LOCK_WAIT, lockStart);
+            // The first snapshot is in progress, the following publish tasks will be pending.
+            if (!pendingAppendingTxnBufferTasks.isEmpty()) {
+                CompletableFuture<Position> res = new CompletableFuture<>();
+                buffer.retain();
+                if (trace != null) {
+                    trace.admission("queued_behind_pending");
+                }
+                pendingAppendingTxnBufferTasks.offer(new PendingAppendingTxnBufferTask(txnId, sequenceId, buffer, res,
+                        context, trace, PublishTrace.now(trace)));
+                return res;
+            }
+
+            // `publishFuture` will be completed after transaction buffer recover completely
+            // during initializing, so this case should not happen.
+            if (!checkIfReady() && !checkIfNoSnapshot() && !checkIfFirstSnapshotting() && !checkIfInitializing()) {
+                log.error("Unexpected state when trying to take the first transaction buffer snapshot");
                 return FutureUtil.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
                         "Transaction Buffer recover failed, the current state is: " + getState()));
             }
-        }).whenComplete(((position, throwable) -> buffer.release()));
-        setPublishFuture(future);
-        return future;
+
+            // The transaction buffer is ready to write.
+            if (checkIfReady()) {
+                if (trace != null) {
+                    trace.admission("direct");
+                }
+                return appendWithContext(txnId, buffer, sequenceId, context);
+            }
+
+            // Pending the current publishing and trigger new snapshot if needed.
+            CompletableFuture<Position> res = new CompletableFuture<>();
+            buffer.retain();
+            if (trace != null) {
+                trace.admission("queued_first");
+            }
+            pendingAppendingTxnBufferTasks.offer(new PendingAppendingTxnBufferTask(txnId, sequenceId, buffer, res,
+                    context, trace, PublishTrace.now(trace)));
+            // The non-transactional publishes that follow queue behind it.
+            appendsQueued = true;
+
+            final java.util.function.Consumer<Throwable> failPendingTasks = throwable -> {
+                synchronized (pendingAppendingTxnBufferTasks) {
+                    PendingAppendTask pendingTask = null;
+                    while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
+                        pendingTask.fail(throwable);
+                    }
+                }
+            };
+
+            final Runnable flushPendingTasks = () -> {
+                PendingAppendTask pendingTask = null;
+                long drainLock = System.nanoTime();
+                try {
+                    synchronized (pendingAppendingTxnBufferTasks) {
+                        long lockAcquired = System.nanoTime();
+                        if (checkIfClosed()) {
+                            failPendingTasks.accept(
+                                    new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"));
+                            return;
+                        }
+                        long drain = System.nanoTime();
+                        while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
+                            if (pendingTask.trace() != null) {
+                                recordDequeue(pendingTask, drainLock, lockAcquired, drain, System.nanoTime());
+                            }
+                            if (pendingTask instanceof PendingAddEntryTask addEntryTask) {
+                                addEntryTask.addEntry();
+                                continue;
+                            }
+                            final PendingAppendingTxnBufferTask txnTask = (PendingAppendingTxnBufferTask) pendingTask;
+                            final ByteBuf data = txnTask.buffer;
+                            final CompletableFuture<Position> pendingFuture =
+                                    txnTask.pendingPublishFuture;
+                            appendWithContext(txnTask.txnId, txnTask.buffer,
+                                    txnTask.sequenceId, txnTask.context)
+                                    .whenComplete((positionAdded, ex3) -> {
+                                        data.release();
+                                        if (ex3 != null) {
+                                            pendingFuture.completeExceptionally(ex3);
+                                            return;
+                                        }
+                                        pendingFuture.complete(positionAdded);
+                                    });
+                        }
+                    }
+                } catch (Exception e) {
+                    // If there are some error when adding entries or caching entries, this log will be printed.
+                    log.error()
+                            .exception(e)
+                            .log("Failed to flush pending publishing requests after taking the first snapshot.");
+                    if (pendingTask != null) {
+                        pendingTask.fail(e);
+                    }
+                    failPendingTasks.accept(e);
+                }
+            };
+
+            // Trigger the first snapshot.
+            transactionBufferFuture.whenComplete((ignore1, ex1) -> {
+                if (ex1 != null) {
+                    log.error().exception(ex1).log("Transaction buffer recover failed");
+                    failPendingTasks.accept(ex1);
+                    return;
+                }
+                if (changeToFirstSnapshotting()) {
+                    log.info().log("Start to take the first snapshot");
+                    // Flush pending publishing after the first snapshot finished.
+                    snapshotStartNs = System.nanoTime();
+                    takeFirstSnapshot().whenComplete((ignore2, ex2) -> {
+                        if (ex2 != null) {
+                            log.error()
+                                    .exception(ex2)
+                                    .log("Failed to take the first snapshot, flushing failed publishing requests");
+                            failPendingTasks.accept(ex2);
+                            return;
+                        }
+                        log.info()
+                                .attr("publishing", pendingAppendingTxnBufferTasks.size())
+                                .log("Finished to take the first snapshot, flushing publishing requests");
+                        flushPendingTasks.run();
+                    });
+                } else if (checkIfReady()) {
+                    log.info()
+                            .attr("publishing", pendingAppendingTxnBufferTasks.size())
+                            .log("No need to take the first snapshot, flushing publishing requests");
+                    flushPendingTasks.run();
+                } else {
+                    log.error("Transaction buffer recover failed");
+                    failPendingTasks.accept(new BrokerServiceException.ServiceUnitNotReadyException(
+                            "Transaction Buffer recover failed, the current state is: " + getState()));
+                }
+            });
+            return res;
+        }
     }
 
-    private CompletableFuture<Position> internalAppendBufferToTxn(TxnID txnId, ByteBuf buffer) {
+    @Override
+    public void addEntryInPublishOrder(ManagedLedger ledger, ByteBuf headersAndPayload, int numberOfMessages,
+                                       AsyncCallbacks.AddEntryCallback callback, Object ctx) {
+        if (appendsQueued) {
+            PublishTrace trace = PublishTrace.from(ctx);
+            long lockStart = PublishTrace.now(trace);
+            synchronized (pendingAppendingTxnBufferTasks) {
+                PublishTrace.finish(trace, Stage.ADMISSION_LOCK_WAIT, lockStart);
+                if (!pendingAppendingTxnBufferTasks.isEmpty()) {
+                    // Transactional messages published before this one are held back, while the first snapshot is
+                    // taken or the buffer recovers: the entry goes to the ledger after theirs, or fails with them.
+                    headersAndPayload.retain();
+                    pendingAppendingTxnBufferTasks.offer(new PendingAddEntryTask(ledger, headersAndPayload,
+                            numberOfMessages, callback, ctx, trace, PublishTrace.now(trace)));
+                    return;
+                }
+                // The tasks queued before were all handed to the ledger or failed.
+                appendsQueued = false;
+            }
+        }
+        ledger.asyncAddEntry(headersAndPayload, numberOfMessages, callback, ctx);
+    }
+
+    private void recordDequeue(PendingAppendTask task, long lockStart, long acquired,
+                               long drain, long dequeued) {
+        PublishTrace trace = task.trace();
+        long queued = task.enqueued();
+        trace.interval(Stage.TRANSACTION_BUFFER_PUBLISH_QUEUE, queued, dequeued);
+        trace.drainStart(drain);
+        overlap(trace, Stage.DRAIN_LOCK_WAIT, queued, dequeued, lockStart, acquired);
+        overlap(trace, Stage.TRANSACTION_BUFFER_RECOVERY_WAIT, queued, dequeued, recoveryStartNs, recoveryEndNs);
+        if (snapshotCompleted) {
+            overlap(trace, Stage.TRANSACTION_BUFFER_FIRST_SNAPSHOT_WAIT, queued, dequeued,
+                    snapshotStartNs, snapshotEndNs);
+        }
+    }
+
+    private static void overlap(PublishTrace trace, Stage stage, long queued, long dequeued, long start, long end) {
+        long begin = Math.max(queued, start);
+        long finish = Math.min(dequeued, end);
+        if (begin < finish) {
+            trace.interval(stage, begin, finish);
+        }
+    }
+
+    private CompletableFuture<Void> takeFirstSnapshot() {
+        CompletableFuture<Void> firstSnapshottingFuture = new CompletableFuture<>();
+        snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition).thenRun(() -> {
+            if (changeToReadyStateFromNoSnapshot()) {
+                timer.newTimeout(TopicTransactionBuffer.this,
+                        takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);
+                snapshotEndNs = System.nanoTime();
+                snapshotCompleted = true;
+                firstSnapshottingFuture.complete(null);
+            } else {
+                log.error()
+                        .log("Failed to change state of transaction buffer to Ready from NoSnapshot");
+                firstSnapshottingFuture.completeExceptionally(new BrokerServiceException
+                        .ServiceUnitNotReadyException(
+                        "Transaction Buffer take first snapshot failed, the current state is: " + getState()));
+            }
+        }).exceptionally(exception -> {
+            log.error().attr("topic", this.topic.getName()).log("Topic failed to take snapshot");
+            firstSnapshottingFuture.completeExceptionally(exception);
+            return null;
+        });
+        return firstSnapshottingFuture;
+    }
+
+    @VisibleForTesting
+    protected CompletableFuture<Position> internalAppendBufferToTxn(TxnID txnId, ByteBuf buffer, long seq) {
+        return appendToLedger(txnId, buffer, null);
+    }
+
+    private CompletableFuture<Position> appendWithContext(TxnID txnId, ByteBuf buffer, long seq,
+                                                          PublishContext context) {
+        return context == null ? internalAppendBufferToTxn(txnId, buffer, seq) : appendToLedger(txnId, buffer, context);
+    }
+
+    private CompletableFuture<Position> appendToLedger(TxnID txnId, ByteBuf buffer, PublishContext context) {
         CompletableFuture<Position> completableFuture = new CompletableFuture<>();
         Long lowWaterMark = lowWaterMarks.get(txnId.getMostSigBits());
         if (lowWaterMark != null && lowWaterMark >= txnId.getLeastSigBits()) {
@@ -319,18 +617,21 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         topic.getManagedLedger().asyncAddEntry(buffer, new AsyncCallbacks.AddEntryCallback() {
             @Override
             public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                PublishTrace trace = PublishTrace.from(ctx);
+                long start = PublishTrace.now(trace);
                 synchronized (TopicTransactionBuffer.this) {
                     handleTransactionMessage(txnId, position);
                 }
+                PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_POST_APPEND, start);
                 completableFuture.complete(position);
             }
 
             @Override
             public void addFailed(ManagedLedgerException exception, Object ctx) {
-                log.error("Failed to append buffer to txn {}", txnId, exception);
+                log.error().attr("txn", txnId).exception(exception).log("Failed to append buffer to txn");
                 completableFuture.completeExceptionally(exception);
             }
-        }, null);
+        }, context);
         return completableFuture;
     }
 
@@ -345,7 +646,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         }
     }
 
-    // ThreadSafe
+    // Acquires the topic monitor: never call while holding the buffer monitor, since topic close takes both.
     private void updateLastDispatchablePosition(Position position) {
         topic.updateLastDispatchablePosition(position);
     }
@@ -357,10 +658,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     @Override
     public CompletableFuture<Void> commitTxn(TxnID txnID, long lowWaterMark) {
-        if (log.isDebugEnabled()) {
-            log.debug("Transaction {} commit on topic {}.", txnID.toString(), topic.getName());
-        }
-        CompletableFuture<Void> completableFuture = new CompletableFuture<>();
+            log.debug()
+                    .attr("transaction", txnID.toString())
+                    .log("Transaction commit on topic .");
+                CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         //Wait TB recover completely.
         getTransactionBufferFuture().thenRun(() -> {
             ByteBuf commitMarker = Markers.newTxnCommitMarker(-1L, txnID.getMostSigBits(),
@@ -375,13 +676,14 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             snapshotAbortedTxnProcessor.trimExpiredAbortedTxns();
                             takeSnapshotByChangeTimes();
                         }
+                        updateLastDispatchablePosition(null);
                         txnCommittedCounter.increment();
                         completableFuture.complete(null);
                     }
 
                     @Override
                     public void addFailed(ManagedLedgerException exception, Object ctx) {
-                        log.error("Failed to commit for txn {}", txnID, exception);
+                        log.error().attr("txn", txnID).exception(exception).log("Failed to commit for txn");
                         checkAppendMarkerException(exception);
                         completableFuture.completeExceptionally(new PersistenceException(exception));
                     }
@@ -390,7 +692,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 commitMarker.release();
             }
         }).exceptionally(exception -> {
-            log.error("Transaction {} commit on topic {}.", txnID.toString(), topic.getName(), exception.getCause());
+            log.error()
+                    .attr("transaction", txnID.toString())
+                    .exception(exception.getCause())
+                    .log("Transaction commit on topic .");
             completableFuture.completeExceptionally(exception.getCause());
             return null;
         });
@@ -399,10 +704,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     @Override
     public CompletableFuture<Void> abortTxn(TxnID txnID, long lowWaterMark) {
-        if (log.isDebugEnabled()) {
-            log.debug("Transaction {} abort on topic {}.", txnID.toString(), topic.getName());
-        }
-        CompletableFuture<Void> completableFuture = new CompletableFuture<>();
+            log.debug()
+                    .attr("transaction", txnID.toString())
+                    .log("Transaction abort on topic .");
+                CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         //Wait TB recover completely.
         getTransactionBufferFuture().thenRun(() -> {
             //no message sent, need not to add abort mark by txn timeout.
@@ -420,15 +725,20 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             removeTxnAndUpdateMaxReadPosition(txnID);
                             snapshotAbortedTxnProcessor.trimExpiredAbortedTxns();
                             takeSnapshotByChangeTimes();
-                            txnAbortedCounter.increment();
-                            completableFuture.complete(null);
+                        }
+                        updateLastDispatchablePosition(null);
+                        txnAbortedCounter.increment();
+                        completableFuture.complete(null);
+                        // Complete first so the low-water-mark abort continuation releases its permit before
+                        // we scan for the next transaction. Completion must remain outside the buffer monitor.
+                        synchronized (TopicTransactionBuffer.this) {
                             handleLowWaterMark(txnID, lowWaterMark);
                         }
                     }
 
                     @Override
                     public void addFailed(ManagedLedgerException exception, Object ctx) {
-                        log.error("Failed to abort for txn {}", txnID, exception);
+                        log.error().attr("txn", txnID).exception(exception).log("Failed to abort for txn");
                         checkAppendMarkerException(exception);
                         completableFuture.completeExceptionally(new PersistenceException(exception));
                     }
@@ -437,7 +747,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 abortMarker.release();
             }
         }).exceptionally(exception -> {
-            log.error("Transaction {} abort on topic {}.", txnID.toString(), topic.getName(), exception.getCause());
+            log.error()
+                    .attr("transaction", txnID.toString())
+                    .exception(exception.getCause())
+                    .log("Transaction abort on topic .");
             completableFuture.completeExceptionally(exception.getCause());
             return null;
         });
@@ -466,14 +779,18 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 if (lowWaterMarkOfFirstTxnId != null && firstTxn.getLeastSigBits() <= lowWaterMarkOfFirstTxnId) {
                     abortTxn(firstTxn, lowWaterMarkOfFirstTxnId)
                             .thenRun(() -> {
-                                log.warn("Successes to abort low water mark for txn [{}], topic [{}],"
-                                        + " lowWaterMark [{}]", firstTxn, topic.getName(), lowWaterMarkOfFirstTxnId);
+                                log.warn()
+                                        .attr("txn", firstTxn)
+                                        .attr("lowWatermark", lowWaterMarkOfFirstTxnId)
+                                        .log("Successfully aborted low water mark for txn");
                                 handleLowWaterMark.release();
                             })
                             .exceptionally(ex -> {
-                                log.warn("Failed to abort low water mark for txn {}, topic [{}], "
-                                        + "lowWaterMark [{}], ", firstTxn, topic.getName(), lowWaterMarkOfFirstTxnId,
-                                        ex);
+                                log.warn()
+                                        .attr("txn", firstTxn)
+                                        .attr("lowWatermark", lowWaterMarkOfFirstTxnId)
+                                        .exception(ex)
+                                        .log("Failed to abort low water mark for txn");
                                 handleLowWaterMark.release();
                                 return null;
                             });
@@ -486,18 +803,28 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     private void takeSnapshotByChangeTimes() {
         if (changeMaxReadPositionCount.get() >= takeSnapshotIntervalNumber) {
-            this.changeMaxReadPositionCount.set(0);
-            this.snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(this.maxReadPosition);
+            takeSnapshot();
         }
     }
 
     private void takeSnapshotByTimeout() {
         if (changeMaxReadPositionCount.get() > 0) {
-            this.changeMaxReadPositionCount.set(0);
-            this.snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(this.maxReadPosition);
+            takeSnapshot();
         }
         this.timer.newTimeout(TopicTransactionBuffer.this,
                 takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);
+    }
+
+    private void takeSnapshot() {
+        changeMaxReadPositionCount.set(0);
+        snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition).whenComplete((ignored, error) -> {
+            if (error != null) {
+                // Keep a timed retry pending even on an idle topic, preserving changes since this attempt.
+                // Restoring the old count could trigger another canceled attempt on every commit while busy.
+                changeMaxReadPositionCount.updateAndGet(changes -> Math.max(changes, 1));
+                log.debug().exception(error).log("Failed to take transaction buffer snapshot; will retry");
+            }
+        });
     }
 
     /**
@@ -512,14 +839,13 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         } else {
             updateMaxReadPosition(topic.getManagedLedger().getLastConfirmedEntry(), false);
         }
-        // Update the last dispatchable position to null if there is a TXN finished.
-        updateLastDispatchablePosition(null);
     }
 
     /**
      * update the max read position. if the new position is greater than the current max read position,
      * we will trigger the callback, unless the disableCallback is true.
-     * Currently, we only use the callback to update the lastMaxReadPositionMovedForwardTimestamp.
+     * Currently, we only use the callback to update the lastMaxReadPositionMovedForwardTimestamp while a
+     * replicated-subscription controller is active.
      * For non-transactional production, some marker messages will be sent to the topic, in which case we don't need
      * to trigger the callback.
      * @param newPosition new max read position to update.
@@ -538,6 +864,24 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         }
     }
 
+    /**
+     * Advance the max read position to the last confirmed entry when recovery finishes. While the transaction
+     * buffer is recovering, {@link #syncMaxReadPositionForNormalPublish(Position, boolean)} ignores publishes, so
+     * messages published during recovery would otherwise never trigger the maxReadPositionMovedForward callback.
+     * {@link PersistentTopic} uses that callback to maintain lastMaxReadPositionMovedForwardTimestamp while a
+     * ReplicatedSubscriptionsController is active. The controller relies on it to detect new data when deciding
+     * whether to start a snapshot.
+     * Must be called while synchronized on this transaction buffer.
+     */
+    private void updateMaxReadPositionAfterRecovery() {
+        Position preMaxReadPosition = this.maxReadPosition;
+        this.maxReadPosition = topic.getManagedLedger().getLastConfirmedEntry();
+        if (this.maxReadPosition != null
+                && (preMaxReadPosition == null || preMaxReadPosition.compareTo(this.maxReadPosition) < 0)) {
+            this.maxReadPositionCallBack.maxReadPositionMovedForward(preMaxReadPosition, this.maxReadPosition);
+        }
+    }
+
     @Override
     public CompletableFuture<Void> purgeTxns(List<Long> dataLedgers) {
         return null;
@@ -549,14 +893,65 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     }
 
     @Override
+    public CompletableFuture<Void> clearSnapshotAndClose() {
+        if (checkIfClosedAndCleared()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        // Removing the aborted txn snapshot is best-effort. It writes a tombstone to the
+        // __transaction_buffer_snapshot system topic of this namespace, which can fail permanently, for
+        // instance when the snapshot topic itself is gone or its producer has been closed. The topic must
+        // stay deletable in that case: callers such as PersistentTopic#checkReplication treat a failed
+        // deletion as retriable and would otherwise retry it forever. Failing here would also skip
+        // closeAsync() and leak the snapshot writer reference.
+        return snapshotAbortedTxnProcessor.clearAbortedTxnSnapshot()
+            .exceptionally(ex -> {
+                log.warn().exception(ex)
+                        .log("Failed to delete the aborted transaction snapshot, closing the transaction "
+                                + "buffer anyway. A stale snapshot entry may be left behind.");
+                return null;
+            })
+            .thenCompose(__ -> closeAsync())
+            .thenAccept(__ -> {
+                changeToClosedAndClearedState();
+            });
+    }
+
+    @Override
     public CompletableFuture<Void> closeAsync() {
-        changeToCloseState();
-        return this.snapshotAbortedTxnProcessor.closeAsync();
+        boolean closeStarted;
+        // Serialize closure with recovery entry handling and replay submission, which use the same monitor.
+        synchronized (this) {
+            closeStarted = !checkIfClosed();
+            changeToCloseState();
+            if (recoveryReplayTask != null) {
+                recoveryReplayTask.cancel(false);
+                recoveryReplayTask = null;
+            }
+        }
+        // Cancel snapshot recovery before completing futures whose callbacks may run inline.
+        CompletableFuture<Void> processorCloseFuture = this.snapshotAbortedTxnProcessor.closeAsync();
+        if (closeStarted) {
+            Throwable closeException =
+                    new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed");
+            getTransactionBufferFuture().completeExceptionally(closeException);
+            synchronized (pendingAppendingTxnBufferTasks) {
+                PendingAppendTask pendingTask = null;
+                while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
+                    pendingTask.fail(closeException);
+                }
+            }
+        }
+        return processorCloseFuture;
     }
 
     @Override
     public synchronized boolean isTxnAborted(TxnID txnID, Position readPosition) {
         return snapshotAbortedTxnProcessor.checkAbortedTransaction(txnID);
+    }
+
+    @Override
+    public synchronized boolean isTxnOngoing(TxnID txnID) {
+        return ongoingTxns.containsKey(txnID);
     }
 
     /**
@@ -612,8 +1007,11 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     @Override
     public TransactionBufferStats getStats(boolean lowWaterMarks, boolean segmentStats) {
-        TransactionBufferStats transactionBufferStats = this.snapshotAbortedTxnProcessor
-                .generateSnapshotStats(segmentStats);
+        TransactionBufferStats transactionBufferStats;
+        // Aborts and trims update the processor's collections under this monitor; listing them without it can fail.
+        synchronized (this) {
+            transactionBufferStats = this.snapshotAbortedTxnProcessor.generateSnapshotStats(segmentStats);
+        }
         transactionBufferStats.snapshotType = snapshotType.toString();
         transactionBufferStats.state = this.getState().name();
         transactionBufferStats.maxReadPosition = this.maxReadPosition.toString();
@@ -650,8 +1048,6 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
         private final TopicTransactionBufferRecoverCallBack callBack;
 
-        private Position startReadCursorPosition = PositionFactory.EARLIEST;
-
         private final SpscArrayQueue<Entry> entryQueue;
 
         private final AtomicLong exceptionNumber = new AtomicLong();
@@ -672,38 +1068,74 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             this.abortedTxnProcessor = abortedTxnProcessor;
         }
 
-        @SneakyThrows
         @Override
         public void run() {
             if (!this.topicTransactionBuffer.changeToInitializingState()) {
-                log.warn("TransactionBuffer {} of topic {} can not change state to Initializing",
-                        this, topic.getName());
+                topicTransactionBuffer.log.warn()
+                        .attr("transactionBuffer", this)
+                        .log("TransactionBuffer of topic can not change state to Initializing");
                 return;
             }
-            abortedTxnProcessor.recoverFromSnapshot().thenAccept(startReadCursorPosition -> {
-                //Transaction is not use for this topic, so just make maxReadPosition as LAC.
-                if (startReadCursorPosition == null) {
-                    callBack.noNeedToRecover();
-                    return;
-                } else {
-                    this.startReadCursorPosition = startReadCursorPosition;
-                }
-                ManagedCursor managedCursor;
+            abortedTxnProcessor.recoverFromSnapshot().thenAccept(this::submitReplay)
+                    .exceptionally(this::handleRecoveryFailure);
+        }
+
+        private void submitReplay(Position recoveredPosition) {
+            topicTransactionBuffer.submitRecoveryReplay(() -> {
                 try {
-                    managedCursor = topic.getManagedLedger()
-                            .newNonDurableCursor(this.startReadCursorPosition, SUBSCRIPTION_NAME);
-                } catch (ManagedLedgerException e) {
-                    callBack.recoverExceptionally(e);
-                    log.error("[{}]Transaction buffer recover fail when open cursor!", topic.getName(), e);
-                    return;
+                    replayTransactionBuffer(recoveredPosition);
+                } catch (Throwable error) {
+                    handleRecoveryFailure(error);
                 }
-                Position lastConfirmedEntry =
-                        topic.getManagedLedger().getLastConfirmedEntry();
-                Position currentLoadPosition = this.startReadCursorPosition;
-                FillEntryQueueCallback fillEntryQueueCallback = new FillEntryQueueCallback(entryQueue,
-                        managedCursor, TopicTransactionBufferRecover.this);
+            });
+        }
+
+        private Void handleRecoveryFailure(Throwable error) {
+            Throwable cause = FutureUtil.unwrapCompletionException(error);
+            if (!shouldStopRecovery()) {
+                topicTransactionBuffer.log.error()
+                        .exception(cause)
+                        .log("Transaction buffer failed to recover snapshot");
+            }
+            callBack.recoverExceptionally(cause);
+            return null;
+        }
+
+        private boolean shouldStopRecovery() {
+            // Topic deletion can be rolled back; only buffer closure is irreversible.
+            return topicTransactionBuffer.checkIfClosed();
+        }
+
+        private void replayTransactionBuffer(Position recoveredPosition) {
+            if (shouldStopRecovery()) {
+                return;
+            }
+            // Transaction is not used for this topic, so just make maxReadPosition as LAC.
+            if (recoveredPosition == null) {
+                callBack.noNeedToRecover();
+                return;
+            }
+            ManagedCursor managedCursor;
+            try {
+                managedCursor = topic.getManagedLedger()
+                        .newNonDurableCursor(recoveredPosition, SUBSCRIPTION_NAME);
+            } catch (ManagedLedgerException e) {
+                if (!shouldStopRecovery()) {
+                    callBack.recoverExceptionally(e);
+                    topicTransactionBuffer.log.error()
+                            .exception(e)
+                            .log("Transaction buffer recover fail when open cursor!");
+                }
+                return;
+            }
+            Position lastConfirmedEntry = topic.getManagedLedger().getLastConfirmedEntry();
+            Position currentLoadPosition = recoveredPosition;
+            FillEntryQueueCallback fillEntryQueueCallback = new FillEntryQueueCallback(entryQueue,
+                    managedCursor, TopicTransactionBufferRecover.this);
+            try {
                 if (lastConfirmedEntry.getEntryId() != -1) {
-                    while (lastConfirmedEntry.compareTo(currentLoadPosition) > 0
+                    while (!shouldStopRecovery()
+                            && lastConfirmedEntry.compareTo(currentLoadPosition) > 0
                             && fillEntryQueueCallback.fillQueue()) {
                         Entry entry = entryQueue.poll();
                         if (entry != null) {
@@ -718,19 +1150,25 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             try {
                                 Thread.sleep(1);
                             } catch (InterruptedException e) {
-                                //no-op
+                                Thread.currentThread().interrupt();
+                                throw new CompletionException(e);
                             }
                         }
                     }
                 }
-
+            } finally {
+                fillEntryQueueCallback.stopAndReleasePendingEntries();
                 closeCursor(SUBSCRIPTION_NAME);
+            }
+            if (shouldStopRecovery()) {
+                return;
+            }
+            if (fillEntryQueueCallback.terminalReadError instanceof ManagedLedgerFencedException fenced
+                    && currentLoadPosition.compareTo(lastConfirmedEntry) < 0) {
+                callBack.recoverExceptionally(fenced);
+            } else {
                 callBack.recoverComplete();
-            }).exceptionally(e -> {
-                callBack.recoverExceptionally(e.getCause());
-                log.error("[{}]Transaction buffer failed to recover snapshot!", topic.getName(), e);
-                return null;
-            });
+            }
         }
 
         private void closeCursor(String subscriptionName) {
@@ -738,25 +1176,26 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                     new AsyncCallbacks.DeleteCursorCallback() {
                 @Override
                 public void deleteCursorComplete(Object ctx) {
-                    log.info("[{}]Transaction buffer snapshot recover cursor close complete.", topic.getName());
+                    topicTransactionBuffer.log.info("Transaction buffer snapshot recover cursor close complete");
                 }
 
                 @Override
                 public void deleteCursorFailed(ManagedLedgerException exception, Object ctx) {
-                    log.error("[{}]Transaction buffer snapshot recover cursor close fail.", topic.getName());
+                    topicTransactionBuffer.log.error("Transaction buffer snapshot recover cursor close fail");
                 }
 
             }, null);
         }
 
         private void callBackException(ManagedLedgerException e) {
-            log.error("Transaction buffer recover fail when recover transaction entry!", e);
+            topicTransactionBuffer.log.error().exception(e)
+                    .log("Transaction buffer recover fail when recovering transaction entry");
             this.exceptionNumber.getAndIncrement();
         }
 
         private void closeReader(SystemTopicClient.Reader<TransactionBufferSnapshot> reader) {
             reader.closeAsync().exceptionally(e -> {
-                log.error("[{}]Transaction buffer reader close error!", topic.getName(), e);
+                topicTransactionBuffer.log.error().exception(e).log("Transaction buffer reader close error");
                 return null;
             });
         }
@@ -786,6 +1225,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
         private volatile boolean isReadable = true;
 
+        private volatile ManagedLedgerException terminalReadError;
+
+        private boolean stopped;
+
         private static final int NUMBER_OF_PER_READ_ENTRY = 100;
 
         private FillEntryQueueCallback(SpscArrayQueue<Entry> entryQueue, ManagedCursor cursor,
@@ -811,7 +1254,12 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         }
 
         @Override
-        public void readEntriesComplete(List<Entry> entries, Object ctx) {
+        public synchronized void readEntriesComplete(List<Entry> entries, Object ctx) {
+            if (stopped) {
+                // An asynchronous read can complete after replay has stopped and no longer has a consumer.
+                entries.forEach(Entry::release);
+                return;
+            }
             entryQueue.fill(new MessagePassingQueue.Supplier<Entry>() {
                 private int i = 0;
                 @Override
@@ -825,12 +1273,24 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             outstandingReadsRequests.decrementAndGet();
         }
 
+        private synchronized void stopAndReleasePendingEntries() {
+            stopped = true;
+            Entry entry;
+            while ((entry = entryQueue.poll()) != null) {
+                entry.release();
+            }
+        }
+
         @Override
-        public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+        public synchronized void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+            if (stopped) {
+                return;
+            }
             if (recover.topic.getManagedLedger().getConfig().isAutoSkipNonRecoverableData()
                     && exception instanceof ManagedLedgerException.NonRecoverableLedgerException
-                    || exception instanceof ManagedLedgerException.ManagedLedgerFencedException
+                    || exception instanceof ManagedLedgerFencedException
                     || exception instanceof ManagedLedgerException.CursorAlreadyClosedException) {
+                terminalReadError = exception;
                 isReadable = false;
             } else {
                 outstandingReadsRequests.decrementAndGet();

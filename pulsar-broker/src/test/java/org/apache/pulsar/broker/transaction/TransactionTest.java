@@ -38,6 +38,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import io.netty.buffer.Unpooled;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timeout;
@@ -47,11 +48,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -67,11 +68,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import lombok.Lombok;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.common.util.Bytes;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
@@ -102,12 +105,14 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.OpenTelemetryTopicStats;
 import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
+import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBufferProvider;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBufferRecoverCallBack;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBufferState;
+import org.apache.pulsar.broker.transaction.buffer.impl.TransactionBufferClientStatsImpl;
 import org.apache.pulsar.broker.transaction.buffer.metadata.TransactionBufferSnapshot;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
@@ -116,6 +121,7 @@ import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
+import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -129,6 +135,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.client.api.transaction.TransactionBufferClient;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConsumerBase;
@@ -142,9 +149,11 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.DelayedDeliveryPolicies;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
+import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.util.Codec;
@@ -171,7 +180,7 @@ import org.testng.annotations.Test;
 /**
  * Pulsar client transaction test.
  */
-@Slf4j
+@CustomLog
 @Test(groups = "broker")
 public class TransactionTest extends TransactionTestBase {
 
@@ -190,7 +199,6 @@ public class TransactionTest extends TransactionTestBase {
     protected void cleanup() throws Exception {
         super.internalCleanup();
     }
-
 
     @Test
     public void testTopicTransactionMetrics() throws Exception {
@@ -271,6 +279,49 @@ public class TransactionTest extends TransactionTestBase {
                         .put(OpenTelemetryAttributes.PULSAR_TRANSACTION_STATUS, "active")
                         .build(),
                 1);
+    }
+
+    @Test
+    public void testTransactionBufferClientMetricsPerBroker() throws Exception {
+        // A second broker with the transaction coordinator enabled, in the same JVM as this class's broker: its
+        // transaction buffer client must count the operations on its own topics and report its own pending count.
+        @Cleanup
+        PulsarTestContext otherContext = PulsarTestContext.builder()
+                .withMockZookeeper()
+                .configCustomizer(config -> {
+                    config.setAdvertisedAddress("localhost");
+                    config.setTransactionCoordinatorEnabled(true);
+                })
+                .enableOpenTelemetry(true)
+                .build();
+        PulsarService otherPulsar = otherContext.getPulsarService();
+        @Cleanup
+        PulsarAdmin otherAdmin = PulsarAdmin.builder().serviceHttpUrl(otherPulsar.getWebServiceAddress()).build();
+        otherAdmin.clusters().createCluster(CLUSTER_NAME, ClusterData.builder().build());
+        otherAdmin.tenants().createTenant(TENANT, new TenantInfoImpl(Set.of(), Set.of(CLUSTER_NAME)));
+        otherAdmin.namespaces().createNamespace(NAMESPACE1);
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/tb-client-metrics");
+        otherAdmin.topics().createNonPartitionedTopic(topic);
+
+        TransactionBufferClient tbClient = otherPulsar.getTransactionBufferClient();
+        tbClient.commitTxnOnTopic(topic, 1L, 1L, -1L).get();
+        tbClient.abortTxnOnTopic(topic, 1L, 2L, -1L).get();
+
+        var attributes = Attributes.builder()
+                .put(OpenTelemetryAttributes.PULSAR_TENANT, TENANT)
+                .put(OpenTelemetryAttributes.PULSAR_NAMESPACE, NAMESPACE1)
+                .put(OpenTelemetryAttributes.PULSAR_TOPIC, topic)
+                .putAll(OpenTelemetryAttributes.TransactionBufferClientOperationStatus.SUCCESS.attributes)
+                .build();
+        var metrics = otherContext.getOpenTelemetryMetricReader().collectAllMetrics();
+        assertMetricLongSumValue(metrics, OpenTelemetryTopicStats.TRANSACTION_BUFFER_CLIENT_OPERATION_COUNTER,
+                attributes.toBuilder().putAll(OpenTelemetryAttributes.TransactionStatus.COMMITTED.attributes).build(),
+                1);
+        assertMetricLongSumValue(metrics, OpenTelemetryTopicStats.TRANSACTION_BUFFER_CLIENT_OPERATION_COUNTER,
+                attributes.toBuilder().putAll(OpenTelemetryAttributes.TransactionStatus.ABORTED.attributes).build(),
+                1);
+        assertMetricLongSumValue(metrics, TransactionBufferClientStatsImpl.PENDING_TRANSACTION_COUNTER,
+                Attributes.empty(), 0);
     }
 
     @Test
@@ -357,7 +408,6 @@ public class TransactionTest extends TransactionTestBase {
         String subName = "test";
 
         String topicName = TopicName.get(NAMESPACE1 + "/test").toString();
-
 
         @Cleanup
         Consumer<byte[]> consumer = getConsumer(topicName, subName);
@@ -458,7 +508,7 @@ public class TransactionTest extends TransactionTestBase {
                     }
                     countDownLatch.countDown();
                 } catch (Exception e) {
-                    log.error("Failed to send/ack messages with transaction.", e);
+                    log.error().exception(e).log("Failed to send/ack messages with transaction.");
                     countDownLatch.countDown();
                 }
             });
@@ -539,6 +589,7 @@ public class TransactionTest extends TransactionTestBase {
         Assert.assertEquals(txnID1.getMostSigBits(), 0);
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testSubscriptionRecreateTopic()
             throws PulsarAdminException, NoSuchFieldException, IllegalAccessException, PulsarClientException {
@@ -554,6 +605,7 @@ public class TransactionTest extends TransactionTestBase {
         ManagedLedgerFactory managedLedgerFactory = pulsarService.getDefaultManagedLedgerFactory();
         Field field = ManagedLedgerFactoryImpl.class.getDeclaredField("ledgers");
         field.setAccessible(true);
+        @SuppressWarnings("unchecked")
         ConcurrentHashMap<String, CompletableFuture<ManagedLedgerImpl>> ledgers =
                 (ConcurrentHashMap<String, CompletableFuture<ManagedLedgerImpl>>) field.get(managedLedgerFactory);
         ledgers.remove(TopicName.get(topic).getPersistenceNamingEncoding());
@@ -571,10 +623,11 @@ public class TransactionTest extends TransactionTestBase {
                 .subscribe();
         pulsarService.getBrokerService().getTopicIfExists(topic).thenAccept(option -> {
             if (!option.isPresent()) {
-                log.error("Failed o get Topic named: {}", topic);
+                log.error().attr("topicNamed", topic).log("Failed o get Topic named");
                 Assert.fail();
             }
             PersistentTopic originPersistentTopic = (PersistentTopic) option.get();
+            @SuppressWarnings("deprecation")
             String pendingAckTopicName = MLPendingAckStore
                     .getTransactionPendingAckStoreSuffix(originPersistentTopic.getName(), subName);
 
@@ -582,7 +635,7 @@ public class TransactionTest extends TransactionTestBase {
                 admin.topics().setRetention(pendingAckTopicName,
                         new RetentionPolicies(retentionSizeInMinutesSetTo, retentionSizeInMbSetTo));
             } catch (PulsarAdminException e) {
-                log.error("Failed to get./setRetention of topic with Exception:" + e);
+                log.error().exception(e).log("Failed to get/setRetention of topic");
                 Assert.fail();
             }
             PersistentSubscription subscription = originPersistentTopic
@@ -605,8 +658,41 @@ public class TransactionTest extends TransactionTestBase {
     }
 
     @Test
+    public void testPendingAckStoreEntriesArentPulsarMessages() throws Exception {
+        String topicName = TopicName.get(NAMESPACE1 + "/" + "testPendingAckStoreEntriesArentPulsarMessages")
+                .toString();
+        String subName = "test";
+        // acknowledging inside a transaction initializes the pending ack store, and with it its managed ledger
+        @Cleanup
+        Consumer<byte[]> consumer = getConsumer(topicName, subName);
+        Transaction transaction = pulsarClient.newTransaction()
+                .withTransactionTimeout(10, TimeUnit.SECONDS).build().get();
+        try {
+            consumer.acknowledgeAsync(new MessageIdImpl(10, 10, 10), transaction).get();
+        } catch (ExecutionException e) {
+            // the acknowledged message id doesn't exist, which is enough to initialize the store
+            assertTrue(e.getCause() instanceof PulsarClientException.TransactionConflictException);
+        }
+
+        PersistentTopic originPersistentTopic = (PersistentTopic) getPulsarServiceList().get(0)
+                .getBrokerService().getTopic(topicName, false).get().get();
+        PersistentSubscription subscription = originPersistentTopic.getSubscription(subName);
+
+        // the pending ack store keeps PendingAckMetadataEntry records, which can never parse as message metadata,
+        // so its managed ledger must be marked as not holding Pulsar messages
+        ManagedLedger pendingAckManagedLedger = subscription.getPendingAckManageLedger().get();
+        assertFalse(pendingAckManagedLedger.getConfig().isPulsarMessageEntries());
+        // control: the topic's own managed ledger does hold Pulsar messages, which is the default
+        assertTrue(originPersistentTopic.getManagedLedger().getConfig().isPulsarMessageEntries());
+    }
+
+    @Test
     public void testTakeSnapshotBeforeBuildTxnProducer() throws Exception {
-        String topic = "persistent://" + NAMESPACE1 + "/testSnapShot";
+        // A namespace keeps the snapshots of all its topics in one system topic, and the topics that other methods
+        // leave loaded in NAMESPACE1 keep taking periodic snapshots into it: read a namespace with only this topic.
+        String namespace = TENANT + "/testTakeSnapshotBeforeBuildTxnProducer";
+        admin.namespaces().createNamespace(namespace);
+        String topic = "persistent://" + namespace + "/testSnapShot";
         admin.topics().createNonPartitionedTopic(topic);
         PersistentTopic persistentTopic = (PersistentTopic) getPulsarServiceList().get(0)
                 .getBrokerService().getTopic(topic, false)
@@ -615,7 +701,7 @@ public class TransactionTest extends TransactionTestBase {
         ReaderBuilder<TransactionBufferSnapshot> readerBuilder = pulsarClient
                 .newReader(Schema.AVRO(TransactionBufferSnapshot.class))
                 .startMessageId(MessageId.latest)
-                .topic(NAMESPACE1 + "/" + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT);
+                .topic(namespace + "/" + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT);
         Reader<TransactionBufferSnapshot> reader = readerBuilder.create();
 
         long waitSnapShotTime = getPulsarServiceList().get(0).getConfiguration()
@@ -651,7 +737,6 @@ public class TransactionTest extends TransactionTestBase {
             Assert.assertEquals(snapshot1.getMaxReadPositionEntryId(), 3);
         });
     }
-
 
     @Test
     public void testAppendBufferWithNotManageLedgerExceptionCanCastToMLE()
@@ -783,6 +868,7 @@ public class TransactionTest extends TransactionTestBase {
         Assert.assertEquals(position4.getEntryId(), messageId4.getEntryId());
 
         //test publishing normal messages will not change maxReadPosition if the state o TB is Initializing.
+        @SuppressWarnings("unchecked")
         Class<TopicTransactionBufferState> transactionBufferStateClass =
                 (Class<TopicTransactionBufferState>) topicTransactionBuffer.getClass().getSuperclass();
         Field field = transactionBufferStateClass.getDeclaredField("state");
@@ -832,12 +918,6 @@ public class TransactionTest extends TransactionTestBase {
         ManagedCursorContainer managedCursors = (ManagedCursorContainer) field.get(persistentTopic.getManagedLedger());
         managedCursors.removeCursor("transaction-buffer-sub");
         managedCursors.add(managedCursor, managedCursor.getMarkDeletedPosition());
-
-        doAnswer(invocation -> {
-            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
-            callback.readEntriesFailed(new ManagedLedgerException.ManagedLedgerFencedException(), null);
-            return null;
-        }).when(managedCursor).asyncReadEntries(anyInt(), any(), any(), any());
 
         TransactionBuffer buffer2 = new TopicTransactionBuffer(persistentTopic);
         Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
@@ -1048,7 +1128,6 @@ public class TransactionTest extends TransactionTestBase {
         field.set(commitTxn, TransactionImpl.State.COMMITTING);
         field.set(abortTxn, TransactionImpl.State.ABORTING);
 
-
         Awaitility.await().untilAsserted(() -> assertEquals(listener.getTxnCount(), 2));
         abortTxn.abort().get();
         Awaitility.await().untilAsserted(() -> assertEquals(listener.getAbortedTxnCount(), 1));
@@ -1058,36 +1137,38 @@ public class TransactionTest extends TransactionTestBase {
 
     @Test
     public void testNoEntryCanBeReadWhenRecovery() throws Exception {
-        String topic = NAMESPACE1 + "/test";
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/test-recovery");
+        admin.topics().createNonPartitionedTopic(topic);
         PersistentTopic persistentTopic =
                 (PersistentTopic) pulsarServiceList.get(0).getBrokerService()
                         .getTopic(TopicName.get(topic).toString(), true)
                         .get()
                         .get();
+        persistentTopic.getTransactionBuffer().checkIfTBRecoverCompletely().get();
 
-        Class<PersistentTopic> persistentTopicClass = PersistentTopic.class;
-        Field filed1 = persistentTopicClass.getDeclaredField("ledger");
-        Field field2 = persistentTopicClass.getDeclaredField("transactionBuffer");
-        filed1.setAccessible(true);
-        field2.setAccessible(true);
-        ManagedLedgerImpl managedLedger = (ManagedLedgerImpl) spy(filed1.get(persistentTopic));
-        filed1.set(persistentTopic, managedLedger);
+        @Cleanup("release")
+        ReferenceCountedWriter<TransactionBufferSnapshot> snapshotWriter = pulsarServiceList.get(0)
+                .getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
+                .getReferenceWriter(TopicName.get(topic).getNamespaceObject());
+        Position maxReadPosition = persistentTopic.getMaxReadPosition();
+        TransactionBufferSnapshot snapshot = new TransactionBufferSnapshot(topic,
+                maxReadPosition.getLedgerId(), maxReadPosition.getEntryId(), List.of());
+        snapshotWriter.getFuture().get().writeAsync(topic, snapshot).get();
 
-        TopicTransactionBuffer topicTransactionBuffer = (TopicTransactionBuffer) field2.get(persistentTopic);
-        Field processorField = TopicTransactionBuffer.class.getDeclaredField("snapshotAbortedTxnProcessor");
-        processorField.setAccessible(true);
-        AbortedTxnProcessor abortedTxnProcessor = (AbortedTxnProcessor) processorField.get(topicTransactionBuffer);
-        CompletableFuture<Void> completableFuture = abortedTxnProcessor.takeAbortedTxnsSnapshot(
-                topicTransactionBuffer.getMaxReadPosition());
-        completableFuture.get();
-
+        PersistentTopic recoveryTopic = spy(persistentTopic);
+        ManagedLedger managedLedger = spy(persistentTopic.getManagedLedger());
+        doReturn(managedLedger).when(recoveryTopic).getManagedLedger();
         doReturn(PositionFactory.LATEST).when(managedLedger).getLastConfirmedEntry();
         ManagedCursorImpl managedCursor = mock(ManagedCursorImpl.class);
         doReturn(false).when(managedCursor).hasMoreEntries();
         doReturn(managedCursor).when(managedLedger).newNonDurableCursor(any(), any());
 
-        TopicTransactionBuffer transactionBuffer = new TopicTransactionBuffer(persistentTopic);
-        Awaitility.await().untilAsserted(() -> Assert.assertTrue(transactionBuffer.checkIfReady()));
+        TopicTransactionBuffer transactionBuffer = new TopicTransactionBuffer(recoveryTopic);
+        try {
+            Awaitility.await().untilAsserted(() -> Assert.assertTrue(transactionBuffer.checkIfReady()));
+        } finally {
+            transactionBuffer.closeAsync().get();
+        }
     }
 
     @Test
@@ -1110,7 +1191,8 @@ public class TransactionTest extends TransactionTestBase {
                 }));
         CompletableFuture<Void> completableFuture =  transaction.commit();
         try {
-            completableFuture.get(5, TimeUnit.SECONDS);
+            // The coordinator retries the end op every second while its store isn't ready
+            completableFuture.get(2, TimeUnit.SECONDS);
             fail();
         } catch (TimeoutException ignored) {
         }
@@ -1155,9 +1237,11 @@ public class TransactionTest extends TransactionTestBase {
 
     @Test
     public void testNotChangeMaxReadPositionCountWhenCheckIfNoSnapshot() throws Exception {
+        final String topic = NAMESPACE1 + "/changeMaxReadPositionCount" + UUID.randomUUID();
+        pulsarClient.newProducer().topic(topic).create().close();
         PersistentTopic persistentTopic = (PersistentTopic) getPulsarServiceList().get(0)
                 .getBrokerService()
-                .getTopic(NAMESPACE1 + "/changeMaxReadPositionCount" + UUID.randomUUID(), true)
+                .getTopic(topic, true)
                 .get().get();
         TransactionBuffer buffer = persistentTopic.getTransactionBuffer();
         Field processorField = TopicTransactionBuffer.class.getDeclaredField("snapshotAbortedTxnProcessor");
@@ -1369,11 +1453,9 @@ public class TransactionTest extends TransactionTestBase {
         Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
         Assert.assertNotNull(message);
         Assert.assertFalse(messages.contains(message.getMessageId()));
-        message = consumer.receive(5, TimeUnit.SECONDS);
-        Assert.assertNull(message);
+        assertNoMoreMessages(consumer);
         consumer.close();
     }
-
 
     @Test(timeOut = 30000)
     public void testTransactionAckMessages() throws Exception {
@@ -1401,6 +1483,7 @@ public class TransactionTest extends TransactionTestBase {
         Field field = MessagesImpl.class.getDeclaredField("messageList");
         field.setAccessible(true);
 
+        @SuppressWarnings("unchecked")
         MessagesImpl<byte[]> messages = (MessagesImpl<byte[]>) method.invoke(consumer);
 
         List<Message<byte[]>> messageList = new ArrayList<>();
@@ -1423,7 +1506,7 @@ public class TransactionTest extends TransactionTestBase {
                 .subscriptionName(subName)
                 .subscribe();
         List<MessageId> messageIds = new ArrayList<>();
-        for (Message message : messageList) {
+        for (Message<?> message : messageList) {
             messageIds.add(message.getMessageId());
         }
         for (int i = 0; i < 4; i++) {
@@ -1445,8 +1528,7 @@ public class TransactionTest extends TransactionTestBase {
                 .topic(topic)
                 .subscriptionName(subName)
                 .subscribe();
-        Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
-        Assert.assertNull(message);
+        assertNoMoreMessages(consumer);
         consumer.close();
     }
 
@@ -1486,7 +1568,6 @@ public class TransactionTest extends TransactionTestBase {
             Assert.assertTrue(e.getCause() instanceof PulsarClientException.ConnectException);
         }
     }
-
 
     @Test
     public void testPendingAckBatchMessageCommit() throws Exception {
@@ -1557,7 +1638,7 @@ public class TransactionTest extends TransactionTestBase {
         when(executorProvider.getExecutor(any(Object.class))).thenReturn(executorService);
         // Mock pendingAckStore.
         PendingAckStore pendingAckStore = mock(PendingAckStore.class);
-        doAnswer(new Answer() {
+        doAnswer(new Answer<Object>() {
             @Override
             public Object answer(InvocationOnMock invocation) throws Throwable {
                 executorService.execute(()->{
@@ -1596,9 +1677,8 @@ public class TransactionTest extends TransactionTestBase {
         // Create subscription.
         String subscriptionName = "sub-a";
         boolean replicated = false;
-        Map<String, String> subscriptionProperties = Collections.emptyMap();
         PersistentSubscription persistentSubscription = new PersistentSubscription(topic, subscriptionName,
-                cursorSubscription, replicated, subscriptionProperties);
+                cursorSubscription, replicated);
         org.apache.pulsar.broker.service.Consumer consumer = mock(org.apache.pulsar.broker.service.Consumer.class);
         try {
             CompletableFuture<Void> addConsumerFuture = persistentSubscription.addConsumer(consumer);
@@ -1615,10 +1695,11 @@ public class TransactionTest extends TransactionTestBase {
      * see: https://github.com/apache/pulsar/pull/16248.
      */
     @Test
+    @SuppressWarnings("unchecked")
     public void testTBRecoverChangeStateError() throws InterruptedException, TimeoutException {
         final AtomicReference<PersistentTopic> persistentTopic = new AtomicReference<>();
         // Create Executor
-        ScheduledExecutorService executorServiceRecover = mock(ScheduledExecutorService.class);
+        ListeningScheduledExecutorService executorServiceRecover = mock(ListeningScheduledExecutorService.class);
         // Mock serviceConfiguration.
         ServiceConfiguration serviceConfiguration = mock(ServiceConfiguration.class);
         when(serviceConfiguration.isEnableReplicatedSubscriptions()).thenReturn(false);
@@ -1672,6 +1753,9 @@ public class TransactionTest extends TransactionTestBase {
         when(pulsar.getConfiguration()).thenReturn(serviceConfiguration);
         when(pulsar.getConfig()).thenReturn(serviceConfiguration);
         when(pulsar.getTransactionExecutorProvider()).thenReturn(executorProvider);
+        OrderedScheduler snapshotRecoverExecutorProvider = mock(OrderedScheduler.class);
+        when(snapshotRecoverExecutorProvider.chooseThread(any(Object.class))).thenReturn(executorServiceRecover);
+        when(pulsar.getTransactionSnapshotRecoverExecutorProvider()).thenReturn(snapshotRecoverExecutorProvider);
         when(pulsar.getTransactionBufferSnapshotServiceFactory()).thenReturn(transactionBufferSnapshotServiceFactory);
         TopicTransactionBufferProvider topicTransactionBufferProvider = new TopicTransactionBufferProvider();
         when(pulsar.getTransactionBufferProvider()).thenReturn(topicTransactionBufferProvider);
@@ -1729,8 +1813,10 @@ public class TransactionTest extends TransactionTestBase {
         // test error
         transaction = pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.SECONDS)
                 .build().get();
+        // Wait for the broker to end the txn, so the client's commit fails with TransactionNotFound
+        // instead of racing the broker's commit as a concurrent duplicate, which can succeed.
         pulsarServiceList.get(0).getTransactionMetadataStoreService()
-                .endTransaction(transaction.getTxnID(), 0, false);
+                .endTransaction(transaction.getTxnID(), 0, false).get();
         transaction.commit();
         Transaction errorTxn = transaction;
         Awaitility.await().until(() -> errorTxn.getState() == Transaction.State.ERROR);
@@ -1751,7 +1837,6 @@ public class TransactionTest extends TransactionTestBase {
         Transaction abortingTxn = transaction;
         Awaitility.await().until(() -> abortingTxn.getState() == Transaction.State.ABORTING);
     }
-
 
     @Test
     public void testEncryptionRequired() throws Exception {
@@ -1777,6 +1862,7 @@ public class TransactionTest extends TransactionTestBase {
         txn.commit();
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testDeleteNamespace() throws Exception {
         String namespace = TENANT + "/ns-" + RandomStringUtils.randomAlphabetic(5);
@@ -1808,7 +1894,7 @@ public class TransactionTest extends TransactionTestBase {
         admin.namespaces().deleteNamespace(namespace, true);
     }
 
-
+    @SuppressWarnings({"deprecation", "unchecked"})
     @Test(timeOut = 10_000)
     public void testTBSnapshotWriter() throws Exception {
         String namespace = TENANT + "/ns-" + RandomStringUtils.randomAlphabetic(5);
@@ -1823,26 +1909,35 @@ public class TransactionTest extends TransactionTestBase {
         // inject a failed writer future
         CompletableFuture<SystemTopicClient.Writer<?>> writerFuture = new CompletableFuture<>();
         for (PulsarService pulsarService : pulsarServiceList) {
+            @SuppressWarnings("rawtypes")
             SystemTopicTxnBufferSnapshotService bufferSnapshotService =
                     pulsarService.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService();
+            @SuppressWarnings({"unchecked", "rawtypes"})
             ConcurrentHashMap<NamespaceName, ReferenceCountedWriter> writerMap1 =
-                    ((ConcurrentHashMap<NamespaceName, ReferenceCountedWriter>) field.get(bufferSnapshotService));
+                    ((ConcurrentHashMap) field.get(bufferSnapshotService));
+            @SuppressWarnings("rawtypes")
             ReferenceCountedWriter failedCountedWriter =
                     new ReferenceCountedWriter(NamespaceName.get(namespace), writerFuture, bufferSnapshotService);
             writerMap1.put(NamespaceName.get(namespace), failedCountedWriter);
 
+            @SuppressWarnings("rawtypes")
             SystemTopicTxnBufferSnapshotService segmentSnapshotService =
                     pulsarService.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotSegmentService();
+            @SuppressWarnings({"unchecked", "rawtypes"})
             ConcurrentHashMap<NamespaceName, ReferenceCountedWriter> writerMap2 =
-                    ((ConcurrentHashMap<NamespaceName, ReferenceCountedWriter>) field.get(segmentSnapshotService));
+                    ((ConcurrentHashMap) field.get(segmentSnapshotService));
+            @SuppressWarnings("rawtypes")
             ReferenceCountedWriter failedCountedWriter2 =
                     new ReferenceCountedWriter(NamespaceName.get(namespace), writerFuture, segmentSnapshotService);
             writerMap2.put(NamespaceName.get(namespace), failedCountedWriter2);
 
+            @SuppressWarnings("rawtypes")
             SystemTopicTxnBufferSnapshotService indexSnapshotService =
                     pulsarService.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService();
+            @SuppressWarnings({"unchecked", "rawtypes"})
             ConcurrentHashMap<NamespaceName, ReferenceCountedWriter> writerMap3 =
-                    ((ConcurrentHashMap<NamespaceName, ReferenceCountedWriter>) field.get(indexSnapshotService));
+                    ((ConcurrentHashMap) field.get(indexSnapshotService));
+            @SuppressWarnings("rawtypes")
             ReferenceCountedWriter failedCountedWriter3 =
                     new ReferenceCountedWriter(NamespaceName.get(namespace), writerFuture, indexSnapshotService);
             writerMap3.put(NamespaceName.get(namespace), failedCountedWriter3);
@@ -1852,8 +1947,8 @@ public class TransactionTest extends TransactionTestBase {
                 .topic(topic)
                 .sendTimeout(0, TimeUnit.SECONDS)
                 .createAsync();
-        getTopic("persistent://" + topic + "-partition-0");
-        Thread.sleep(3000);
+        // A loaded partition's transaction buffer holds the injected writer future
+        waitForPartitionsLoaded("persistent://" + topic, partitionCount);
 
         // The topic will be closed, because the transaction buffer snapshot writer future is failed,
         // the failed writer future will be removed, the producer will be reconnected and work well.
@@ -1872,15 +1967,17 @@ public class TransactionTest extends TransactionTestBase {
         checkSnapshotPublisherCount(namespace, 0);
     }
 
-    private void getTopic(String topicName) {
+    private void waitForPartitionsLoaded(String topicName, int partitionCount) {
         Awaitility.await().atMost(5, TimeUnit.SECONDS).pollInterval(100, TimeUnit.MILLISECONDS)
                 .until(() -> {
-                    for (PulsarService pulsarService : pulsarServiceList) {
-                        if (pulsarService.getBrokerService().getTopicReference(topicName).isPresent()) {
-                            return true;
+                    for (int i = 0; i < partitionCount; i++) {
+                        String partition = topicName + "-partition-" + i;
+                        if (pulsarServiceList.stream().noneMatch(pulsarService ->
+                                pulsarService.getBrokerService().getTopicReference(partition).isPresent())) {
+                            return false;
                         }
                     }
-                    return false;
+                    return true;
                 });
     }
 
@@ -1913,32 +2010,12 @@ public class TransactionTest extends TransactionTestBase {
         producer.newMessage(txn).key("K2").value("V2").send();
         producer.newMessage(txn).key("K3").value("V3").send();
 
-        List<String> messages = new ArrayList<>();
-        while (true) {
-            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
-            if (message == null) {
-                break;
-            }
-            messages.add(message.getValue());
-        }
-
-        Assert.assertEquals(messages, List.of("V1"));
+        Assert.assertEquals(receiveAll(consumer, 1), List.of("V1"));
 
         txn.commit();
 
-        messages.clear();
-
-        while (true) {
-            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
-            if (message == null) {
-                break;
-            }
-            messages.add(message.getValue());
-        }
-
-        Assert.assertEquals(messages, List.of("V2", "V3"));
+        Assert.assertEquals(receiveAll(consumer, 2), List.of("V2", "V3"));
     }
-
 
     @Test
     public void testReadCommittedWithCompaction() throws Exception{
@@ -1985,17 +2062,21 @@ public class TransactionTest extends TransactionTestBase {
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .readCompacted(true)
                 .subscribe();
-        List<String> result = new ArrayList<>();
-        while (true) {
-            Message<String> receive = consumer.receive(2, TimeUnit.SECONDS);
-            if (receive == null) {
-                break;
-            }
+        Assert.assertEquals(receiveAll(consumer, 3), List.of("V4", "V5", "V6"));
+    }
 
-            result.add(receive.getValue());
+    /**
+     * Receives the given number of messages, then checks that no more arrive.
+     */
+    private List<String> receiveAll(Consumer<String> consumer, int messageCount) throws Exception {
+        List<String> messages = new ArrayList<>();
+        for (int i = 0; i < messageCount; i++) {
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            Assert.assertNotNull(message, "Received " + messages);
+            messages.add(message.getValue());
         }
-
-        Assert.assertEquals(result, List.of("V4", "V5", "V6"));
+        assertNoMoreMessages(consumer);
+        return messages;
     }
 
     @Test
@@ -2048,7 +2129,6 @@ public class TransactionTest extends TransactionTestBase {
         BrokerService brokerService = pulsarTestContexts.get(0).getBrokerService();
         PersistentTopic persistentTopic = (PersistentTopic) brokerService.getTopicReference(topic).get();
 
-
         // send a normal message
         String body = UUID.randomUUID().toString();
         MessageIdImpl msgId = (MessageIdImpl) producer.send(body);
@@ -2071,7 +2151,6 @@ public class TransactionTest extends TransactionTestBase {
         lastDispatchablePosition = persistentTopic.getLastDispatchablePosition().get();
         // the last dispatchable position should be the message id of the normal message
         assertEquals(lastDispatchablePosition, PositionFactory.create(msgId.getLedgerId(), msgId.getEntryId()));
-
 
         @Cleanup
         Reader<String> reader = pulsarClient.newReader(Schema.STRING)

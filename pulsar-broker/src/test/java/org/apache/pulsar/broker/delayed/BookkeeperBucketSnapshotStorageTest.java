@@ -18,17 +18,30 @@
  */
 package org.apache.pulsar.broker.delayed;
 
-import com.google.protobuf.ByteString;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
+import org.apache.pulsar.broker.delayed.bucket.BucketNotExistException;
 import org.apache.pulsar.broker.delayed.proto.DelayedIndex;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
@@ -63,7 +76,7 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
 
     @Test
     public void testCreateSnapshot() throws ExecutionException, InterruptedException {
-        SnapshotMetadata snapshotMetadata = SnapshotMetadata.newBuilder().build();
+        SnapshotMetadata snapshotMetadata = new SnapshotMetadata();
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
         CompletableFuture<Long> future =
                 bucketSnapshotStorage.createBucketSnapshot(snapshotMetadata,
@@ -74,16 +87,14 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
 
     @Test
     public void testGetSnapshot() throws ExecutionException, InterruptedException {
-        SnapshotSegmentMetadata segmentMetadata =
-                SnapshotSegmentMetadata.newBuilder()
-                        .setMinScheduleTimestamp(System.currentTimeMillis())
-                        .setMaxScheduleTimestamp(System.currentTimeMillis())
-                        .putDelayedIndexBitMap(100L, ByteString.copyFrom(new byte[1])).build();
+        SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
+        segmentMetadata.setMinScheduleTimestamp(System.currentTimeMillis());
+        segmentMetadata.setMaxScheduleTimestamp(System.currentTimeMillis());
+        segmentMetadata.putDelayedIndexBitMap(100L, new byte[1]);
 
-        SnapshotMetadata snapshotMetadata =
-                SnapshotMetadata.newBuilder()
-                        .addMetadataList(segmentMetadata)
-                        .build();
+        SnapshotMetadata snapshotMetadata = new SnapshotMetadata();
+        snapshotMetadata.addMetadata().copyFrom(segmentMetadata);
+
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
 
         long timeMillis = System.currentTimeMillis();
@@ -106,7 +117,8 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
         List<SnapshotSegment> snapshotSegments = bucketSnapshotSegment.get();
         Assert.assertEquals(2, snapshotSegments.size());
         for (SnapshotSegment segment : snapshotSegments) {
-            for (DelayedIndex index : segment.getIndexesList()) {
+            for (int i = 0; i < segment.getIndexesCount(); i++) {
+                DelayedIndex index = segment.getIndexeAt(i);
                 Assert.assertEquals(100L, index.getLedgerId());
                 Assert.assertEquals(10L, index.getEntryId());
                 Assert.assertEquals(timeMillis, index.getTimestamp());
@@ -118,20 +130,15 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
     public void testGetSnapshotMetadata() throws ExecutionException, InterruptedException {
         long timeMillis = System.currentTimeMillis();
 
-        Map<Long, ByteString> map = new HashMap<>();
-        map.put(100L, ByteString.copyFrom("test1", StandardCharsets.UTF_8));
-        map.put(200L, ByteString.copyFrom("test2", StandardCharsets.UTF_8));
+        SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
+        segmentMetadata.setMaxScheduleTimestamp(timeMillis);
+        segmentMetadata.setMinScheduleTimestamp(timeMillis);
+        segmentMetadata.putDelayedIndexBitMap(100L, "test1".getBytes(StandardCharsets.UTF_8));
+        segmentMetadata.putDelayedIndexBitMap(200L, "test2".getBytes(StandardCharsets.UTF_8));
 
-        SnapshotSegmentMetadata segmentMetadata =
-                SnapshotSegmentMetadata.newBuilder()
-                        .setMaxScheduleTimestamp(timeMillis)
-                        .setMinScheduleTimestamp(timeMillis)
-                        .putAllDelayedIndexBitMap(map).build();
+        SnapshotMetadata snapshotMetadata = new SnapshotMetadata();
+        snapshotMetadata.addMetadata().copyFrom(segmentMetadata);
 
-        SnapshotMetadata snapshotMetadata =
-                SnapshotMetadata.newBuilder()
-                        .addMetadataList(segmentMetadata)
-                        .build();
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
 
         CompletableFuture<Long> future =
@@ -144,17 +151,16 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
                 bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId).get();
 
         SnapshotSegmentMetadata metadata =
-                bucketSnapshotMetadata.getMetadataList(0);
+                bucketSnapshotMetadata.getMetadataAt(0);
 
         Assert.assertEquals(timeMillis, metadata.getMaxScheduleTimestamp());
-        Assert.assertEquals("test1", metadata.getDelayedIndexBitMapMap().get(100L).toStringUtf8());
-        Assert.assertEquals("test2", metadata.getDelayedIndexBitMapMap().get(200L).toStringUtf8());
+        Assert.assertEquals("test1", new String(metadata.getDelayedIndexBitMap(100L), StandardCharsets.UTF_8));
+        Assert.assertEquals("test2", new String(metadata.getDelayedIndexBitMap(200L), StandardCharsets.UTF_8));
     }
 
     @Test
     public void testDeleteSnapshot() throws ExecutionException, InterruptedException {
-        SnapshotMetadata snapshotMetadata =
-                SnapshotMetadata.newBuilder().build();
+        SnapshotMetadata snapshotMetadata = new SnapshotMetadata();
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
         CompletableFuture<Long> future =
                 bucketSnapshotStorage.createBucketSnapshot(snapshotMetadata,
@@ -174,16 +180,14 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
 
     @Test
     public void testGetBucketSnapshotLength() throws ExecutionException, InterruptedException {
-        SnapshotSegmentMetadata segmentMetadata =
-                SnapshotSegmentMetadata.newBuilder()
-                        .setMinScheduleTimestamp(System.currentTimeMillis())
-                        .setMaxScheduleTimestamp(System.currentTimeMillis())
-                        .putDelayedIndexBitMap(100L, ByteString.copyFrom(new byte[1])).build();
+        SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
+        segmentMetadata.setMinScheduleTimestamp(System.currentTimeMillis());
+        segmentMetadata.setMaxScheduleTimestamp(System.currentTimeMillis());
+        segmentMetadata.putDelayedIndexBitMap(100L, new byte[1]);
 
-        SnapshotMetadata snapshotMetadata =
-                SnapshotMetadata.newBuilder()
-                        .addMetadataList(segmentMetadata)
-                        .build();
+        SnapshotMetadata snapshotMetadata = new SnapshotMetadata();
+        snapshotMetadata.addMetadata().copyFrom(segmentMetadata);
+
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
 
         long timeMillis = System.currentTimeMillis();
@@ -206,16 +210,14 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
 
     @Test
     public void testConcurrencyGet() throws ExecutionException, InterruptedException {
-        SnapshotSegmentMetadata segmentMetadata =
-                SnapshotSegmentMetadata.newBuilder()
-                        .setMinScheduleTimestamp(System.currentTimeMillis())
-                        .setMaxScheduleTimestamp(System.currentTimeMillis())
-                        .putDelayedIndexBitMap(100L, ByteString.copyFrom(new byte[1])).build();
+        SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
+        segmentMetadata.setMinScheduleTimestamp(System.currentTimeMillis());
+        segmentMetadata.setMaxScheduleTimestamp(System.currentTimeMillis());
+        segmentMetadata.putDelayedIndexBitMap(100L, new byte[1]);
 
-        SnapshotMetadata snapshotMetadata =
-                SnapshotMetadata.newBuilder()
-                        .addMetadataList(segmentMetadata)
-                        .build();
+        SnapshotMetadata snapshotMetadata = new SnapshotMetadata();
+        snapshotMetadata.addMetadata().copyFrom(segmentMetadata);
+
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
 
         long timeMillis = System.currentTimeMillis();
@@ -232,16 +234,66 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
         Assert.assertNotNull(bucketId);
 
         List<CompletableFuture<Void>> futures = new ArrayList<>();
+        // The gets block, so they run on threads of their own, and not on the common pool, which can have a single
+        // worker and which the broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
         for (int i = 0; i < 100; i++) {
             CompletableFuture<Void> future0 = CompletableFuture.runAsync(() -> {
                 List<SnapshotSegment> list =
                         bucketSnapshotStorage.getBucketSnapshotSegment(bucketId, 1, 3).join();
                 Assert.assertTrue(list.size() > 0);
-            });
+            }, executor);
             futures.add(future0);
         }
 
         FutureUtil.waitForAll(futures).join();
     }
 
+    @Test
+    public void testParseSnapshotMetadataEntryMaterializesLazyBytes() {
+        long ts = System.currentTimeMillis();
+        SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
+        segmentMetadata.setMinScheduleTimestamp(ts);
+        segmentMetadata.setMaxScheduleTimestamp(ts);
+        segmentMetadata.putDelayedIndexBitMap(100L, "payload-1".getBytes(StandardCharsets.UTF_8));
+        segmentMetadata.putDelayedIndexBitMap(200L, "payload-2".getBytes(StandardCharsets.UTF_8));
+        SnapshotMetadata original = new SnapshotMetadata();
+        original.addMetadata().copyFrom(segmentMetadata);
+
+        ByteBuf buffer = Unpooled.wrappedBuffer(original.toByteArray());
+        assertEquals(buffer.refCnt(), 1);
+
+        LedgerEntry entry = mock(LedgerEntry.class);
+        when(entry.getEntryBuffer()).thenReturn(buffer);
+
+        SnapshotMetadata parsed = bucketSnapshotStorage.parseSnapshotMetadataEntry(entry);
+        assertEquals(buffer.refCnt(), 0);
+
+        AtomicInteger entryCount = new AtomicInteger();
+        parsed.getMetadataAt(0).forEachDelayedIndexBitMap((k, v) -> {
+            assertNotNull(v);
+            assertTrue(v.length > 0);
+            entryCount.incrementAndGet();
+        });
+        assertEquals(entryCount.get(), 2);
+    }
+
+    @Test
+    public void testMissingLedgerOnMetadataServerIsTreatedAsAlreadyDeleted() {
+        // The metadata-store BK driver reports -25 for a ledger whose metadata is gone; like -7,
+        // there is nothing left to clean up.
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.NoSuchLedgerExistsOnMetadataServerException);
+        assertThat(bucketSnapshotStorage.deleteBucketSnapshot(42L)).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testOpenLedgerMapsMissingOnMetadataServerToBucketNotExist() {
+        // Recovery must see -25 like -7, so a stale property self-heals.
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.NoSuchLedgerExistsOnMetadataServerException);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(42L))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BucketNotExistException.class);
+    }
 }

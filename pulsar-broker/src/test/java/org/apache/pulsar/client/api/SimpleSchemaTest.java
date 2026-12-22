@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.api;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
@@ -37,22 +38,21 @@ import java.util.concurrent.TimeUnit;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.Schema.Parser;
 import org.apache.avro.reflect.ReflectData;
 import org.apache.pulsar.TestNGInstanceOrder;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClientException.IncompatibleSchemaException;
 import org.apache.pulsar.client.api.PulsarClientException.InvalidMessageException;
 import org.apache.pulsar.client.api.schema.GenericRecord;
-import org.apache.pulsar.client.impl.BinaryProtoLookupService;
 import org.apache.pulsar.client.impl.ClientBuilderImpl;
 import org.apache.pulsar.client.impl.ClientCnx;
-import org.apache.pulsar.client.impl.HttpLookupService;
 import org.apache.pulsar.client.impl.LookupService;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -80,7 +80,7 @@ import org.testng.annotations.Listeners;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
-@Slf4j
+@CustomLog
 @Listeners({ TestNGInstanceOrder.class })
 public class SimpleSchemaTest extends ProducerConsumerBase {
 
@@ -291,6 +291,127 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
     }
 
     @Test
+    public void autoProduceBytesRequiresSchemaVersionWhenSchemaValidationIsEnforced() throws Exception {
+        if (!schemaValidationEnforced) {
+            return;
+        }
+
+        String topic = NAMESPACE + "/auto-produce-schema-version-" + UUID.randomUUID();
+        assertAutoProduceBytesRequiresSchemaVersion(topic);
+    }
+
+    @Test
+    public void autoProduceBytesRequiresSchemaVersionWhenTopicSchemaValidationIsEnforced() throws Exception {
+        if (schemaValidationEnforced) {
+            return;
+        }
+
+        String topic = NAMESPACE + "/auto-produce-schema-version-topic-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().setSchemaValidationEnforced(topic, true);
+        assertAutoProduceBytesRequiresSchemaVersion(topic);
+    }
+
+    @Test
+    public void autoProduceBytesWithSchemaVersionCanUseBatchingWhenSchemaValidationIsEnforced() throws Exception {
+        if (!schemaValidationEnforced) {
+            return;
+        }
+
+        String topic = NAMESPACE + "/auto-produce-schema-version-batch-" + UUID.randomUUID();
+        try (Producer<byte[]> producer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES())
+                .topic(topic)
+                .batchingMaxMessages(2)
+                .create()) {
+            CompletableFuture<MessageId> first = producer.newMessage(Schema.AUTO_PRODUCE_BYTES(Schema.STRING))
+                    .value("first".getBytes(UTF_8))
+                    .sendAsync();
+            producer.newMessage(Schema.AUTO_PRODUCE_BYTES(Schema.STRING))
+                    .value("second".getBytes(UTF_8))
+                    .sendAsync()
+                    .get();
+            first.get();
+        }
+    }
+
+    @Test
+    public void autoProduceBytesCanSendToSchemaTopicWhenSchemaValidationIsEnforced() throws Exception {
+        if (!schemaValidationEnforced) {
+            return;
+        }
+
+        String topic = NAMESPACE + "/auto-produce-existing-schema-" + UUID.randomUUID();
+        try (Producer<String> ignored = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+                Producer<byte[]> producer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES())
+                        .topic(topic)
+                        .enableBatching(false)
+                        .create()) {
+            producer.send("with-topic-schema".getBytes(UTF_8));
+        }
+    }
+
+    @Test(dataProvider = "batchingModes")
+    public void autoProduceBytesCanSendToSchemaLessTopicWhenSchemaValidationIsEnforced(boolean batching)
+            throws Exception {
+        String topic = NAMESPACE + "/auto-produce-without-topic-schema-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        if (!schemaValidationEnforced) {
+            admin.topics().setSchemaValidationEnforced(topic, true);
+        }
+
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+                .topic(topic)
+                .subscriptionName("schema-less")
+                .subscribe();
+                Producer<byte[]> producer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES())
+                        .topic(topic)
+                        .enableBatching(batching)
+                        .create()) {
+            Topic brokerTopic = pulsar.getBrokerService().getTopicReference(TopicName.get(topic).toString())
+                    .orElseThrow();
+            if (!schemaValidationEnforced) {
+                Awaitility.await().until(brokerTopic::getSchemaValidationEnforced);
+            }
+
+            byte[] value = "without-schema".getBytes(UTF_8);
+            producer.send(value);
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getValue()).isEqualTo(value);
+            assertThat(message.getSchemaVersion()).isNull();
+            assertThat(brokerTopic.hasSchema().get(10, TimeUnit.SECONDS)).isFalse();
+        }
+    }
+
+    private void assertAutoProduceBytesRequiresSchemaVersion(String topic) throws Exception {
+        try (Producer<String> ignored = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+                Producer<byte[]> producer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES(Schema.BYTES))
+                        .topic(topic)
+                        .enableBatching(false)
+                        // The broker rejects the message without a schema version each time the producer
+                        // resends it, so its send fails at the send timeout
+                        .sendTimeout(2, TimeUnit.SECONDS)
+                        .create()) {
+            if (!schemaValidationEnforced) {
+                Topic brokerTopic = pulsar.getBrokerService().getTopicReference(TopicName.get(topic).toString())
+                        .orElseThrow();
+                Awaitility.await().until(brokerTopic::getSchemaValidationEnforced);
+            }
+            // The broker fails the send at once, instead of the client resending it until the send timeout
+            PulsarClientException.NotAllowedException e = Assert.expectThrows(
+                    PulsarClientException.NotAllowedException.class,
+                    () -> producer.send("without-schema".getBytes(UTF_8)));
+            assertThat(e).hasMessageContaining("must include a schema version");
+
+            producer.newMessage(Schema.AUTO_PRODUCE_BYTES(Schema.STRING))
+                    .value("with-schema".getBytes(UTF_8))
+                    .send();
+            // The topic holds only the message with a schema version: the broker didn't store the other one
+            assertEquals(admin.topics().getInternalStats(topic).numberOfEntries, 1);
+        }
+    }
+
+    @Test
     public void newProducerForMessageSchemaOnTopicWithMultiVersionSchema() throws Exception {
         String topic = NAMESPACE + "/schema-test";
         Schema<V1Data> v1Schema = Schema.AVRO(V1Data.class);
@@ -358,6 +479,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testProducerConnectStateWhenRegisteringSchema() throws Exception {
         final String topic = BrokerTestUtil.newUniqueName(NAMESPACE_ALWAYS_COMPATIBLE + "/tp");
         final String subscription = "s1";
@@ -369,6 +491,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
         ClientBuilderImpl clientBuilder = (ClientBuilderImpl) PulsarClient.builder().serviceUrl(lookupUrl.toString());
         PulsarClient client = InjectedClientCnxClientBuilder.create(clientBuilder, (conf, eventLoopGroup) ->
             new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup) {
+                @SuppressWarnings("unchecked")
                 protected void handleGetOrCreateSchemaResponse(
                         CommandGetOrCreateSchemaResponse commandGetOrCreateSchemaResponse) {
                     responseSignal.join();
@@ -394,6 +517,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testNoMemoryLeakIfSchemaIncompatible() throws Exception {
         final String topic = BrokerTestUtil.newUniqueName(NAMESPACE_NEVER_COMPATIBLE + "/tp");
         final String subscription = "s1";
@@ -405,6 +529,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
         ClientBuilderImpl clientBuilder = (ClientBuilderImpl) PulsarClient.builder().serviceUrl(lookupUrl.toString());
         PulsarClient client = InjectedClientCnxClientBuilder.create(clientBuilder, (conf, eventLoopGroup) ->
             new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup) {
+                @SuppressWarnings("unchecked")
                 protected void handleGetOrCreateSchemaResponse(
                         CommandGetOrCreateSchemaResponse commandGetOrCreateSchemaResponse) {
                     responseSignal.join();
@@ -870,6 +995,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
     }
 
     @Test(dataProvider = "batchingModesAndValueEncodingType")
+    @SuppressWarnings("unchecked")
     public void testAutoKeyValueConsume(boolean batching, KeyValueEncodingType keyValueEncodingType) throws Exception {
         String topic = NAMESPACE + "/schema-test-auto-keyvalue-consume-" + batching + "-" + keyValueEncodingType;
 
@@ -1156,6 +1282,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testAutoKeyValueConsumeGenericObject() throws Exception {
         String topic = NAMESPACE + "/schema-test-auto-keyvalue-consume-" + UUID.randomUUID();
 
@@ -1262,8 +1389,8 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
 
         LookupService httpLookupService = httpProtocolClient.getLookup();
         LookupService binaryLookupService = binaryProtocolClient.getLookup();
-        Assert.assertTrue(httpLookupService instanceof HttpLookupService);
-        Assert.assertTrue(binaryLookupService instanceof BinaryProtoLookupService);
+        Assert.assertTrue(!httpLookupService.isBinaryProtoLookupService());
+        Assert.assertTrue(binaryLookupService.isBinaryProtoLookupService());
         Assert.assertEquals(admin.schemas().getAllSchemas(topic).size(), 2);
         Assert.assertTrue(httpLookupService.getSchema(TopicName.get(topic),
                 ByteBuffer.allocate(8).putLong(0).array()).get().isPresent());
@@ -1274,6 +1401,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
         Assert.assertTrue(binaryLookupService.getSchema(TopicName.get(topic),
                 ByteBuffer.allocate(8).putLong(1).array()).get().isPresent());
     }
+    @SuppressWarnings("deprecation")
 
     @Test
     public void testGetNativeSchemaWithAutoConsumeWithMultiVersion() throws Exception {
@@ -1304,8 +1432,14 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
         Schema<?> schemaV1 = messageV1.getReaderSchema().get();
         Message<?> messageV2 = consumer.receive();
         Schema<?> schemaV2 = messageV2.getReaderSchema().get();
-        log.info("schemaV1 {} {}", schemaV1.getSchemaInfo(), schemaV1.getNativeSchema());
-        log.info("schemaV2 {} {}", schemaV2.getSchemaInfo(), schemaV2.getNativeSchema());
+        log.info()
+                .attr("schemaV1", schemaV1.getSchemaInfo())
+                .attr("nativeSchema", schemaV1.getNativeSchema())
+                .log("schemaV1");
+        log.info()
+                .attr("schemaV2", schemaV2.getSchemaInfo())
+                .attr("nativeSchema", schemaV2.getNativeSchema())
+                .log("schemaV2");
         assertTrue(schemaV1.getSchemaInfo().getSchemaDefinition().contains("V1Data"));
         assertTrue(schemaV2.getSchemaInfo().getSchemaDefinition().contains("V2Data"));
         org.apache.avro.Schema avroSchemaV1 = (org.apache.avro.Schema) schemaV1.getNativeSchema().get();
@@ -1426,6 +1560,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
     }
 
     @Test(dataProvider = "keyEncodingType")
+    @SuppressWarnings("unchecked")
     public void testAutoKeyValueConsumeGenericObjectNullValues(KeyValueEncodingType encodingType) throws Exception {
         String topic = NAMESPACE + "/schema-test-auto-keyvalue-" + encodingType + "-null-value-consume-"
                 + UUID.randomUUID();
@@ -1504,7 +1639,7 @@ public class SimpleSchemaTest extends ProducerConsumerBase {
         for (int i = 0; i < numMessages; i++) {
             final Message<V1Data> msg = consumer.receive(3, TimeUnit.SECONDS);
             assertNotNull(msg);
-            log.info("Received {} from {}", msg.getValue().i, topic);
+            log.info().attr("value", msg.getValue().i).attr("topic", topic).log("Received from");
             assertEquals(msg.getValue().i, i);
             assertEquals(msg.getReaderSchema().orElse(Schema.BYTES).getSchemaInfo(), schema.getSchemaInfo());
             consumer.acknowledge(msg);

@@ -116,9 +116,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> loadConf(Map<String, Object> config) {
-        MessageId startMessageId = conf.getStartMessageId();
-        conf = ConfigurationDataUtils.loadData(config, conf, ReaderConfigurationData.class);
-        conf.setStartMessageId(startMessageId);
+        conf = ConfigurationDataUtils.updateData(config, conf.clone());
         return this;
     }
 
@@ -194,7 +192,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
     }
 
     @Override
-    public ReaderBuilder<T> messageCrypto(MessageCrypto messageCrypto) {
+    public ReaderBuilder<T> messageCrypto(MessageCrypto<?, ?> messageCrypto) {
         conf.setMessageCrypto(messageCrypto);
         return this;
     }
@@ -272,7 +270,8 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
     }
 
     @Override
-    public ReaderBuilder<T> intercept(ReaderInterceptor<T>... interceptors) {
+    @SafeVarargs
+    public final ReaderBuilder<T> intercept(ReaderInterceptor<T>... interceptors) {
         if (interceptors != null) {
             this.conf.setReaderInterceptorList(Arrays.asList(interceptors));
         }
@@ -293,7 +292,8 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> expireTimeOfIncompleteChunkedMessage(long duration, TimeUnit unit) {
-        conf.setExpireTimeOfIncompleteChunkedMessageMillis(unit.toMillis(duration));
+        long millis = unit.toMillis(duration);
+        conf.setExpireTimeOfIncompleteChunkedMessageMillis(duration > 0 ? Math.max(1L, millis) : millis);
         return this;
     }
 

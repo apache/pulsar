@@ -24,11 +24,14 @@ import static org.testng.Assert.assertNotNull;
 import java.net.URI;
 import java.util.Optional;
 import lombok.Cleanup;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpHeaders;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
+import org.apache.http.client.methods.HttpPost;
+import org.apache.http.entity.ContentType;
+import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.util.EntityUtils;
@@ -38,11 +41,12 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.lookup.data.LookupData;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "broker")
 public class AdvertisedListenersTest extends MultiBrokerBaseTest {
     @Override
@@ -65,18 +69,43 @@ public class AdvertisedListenersTest extends MultiBrokerBaseTest {
     }
 
     private void updateConfig(ServiceConfiguration conf, String advertisedAddress) {
+        // Pre-allocate ports because the advertised listener URLs are baked into config
+        // before the broker starts. The broker then binds to the same ports.
         int pulsarPort = nextLockedFreePort();
         int httpPort = nextLockedFreePort();
         int httpsPort = nextLockedFreePort();
+        int externalHttpPort = nextLockedFreePort();
 
         // Use invalid domain name as identifier and instead make sure the advertised listeners work as intended
         conf.setAdvertisedAddress(advertisedAddress);
+        // let it be detected from advertised listeners
+        conf.setInternalListenerName(null);
+        // set advertised listeners
         conf.setAdvertisedListeners(
                 "public:pulsar://localhost:" + pulsarPort
-                        + ",public_http:http://localhost:" + httpPort
-                        + ",public_https:https://localhost:" + httpsPort);
+                        + ",public:http://localhost:" + httpPort
+                        + ",public:https://localhost:" + httpsPort
+                        + ",external:http://127.0.0.1:" + externalHttpPort);
+        conf.setBindAddresses("external:http://127.0.0.1:" + externalHttpPort);
         conf.setBrokerServicePort(Optional.of(pulsarPort));
         conf.setWebServicePort(Optional.of(httpPort));
+    }
+
+    @Test
+    public void testPublishTraceRedirectPreservesWebListener() throws Exception {
+        var target = additionalBrokers.get(0);
+        String path = "/admin/v2/publish-trace/brokers";
+        URI entry = pulsar.getAdvertisedListeners().get("external").getBrokerHttpUrl().resolve(path);
+        URI expected = target.getAdvertisedListeners().get("external").getBrokerHttpUrl().resolve(path);
+        var post = new HttpPost(entry);
+        var trace = new PublishTraceRequest(target.getBrokerId(), 0, 0, 60);
+        post.setEntity(new StringEntity(ObjectMapperFactory.getMapper().writer().writeValueAsString(trace),
+                ContentType.APPLICATION_JSON));
+        try (var client = HttpClients.custom().disableRedirectHandling().build();
+             var response = client.execute(post)) {
+            assertEquals(response.getStatusLine().getStatusCode(), 307);
+            assertEquals(URI.create(response.getFirstHeader(HttpHeaders.LOCATION).getValue()), expected);
+        }
     }
 
     @Test

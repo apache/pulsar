@@ -19,13 +19,19 @@
 package org.apache.pulsar.broker.loadbalance.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Multimap;
+import java.util.Optional;
+import java.util.Set;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadData;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 import org.apache.pulsar.policies.data.loadbalancer.LocalBrokerData;
+import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.apache.pulsar.policies.data.loadbalancer.ResourceUsage;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageBrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageMessageData;
@@ -91,13 +97,11 @@ public class AvgShedderTest {
         // so 9000/(450+450)=10 bundles will be shed
         for (int i = 0; i < 11; i++) {
             brokerData1.getLocalData().getBundles().add("bundle-" + i);
-            BundleData bundle = new BundleData();
-            TimeAverageMessageData timeAverageMessageData = new TimeAverageMessageData();
+            // A nonzero history lets BundleData.update record the refreshed load-report sample below.
+            BundleData bundle = new BundleData(1, 1);
+            TimeAverageMessageData timeAverageMessageData = new TimeAverageMessageData(1);
             timeAverageMessageData.setMsgRateIn(450);
             timeAverageMessageData.setMsgRateOut(450);
-            // as AvgShedder map BundleData to broker, the hashCode of different BundleData should be different
-            // so we need to set some different fields to make the hashCode different
-            timeAverageMessageData.setNumSamples(i);
             bundle.setShortTermData(timeAverageMessageData);
             loadData.getBundleData().put("bundle-" + i, bundle);
         }
@@ -117,9 +121,46 @@ public class AvgShedderTest {
         // assert that all the bundles are shed to broker2
         for (String bundle : bundlesToUnload.values()) {
             BundleData bundleData = loadData.getBundleData().get(bundle);
-            assertEquals(avgShedder.selectBroker(loadData.getBrokerData().keySet(),
-                    bundleData, loadData, conf).get(), "broker2");
+            assertEquals(avgShedder.selectBrokerForBundle(loadData.getBrokerData().keySet(),
+                    bundle, bundleData, loadData, conf).get(), "broker2");
         }
+
+        // The bundle data is updated in place by a load report. The plan must remain usable during the same
+        // unload attempt, even when selection temporarily falls back because the planned broker is unavailable.
+        String plannedBundle = bundlesToUnload.values().iterator().next();
+        BundleData plannedBundleData = loadData.getBundleData().get(plannedBundle);
+        NamespaceBundleStats updatedStats = new NamespaceBundleStats();
+        updatedStats.topics = plannedBundleData.getTopics() + 1;
+        plannedBundleData.update(updatedStats);
+        assertEquals(plannedBundleData.getTopics(), updatedStats.topics);
+        assertEquals(avgShedder.selectBrokerForBundle(Set.of("broker2", "broker3"), plannedBundle,
+                plannedBundleData, loadData, conf), Optional.of("broker2"));
+        avgShedder.onActiveBrokersChange(Set.of("broker1", "broker3"));
+        assertEquals(avgShedder.selectBrokerForBundle(Set.of("broker1", "broker3"), plannedBundle,
+                plannedBundleData, loadData, conf), Optional.of("broker3"));
+        assertEquals(avgShedder.selectBrokerForBundle(Set.of("broker1"), plannedBundle,
+                plannedBundleData, loadData, conf), Optional.empty());
+        assertTrue(avgShedder.hasPendingDestination(plannedBundle));
+        assertEquals(avgShedder.selectBrokerForBundle(Set.of("broker2", "broker3"), plannedBundle,
+                plannedBundleData, loadData, conf), Optional.of("broker2"));
+
+        // If the planned destination becomes overloaded, select only from healthy alternatives. The shedding source
+        // is not eligible even below the overload threshold, and the plan is retained when no alternative remains.
+        conf.setLoadBalancerBrokerOverloadedThresholdPercentage(85);
+        brokerData1.getLocalData().setCpu(new ResourceUsage(80, 100));
+        brokerData2.getLocalData().setCpu(new ResourceUsage(90, 100));
+        brokerData3.getLocalData().setCpu(new ResourceUsage(50, 100));
+        assertEquals(avgShedder.selectBrokerForBundle(Set.of("broker1", "broker2", "broker3"), plannedBundle,
+                plannedBundleData, loadData, conf), Optional.of("broker3"));
+
+        brokerData3.getLocalData().setCpu(new ResourceUsage(95, 100));
+        assertEquals(avgShedder.selectBrokerForBundle(Set.of("broker1", "broker2", "broker3"), plannedBundle,
+                plannedBundleData, loadData, conf), Optional.of("broker2"));
+
+        Set<String> plannedBundles = Set.copyOf(bundlesToUnload.values());
+        plannedBundles.forEach(bundle -> assertTrue(avgShedder.hasPendingDestination(bundle)));
+        avgShedder.onUnloadAttemptCompleted();
+        plannedBundles.forEach(bundle -> assertFalse(avgShedder.hasPendingDestination(bundle)));
     }
 
     @Test
@@ -159,9 +200,6 @@ public class AvgShedderTest {
             TimeAverageMessageData timeAverageMessageData = new TimeAverageMessageData();
             timeAverageMessageData.setMsgRateIn(450);
             timeAverageMessageData.setMsgRateOut(450);
-            // as AvgShedder map BundleData to broker, the hashCode of different BundleData should be different
-            // so we need to set some different fields to make the hashCode different
-            timeAverageMessageData.setNumSamples(i);
             bundle.setShortTermData(timeAverageMessageData);
             loadData.getBundleData().put("bundle-" + i, bundle);
         }
@@ -184,8 +222,8 @@ public class AvgShedderTest {
         // assert that all the bundles are shed to broker2
         for (String bundle : bundlesToUnload.values()) {
             BundleData bundleData = loadData.getBundleData().get(bundle);
-            assertEquals(avgShedder.selectBroker(loadData.getBrokerData().keySet(),
-                    bundleData, loadData, conf).get(), "broker2");
+            assertEquals(avgShedder.selectBrokerForBundle(loadData.getBrokerData().keySet(),
+                    bundle, bundleData, loadData, conf).get(), "broker2");
         }
     }
 
@@ -235,9 +273,6 @@ public class AvgShedderTest {
             TimeAverageMessageData timeAverageMessageData = new TimeAverageMessageData();
             timeAverageMessageData.setMsgRateIn(450);
             timeAverageMessageData.setMsgRateOut(450);
-            // as AvgShedder map BundleData to broker, the hashCode of different BundleData should be different
-            // so we need to set some different fields to make the hashCode different
-            timeAverageMessageData.setNumSamples(i);
             bundle.setShortTermData(timeAverageMessageData);
             loadData.getBundleData().put("bundle1-" + i, bundle);
 
@@ -245,10 +280,12 @@ public class AvgShedderTest {
             timeAverageMessageData = new TimeAverageMessageData();
             timeAverageMessageData.setMsgRateIn(450);
             timeAverageMessageData.setMsgRateOut(450);
-            timeAverageMessageData.setNumSamples(i + 11);
             bundle.setShortTermData(timeAverageMessageData);
             loadData.getBundleData().put("bundle3-" + i, bundle);
         }
+
+        assertEquals(loadData.getBundleData().get("bundle1-0"), loadData.getBundleData().get("bundle3-0"));
+        assertNotSame(loadData.getBundleData().get("bundle1-0"), loadData.getBundleData().get("bundle3-0"));
 
         // do shedding for the first time, expect to shed nothing because hit count is not enough
         Multimap<String, String> bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
@@ -274,14 +311,103 @@ public class AvgShedderTest {
         for (String bundle : bundlesToUnload.values()) {
             BundleData bundleData = loadData.getBundleData().get(bundle);
             if (bundle.startsWith("bundle1-")) {
-                assertEquals(avgShedder.selectBroker(loadData.getBrokerData().keySet(),
+                assertEquals(avgShedder.selectBrokerForBundle(loadData.getBrokerData().keySet(), bundle,
                         bundleData, loadData, conf).get(), "broker2");
             } else if (bundle.startsWith("bundle3-")) {
-                assertEquals(avgShedder.selectBroker(loadData.getBrokerData().keySet(),
+                assertEquals(avgShedder.selectBrokerForBundle(loadData.getBrokerData().keySet(), bundle,
                         bundleData, loadData, conf).get(), "broker4");
             } else {
                 fail();
             }
         }
+    }
+
+    private void addBundles(LoadData loadData, BrokerData brokerData, String prefix, int count, double msgRate) {
+        for (int i = 0; i < count; i++) {
+            String bundle = prefix + i;
+            brokerData.getLocalData().getBundles().add(bundle);
+            TimeAverageMessageData shortTermData = new TimeAverageMessageData();
+            shortTermData.setMsgRateIn(msgRate / 2);
+            shortTermData.setMsgRateOut(msgRate / 2);
+            BundleData bundleData = new BundleData();
+            bundleData.setShortTermData(shortTermData);
+            loadData.getBundleData().put(bundle, bundleData);
+        }
+    }
+
+    @Test
+    public void testMaxUnloadBundleNumPerSheddingLimitsBrokerPair() {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setLoadBalancerAvgShedderHighThreshold(40);
+        conf.setLoadBalancerAvgShedderHitCountHighThreshold(2);
+        conf.setMaxUnloadBundleNumPerShedding(4);
+
+        LoadData loadData = new LoadData();
+        BrokerData brokerData1 = initBrokerData();
+        BrokerData brokerData2 = initBrokerData();
+        loadData.getBrokerData().put("broker1", brokerData1);
+        loadData.getBrokerData().put("broker2", brokerData2);
+        brokerData1.getLocalData().setCpu(new ResourceUsage(80, 100));
+        brokerData1.getLocalData().setMsgRateIn(10000);
+        brokerData1.getLocalData().setMsgRateOut(10000);
+        brokerData2.getLocalData().setCpu(new ResourceUsage(30, 100));
+        brokerData2.getLocalData().setMsgRateIn(1000);
+        brokerData2.getLocalData().setMsgRateOut(1000);
+        // Without a limit, AvgShedder sheds (20000 - 2000) * 0.5 / 900 = 10 of these bundles.
+        addBundles(loadData, brokerData1, "bundle1-", 11, 900);
+
+        assertEquals(avgShedder.findBundlesForUnloading(loadData, conf).size(), 0);
+        Multimap<String, String> bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
+
+        assertEquals(bundlesToUnload.size(), 4);
+        assertEquals(bundlesToUnload.get("broker1").size(), 4);
+    }
+
+    @Test
+    public void testMaxUnloadBundleNumPerSheddingDefersNextBrokerPair() {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setLoadBalancerAvgShedderHighThreshold(40);
+        conf.setLoadBalancerAvgShedderHitCountHighThreshold(2);
+        conf.setMaxUnloadBundleNumPerShedding(10);
+
+        LoadData loadData = new LoadData();
+        BrokerData brokerData1 = initBrokerData();
+        BrokerData brokerData2 = initBrokerData();
+        BrokerData brokerData3 = initBrokerData();
+        BrokerData brokerData4 = initBrokerData();
+        loadData.getBrokerData().put("broker1", brokerData1);
+        loadData.getBrokerData().put("broker2", brokerData2);
+        loadData.getBrokerData().put("broker3", brokerData3);
+        loadData.getBrokerData().put("broker4", brokerData4);
+        brokerData1.getLocalData().setCpu(new ResourceUsage(80, 100));
+        brokerData2.getLocalData().setCpu(new ResourceUsage(30, 100));
+        brokerData3.getLocalData().setCpu(new ResourceUsage(76, 100));
+        brokerData4.getLocalData().setCpu(new ResourceUsage(34, 100));
+        for (BrokerData overloaded : new BrokerData[]{brokerData1, brokerData3}) {
+            overloaded.getLocalData().setMsgRateIn(10000);
+            overloaded.getLocalData().setMsgRateOut(10000);
+        }
+        for (BrokerData underloaded : new BrokerData[]{brokerData2, brokerData4}) {
+            underloaded.getLocalData().setMsgRateIn(1000);
+            underloaded.getLocalData().setMsgRateOut(1000);
+        }
+        // Without a limit, AvgShedder sheds 10 bundles from each overloaded broker.
+        addBundles(loadData, brokerData1, "bundle1-", 11, 900);
+        addBundles(loadData, brokerData3, "bundle3-", 11, 900);
+
+        assertEquals(avgShedder.findBundlesForUnloading(loadData, conf).size(), 0);
+
+        Multimap<String, String> bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
+        assertEquals(bundlesToUnload.get("broker1").size(), 10,
+                "the first pair, broker2 and broker1, reaches the limit");
+        assertEquals(bundlesToUnload.size(), 10, "the second pair waits for the next shedding round");
+        bundlesToUnload.values().forEach(bundle -> loadData.getRecentlyUnloadedBundles().put(bundle, 0L));
+
+        bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
+        assertEquals(bundlesToUnload.get("broker3").size(), 10,
+                "the second pair, broker4 and broker3, kept its hit counts and sheds without new hits");
+        assertEquals(bundlesToUnload.size(), 10);
     }
 }

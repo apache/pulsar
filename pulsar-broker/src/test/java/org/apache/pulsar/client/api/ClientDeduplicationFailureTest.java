@@ -27,6 +27,7 @@ import com.google.common.base.Function;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.net.URL;
 import java.util.Collections;
 import java.util.LinkedList;
@@ -39,7 +40,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
@@ -57,7 +58,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "quarantine")
 public class ClientDeduplicationFailureTest {
     LocalBookkeeperEnsemble bkEnsemble;
@@ -73,10 +74,10 @@ public class ClientDeduplicationFailureTest {
 
     @BeforeMethod(timeOut = 300000, alwaysRun = true)
     void setup(Method method) throws Exception {
-        log.info("--- Setting up method {} ---", method.getName());
+        log.info().attr("upMethod", method.getName()).log("--- Setting up method");
 
         // Start local bookkeeper ensemble
-        bkEnsemble = new LocalBookkeeperEnsemble(3, 0, () -> 0);
+        bkEnsemble = new LocalBookkeeperEnsemble(3, 0);
         bkEnsemble.start();
 
         config = new ServiceConfiguration();
@@ -96,12 +97,11 @@ public class ClientDeduplicationFailureTest {
 
         config.setAllowAutoTopicCreationType(TopicType.NON_PARTITIONED);
 
-
         pulsar = new PulsarService(config);
         pulsar.start();
 
         String brokerServiceUrl = pulsar.getWebServiceAddress();
-        url = new URL(brokerServiceUrl);
+        url = URI.create(brokerServiceUrl).toURL();
 
         admin = PulsarAdmin.builder().serviceHttpUrl(brokerServiceUrl).build();
 
@@ -130,7 +130,7 @@ public class ClientDeduplicationFailureTest {
         log.info("--- Shutting down ---");
         if (pulsarClient != null) {
             pulsarClient.close();
-            pulsar = null;
+            pulsarClient = null;
         }
         if (admin != null) {
             admin.close();
@@ -168,12 +168,12 @@ public class ClientDeduplicationFailureTest {
                     atomicLong.incrementAndGet();
 
                 }).exceptionally(ex -> {
-                    log.info("publish exception:", ex);
+                    log.info().exception(ex).log("publish exception:");
                     return null;
                 });
                 i++;
             }
-            log.info("done Producing! Last send: {}", i);
+            log.info().attr("lastSend", i).log("done Producing! Last send");
         }
 
         public void start() {
@@ -209,7 +209,7 @@ public class ClientDeduplicationFailureTest {
         final String sourceTopic = "persistent://" + replNamespace + "/my-topic1";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
         admin.namespaces().setDeduplicationStatus(replNamespace, true);
         admin.namespaces().setRetention(replNamespace, new RetentionPolicies(-1, -1));
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
@@ -217,7 +217,6 @@ public class ClientDeduplicationFailureTest {
                 .topic(sourceTopic)
                 .producerName("test-producer-1")
                 .create();
-
 
         ProducerThread producerThread = new ProducerThread(producer);
         producerThread.start();
@@ -265,7 +264,7 @@ public class ClientDeduplicationFailureTest {
             }
 
             if (message.getValue().equals("end")) {
-                log.info("Last seq Id received: {}", prevMessage.getSequenceId());
+                log.info().attr("idReceived", prevMessage.getSequenceId()).log("Last seq Id received");
                 break;
             }
             if (prevMessage == null) {
@@ -277,11 +276,12 @@ public class ClientDeduplicationFailureTest {
             count++;
         }
 
-        log.info("# of messages read: {}", count);
+        log.info().attr("messagesRead", count).log("# of messages read");
 
         assertNotNull(prevMessage);
         assertEquals(prevMessage.getSequenceId(), producerThread.getLastSeqId());
     }
+    @SuppressWarnings("deprecation")
 
     @Test(timeOut = 300000)
     public void testClientDeduplicationWithBkFailure() throws  Exception {
@@ -295,7 +295,7 @@ public class ClientDeduplicationFailureTest {
         final List<Message<String>> msgRecvd = new LinkedList<>();
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
         admin.namespaces().setDeduplicationStatus(replNamespace, true);
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic)
                 .producerName("test-producer-1").create();
@@ -311,7 +311,7 @@ public class ClientDeduplicationFailureTest {
                     msgRecvd.add(msg);
                     consumer2.acknowledge(msg);
                 } catch (PulsarClientException e) {
-                    log.error("Failed to consume message: {}", e, e);
+                    log.error().attr("consumeMessage", e).exception(e).log("Failed to consume message");
                     break;
                 }
             }
@@ -369,9 +369,10 @@ public class ClientDeduplicationFailureTest {
         for (int i = 10; i < 20; i++) {
             CompletableFuture<MessageId> future = producer.newMessage().sequenceId(i).value("foo-" + i).sendAsync();
             int finalI = i;
-            future.thenRun(() -> log.error("message: {} successful", finalI))
+            future.thenRun(() -> log.error().attr("message", finalI).log("message successful"))
                     .exceptionally((Function<Throwable, Void>) throwable -> {
-                log.info("message: {} failed: {}", finalI, throwable, throwable);
+                log.info().attr("message", finalI).attr("failed", throwable).exception(throwable)
+                        .log("message: failed");
                 return null;
             });
             futures.add(future);

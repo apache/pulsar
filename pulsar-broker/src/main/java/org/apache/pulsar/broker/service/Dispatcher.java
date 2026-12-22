@@ -41,6 +41,15 @@ public interface Dispatcher {
      */
     void consumerFlow(Consumer consumer, int additionalNumberOfMessages);
 
+    /**
+     * Called on the connection's event loop when its write buffer becomes writable again.
+     * Writability is only a hint and must be checked again before reading. Implementations must
+     * defer work that can write to the channel, avoiding recursive writability callbacks, and
+     * must not block the event loop while resuming dispatch.
+     */
+    default void notifyChannelWritable(Consumer consumer) {
+    }
+
     boolean isConsumerConnected();
 
     List<Consumer> getConsumers();
@@ -127,10 +136,37 @@ public interface Dispatcher {
         return CompletableFuture.completedFuture(null);
     }
 
+    /**
+     * Clear delayed state after the cursor has successfully discarded its backlog.
+     */
+    default CompletableFuture<Void> clearDelayedMessagesAfterBacklogClear() {
+        return clearDelayedMessages();
+    }
+
+    /**
+     * Clear delayed state before the cursor is reset to a different position. Unlike
+     * {@link #clearDelayedMessagesAfterBacklogClear()}, a pending tracker creation must be
+     * invalidated: the reset is fenced and may delete snapshots that a late creation retry
+     * recovered, so the retry must close instead of installing pre-reset state.
+     */
+    default CompletableFuture<Void> clearDelayedMessagesAfterCursorReset() {
+        return clearDelayedMessages();
+    }
+
     default void cursorIsReset() {
         //No-op
     }
 
+    /**
+     * This hook is invoked after cursor mark-delete operations triggered by
+     * message removal flows such as expiry, skip, clear backlog, or a subscription
+     * update received from a remote cluster, but not for regular ack-driven
+     * mark-delete operations due to their higher frequency.
+     *
+     * <p>Since the cursor ack set may no longer be available after mark-delete,
+     * the cleanup logic relies on the remaining unacked count stored in
+     * {@code PendingAcksMap} entries.
+     */
     default void markDeletePositionMoveForward() {
         // No-op
     }
@@ -145,9 +181,9 @@ public interface Dispatcher {
     /**
      * A callback hook after acknowledge messages.
      * @param exOfDeletion the ex of {@link org.apache.bookkeeper.mledger.ManagedCursor#asyncDelete},
-     *              {@link ManagedCursor#asyncClearBacklog} or {@link ManagedCursor#asyncSkipEntries)}.
+     *              {@link ManagedCursor#asyncClearBacklog} or {@link ManagedCursor#asyncSkipEntries}.
      * @param ctxOfDeletion the param ctx of calling {@link org.apache.bookkeeper.mledger.ManagedCursor#asyncDelete},
-     *              {@link ManagedCursor#asyncClearBacklog} or {@link ManagedCursor#asyncSkipEntries)}.
+     *              {@link ManagedCursor#asyncClearBacklog} or {@link ManagedCursor#asyncSkipEntries}.
      */
     default void afterAckMessages(Throwable exOfDeletion, Object ctxOfDeletion){}
 

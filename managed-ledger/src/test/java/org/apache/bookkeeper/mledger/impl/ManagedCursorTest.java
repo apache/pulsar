@@ -20,10 +20,17 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.impl.EntryCountEstimator.estimateEntryCountByBytesSize;
 import static org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheImpl.BOOKKEEPER_READ_OVERHEAD_PER_ENTRY;
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
+import static org.assertj.core.api.AssertionsForInterfaceTypes.assertThat;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -36,11 +43,15 @@ import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.util.concurrent.DefaultThreadFactory;
+import io.opentelemetry.sdk.autoconfigure.AutoConfiguredOpenTelemetrySdk;
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.lang.reflect.Field;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -49,17 +60,22 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -68,26 +84,34 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import lombok.Cleanup;
-import org.apache.bookkeeper.client.AsyncCallback.OpenCallback;
+import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.BookKeeper.DigestType;
 import org.apache.bookkeeper.client.LedgerEntry;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.bookkeeper.client.PulsarMockReadHandleInterceptor;
 import org.apache.bookkeeper.client.api.LedgerEntries;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
+import org.apache.bookkeeper.client.impl.OpenBuilderBase;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
+import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
@@ -107,34 +131,39 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedCursorInfo;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.PositionInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
+import org.apache.bookkeeper.mledger.proto.PositionInfo;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
+import org.apache.bookkeeper.mledger.util.MockClock;
+import org.apache.bookkeeper.stats.NullStatsLogger;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
-import org.apache.commons.collections.iterators.EmptyIterator;
+import org.apache.commons.collections4.iterators.EmptyIterator;
 import org.apache.commons.lang3.mutable.MutableBoolean;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.IntRange;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+@CustomLog
 public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     private static final Charset Encoding = StandardCharsets.UTF_8;
@@ -153,7 +182,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testCloseCursor() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setMaxUnackedRangesToPersistInMetadataStore(0);
         config.setThrottleMarkDelete(0);
         ManagedLedger ledger = factory.open("my_test_ledger", config);
@@ -175,7 +204,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testRepeatCloseCursor() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setMaxUnackedRangesToPersistInMetadataStore(0);
         config.setThrottleMarkDelete(0);
         ManagedLedger ledger = factory.open("my_test_ledger", config);
@@ -190,7 +219,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testOpenCursorWithNullInitialPosition() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         ManagedLedger ledger = factory.open("testOpenCursorWithNullInitialPosition", config);
         // Write some data.
         ledger.addEntry(new byte[]{1});
@@ -204,13 +233,124 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getMarkDeletedPosition(), ledger.getLastConfirmedEntry());
     }
 
+    @Test
+    public void testConcurrentPropertyOperationsThreadSafety() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        ManagedLedger ledger = factory.open("testConcurrentPropertyOperationsThreadSafety", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c_concurrent", null);
+
+        int threadCount = 100;
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        // Collect all Future objects to ensure all tasks complete before verification
+        List<Future<?>> allFutures = new ArrayList<>();
+
+        // Use fixed number of operations
+        int totalOperations = 10000;
+        AtomicLong completedOperations = new AtomicLong(0);
+        AtomicLong exceptionCount = new AtomicLong(0);
+        AtomicBoolean inconsistencyDetected = new AtomicBoolean(false);
+
+        // Submit fixed number of concurrent tasks
+        for (int i = 0; i < totalOperations; i++) {
+            Future<?> future = executor.submit(() -> {
+                try {
+                    Random random = new Random();
+                    int operationType = random.nextInt(3);
+                    String randomKey = "key" + random.nextInt(20);
+
+                    switch (operationType) {
+                        case 0: // Put operation
+                            Long randomValue = random.nextLong();
+                            cursor.putProperty(randomKey, randomValue);
+                            break;
+
+                        case 1: // Remove operation
+                            cursor.removeProperty(randomKey);
+                            break;
+
+                        case 2: // Read and verify operation
+                            Map<String, Long> properties = cursor.getProperties();
+                            // Verify no inconsistent state (key exists but value is null)
+                            if (properties.containsKey(randomKey) && properties.get(randomKey) == null) {
+                                inconsistencyDetected.set(true);
+                                fail("INCONSISTENT STATE DETECTED: Key '" + randomKey + "' exists but has null value");
+                            }
+                            break;
+                    }
+                    completedOperations.incrementAndGet();
+
+                } catch (ConcurrentModificationException cme) {
+                    // Record ConcurrentModificationException but don't fail immediately
+                    // We'll assert at the end that no exceptions occurred
+                    exceptionCount.incrementAndGet();
+                } catch (Exception e) {
+                    exceptionCount.incrementAndGet();
+                    fail("Unexpected exception: " + e.getMessage());
+                }
+            });
+
+            allFutures.add(future);
+        }
+        executor.shutdown();
+
+        // Wait for each task to complete with timeou
+        for (Future<?> future : allFutures) {
+            try {
+                future.get(30, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                fail("Task timed out after 30 seconds - possible deadlock or infinite loop");
+            } catch (ExecutionException e) {
+                fail("unexpected exception: " + e.getCause());
+            }
+        }
+
+        // Ensure executor is fully terminated
+        boolean terminated = executor.awaitTermination(10, TimeUnit.SECONDS);
+        assertTrue(terminated, "Executor should be fully terminated");
+
+        // Then: Verify test results
+        // 1. No ConcurrentModificationException should occur with fixed code
+        assertEquals(exceptionCount.get(), 0, "No exceptions should occur with thread-safe implementation");
+
+        // 2. No inconsistent states detected
+        assertFalse(inconsistencyDetected.get(), "No inconsistent states (key with null value) should be detected");
+
+        // 3: Final cursor state should be internally consisten
+        Map<String, Long> finalProperties = cursor.getProperties();
+        try {
+            for (Map.Entry<String, Long> entry : finalProperties.entrySet()) {
+                String key = entry.getKey();
+                Long value = entry.getValue();
+                // Verify key is not null
+                assertNotNull(key, "Final key should not be null");
+                // Verify value is not null
+                assertNotNull(value, "Final value should not be null for key: " + key);
+                // Verify key follows expected pattern
+                assertTrue(key.startsWith("key"),
+                        "Final key should start with 'key', got: " + key);
+
+                // Verify key format is valid (key followed by a number 0-19)
+                try {
+                    String numberPart = key.substring(3); // Remove "key" prefix
+                    int keyNumber = Integer.parseInt(numberPart);
+                    assertTrue(keyNumber >= 0 && keyNumber < 20,
+                            "Key number should be between 0 and 19, got: " + keyNumber);
+                } catch (NumberFormatException e) {
+                    fail("Invalid key format: " + key + ". Should be 'keyX' where X is a number");
+                }
+            }
+        } catch (Exception e) {
+            fail("HashMap corruption detected in final state: " + e.getMessage());
+        }
+    }
     private static void closeCursorLedger(ManagedCursorImpl managedCursor) {
         Awaitility.await().until(managedCursor::closeCursorLedger);
     }
 
     @Test(timeOut = 20000)
     void readFromEmptyLedger() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         List<Entry> entries = c1.readEntries(10);
@@ -232,7 +372,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void readTwice() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         ManagedCursor c2 = ledger.openCursor("c2");
@@ -263,7 +403,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         final String cursorName = "c1";
         final String mlName = "ml_test";
         // Avoid creating new empty ledger after the last ledger is full and remove fail future.
-        final ManagedLedgerConfig mlConfig = new ManagedLedgerConfig().setMaxEntriesPerLedger(2);
+        final ManagedLedgerConfig mlConfig = defaultConfig().setMaxEntriesPerLedger(2);
         ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(mlName, mlConfig);
 
         ManagedCursor cursor = ml.openCursor("c1");
@@ -289,7 +429,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ml.close();
         ml = (ManagedLedgerImpl) factory.open(mlName, mlConfig);
         ManagedCursorImpl cursorRecovered = (ManagedCursorImpl) ml.openCursor(cursorName);
-        assertEquals(cursorRecovered.getPersistentMarkDeletedPosition(), lastEntry);
+        assertThat(cursorRecovered.getPersistentMarkDeletedPosition()).isGreaterThanOrEqualTo(lastEntry);
+        assertThat(cursorRecovered.getMarkDeletedPosition()).isGreaterThan(lastEntry);
 
         // cleanup.
         ml.delete();
@@ -299,7 +440,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     void testSwitchLedgerFailed() throws Exception {
         final String cursorName = "c1";
         final String mlName = UUID.randomUUID().toString().replaceAll("-", "");
-        final ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        final ManagedLedgerConfig mlConfig = defaultConfig();
         mlConfig.setMaxEntriesPerLedger(1);
         mlConfig.setMetadataMaxEntriesPerLedger(1);
         mlConfig.setThrottleMarkDelete(Double.MAX_VALUE);
@@ -337,12 +478,12 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ml.delete();
     }
 
-    @Test
+    @Test(timeOut = 20000)
     void testPersistentMarkDeleteIfSwitchCursorLedgerFailed() throws Exception {
         final int entryCount = 10;
         final String cursorName = "c1";
         final String mlName = "ml_test";
-        final ManagedLedgerConfig mlConfig = new ManagedLedgerConfig().setMaxEntriesPerLedger(1);
+        final ManagedLedgerConfig mlConfig = defaultConfig().setMaxEntriesPerLedger(1);
         ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(mlName, mlConfig);
 
         final ManagedCursorImpl cursor = (ManagedCursorImpl) ml.openCursor(cursorName);
@@ -377,15 +518,19 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         // Assert persist mark deleted position to ZK was successful.
         Position slowestReadPosition = ml.getCursors().getSlowestCursorPosition();
-        assertTrue(slowestReadPosition.getLedgerId() >= lastEntry.getLedgerId());
-        assertTrue(slowestReadPosition.getEntryId() >= lastEntry.getEntryId());
-        assertEquals(cursor.getPersistentMarkDeletedPosition(), lastEntry);
+        assertThat(slowestReadPosition).isGreaterThanOrEqualTo(lastEntry);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isGreaterThanOrEqualTo(lastEntry);
+        assertThat(cursor.getMarkDeletedPosition()).isGreaterThanOrEqualTo(lastEntry);
 
         // Verify the mark delete position can be recovered properly.
         ml.close();
         ml = (ManagedLedgerImpl) factory.open(mlName, mlConfig);
         ManagedCursorImpl cursorRecovered = (ManagedCursorImpl) ml.openCursor(cursorName);
-        assertEquals(cursorRecovered.getPersistentMarkDeletedPosition(), lastEntry);
+        assertThat(cursorRecovered.getPersistentMarkDeletedPosition()).isGreaterThanOrEqualTo(lastEntry);
+        // If previous ledger is trimmed, Cursor: ManagedCursorImpl{ledger=ml_test, name=c1, ackPos=12:0, readPos=15:0}
+        // does not exist in the managed-ledger. Recovered cursor's position will not be moved forward.
+        // TODO should be handled in ledger trim process.
+        assertThat(cursorRecovered.getMarkDeletedPosition()).isGreaterThanOrEqualTo(lastEntry);
 
         // cleanup.
         ml.delete();
@@ -398,7 +543,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc, config);
-        ManagedLedger ledger = factory2.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory2.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         ManagedCursor c2 = ledger.openCursor("c2");
@@ -427,7 +572,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void getEntryDataTwice() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursor c1 = ledger.openCursor("c1");
 
@@ -446,7 +591,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void readFromClosedLedger() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
 
         ManagedCursor c1 = ledger.openCursor("c1");
 
@@ -462,7 +607,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testNumberOfEntries() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
+
+        ManagedCursor c0 = ledger.openCursor("c0");
+        assertEquals(c0.getNumberOfEntries(), 0);
+        assertFalse(c0.hasMoreEntries());
 
         ManagedCursor c1 = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -498,7 +647,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testNumberOfEntriesInBacklog() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         Position p1 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -539,7 +688,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testNumberOfEntriesInBacklogWithFallback() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -569,7 +718,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testNumberOfEntriesWithReopen() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -579,7 +728,10 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        // Add retry logic here to prove open operation will finally success despite race condition.
+        ledger = ManagedLedgerTestUtil.retry(
+                () -> factory2.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1)));
+
 
         c1 = ledger.openCursor("c1");
         c2 = ledger.openCursor("c2");
@@ -597,7 +749,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void asyncReadWithoutErrors() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -625,7 +777,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void asyncReadWithErrors() throws Exception {
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger");
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -675,7 +828,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000, expectedExceptions = IllegalArgumentException.class)
     void asyncReadWithInvalidParameter() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -702,11 +855,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testAsyncReadWithMaxSizeByte() throws Exception {
-        ManagedLedger ledger = factory.open("testAsyncReadWithMaxSizeByte");
+        ManagedLedger ledger = factory.open("testAsyncReadWithMaxSizeByte", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         for (int i = 0; i < 100; i++) {
-            ledger.addEntry(new byte[(int) (1024)]);
+            ledger.addEntry(new byte[1024]);
         }
 
         // Since https://github.com/apache/pulsar/pull/23931 improved the performance of delivery, the consumer
@@ -740,7 +893,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void markDeleteWithErrors() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         List<Entry> entries = cursor.readEntries(100);
@@ -758,7 +911,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void markDeleteWithZKErrors() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         List<Entry> entries = cursor.readEntries(100);
@@ -780,7 +933,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void markDeleteAcrossLedgers() throws Exception {
-        ManagedLedger ml1 = factory.open("my_test_ledger");
+        ManagedLedger ml1 = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor mc1 = ml1.openCursor("c1");
 
         // open ledger id 3 for ml1
@@ -793,7 +946,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // force removal of this ledger from the cache
         factory.close(ml1);
 
-        ManagedLedger ml2 = factory.open("my_test_ledger");
+        ManagedLedger ml2 = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor mc2 = ml2.openCursor("c1");
 
         // open ledger id 5 for ml2
@@ -815,7 +968,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     void testResetCursor() throws Exception {
         ManagedLedger ledger = factory.open("my_test_move_cursor_ledger",
-                new ManagedLedgerConfig().setMaxEntriesPerLedger(10));
+                defaultConfig().setMaxEntriesPerLedger(10));
         ManagedCursor cursor = ledger.openCursor("trc1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -827,7 +980,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             cursor.resetCursor(resetPosition);
             moveStatus.set(true);
         } catch (Exception e) {
-            log.warn("error in reset cursor", e.getCause());
+            log.warn().exception(e.getCause()).log("error in reset cursor");
         }
 
         assertTrue(moveStatus.get());
@@ -839,7 +992,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     void testResetCursor1() throws Exception {
         ManagedLedger ledger = factory.open("my_test_move_cursor_ledger",
-                new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+                defaultConfig().setMaxEntriesPerLedger(2));
         ManagedCursor cursor = ledger.openCursor("trc1");
         Position actualEarliest = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -854,13 +1007,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         final AtomicBoolean moveStatus = new AtomicBoolean(false);
 
-        // reset to earliest
+        // reset to earlies
         Position earliest = PositionFactory.EARLIEST;
         try {
             cursor.resetCursor(earliest);
             moveStatus.set(true);
         } catch (Exception e) {
-            log.warn("error in reset cursor", e.getCause());
+            log.warn().exception(e.getCause()).log("error in reset cursor");
         }
         assertTrue(moveStatus.get());
         Position earliestPos = PositionFactory.create(actualEarliest.getLedgerId(), -1);
@@ -873,7 +1026,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             cursor.resetCursor(resetPosition);
             moveStatus.set(true);
         } catch (Exception e) {
-            log.warn("error in reset cursor", e.getCause());
+            log.warn().exception(e.getCause()).log("error in reset cursor");
         }
         assertTrue(moveStatus.get());
         assertEquals(firstInNext, cursor.getReadPosition());
@@ -885,7 +1038,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             cursor.resetCursor(latest);
             moveStatus.set(true);
         } catch (Exception e) {
-            log.warn("error in reset cursor", e.getCause());
+            log.warn().exception(e.getCause()).log("error in reset cursor");
         }
         assertTrue(moveStatus.get());
         Position lastPos = PositionFactory.create(last.getLedgerId() + 1, 0);
@@ -900,7 +1053,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             cursor.resetCursor(anotherLast);
             moveStatus.set(true);
         } catch (Exception e) {
-            log.warn("error in reset cursor", e.getCause());
+            log.warn().exception(e.getCause()).log("error in reset cursor");
         }
         assertTrue(moveStatus.get());
         assertEquals(lastPos, cursor.getReadPosition());
@@ -912,7 +1065,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     void testasyncResetCursor() throws Exception {
         ManagedLedger ledger = factory.open("my_test_move_cursor_ledger",
-                new ManagedLedgerConfig().setMaxEntriesPerLedger(10));
+                defaultConfig().setMaxEntriesPerLedger(10));
         ManagedCursor cursor = ledger.openCursor("tarc1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -944,12 +1097,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testConcurrentResetCursor() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_concurrent_move_ledger");
+        ManagedLedger ledger = factory.open("my_test_concurrent_move_ledger",
+                initManagedLedgerConfig(defaultConfig()));
 
         final int messages = 100;
         final int consumers = 5;
 
-        List<Future<AtomicBoolean>> futures = new ArrayList();
+        List<Future<AtomicBoolean>> futures = new ArrayList<>();
         @Cleanup("shutdownNow")
         ExecutorService executor = Executors.newCachedThreadPool();
         final CyclicBarrier barrier = new CyclicBarrier(consumers + 1);
@@ -978,7 +1132,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                         public void resetComplete(Object ctx) {
                             moveStatus.set(true);
                             Position pos = (Position) ctx;
-                            log.info("move to [{}] completed for consumer [{}]", pos.toString(), idx);
+                            log.info().attr("position", pos.toString()).attr("consumer", idx).log("move completed");
                             countDownLatch.countDown();
                         }
 
@@ -986,7 +1140,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                         public void resetFailed(ManagedLedgerException exception, Object ctx) {
                             moveStatus.set(false);
                             Position pos = (Position) ctx;
-                            log.warn("move to [{}] failed for consumer [{}]", pos.toString(), idx);
+                            log.warn().attr("position", pos.toString()).attr("consumer", idx).log("move failed");
                             countDownLatch.countDown();
                         }
                     });
@@ -1009,7 +1163,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testLastActiveAfterResetCursor() throws Exception {
-        ManagedLedger ledger = factory.open("test_cursor_ledger");
+        ManagedLedger ledger = factory.open("test_cursor_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("tla");
 
         Position lastPosition = null;
@@ -1053,7 +1207,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void seekPosition() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(10));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(10));
         ManagedCursor cursor = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1065,7 +1219,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void seekPosition2() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
         ManagedCursor cursor = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1079,7 +1233,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void seekPosition3() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
         ManagedCursor cursor = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1106,7 +1260,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void seekPosition4() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
         Position p1 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         Position p2 = ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1129,17 +1283,17 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void rewind() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
         ManagedCursor c1 = ledger.openCursor("c1");
         Position p1 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         Position p2 = ledger.addEntry("dummy-entry-2".getBytes(Encoding));
         Position p3 = ledger.addEntry("dummy-entry-3".getBytes(Encoding));
         Position p4 = ledger.addEntry("dummy-entry-4".getBytes(Encoding));
 
-        log.debug("p1: {}", p1);
-        log.debug("p2: {}", p2);
-        log.debug("p3: {}", p3);
-        log.debug("p4: {}", p4);
+        log.debug().attr("p1", p1).log("position p1");
+        log.debug().attr("p2", p2).log("position p2");
+        log.debug().attr("p3", p3).log("position p3");
+        log.debug().attr("p4", p4).log("position p4");
 
         assertEquals(c1.getNumberOfEntries(), 4);
         assertEquals(c1.getNumberOfEntriesInBacklog(false), 4);
@@ -1180,7 +1334,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void markDeleteSkippingMessage() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(10));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(10));
         ManagedCursor cursor = ledger.openCursor("c1");
         Position p1 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         Position p2 = ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1209,7 +1363,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void removingCursor() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
         ManagedCursor cursor = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1235,7 +1389,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     void testRemoveCursorFail() throws Exception {
         String mlName = UUID.randomUUID().toString().replaceAll("-", "");
         String cursorName = "c1";
-        ManagedLedger ledger = factory.open(mlName);
+        ManagedLedger ledger = factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
         ledger.openCursor(cursorName);
         metadataStore.setAlwaysFail(new MetadataStoreException("123"));
         try {
@@ -1248,7 +1402,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void cursorPersistence() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        // Open cursor_persistence_ledger ledger, create ledger 3.
+        ManagedLedger ledger = factory.open("cursor_persistence_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
         ManagedCursor c2 = ledger.openCursor("c2");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -1260,29 +1415,33 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         List<Entry> entries = c1.readEntries(3);
         Position p1 = entries.get(2).getPosition();
+        // Mark delete, create ledger 4 due to cursor ledger state is NoLedger.
         c1.markDelete(p1);
         entries.forEach(Entry::release);
 
         entries = c1.readEntries(4);
         Position p2 = entries.get(2).getPosition();
+        // Mark delete, create ledger 5 due to cursor ledger state is NoLedger.
         c2.markDelete(p2);
         entries.forEach(Entry::release);
 
         // Reopen
-
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger");
+        // Recovery open cursor_persistence_ledger ledger, create ledger 6, and move mark delete position to 6:-1.
+        // See PR https://github.com/apache/pulsar/pull/25087.
+        ledger = factory2.open("cursor_persistence_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
         c2 = ledger.openCursor("c2");
 
         assertEquals(c1.getMarkDeletedPosition(), p1);
-        assertEquals(c2.getMarkDeletedPosition(), p2);
+        ManagedCursor finalC2 = c2;
+        Awaitility.await().untilAsserted(() -> assertThat(finalC2.getMarkDeletedPosition()).isGreaterThan(p2));
     }
 
     @Test(timeOut = 20000)
     public void cursorPersistenceWithLedgerForceRecovery() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setLedgerForceRecovery(true);
 
         ManagedLedger ledger = factory.open("my_test_ledger", config);
@@ -1311,7 +1470,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     void cursorPersistence2() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger",
-                new ManagedLedgerConfig().setMetadataMaxEntriesPerLedger(1));
+                defaultConfig().setMetadataMaxEntriesPerLedger(1));
         ManagedCursor c1 = ledger.openCursor("c1");
         ManagedCursor c2 = ledger.openCursor("c2");
         ManagedCursor c3 = ledger.openCursor("c3");
@@ -1336,7 +1495,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger");
+        ledger = factory2.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
         c2 = ledger.openCursor("c2");
         c3 = ledger.openCursor("c3");
@@ -1348,9 +1507,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(c4.getMarkDeletedPosition(), p1);
     }
 
-    @Test
+    @Test(timeOut = 20000)
     public void asyncMarkDeleteBlocking() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setMaxEntriesPerLedger(10);
         config.setMetadataMaxEntriesPerLedger(5);
         ManagedLedger ledger = factory.open("my_test_ledger", config);
@@ -1383,26 +1542,176 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
 
         latch.await();
-
         assertEquals(c1.getNumberOfEntries(), 0);
 
         // Reopen
-        @Cleanup("shutdown")
-        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger");
+        @Cleanup("shutdown") ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        // flaky test case: factory2.open() may throw MetadataStoreException$BadVersionException, race condition:
+        // 1. factory2.open() triggers ledger recovery, read versionA ManagedLedgerInfo of my_test_ledger ledger.
+        // 2. my_test_ledger ledger rollover triggers MetaStoreImpl.asyncUpdateLedgerIds(), update versionB
+        //    ManagedLedgerInfo into metaStore.
+        // 3. factory2.open() triggers MetaStoreImpl.asyncUpdateLedgerIds(), update versionA ManagedLedgerInfo
+        //    into metaStore, then throws BadVersionException and moves my_test_ledger ledger to fenced state.
+        // Recovery open async_mark_delete_blocking_test_ledger ledger, ledgerId++
+        // Add retry logic here to prove open operation will finally success despite race condition.
+        ledger = ManagedLedgerTestUtil.retry(() -> factory2.open("my_test_ledger", defaultConfig()));
         ManagedCursor c2 = ledger.openCursor("c1");
 
-        assertEquals(c2.getMarkDeletedPosition(), lastPosition.get());
+        // Three cases:
+        // 1. cursor recovered with lastPosition markDeletePosition
+        // 2. cursor recovered with (lastPositionLedgerId+1:-1) markDeletePosition, cursor ledger not rolled over, we
+        //    move markDeletePosition to (lastPositionLedgerId+2:-1)
+        // 3. cursor recovered with (lastPositionLedgerId+1:-1) markDeletePosition, cursor ledger rolled over, we
+        //    move markDeletePosition to (lastPositionLedgerId+3:-1)
+        // See PR https://github.com/apache/pulsar/pull/25087.
+        assertThat(c2.getMarkDeletedPosition()).isGreaterThanOrEqualTo(lastPosition.get());
+    }
+
+    @Test(timeOut = 20000)
+    public void asyncMarkDeleteBlockingWithOneShot() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        // open async_mark_delete_blocking_test_ledger ledger, create ledger 3.
+        ManagedLedger ledger = factory.open("async_mark_delete_blocking_test_ledger", config);
+        final ManagedCursor c1 = ledger.openCursor("c1");
+        final AtomicReference<Position> lastPosition = new AtomicReference<>();
+        // just for log debug purpose
+        Deque<Position> positions = new ConcurrentLinkedDeque<>();
+
+        // In previous flaky test, we set num=100, PR https://github.com/apache/pulsar/pull/25087 will make the tes
+        // more flaky. Flaky case:
+        //   1. cursor recovered with markDeletePosition 12:9, persistentMarkDeletePosition 12:9.
+        //   2. cursor recovered with mark markDeletePosition 13:-1, persistentMarkDeletePosition 13:-1.
+        // Here, we set num to 101, make sure the ledger 13 is created and become the active(last) ledger,
+        // and cursor will always be recovered with markDeletePosition 13:0, persistentMarkDeletePosition 13:0.
+        final int num = 101;
+        final CountDownLatch addEntryLatch = new CountDownLatch(num);
+        // 10 entries per ledger, create ledger 4~13
+        for (int i = 0; i < num; i++) {
+            String entryStr = "entry-" + i;
+            ledger.asyncAddEntry(entryStr.getBytes(Encoding), new AddEntryCallback() {
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    lastPosition.set(position);
+                    positions.offer(position);
+                    addEntryLatch.countDown();
+                }
+            }, null);
+        }
+        addEntryLatch.await();
+
+        // If we set num=100, to avoid flaky test, we should add Thread.sleep(1000) here to make sure ledger rollover
+        // is finished, but this sleep can not guarantee c1 always recovered with markDeletePosition 12:9.
+        // Thread.sleep(1000);
+
+        final CountDownLatch markDeleteLatch = new CountDownLatch(1);
+        // Mark delete, create ledger 14 due to cursor ledger state is NoLedger.
+        // The num=100 flaky test case, markDelete operation is triggered twice:
+        //   1. first is triggered by c1.asyncMarkDelete(), markDeletePosition is 12:9.
+        //   2. second is triggered by ManagedLedgerImpl.updateLedgersIdsComplete() due to ledger full rollover,
+        //      The entries in ledger 12 are all consumed, and we move persistentMarkDeletePosition and
+        //      markDeletePosition to 13:-1 due to PR https://github.com/apache/pulsar/pull/25087.
+        //      Before this pr, we will not move persistentMarkDeletePosition.
+        // Two markDelete operations is almost triggered at the same time without order guarantee:
+        //   1. main thread triggered c1.asyncMarkDelete.
+        //   2. bookkeeper-ml-scheduler-OrderedScheduler-0-0 thread triggered create ledger 13 due to ledger full
+        //      rollover by OpAddEntry.
+        // OpAddEntry will close and create a new ledger when closeWhenDone is true.
+        // In ManagedLedgerImpl class, MetaStoreCallback cb calls maybeUpdateCursorBeforeTrimmingConsumedLedger(),
+        // which calls cursor.asyncMarkDelete(), so markDelete operation in ledger rollover may execute after
+        // AddEntryCallback.addComplete(). The root cause is cursor.asyncMarkDelete() does not propagate completion or
+        // failure to it caller callback
+        c1.asyncMarkDelete(lastPosition.get(), new MarkDeleteCallback() {
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+            }
+
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                markDeleteLatch.countDown();
+            }
+        }, null);
+        markDeleteLatch.await();
+        assertEquals(c1.getNumberOfEntries(), 0);
+
+        // Reopen
+        @Cleanup("shutdown") ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        // Recovery open async_mark_delete_blocking_test_ledger ledger, create ledger 15.
+        // When executing ManagedLedgerImpl.maybeUpdateCursorBeforeTrimmingConsumedLedger(), the curPointedLedger is 13,
+        // the nextPointedLedger is 15, ledger 13 only has 1 consumed entry 13:0,
+        // so we will move markDeletePosition to 15:-1, see PR https://github.com/apache/pulsar/pull/25087.
+        ledger = factory2.open("async_mark_delete_blocking_test_ledger", defaultConfig());
+        ManagedCursor c2 = ledger.openCursor("c1");
+
+        log.info().attr("size", positions.size()).attr("positions", positions).log("positions info");
+        // To make sure ManagedLedgerImpl.maybeUpdateCursorBeforeTrimmingConsumedLedger() is completed, we should
+        // wait until c2.getMarkDeletedPosition() equals 15:-1, see PR https://github.com/apache/pulsar/pull/25087.
+        Awaitility.await()
+                .untilAsserted(() -> assertThat(c2.getMarkDeletedPosition()).isGreaterThan(lastPosition.get()));
+    }
+
+    @Test(timeOut = 20000)
+    public void asyncMarkDeleteBlockingWithMultiShots() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setMetadataMaxEntriesPerLedger(5);
+        ManagedLedger ledger = factory.open("async_mark_delete_blocking_test_ledger", config);
+        final ManagedCursor c1 = ledger.openCursor("c1");
+        final AtomicReference<Position> lastPosition = new AtomicReference<>();
+
+        final int num = 101;
+        final CountDownLatch addEntryLatch = new CountDownLatch(num);
+        for (int i = 0; i < num; i++) {
+            String entryStr = "entry-" + i;
+            ledger.asyncAddEntry(entryStr.getBytes(Encoding), new AddEntryCallback() {
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    lastPosition.set(position);
+                    c1.asyncMarkDelete(lastPosition.get(), new MarkDeleteCallback() {
+                        @Override
+                        public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                        }
+
+                        @Override
+                        public void markDeleteComplete(Object ctx) {
+                            addEntryLatch.countDown();
+                        }
+                    }, null);
+
+                }
+            }, null);
+        }
+        addEntryLatch.await();
+        assertEquals(c1.getNumberOfEntries(), 0);
+
+        // Reopen
+        @Cleanup("shutdown") ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ledger = factory2.open("async_mark_delete_blocking_test_ledger", defaultConfig());
+        ManagedCursor c2 = ledger.openCursor("c1");
+
+        // flaky test case: c2.getMarkDeletedPosition() may be equals lastPositionLedgerId+1 or lastPositionLedgerId+2,
+        // the last c1.asyncMarkDelete() operation may trigger a cursor ledger rollover
+        // See PR https://github.com/apache/pulsar/pull/25087.
+        Awaitility.await()
+                .untilAsserted(() -> assertThat(c2.getMarkDeletedPosition()).isGreaterThan(lastPosition.get()));
     }
 
     @Test(timeOut = 20000)
     void cursorPersistenceAsyncMarkDeleteSameThread() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger",
-                new ManagedLedgerConfig().setMetadataMaxEntriesPerLedger(5));
+                defaultConfig().setMetadataMaxEntriesPerLedger(5));
         final ManagedCursor c1 = ledger.openCursor("c1");
 
         final int num = 100;
-        List<Position> positions = new ArrayList();
+        List<Position> positions = new ArrayList<>();
         for (int i = 0; i < num; i++) {
             Position p = ledger.addEntry("dummy-entry".getBytes(Encoding));
             positions.add(p);
@@ -1420,7 +1729,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
                 @Override
                 public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                    log.error("Failed to markdelete", exception);
+                    log.error().exception(exception).log("Failed to markdelete");
                     latch.countDown();
                 }
             }, null);
@@ -1431,15 +1740,16 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // Reopen
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger");
+        // Add retry logic here to prove open operation will finally success despite race condition.
+        ledger = ManagedLedgerTestUtil.retry(() -> factory2.open("my_test_ledger", defaultConfig()));
         ManagedCursor c2 = ledger.openCursor("c1");
 
-        assertEquals(c2.getMarkDeletedPosition(), lastPosition);
+        assertThat(c2.getMarkDeletedPosition()).isGreaterThanOrEqualTo(lastPosition);
     }
 
     @Test(timeOut = 20000)
     void unorderedMarkDelete() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         final ManagedCursor c1 = ledger.openCursor("c1");
 
         Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
@@ -1458,7 +1768,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void unorderedAsyncMarkDelete() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         final ManagedCursor c1 = ledger.openCursor("c1");
 
         Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
@@ -1496,7 +1806,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void deleteCursor() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
 
         ledger.addEntry("entry-1".getBytes(Encoding));
@@ -1537,7 +1847,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void errorCreatingCursor() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         bkc.failAfter(1, BKException.Code.NotEnoughBookiesException);
         metadataStore.failConditional(new MetadataStoreException("error"), (op, path) ->
@@ -1553,9 +1863,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
-    @Test
+    @Test(timeOut = 20000)
     void failDuringRecoveryWithEmptyLedger() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("cursor");
 
         ledger.addEntry("entry-1".getBytes());
@@ -1567,8 +1877,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger.close();
 
         // Re-open
-        ledger = factory.open("my_test_ledger");
+        ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         cursor = ledger.openCursor("cursor");
+        // Move markDeletePosition to nextLedger:-1 since current ledger entries are consumed.
         cursor.markDelete(p3);
 
         // Force-reopen so the recovery will be forced to read from ledger
@@ -1577,16 +1888,361 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc, conf);
-        ledger = factory2.open("my_test_ledger");
-        cursor = ledger.openCursor("cursor");
+        ManagedLedger newLedger = factory2.open("my_test_ledger", defaultConfig());
+        cursor = newLedger.openCursor("cursor");
+
+        // Previous empty ledger would be deleted, and create a new ledger.
+        assertThat(newLedger.getLedgersInfo().size()).isEqualTo(1);
+
+        // Cursor move to newestEmptyLedgerId:-1 since all entries are consumed.
+        assertThat(cursor.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(newLedger.getLedgersInfo().lastKey(), -1));
+    }
+
+    private ManagedCursorInfo readCursorInfo(ManagedLedgerImpl ledger, String cursorName)
+            throws InterruptedException {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<ManagedCursorInfo> infoRef = new AtomicReference<>();
+        ledger.getStore().asyncGetCursorInfo(ledger.getName(), cursorName, new MetaStoreCallback<ManagedCursorInfo>() {
+            @Override
+            public void operationComplete(ManagedCursorInfo result, Stat stat) {
+                infoRef.set(result);
+                latch.countDown();
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                latch.countDown();
+            }
+        });
+        latch.await();
+        return infoRef.get();
+    }
+
+    @Test(timeOut = 20000)
+    void cursorLedgerSeedAndMetadataUseTheSameCheckpoint() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cursor_ledger_switch_checkpoint", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position checkpoint = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position next = ledger.addEntry("entry-2".getBytes(Encoding));
+        cursor.markDelete(checkpoint, Map.of("property", 1L));
+
+        Set<Long> existingLedgerIds = Set.copyOf(bkc.getLedgers());
+        CompletableFuture<Void> seedResponse = bkc.addEntryResponseGate();
+        CompletableFuture<Void> queuedMarkDelete = new CompletableFuture<>();
+        try {
+            cursor.startCreatingNewMetadataLedger();
+            Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> bkc.getLedgerMap().values().stream()
+                    .anyMatch(handle -> !existingLedgerIds.contains(handle.getId())
+                            && handle.getLastAddConfirmed() >= 0));
+            cursor.asyncMarkDelete(next, Map.of("property", 3L), new MarkDeleteCallback() {
+                @Override
+                public void markDeleteComplete(Object ctx) {
+                    queuedMarkDelete.complete(null);
+                }
+
+                @Override
+                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                    queuedMarkDelete.completeExceptionally(exception);
+                }
+            }, null);
+            assertTrue(cursor.putProperty("property", 2L));
+        } finally {
+            seedResponse.complete(null);
+        }
+
+        queuedMarkDelete.get(5, TimeUnit.SECONDS);
+        PositionInfo seed = new PositionInfo();
+        seed.parseFrom(cursor.cursorLedger.readEntries(0, 0).nextElement().getEntry());
+        assertEquals(seed.getLedgerId(), checkpoint.getLedgerId());
+        assertEquals(seed.getEntryId(), checkpoint.getEntryId());
+        assertEquals(seed.getPropertiesCount(), 1);
+        assertEquals(seed.getPropertyAt(0).getValue(), 1L);
+        ManagedCursorInfo metadata = readCursorInfo(ledger, "cursor");
+        assertEquals(metadata.getCursorsLedgerId(), cursor.getCursorLedger());
+        assertEquals(metadata.getMarkDeleteLedgerId(), seed.getLedgerId());
+        assertEquals(metadata.getMarkDeleteEntryId(), seed.getEntryId());
+        assertEquals(metadata.getPropertiesCount(), 1);
+        assertEquals(metadata.getPropertyAt(0).getName(), seed.getPropertyAt(0).getName());
+        assertEquals(metadata.getPropertyAt(0).getValue(), seed.getPropertyAt(0).getValue());
+        // putProperty came after the queued mark-delete, so it applies to the queued entry too, as it would to a
+        // mark-delete that had been persisted right away
+        assertEquals(cursor.getProperties(), Map.of("property", 2L));
+    }
+
+    /**
+     * Regression test for https://github.com/apache/pulsar/issues/26483 : when the cursor ledger
+     * cannot be opened with a non-recoverable BookKeeper error, the cursor is rebuilt from the
+     * metadata-store snapshot. The properties saved in that snapshot (e.g. the compacted-topic
+     * ledger pointer or the replicated-subscription marker) must survive the rollback instead
+     * of being durably overwritten with an empty map.
+     */
+    @Test(timeOut = 20000)
+    void recoverCursorPropertiesWhenCursorLedgerCannotBeOpened() throws Exception {
+        String ledgerName = "recover_cursor_properties_open_failure";
+        ManagedLedgerConfig config = defaultConfig();
+        // Force a cursor-ledger rollover on the second persist, so that the metadata-store
+        // snapshot ends up carrying the cursor properties together with a live cursor ledger id.
+        config.setMetadataMaxEntriesPerLedger(1);
+
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursor c1 = ml.openCursor("c1");
+        Position p1 = ml.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ml.addEntry("entry-2".getBytes(Encoding));
+        // Leave the last entry unacknowledged, so the data ledger is not fully consumed after the
+        // rollback and does not get trimmed (which would advance the mark-delete position).
+        ml.addEntry("entry-3".getBytes(Encoding));
+
+        Map<String, Long> properties = Map.of("CompactedTopicLedger", 5L);
+        c1.markDelete(p1, properties);
+        c1.markDelete(p2, properties);
+
+        // Wait until the rollover has snapshotted position and properties into the metadata store.
+        // The snapshot must be pinned to the p2 mark-delete: the conditions would otherwise also
+        // match the earlier p1 snapshot, because the p2 rollover's metadata-store update completes
+        // asynchronously after the mark-delete itself.
+        AtomicReference<ManagedCursorInfo> snapshotRef = new AtomicReference<>();
+        Awaitility.await().untilAsserted(() -> {
+            snapshotRef.set(readCursorInfo(ml, "c1"));
+            assertEquals(snapshotRef.get().getPropertiesCount(), 1);
+            assertNotEquals(snapshotRef.get().getCursorsLedgerId(), -1L);
+            assertEquals(snapshotRef.get().getMarkDeleteLedgerId(), p2.getLedgerId());
+            assertEquals(snapshotRef.get().getMarkDeleteEntryId(), p2.getEntryId());
+        });
+        ManagedCursorInfo snapshot = snapshotRef.get();
+        assertEquals(snapshot.getPropertyAt(0).getName(), "CompactedTopicLedger");
+        assertEquals(snapshot.getPropertyAt(0).getValue(), 5L);
+
+        // Delete the cursor ledger out from under the broker: reopening the cursor will fail to
+        // open it with a non-recoverable error and must fall back to the metadata-store snapshot.
+        bkc.getLedgerMap().remove(snapshot.getCursorsLedgerId());
+
+        // Reopen
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory2.open(ledgerName, config);
+        c1 = reopened.openCursor("c1");
+
+        // The cursor was rolled back to the snapshotted position...
+        assertEquals(c1.getMarkDeletedPosition(), p2);
+        // ... and the properties were preserved instead of being wiped out
+        assertEquals(c1.getProperties().get("CompactedTopicLedger"), 5L);
+
+        // The recovery re-persisted the cursor info: the properties must still be there durably
+        ManagedCursorInfo recoveredInfo = readCursorInfo(reopened, "c1");
+        assertEquals(recoveredInfo.getPropertiesCount(), 1);
+        assertEquals(recoveredInfo.getPropertyAt(0).getName(), "CompactedTopicLedger");
+        assertEquals(recoveredInfo.getPropertyAt(0).getValue(), 5L);
+    }
+
+    /**
+     * Same regression as {@link #recoverCursorPropertiesWhenCursorLedgerCannotBeOpened()}, for the
+     * empty-cursor-ledger recovery path: the properties snapshotted in the metadata store must be
+     * restored when the cursor ledger turns out to have no entries.
+     */
+    @Test(timeOut = 20000)
+    void recoverCursorPropertiesWhenCursorLedgerIsEmpty() throws Exception {
+        String ledgerName = "recover_cursor_properties_empty_ledger";
+
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(ledgerName, initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ml.openCursor("cursor");
+
+        ml.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ml.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ml.addEntry("entry-3".getBytes(Encoding));
+        // Keep p3 from being the last entry, so marking it deleted doesn't move the cursor to the next ledger
+        ml.addEntry("entry-4".getBytes(Encoding));
+
+        Map<String, Long> properties = Map.of("CompactedTopicLedger", 5L);
+        cursor.markDelete(p2, properties);
+        // Do graceful close so the snapshot (with the properties) is forced
+        ml.close();
+
+        // Re-open
+        ManagedLedgerImpl mlReopened = (ManagedLedgerImpl) factory.open(ledgerName,
+                initManagedLedgerConfig(defaultConfig()));
+        cursor = mlReopened.openCursor("cursor");
+        cursor.markDelete(p3, properties);
+
+        // Wait until the new cursor ledger is recorded in the metadata-store snapshot.
+        Awaitility.await().untilAsserted(() ->
+                assertNotEquals(readCursorInfo(mlReopened, "cursor").getCursorsLedgerId(), -1L));
+
+        // Force-reopen so the recovery will be forced to read from the (empty) ledger
+        bkc.returnEmptyLedgerAfter(1);
+        ManagedLedgerFactoryConfig conf = new ManagedLedgerFactoryConfig();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc, conf);
+        ManagedLedgerImpl mlAfterFailure = (ManagedLedgerImpl) factory2.open(ledgerName, defaultConfig());
+        cursor = mlAfterFailure.openCursor("cursor");
 
         // Cursor was rolled back to p2 because of the ledger recovery failure
         assertEquals(cursor.getMarkDeletedPosition(), p2);
+        // ... and the properties were preserved instead of being wiped out
+        assertEquals(cursor.getProperties().get("CompactedTopicLedger"), 5L);
+        // the recovery re-persisted them into the metadata store as well
+        ManagedCursorInfo recoveredInfo = readCursorInfo(mlAfterFailure, "cursor");
+        assertEquals(recoveredInfo.getPropertiesCount(), 1);
+        assertEquals(recoveredInfo.getPropertyAt(0).getName(), "CompactedTopicLedger");
+        assertEquals(recoveredInfo.getPropertyAt(0).getValue(), 5L);
+    }
+
+    /**
+     * Same regression as {@link #recoverCursorPropertiesWhenCursorLedgerCannotBeOpened()}, for the
+     * path where the cursor ledger can be opened but reading its last entry fails with a
+     * non-recoverable BookKeeper error.
+     */
+    @Test(timeOut = 20000)
+    void recoverCursorPropertiesWhenCursorLedgerReadFails() throws Exception {
+        String ledgerName = "recover_cursor_properties_read_failure";
+        ManagedLedgerConfig config = defaultConfig();
+        // Force a cursor-ledger rollover on the second persist, so that the metadata-store
+        // snapshot ends up carrying the cursor properties together with a live cursor ledger id.
+        config.setMetadataMaxEntriesPerLedger(1);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        // Leave the last entry unacknowledged, so the data ledger is not fully consumed after the
+        // rollback and does not get trimmed (which would advance the mark-delete position).
+        ledger.addEntry("entry-3".getBytes(Encoding));
+
+        Map<String, Long> properties = Map.of("CompactedTopicLedger", 5L);
+        c1.markDelete(p1, properties);
+        c1.markDelete(p2, properties);
+
+        // Pin the snapshot to the p2 mark-delete inside the retry loop: the conditions would
+        // otherwise also match the earlier p1 snapshot, since the p2 rollover's metadata-store
+        // update completes asynchronously after the mark-delete itself.
+        AtomicReference<ManagedCursorInfo> snapshotRef = new AtomicReference<>();
+        Awaitility.await().untilAsserted(() -> {
+            snapshotRef.set(readCursorInfo(ledger, "c1"));
+            assertEquals(snapshotRef.get().getPropertiesCount(), 1);
+            assertNotEquals(snapshotRef.get().getCursorsLedgerId(), -1L);
+            assertEquals(snapshotRef.get().getMarkDeleteLedgerId(), p2.getLedgerId());
+            assertEquals(snapshotRef.get().getMarkDeleteEntryId(), p2.getEntryId());
+        });
+        ManagedCursorInfo info = snapshotRef.get();
+
+        // The next BookKeeper operation (opening the cursor ledger) succeeds, the one after
+        // (reading its last entry) fails with a non-recoverable error.
+        bkc.failAfter(1, BKException.Code.ReadException);
+
+        MutableBoolean recovered = new MutableBoolean(false);
+        CountDownLatch latch = new CountDownLatch(1);
+        c1.recoverFromLedger(info, new VoidCallback() {
+            @Override
+            public void operationComplete() {
+                recovered.setValue(true);
+                latch.countDown();
+            }
+
+            @Override
+            public void operationFailed(ManagedLedgerException exception) {
+                latch.countDown();
+            }
+        });
+        latch.await();
+        assertTrue(recovered.booleanValue());
+
+        // The cursor was rolled back to the snapshotted position with the properties preserved
+        assertEquals(c1.getMarkDeletedPosition(), p2);
+        assertEquals(c1.getProperties().get("CompactedTopicLedger"), 5L);
+        // the recovery re-persisted them into the metadata store as well
+        ManagedCursorInfo recoveredInfo = readCursorInfo(ledger, "c1");
+        assertEquals(recoveredInfo.getPropertiesCount(), 1);
+        assertEquals(recoveredInfo.getPropertyAt(0).getName(), "CompactedTopicLedger");
+        assertEquals(recoveredInfo.getPropertyAt(0).getValue(), 5L);
+    }
+
+    /**
+     * Guards the sibling recovery branch that already worked before the #26483 fix: a cursor
+     * recovered from a gracefully-closed snapshot ({@code cursorsLedgerId == -1}) must restore
+     * the properties persisted in the snapshot. Since the fix, this branch and the error paths
+     * share the recoverProperties() decode, so this also protects that shared code.
+     */
+    @Test(timeOut = 20000)
+    void recoverCursorPropertiesFromClosedSnapshot() throws Exception {
+        String ledgerName = "recover_cursor_properties_closed_snapshot";
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(ledgerName, initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ml.openCursor("c1");
+        Position p1 = ml.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ml.addEntry("entry-2".getBytes(Encoding));
+        // Leave the last entry unacknowledged, so the data ledger is not fully consumed and does
+        // not get trimmed (which would advance the mark-delete position).
+        ml.addEntry("entry-3".getBytes(Encoding));
+
+        Map<String, Long> properties = Map.of("CompactedTopicLedger", 5L);
+        cursor.markDelete(p1, properties);
+        cursor.markDelete(p2, properties);
+        // Graceful close: the snapshot is persisted in the cursorsLedgerId == -1 form
+        ml.close();
+
+        // Re-open: the cursor is recovered from the closed snapshot in the metadata store
+        ManagedLedgerImpl mlReopened = (ManagedLedgerImpl) factory.open(ledgerName,
+                initManagedLedgerConfig(defaultConfig()));
+        cursor = mlReopened.openCursor("c1");
+
+        assertEquals(cursor.getMarkDeletedPosition(), p2);
+        assertEquals(cursor.getProperties().get("CompactedTopicLedger"), 5L);
+    }
+
+    /**
+     * Backward-compatibility guard for the #26483 fix: when the metadata-store snapshot carries no
+     * properties, a failed cursor-ledger recovery must not invent any, neither in memory nor in the
+     * re-persisted cursor info.
+     */
+    @Test(timeOut = 20000)
+    void recoverNoCursorPropertiesWhenSnapshotHasNone() throws Exception {
+        String ledgerName = "recover_no_cursor_properties";
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMetadataMaxEntriesPerLedger(1);
+
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursor c1 = ml.openCursor("c1");
+        Position p1 = ml.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ml.addEntry("entry-2".getBytes(Encoding));
+        // Leave the last entry unacknowledged, so the data ledger is not fully consumed after the
+        // rollback and does not get trimmed (which would advance the mark-delete position).
+        ml.addEntry("entry-3".getBytes(Encoding));
+
+        // No properties on any mark-delete.
+        c1.markDelete(p1);
+        c1.markDelete(p2);
+
+        // Wait until the rollover has snapshotted the (property-less) state into the metadata store,
+        // pinned to the p2 mark-delete so the wait cannot match the earlier p1 snapshot and the
+        // ledger deleted below is the one referenced by the final snapshot.
+        AtomicReference<ManagedCursorInfo> snapshotRef = new AtomicReference<>();
+        Awaitility.await().untilAsserted(() -> {
+            snapshotRef.set(readCursorInfo(ml, "c1"));
+            assertNotEquals(snapshotRef.get().getCursorsLedgerId(), -1L);
+            assertEquals(snapshotRef.get().getPropertiesCount(), 0);
+            assertEquals(snapshotRef.get().getMarkDeleteLedgerId(), p2.getLedgerId());
+            assertEquals(snapshotRef.get().getMarkDeleteEntryId(), p2.getEntryId());
+        });
+
+        // Delete the cursor ledger so that reopening falls back to the metadata-store snapshot.
+        bkc.getLedgerMap().remove(snapshotRef.get().getCursorsLedgerId());
+
+        // Reopen
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory2.open(ledgerName, config);
+        c1 = reopened.openCursor("c1");
+
+        assertEquals(c1.getMarkDeletedPosition(), p2);
+        assertTrue(c1.getProperties().isEmpty());
+        assertEquals(readCursorInfo(reopened, "c1").getPropertiesCount(), 0);
     }
 
     @Test(timeOut = 20000)
     void errorRecoveringCursor() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         Position p1 = ledger.addEntry("entry".getBytes());
         ledger.addEntry("entry".getBytes());
         ManagedCursor c1 = ledger.openCursor("c1");
@@ -1599,7 +2255,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         bkc.failAfter(3, BKException.Code.LedgerRecoveryException);
 
-        ledger = factory2.open("my_test_ledger");
+        ledger = factory2.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         // Verify the ManagedCursor was rewind back to the snapshotted position
@@ -1608,14 +2264,14 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void errorRecoveringCursor2() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ledger.openCursor("c1");
 
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
 
         bkc.failAfter(4, BKException.Code.MetadataVersionException);
-        ledger = factory2.open("my_test_ledger");
+        ledger = factory2.open("my_test_ledger", defaultConfig());
         ManagedCursor cursor = ledger.openCursor("c1");
         Position position = ledger.addEntry("test".getBytes());
         // Make persist zk fail once.
@@ -1639,7 +2295,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void errorRecoveringCursor3() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         Position p1 = ledger.addEntry("entry".getBytes());
         ledger.addEntry("entry".getBytes());
         ManagedCursor c1 = ledger.openCursor("c1");
@@ -1652,7 +2308,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         bkc.failAfter(4, BKException.Code.ReadException);
 
-        ledger = factory2.open("my_test_ledger");
+        ledger = factory2.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         // Verify the ManagedCursor was rewind back to the snapshotted position
@@ -1661,7 +2317,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testSingleDelete() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(3));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(3));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         Position p1 = ledger.addEntry("entry1".getBytes());
@@ -1700,8 +2356,57 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    void testGroupedDeleteAcrossLedgerBoundaries() throws Exception {
+        ManagedLedger ledger = factory.open("grouped_delete_boundaries",
+                defaultConfig().setMaxEntriesPerLedger(3));
+        ManagedCursor cursor = ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            positions.add(ledger.addEntry(new byte[] {(byte) i}));
+        }
+        assertEquals(positions.get(3).getEntryId(), 0L);
+        assertEquals(positions.get(6).getEntryId(), 0L);
+        Position initialMarkDelete = cursor.getMarkDeletedPosition();
+        cursor.delete(initialMarkDelete);
+        cursor.delete(List.of(positions.get(3), positions.get(7), positions.get(1)));
+        assertEquals(cursor.getMarkDeletedPosition(), initialMarkDelete);
+        assertEquals(cursor.getNumberOfEntriesInBacklog(false), 6L);
+
+        cursor.delete(List.of(positions.get(8), positions.get(0), positions.get(2), positions.get(4),
+                positions.get(5), positions.get(6), positions.get(3)));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(8));
+        assertEquals(cursor.getNumberOfEntriesInBacklog(false), 0L);
+        cursor.close();
+        cursor = ledger.openCursor("c1");
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(8));
+        assertEquals(cursor.getNumberOfEntriesInBacklog(false), 0L);
+    }
+
+    @Test(timeOut = 20000)
+    void testIndividualDeleteNegativeEntryAcrossLedgers() throws Exception {
+        ManagedLedger ledger = factory.open("delete_negative_entry",
+                defaultConfig().setMaxEntriesPerLedger(3));
+        ManagedCursor cursor = ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            positions.add(ledger.addEntry(new byte[] {(byte) i}));
+        }
+        assertEquals(positions.get(3).getEntryId(), 0L);
+        Position initialMarkDelete = cursor.getMarkDeletedPosition();
+        Position beforeSecondLedger = PositionFactory.create(positions.get(3).getLedgerId(), -1);
+        cursor.delete(beforeSecondLedger);
+        // A negative entry marker must not delete the real entries on either side of the boundary.
+        assertFalse(cursor.isMessageDeleted(positions.get(2)));
+        assertFalse(cursor.isMessageDeleted(positions.get(3)));
+        assertEquals(cursor.getMarkDeletedPosition(), initialMarkDelete);
+
+        cursor.close();
+        ledger.close();
+    }
+
+    @Test(timeOut = 20000)
     void testFilteringReadEntries() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(3));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(3));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         /* Position p1 = */ledger.addEntry("entry1".getBytes());
@@ -1721,7 +2426,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getNumberOfEntries(), 3);
         assertEquals(cursor.getNumberOfEntriesInBacklog(false), 6);
 
-        log.info("Deleting {}", p5);
+        log.info().attr("position", p5).log("Deleting position");
         cursor.delete(p5);
 
         assertEquals(cursor.getNumberOfEntries(), 2);
@@ -1736,7 +2441,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testReadingAllFilteredEntries() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(3));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(3));
         ledger.openCursor("c1");
         ManagedCursor c2 = ledger.openCursor("c2");
 
@@ -1759,7 +2464,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testCountingWithDeletedEntries() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(2));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         Position p1 = ledger.addEntry("entry1".getBytes());
@@ -1791,8 +2496,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testMarkDeleteTwice(boolean useOpenRangeSet) throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig()
-                .setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet).setMaxEntriesPerLedger(2));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig()
+                .setMaxEntriesPerLedger(2));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         Position p1 = ledger.addEntry("entry1".getBytes());
@@ -1804,8 +2509,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testSkipEntries(boolean useOpenRangeSet) throws Exception {
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", new ManagedLedgerConfig()
-                .setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet).setMaxEntriesPerLedger(2));
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", defaultConfig()
+                .setMaxEntriesPerLedger(2));
         Position pos;
 
         ManagedCursor c1 = ledger.openCursor("c1");
@@ -1815,8 +2520,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.skipEntries(1, IndividualDeletedEntries.Exclude);
         assertEquals(c1.getReadPosition(), pos);
 
-        pos = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
-        pos = ledger.addEntry("dummy-entry-2".getBytes(Encoding));
+        ledger.addEntry("dummy-entry-1".getBytes(Encoding));
+        ledger.addEntry("dummy-entry-2".getBytes(Encoding));
 
         // Wait new empty ledger created completely.
         Awaitility.await().untilAsserted(() -> {
@@ -1831,12 +2536,16 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.skipEntries(1, IndividualDeletedEntries.Exclude);
         assertEquals(c1.getNumberOfEntries(), 0);
         assertEquals(c1.getReadPosition(), PositionFactory.create(ledger.currentLedger.getId(), 0));
-        assertEquals(c1.getMarkDeletedPosition(), pos);
+        assertThat(c1.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(ledger.ledgers.lastKey(), -1));
 
         // skip entries across ledgers
         for (int i = 0; i < 6; i++) {
-            pos = ledger.addEntry("dummy-entry".getBytes(Encoding));
+            ledger.addEntry("dummy-entry".getBytes(Encoding));
         }
+
+        // Wait new empty ledger created completely.
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfo().size()).isEqualTo(4));
 
         c1.skipEntries(5, IndividualDeletedEntries.Exclude);
         assertEquals(c1.getNumberOfEntries(), 1);
@@ -1849,13 +2558,14 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Awaitility.await().untilAsserted(() -> {
             assertEquals(c1.getReadPosition().getEntryId(), 0);
         });
-        assertEquals(c1.getMarkDeletedPosition(), pos);
+        assertThat(c1.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(ledger.ledgers.lastKey(), -1));
     }
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testSkipEntriesWithIndividualDeletedMessages(boolean useOpenRangeSet) throws Exception {
-        ManagedLedger ledger = factory.open("testSkipEntriesWithIndividualDeletedMessages", new ManagedLedgerConfig()
-                .setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet).setMaxEntriesPerLedger(5));
+        ManagedLedger ledger = factory.open("testSkipEntriesWithIndividualDeletedMessages", defaultConfig()
+                .setMaxEntriesPerLedger(5));
         ManagedCursor c1 = ledger.openCursor("c1");
 
         Position pos1 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -1877,7 +2587,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.skipEntries(3, IndividualDeletedEntries.Exclude);
         assertEquals(c1.getNumberOfEntries(), 0);
         assertEquals(c1.getReadPosition(), PositionFactory.create(pos5.getLedgerId() + 1, 0));
-        assertEquals(c1.getMarkDeletedPosition(), pos5);
+        assertEquals(c1.getMarkDeletedPosition(), PositionFactory.create(pos5.getLedgerId() + 1, -1));
 
         Position pos6 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
         Position pos7 = ledger.addEntry("dummy-entry-2".getBytes(Encoding));
@@ -1902,8 +2612,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testClearBacklog(boolean useOpenRangeSet) throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig()
-                .setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet).setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig()
+                .setMaxEntriesPerLedger(1));
 
         ManagedCursor c1 = ledger.openCursor("c1");
         ledger.addEntry("dummy-entry-1".getBytes(Encoding));
@@ -1933,7 +2643,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ledger = factory2.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
 
         c1 = ledger.openCursor("c1");
         c2 = ledger.openCursor("c2");
@@ -1954,8 +2664,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testRateLimitMarkDelete(boolean useOpenRangeSet) throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
-        config.setThrottleMarkDelete(1).setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet); // Throttle to 1/s
+        ManagedLedgerConfig config = defaultConfig();
+        config.setThrottleMarkDelete(1); // Throttle to 1/s
         ManagedLedger ledger = factory.open("my_test_ledger", config);
 
         ManagedCursor c1 = ledger.openCursor("c1");
@@ -1973,7 +2683,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // Re-open to recover from storage
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory2.open("my_test_ledger", defaultConfig());
 
         c1 = ledger.openCursor("c1");
 
@@ -1984,7 +2694,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void deleteSingleMessageTwice(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger",
-                new ManagedLedgerConfig().setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet));
+                defaultConfig());
 
         ManagedCursor c1 = ledger.openCursor("c1");
 
@@ -2049,10 +2759,537 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(c1.getReadPosition(), p4.getNext());
     }
 
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogAccountsForIndividuallyDeletedMessages(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("my_test_ledger",
+                defaultConfig()
+
+                        .setMaxEntriesPerLedger(2));
+
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+
+        assertTrue(c1.hasBacklog());
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p1);
+        c1.delete(p3);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p2);
+        assertHasBacklogMatchesBacklogCounts(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogReturnsFalseForEmptyAndCaughtUpCursor(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_empty_caught_up_" + useOpenRangeSet,
+                defaultConfig());
+
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.markDelete(p1);
+        assertHasBacklogMatchesBacklogCounts(c1);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogTracksEntriesAcrossLedgerRollovers(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_across_ledgers_" + useOpenRangeSet,
+                defaultConfig()
+
+                        .setMaxEntriesPerLedger(1));
+
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+
+        c1.markDelete(p1);
+        c1.delete(p3);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p2);
+        assertHasBacklogMatchesBacklogCounts(c1);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogAccountsForPartiallyDeletedBatchEntries(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_partial_batch_" + useOpenRangeSet,
+                defaultConfig());
+
+        ManagedCursor c1 = ledger.openCursor("c1");
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+
+        deleteBatchIndex(c1, p1, 10, Lists.newArrayList(new IntRange().setStart(0).setEnd(8)));
+        assertHasBacklogMatchesBacklogCounts(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 1);
+
+        deleteBatchIndex(c1, p1, 10, Lists.newArrayList(new IntRange().setStart(9).setEnd(9)));
+        assertHasBacklogMatchesBacklogCounts(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogSkipsDeletedRangesThroughLastPosition(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_deleted_range_through_last_" + useOpenRangeSet,
+                defaultConfig()
+
+                        .setMaxEntriesPerLedger(10));
+
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+
+        c1.markDelete(p1);
+        // Exercise the hasBacklog() branch that skips a deleted range through the last position.
+        c1.getIndividuallyDeletedMessagesSet().addOpenClosed(
+                p1.getLedgerId(), p1.getEntryId(), p3.getLedgerId(), p3.getEntryId());
+
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+        assertFalse(c1.hasBacklog());
+        assertFalse(c1.hasBacklog(true));
+        assertTrue(c1.getIndividuallyDeletedMessagesSet().contains(p2.getLedgerId(), p2.getEntryId()));
+        assertTrue(c1.getIndividuallyDeletedMessagesSet().contains(p3.getLedgerId(), p3.getEntryId()));
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogFalseFallsBackToPreciseBacklogWhenCounterIsNegative(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_negative_counter_" + useOpenRangeSet,
+                defaultConfig());
+
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+
+        c1.messagesConsumedCounter = ((ManagedLedgerImpl) ledger).getEntriesAddedCounter() + 1;
+        assertEquals(c1.getNumberOfEntriesInBacklog(false), c1.getNumberOfEntriesInBacklog(true));
+        assertTrue(c1.hasBacklog(false));
+        assertHasBacklogMatchesPreciseBacklogCount(c1);
+
+        c1.markDelete(p2);
+        c1.messagesConsumedCounter = ((ManagedLedgerImpl) ledger).getEntriesAddedCounter() + 1;
+        assertEquals(c1.getNumberOfEntriesInBacklog(false), c1.getNumberOfEntriesInBacklog(true));
+        assertFalse(c1.hasBacklog(false));
+        assertHasBacklogMatchesPreciseBacklogCount(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogReturnsFalseWhenMarkDeletePositionIsNotInitialized(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_uninitialized_mark_delete_" + useOpenRangeSet,
+                defaultConfig());
+
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        ledger.addEntry("entry-1".getBytes(Encoding));
+
+        c1.markDeletePosition = null;
+        assertFalse(c1.hasBacklog());
+        assertFalse(c1.hasBacklog(true));
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogMatchesBacklogCountsThroughMixedAcknowledgements(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_mixed_acks_" + useOpenRangeSet,
+                defaultConfig()
+
+                        .setMaxEntriesPerLedger(2));
+
+        ManagedCursor c1 = ledger.openCursor("c1");
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+        Position p4 = ledger.addEntry("entry-4".getBytes(Encoding));
+        Position p5 = ledger.addEntry("entry-5".getBytes(Encoding));
+        Position p6 = ledger.addEntry("entry-6".getBytes(Encoding));
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p2);
+        c1.delete(p4);
+        c1.delete(p6);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.markDelete(p1);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p5);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p3);
+        assertHasBacklogMatchesBacklogCounts(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogMatchesBacklogCountsAfterResetCursor(boolean useOpenRangeSet) throws Exception {
+        ManagedLedger ledger = factory.open("has_backlog_reset_" + useOpenRangeSet,
+                defaultConfig()
+
+                        .setMaxEntriesPerLedger(2));
+
+        ManagedCursor c1 = ledger.openCursor("c1");
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+        Position p4 = ledger.addEntry("entry-4".getBytes(Encoding));
+
+        c1.markDelete(p4);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.resetCursor(p2);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p3);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p2);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p4);
+        assertHasBacklogMatchesBacklogCounts(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+
+        c1.resetCursor(p1);
+        assertHasBacklogMatchesBacklogCounts(c1);
+    }
+
+    @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
+    void hasBacklogMatchesBacklogCountsAfterCursorRecovery(boolean useOpenRangeSet) throws Exception {
+        String ledgerName = "has_backlog_recovery_" + useOpenRangeSet;
+        ManagedLedgerConfig config = defaultConfig()
+
+                .setMaxEntriesPerLedger(2);
+        ManagedLedger ledger = factory.open(ledgerName, config);
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+        Position p4 = ledger.addEntry("entry-4".getBytes(Encoding));
+
+        c1.delete(p1);
+        c1.delete(p3);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        ledger.close();
+        ledger = factory.open(ledgerName, config);
+        c1 = ledger.openCursor("c1");
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p2);
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        ledger.close();
+        ledger = factory.open(ledgerName, config);
+        c1 = ledger.openCursor("c1");
+        assertHasBacklogMatchesBacklogCounts(c1);
+
+        c1.delete(p4);
+        assertHasBacklogMatchesBacklogCounts(c1);
+        assertEquals(c1.getNumberOfEntriesInBacklog(true), 0);
+    }
+
+    @DataProvider(name = "cursorStateSequences")
+    public Object[][] cursorStateSequences() {
+        return new Object[][]{
+                {false, false, 0x5EEDL, 1},
+                {false, true, 0xBACC10CL, 3},
+                {true, false, 0xC0FFEE42L, 7},
+                {true, true, 0x1234ABCDL, 64}
+        };
+    }
+
+    @Test(dataProvider = "cursorStateSequences", timeOut = 120000)
+    public void testCursorStateAgainstEntryModel(boolean persistAsLongArray, boolean multipleEntriesEnabled,
+                                                 long seed, int entriesPerLedger) throws Exception {
+        String name = "tenant/ns/persistent/reset-model-" + persistAsLongArray
+                + "-" + multipleEntriesEnabled + "-" + seed;
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(entriesPerLedger)
+                .setPersistIndividualAckAsLongArray(persistAsLongArray)
+                // Keep nonempty ACK ranges in the cursor ledger so reopen exercises the configured format.
+                .setMaxUnackedRangesToPersistInMetadataStore(0)
+                // Random resets can revisit any entry, including entries acknowledged before rollover.
+                .setRetentionTime(-1, TimeUnit.MILLISECONDS)
+                .setRetentionSizeInMB(-1);
+        config.setPersistentUnackedRangesWithMultipleEntriesEnabled(multipleEntriesEnabled);
+        ManagedLedger ledger = factory.open(name, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        EntryModel model = new EntryModel();
+        Random random = new Random(seed);
+        List<String> history = new ArrayList<>();
+        int step = -1;
+        try {
+            history.add("empty initial state");
+            assertStateAndReadAll(cursor, model, random, cursorStateContext(seed, step));
+            appendEntries(ledger, model, 24);
+            history.add("append initial 24 entries");
+            assertStateAndReadAll(cursor, model, random, cursorStateContext(seed, step));
+            for (step = 0; step < 160; step++) {
+                int choice = random.nextInt(100);
+                if (choice < 35) {
+                    int count = 1 + random.nextInt(4);
+                    history.add("append " + count);
+                    appendEntries(ledger, model, count);
+                } else if (choice < 65) {
+                    List<Position> acknowledgements = new ArrayList<>();
+                    List<Integer> indexes = new ArrayList<>();
+                    int start = random.nextInt(model.size());
+                    int count = 1 + random.nextInt(8);
+                    for (int i = 0; i < count; i++) {
+                        // Consecutive entries build ranges, and repeating the first position checks idempotence.
+                        int index = Math.min(start + i, model.size() - 1);
+                        indexes.add(index);
+                        acknowledgements.add(model.positions.get(index));
+                    }
+                    indexes.add(start);
+                    acknowledgements.add(model.positions.get(start));
+                    history.add("individual ACK " + indexes);
+                    cursor.delete(acknowledgements);
+                    indexes.forEach(index -> model.acknowledged.set(index, true));
+                } else if (choice < 80) {
+                    int firstAllowed = model.acknowledgedPrefix();
+                    if (firstAllowed == model.size()) {
+                        // After rollover the mark-delete position can be nextLedgerId:-1.
+                        // Re-ACKing the old ledger's last entry would be an invalid backward mark-delete.
+                        history.add("append after all entries acknowledged");
+                        appendEntries(ledger, model, 1);
+                    } else {
+                        int index = firstAllowed + random.nextInt(model.size() - firstAllowed);
+                        history.add("cumulative ACK " + index);
+                        cursor.markDelete(model.positions.get(index));
+                        for (int i = 0; i <= index; i++) {
+                            model.acknowledged.set(i, true);
+                        }
+                    }
+                } else if (choice < 96) {
+                    int resetKind = random.nextInt(4);
+                    int resetIndex;
+                    Position target;
+                    if (resetKind == 0) {
+                        resetIndex = 0;
+                        target = PositionFactory.EARLIEST;
+                    } else if (resetKind == 1) {
+                        resetIndex = model.size();
+                        target = PositionFactory.LATEST;
+                    } else if (resetKind == 2) {
+                        // Select at or before the acknowledged prefix to exercise backward resets.
+                        resetIndex = random.nextInt(Math.min(model.acknowledgedPrefix() + 1, model.size()));
+                        target = model.positions.get(resetIndex);
+                    } else {
+                        // Select after the acknowledged prefix when possible to exercise forward resets.
+                        int firstAllowed = Math.min(model.acknowledgedPrefix(), model.size() - 1);
+                        resetIndex = firstAllowed + random.nextInt(model.size() - firstAllowed);
+                        target = model.positions.get(resetIndex);
+                    }
+                    history.add("reset " + target + " (index " + resetIndex + ")");
+                    cursor.resetCursor(target);
+                    model.reset(resetIndex);
+                    assertResetState(cursor, model, target, resetIndex, cursorStateContext(seed, step));
+                } else {
+                    history.add("close and reopen");
+                    ledger.close();
+                    ledger = factory.open(name, config);
+                    cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+                }
+                assertStateAndReadAll(cursor, model, random, cursorStateContext(seed, step));
+            }
+        } catch (Exception | AssertionError error) {
+            throw new AssertionError(cursorStateContext(seed, step) + ", operations=" + history, error);
+        } finally {
+            ledger.close();
+        }
+    }
+
+    private static void appendEntries(ManagedLedger ledger, EntryModel model, int count) throws Exception {
+        for (int i = 0; i < count; i++) {
+            Position position = ledger.addEntry(payload(model.size()));
+            model.positions.add(position);
+            model.acknowledged.add(false);
+        }
+    }
+
+    private static void assertResetState(ManagedCursorImpl cursor, EntryModel model, Position target,
+                                         int resetIndex, String context) {
+        Position expectedMarkDelete = resetIndex == 0
+                ? PositionFactory.create(model.positions.get(0).getLedgerId(), -1)
+                : model.positions.get(resetIndex - 1);
+        // Read both positions before the accepted list is built. A rollover adds the next ledger before it moves
+        // the cursor, so the list has nextLedgerId:-1 whenever one of these reads sees it.
+        Position markDelete = cursor.getMarkDeletedPosition();
+        Position persistentMarkDelete = cursor.getPersistentMarkDeletedPosition();
+        List<Position> acceptedMarkDelete = acceptedMarkDeletePositions(
+                (ManagedLedgerImpl) cursor.getManagedLedger(), model, resetIndex, expectedMarkDelete);
+        assertThat(markDelete).as("%s: reset mark-delete position", context).isIn(acceptedMarkDelete);
+        assertThat(persistentMarkDelete).as("%s: persisted reset position", context).isIn(acceptedMarkDelete);
+        assertThat(cursor.getTotalNonContiguousDeletedMessagesRange()).as("%s: reset clears ACK ranges", context)
+                .isZero();
+        if (target.equals(PositionFactory.EARLIEST)) {
+            assertThat(cursor.getReadPosition()).as("%s: earliest reset read position", context)
+                    .isEqualTo(expectedMarkDelete);
+        } else if (target.equals(PositionFactory.LATEST)) {
+            assertThat(cursor.getReadPosition().compareTo(model.positions.get(model.size() - 1)))
+                    .as("%s: latest reset read position follows all existing entries", context).isPositive();
+        } else {
+            assertThat(cursor.getReadPosition()).as("%s: reset read position", context).isEqualTo(target);
+        }
+    }
+
+    /**
+     * When the expected mark-delete position is the last entry of its ledger, {@code nextLedgerId:-1} is an
+     * equivalent mark-delete position (see #25117): a rollover that completes after the reset can move the
+     * cursor there.
+     */
+    private static List<Position> acceptedMarkDeletePositions(ManagedLedgerImpl ledger, EntryModel model,
+                                                              int resetIndex, Position expected) {
+        boolean lastEntryOfLedger = resetIndex > 0 && (resetIndex == model.size()
+                || model.positions.get(resetIndex).getLedgerId() != expected.getLedgerId());
+        Long nextLedgerId = ledger.getNextValidLedger(expected.getLedgerId());
+        return lastEntryOfLedger && nextLedgerId != null
+                ? List.of(expected, PositionFactory.create(nextLedgerId, -1))
+                : List.of(expected);
+    }
+
+    private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
+                                             String context) throws Exception {
+        List<Position> expected = new ArrayList<>();
+        for (int i = 0; i < model.size(); i++) {
+            Position position = model.positions.get(i);
+            assertThat(cursor.isMessageDeleted(position)).as("%s: ACK for entry %s", context, i)
+                    .isEqualTo(model.acknowledged.get(i));
+            if (!model.acknowledged.get(i)) {
+                expected.add(position);
+            }
+        }
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).as("%s: precise backlog", context)
+                .isEqualTo(expected.size());
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).as("%s: estimated backlog", context)
+                .isEqualTo(expected.size());
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) cursor.getManagedLedger();
+        assertThat(ledger.getEntriesAddedCounter() - cursor.getMessagesConsumedCounter())
+                .as("%s: raw backlog counters without the negative-count fallback", context)
+                .isEqualTo(expected.size());
+        assertThat(cursor.hasBacklog()).as("%s: hasBacklog()", context).isEqualTo(!expected.isEmpty());
+        assertThat(cursor.hasBacklog(false)).as("%s: hasBacklog(false)", context).isEqualTo(!expected.isEmpty());
+
+        // Reading must replay every unacknowledged entry in order, and must never resurrect an ACKed entry.
+        // Rewind only changes the read position, leaving the model and the state under test untouched.
+        cursor.rewind();
+        List<Position> actual = new ArrayList<>();
+        for (int read = 0; read <= model.size(); read++) {
+            List<Entry> entries = cursor.readEntries(1 + random.nextInt(11));
+            try {
+                if (entries.isEmpty()) {
+                    break;
+                }
+                for (Entry entry : entries) {
+                    int index = model.positions.indexOf(entry.getPosition());
+                    assertThat(index).as("%s: read position belongs to the generated history", context)
+                            .isNotNegative();
+                    assertThat(entry.getData()).as("%s: payload for entry %s", context, index)
+                            .isEqualTo(payload(index));
+                    actual.add(entry.getPosition());
+                }
+            } finally {
+                entries.forEach(Entry::release);
+            }
+        }
+        assertThat(actual).as("%s: complete read results", context).isEqualTo(expected);
+        assertThat(cursor.hasMoreEntries()).as("%s: read reached the end", context).isFalse();
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).as("%s: reads leave the ACK count unchanged", context)
+                .isEqualTo(expected.size());
+    }
+
+    private static byte[] payload(int index) {
+        return ("entry-" + index).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static String cursorStateContext(long seed, int step) {
+        return "seed=0x" + Long.toHexString(seed) + ", step=" + step;
+    }
+
+    /** Deliberately tracks individual entries, independently of cursor counters and range representations. */
+    private static final class EntryModel {
+        private final List<Position> positions = new ArrayList<>();
+        private final List<Boolean> acknowledged = new ArrayList<>();
+
+        int size() {
+            return positions.size();
+        }
+
+        int acknowledgedPrefix() {
+            int prefix = 0;
+            while (prefix < size() && acknowledged.get(prefix)) {
+                prefix++;
+            }
+            return prefix;
+        }
+
+        void reset(int index) {
+            for (int i = 0; i < size(); i++) {
+                acknowledged.set(i, i < index);
+            }
+        }
+    }
+
+    private static void assertHasBacklogMatchesBacklogCounts(ManagedCursor cursor) {
+        assertHasBacklogMatchesBacklogCounts(cursor, "");
+    }
+
+    private static void assertHasBacklogMatchesBacklogCounts(ManagedCursor cursor, String context) {
+        long preciseBacklog = cursor.getNumberOfEntriesInBacklog(true);
+        boolean hasPreciseBacklog = preciseBacklog > 0;
+        assertEquals(cursor.hasBacklog(), hasPreciseBacklog,
+                contextMessage(context, "hasBacklog() must match getNumberOfEntriesInBacklog(true) > 0"));
+        assertEquals(cursor.hasBacklog(true), hasPreciseBacklog,
+                contextMessage(context, "hasBacklog(true) must match getNumberOfEntriesInBacklog(true) > 0"));
+
+        long impreciseBacklog = cursor.getNumberOfEntriesInBacklog(false);
+        assertEquals(cursor.hasBacklog(false), impreciseBacklog > 0,
+                contextMessage(context, "hasBacklog(false) must match getNumberOfEntriesInBacklog(false) > 0"));
+    }
+
+    private static String contextMessage(String context, String message) {
+        return context.isEmpty() ? message : context + ": " + message;
+    }
+
+    private static void assertHasBacklogMatchesPreciseBacklogCount(ManagedCursor cursor) {
+        boolean hasPreciseBacklog = cursor.getNumberOfEntriesInBacklog(true) > 0;
+        assertEquals(cursor.hasBacklog(), hasPreciseBacklog,
+                "hasBacklog() must match getNumberOfEntriesInBacklog(true) > 0");
+        assertEquals(cursor.hasBacklog(true), hasPreciseBacklog,
+                "hasBacklog(true) must match getNumberOfEntriesInBacklog(true) > 0");
+    }
+
+    @Test
+    void hasBacklogDefaultMethodsDelegateToBacklogCount() {
+        ManagedCursor cursor = mock(ManagedCursor.class);
+        doCallRealMethod().when(cursor).hasBacklog();
+        doCallRealMethod().when(cursor).hasBacklog(true);
+        doCallRealMethod().when(cursor).hasBacklog(false);
+
+        when(cursor.getNumberOfEntriesInBacklog(true)).thenReturn(1L);
+        when(cursor.getNumberOfEntriesInBacklog(false)).thenReturn(0L);
+
+        assertTrue(cursor.hasBacklog());
+        assertFalse(cursor.hasBacklog(false));
+    }
+
     @Test(timeOut = 10000, dataProvider = "useOpenRangeSet")
     void testReadEntriesOrWait(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger",
-                new ManagedLedgerConfig().setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet));
+                defaultConfig());
 
         final int consumers = 10;
         final CountDownLatch counter = new CountDownLatch(consumers);
@@ -2070,7 +3307,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
                 @Override
                 public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-                    log.error("Error reading", exception);
+                    log.error().exception(exception).log("Error reading");
                 }
             }, null, PositionFactory.LATEST);
         }
@@ -2081,12 +3318,12 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testReadEntriesOrWaitBlocking() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         final int messages = 100;
         final int consumers = 10;
 
-        List<Future<Void>> futures = new ArrayList();
+        List<Future<Void>> futures = new ArrayList<>();
         @Cleanup("shutdownNow")
         ExecutorService executor = Executors.newCachedThreadPool();
         final CyclicBarrier barrier = new CyclicBarrier(consumers + 1);
@@ -2124,7 +3361,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatching() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2149,10 +3386,43 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         };
     }
 
+    @Test(timeOut = 60000)
+    void testScanFromLedgerThreadOverCachedEntries() throws Exception {
+        ManagedLedger ledger = factory.open("my_test_ledger_scan_inline",
+                defaultConfig());
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        int numEntries = 2000;
+        for (int i = 0; i < numEntries; i++) {
+            ledger.addEntry(("a" + i).getBytes(Encoding));
+        }
+
+        // Drive a single-entry-batch scan from the managed ledger thread: every batch is a synchronous cache hit
+        // whose completion runs inline, so without the nesting cap the stack depth seen by the last entries would
+        // grow with the number of batches.
+        AtomicInteger seen = new AtomicInteger();
+        AtomicInteger firstDepth = new AtomicInteger(-1);
+        AtomicInteger maxDepth = new AtomicInteger();
+        CompletableFuture<ScanOutcome> outcome = CompletableFuture.supplyAsync(() -> c1.scan(Optional.empty(),
+                entry -> {
+                    int depth = Thread.currentThread().getStackTrace().length;
+                    firstDepth.compareAndSet(-1, depth);
+                    maxDepth.accumulateAndGet(depth, Math::max);
+                    seen.incrementAndGet();
+                    return true;
+                }, 1, Long.MAX_VALUE, Long.MAX_VALUE), ((ManagedLedgerImpl) ledger).getExecutor())
+                .thenCompose(f -> f);
+        assertEquals(outcome.get(30, TimeUnit.SECONDS), ScanOutcome.COMPLETED);
+        assertEquals(seen.get(), numEntries);
+        // at most MAX_NESTED_INLINE_COMPLETIONS batches nest before a completion is queued, so the depth is bounded
+        // by that many batches' worth of frames rather than by the number of batches
+        assertTrue(maxDepth.get() - firstDepth.get() < OpReadEntry.MAX_NESTED_INLINE_COMPLETIONS * 40,
+                "stack depth grew from " + firstDepth.get() + " to " + maxDepth.get() + " across batches");
+    }
+
     @Test(dataProvider = "testScanValues", timeOut = 30000)
     void testScan(int numEntries, int batchSize) throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger_scan_" + numEntries
-                + "_" + batchSize);
+                + "_" + batchSize, defaultConfig());
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         List<Position> positions = new ArrayList<>();
@@ -2166,6 +3436,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             contents.add(new String(entry.getData(), StandardCharsets.UTF_8));
             return true;
         }), batchSize, Long.MAX_VALUE, Long.MAX_VALUE).get());
+        assertEquals(c1.getPendingReadOpsCount(), 0);
 
         for (int i = 0; i < numEntries; i++) {
             assertEquals(contents.get(i), ("a" + i));
@@ -2198,19 +3469,20 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             return true;
         }), batchSize, 1, Long.MAX_VALUE).get());
 
-        // timeout
+        // timeou
         // please note that the timeout is verified
         // between the reads
         // so with a big batchSize this test would take too much
         // we are skipping this check if batchSize is too big
+        // Each entry takes as long as the timeout, which the scan then passes after a batch or two
         if (batchSize <= 5) {
             assertEquals(ScanOutcome.ABORTED, c1.scan(Optional.empty(), (entry -> {
                 try {
-                    Thread.sleep(1000);
+                    Thread.sleep(100);
                 } catch (InterruptedException ie) {
                 }
                 return true;
-            }), batchSize, Long.MAX_VALUE, 1000).get());
+            }), batchSize, Long.MAX_VALUE, 100).get());
         }
         // user code exception
         AtomicReference<Throwable> error = new AtomicReference<>();
@@ -2254,12 +3526,12 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             return true;
         }), batchSize, Long.MAX_VALUE, Long.MAX_VALUE).get());
         assertEquals(0, positionsFinal.size());
-
+        assertEquals(c1.getPendingReadOpsCount(), 0);
     }
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingOdd1() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2276,7 +3548,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingOdd2() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2293,7 +3565,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingOdd3() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2310,7 +3582,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingOdd4() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2327,7 +3599,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingOdd5() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2344,7 +3616,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEven1() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2360,7 +3632,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEven2() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2376,7 +3648,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEven3() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2392,7 +3664,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEven4() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
 
@@ -2408,7 +3680,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase1() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         assertNull(c1.findNewestMatching(
@@ -2417,7 +3689,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase2() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         Position p1 = ledger.addEntry("expired".getBytes(Encoding));
@@ -2428,7 +3700,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase3() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         Position p1 = ledger.addEntry("expired".getBytes(Encoding));
@@ -2440,7 +3712,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase4() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         Position p1 = ledger.addEntry("expired".getBytes(Encoding));
@@ -2453,7 +3725,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase5() throws Exception {
-        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase5");
+        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase5",
+                initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("expired".getBytes(Encoding));
@@ -2466,8 +3739,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testFindNewestMatchingEdgeCase6(boolean useOpenRangeSet) throws Exception {
-        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase6", new ManagedLedgerConfig()
-                .setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet).setMaxEntriesPerLedger(3));
+        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase6", defaultConfig()
+                .setMaxEntriesPerLedger(3));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("expired".getBytes(Encoding));
@@ -2486,7 +3759,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testFindNewestMatchingEdgeCase7(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase7",
-                new ManagedLedgerConfig().setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet));
+                defaultConfig());
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("expired".getBytes(Encoding));
@@ -2508,7 +3781,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase8() throws Exception {
-        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase8");
+        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase8",
+                initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("expired".getBytes(Encoding));
@@ -2531,7 +3805,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase9() throws Exception {
-        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase9");
+        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase9",
+                initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("expired".getBytes(Encoding));
@@ -2555,7 +3830,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingEdgeCase10() throws Exception {
-        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase10");
+        ManagedLedger ledger = factory.open("testFindNewestMatchingEdgeCase10",
+                initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("expired".getBytes(Encoding));
@@ -2581,7 +3857,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testIndividuallyDeletedMessages(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("testIndividuallyDeletedMessages",
-                new ManagedLedgerConfig().setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet));
+                defaultConfig());
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("entry-0".getBytes(Encoding));
@@ -2601,7 +3877,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testIndividuallyDeletedMessages1() throws Exception {
-        ManagedLedger ledger = factory.open("testIndividuallyDeletedMessages1");
+        ManagedLedger ledger = factory.open("testIndividuallyDeletedMessages1",
+                initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("entry-0".getBytes(Encoding));
@@ -2621,7 +3898,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testIndividuallyDeletedMessages2(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("testIndividuallyDeletedMessages2",
-                new ManagedLedgerConfig().setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet));
+                defaultConfig());
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("entry-0".getBytes(Encoding));
@@ -2642,7 +3919,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testIndividuallyDeletedMessages3(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("testIndividuallyDeletedMessages3",
-                new ManagedLedgerConfig().setUnackedRangesOpenCacheSetEnabled(useOpenRangeSet));
+                defaultConfig());
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("entry-0".getBytes(Encoding));
@@ -2662,7 +3939,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testFindNewestMatchingAfterLedgerRollover() throws Exception {
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger");
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("first-expired".getBytes(Encoding));
         ledger.addEntry("second".getBytes(Encoding));
@@ -2686,7 +3964,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // then we are done
         // there was a bug (https://github.com/apache/pulsar/issues/9082)
         // in which if the last message was in a different ledger
-        // the jump from the first message to the last message went
+        // the jump from the first message to the last message wen
         // to an invalid position and so the search stopped at the first message
 
         // we want to assert here that the algorithm returns the position of the
@@ -2733,7 +4011,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 long publishTime = Long.parseLong(new String(entry.getData()));
                 return publishTime <= timestamp;
             } catch (Exception e) {
-                log.error("Error de-serializing message for message position find", e);
+                log.error().exception(e).log("Error de-serializing message for message position find");
             } finally {
                 entry.release();
             }
@@ -2749,7 +4027,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     void internalTestFindNewestMatchingAllEntries(final String name, final int entriesPerLedger,
                                                   final int expectedEntryId) throws Exception {
         final String ledgerAndCursorName = name;
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setRetentionSizeInMB(10);
         config.setMaxEntriesPerLedger(entriesPerLedger);
         config.setRetentionTime(1, TimeUnit.HOURS);
@@ -2811,7 +4089,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     void testFindNewestMatchingAllEntriesSingleLedger() throws Exception {
         final String ledgerAndCursorName = "testFindNewestMatchingAllEntriesSingleLedger";
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         // needs to be changed if entries per ledger is changed
         int expectedEntryId = 3;
         int entriesPerLedger = config.getMaxEntriesPerLedger();
@@ -2820,7 +4098,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testReplayEntries() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         Position p1 = ledger.addEntry("entry1".getBytes(Encoding));
@@ -2828,8 +4106,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Position p3 = ledger.addEntry("entry3".getBytes(Encoding));
         ledger.addEntry("entry4".getBytes(Encoding));
 
-        // 1. Replay empty position set should return empty entry set
-        Set<Position> positions = new HashSet();
+        // 1. Replay empty position set should return empty entry se
+        Set<Position> positions = new HashSet<>();
         assertTrue(c1.replayEntries(positions).isEmpty());
 
         positions.add(p1);
@@ -2868,8 +4146,375 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    void testReplayEntriesReadsRunsOfClosePositionsTogether() throws Exception {
+        replayRunsOfClosePositions("test_replay_runs", false, true);
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesReadsCachedPositionsAndRunsOfTheOthers() throws Exception {
+        replayRunsOfClosePositions("test_replay_runs_partly_cached", true, true);
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesReadsRunsOfClosePositionsWithReadPositionBasedEviction() throws Exception {
+        replayRunsOfClosePositions("test_replay_runs_read_position_eviction", false, false);
+    }
+
+    @Test
+    void testReplayRunsAreBoundedByTheGapAndTheSizeOfTheEntries() {
+        List<Position> positions = new ArrayList<>();
+        for (long entryId : new long[]{0, 2, 4, 12, 30, 600, 601}) {
+            positions.add(PositionFactory.create(1, entryId));
+        }
+        positions.add(PositionFactory.create(2, 0));
+        // small entries: the positions in a ledger at most 8 entries apart
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(positions, 100, ledgerId -> 100, Long.MAX_VALUE)),
+                List.of(List.of(0L, 2L, 4L, 12L), List.of(30L), List.of(600L, 601L), List.of(0L)));
+        // 100 KiB entries: one entry in between fits the 192 KiB gap, and 10 entries the 1 MiB span
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(positions, 100 * 1024, ledgerId -> 100 * 1024,
+                        Long.MAX_VALUE)),
+                List.of(List.of(0L, 2L, 4L), List.of(12L), List.of(30L), List.of(600L, 601L), List.of(0L)));
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(List.of(PositionFactory.create(1, 0),
+                        PositionFactory.create(1, 3)), 100 * 1024, ledgerId -> 100 * 1024, Long.MAX_VALUE)),
+                List.of(List.of(0L), List.of(3L)));
+        // entries larger than the gap: only adjacent positions are read together
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(positions, 200 * 1024, ledgerId -> 200 * 1024,
+                        Long.MAX_VALUE)),
+                List.of(List.of(0L), List.of(2L), List.of(4L), List.of(12L), List.of(30L), List.of(600L, 601L),
+                        List.of(0L)));
+        // a replay's runs take at most the given bytes of entries in between in all, by the estimated entry size of
+        // their ledger; adjacent positions still make a run
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(positions, 100, ledgerId -> 100, 800)),
+                List.of(List.of(0L, 2L, 4L), List.of(12L), List.of(30L), List.of(600L, 601L), List.of(0L)));
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(positions, 100, ledgerId -> ledgerId == 1 ? 1000 : 100,
+                        8000)),
+                List.of(List.of(0L, 2L, 4L), List.of(12L), List.of(30L), List.of(600L, 601L), List.of(0L)));
+        // without an estimate, no entries in between
+        assertEquals(runEntryIds(ManagedCursorImpl.replayRuns(positions, 100, ledgerId -> -1, Long.MAX_VALUE)),
+                List.of(List.of(0L), List.of(2L), List.of(4L), List.of(12L), List.of(30L), List.of(600L, 601L),
+                        List.of(0L)));
+    }
+
+    // A range read holds its permits on the inflight reads limiter until its wanted entries are released, which the
+    // replay keeps until its other reads complete. With a limit that the wanted entries' own reads fit, the replay's
+    // runs of 16 KiB entries, 8 entries apart, would take more than the limit together, and the last one would time
+    // out waiting for permits, if the entries in between weren't bounded by the limiter's bytes that the wanted
+    // entries leave.
+    @Test
+    void testReplayRangeReadsFitTheInflightReadsLimit() throws Exception {
+        replayUnderInflightReadsLimit("test_replay_inflight_limit", false);
+    }
+
+    // The same, with a ledger of small entries after the ledger of the replayed 16 KiB entries, which makes the
+    // managed ledger's average entry size smaller than the replayed ledger's: the limiter acquires the permits by the
+    // replayed ledger's own entry size.
+    @Test
+    void testReplayRangeReadsFitTheInflightReadsLimitWithLedgersOfDifferentEntrySizes() throws Exception {
+        replayUnderInflightReadsLimit("test_replay_inflight_limit_mixed", true);
+    }
+
+    private void replayUnderInflightReadsLimit(String name, boolean smallEntriesInTheNextLedger) throws Exception {
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setMaxCacheSize(0);
+        factoryConfig.setManagedLedgerMaxReadsInFlightSize(5 * 1024 * 1024);
+        factoryConfig.setManagedLedgerMaxReadsInFlightPermitsAcquireTimeoutMillis(500);
+        ManagedLedgerFactoryImpl limitedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        try {
+            ManagedLedgerConfig config = defaultConfig();
+            config.setMaxEntriesPerLedger(377);
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) limitedFactory.open(name, config);
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+            byte[] data = new byte[16 * 1024];
+            Set<Position> positions = new TreeSet<>();
+            for (int i = 0; i <= 376; i++) {
+                Position position = ledger.addEntry(data);
+                if (i % 8 == 0) {
+                    positions.add(position);
+                }
+            }
+            if (smallEntriesInTheNextLedger) {
+                for (int i = 0; i <= 376; i++) {
+                    ledger.addEntry(new byte[128]);
+                }
+                // the full ledger rolls over to a third, empty one in the background
+                Awaitility.await().untilAsserted(() -> assertEquals(ledger.getLedgersInfo().size(), 3));
+            }
+            CompletableFuture<List<Entry>> replayed = new CompletableFuture<>();
+            cursor.asyncReplayEntries(positions, new AsyncCallbacks.ReadEntriesCallback() {
+                @Override
+                public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                    replayed.complete(entries);
+                }
+
+                @Override
+                public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                    replayed.completeExceptionally(exception);
+                }
+            }, null);
+            List<Entry> entries = replayed.get(10, TimeUnit.SECONDS);
+            try {
+                assertEquals(entries.stream().map(Entry::getPosition).sorted().toList(), List.copyOf(positions));
+            } finally {
+                entries.forEach(Entry::release);
+            }
+        } finally {
+            limitedFactory.shutdown();
+        }
+    }
+
+    private static List<List<Long>> runEntryIds(List<List<Position>> runs) {
+        return runs.stream().map(run -> run.stream().map(Position::getEntryId).toList()).toList();
+    }
+
+    // Replays runs of close positions whose entries aren't cached, or of which every third one is cached, which is read
+    // from the cache, with some entries in between the others cached too, which their range reads take from the cache.
+    // With the expected read count based eviction, it checks the expected read counts too, which the read position
+    // based eviction doesn't use: it can evict a replayed entry once the cursor's read position has passed it.
+    private void replayRunsOfClosePositions(String name, boolean partlyCached, boolean evictionByExpectedReadCount)
+            throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setCacheEvictionByExpectedReadCount(evictionByExpectedReadCount);
+        config.setMaxEntriesPerLedger(300);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> added = new ArrayList<>();
+        for (int i = 0; i < 600; i++) {
+            added.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        // a run of every 8th entry longer than a range read takes, positions in both ledgers, and lone positions in
+        // the second ledger, further apart than a range read's gap
+        Set<Position> positions = new TreeSet<>();
+        for (int i = 0; i < 296; i += 8) {
+            positions.add(added.get(i));
+        }
+        positions.add(added.get(299));
+        positions.add(added.get(300));
+        positions.add(added.get(590));
+        // the replay reads the entries from storage, unless they're cached
+        ledger.entryCache.clear();
+        if (partlyCached) {
+            List<Position> toCache = new ArrayList<>();
+            int i = 0;
+            for (Position position : positions) {
+                if (i++ % 3 == 0) {
+                    toCache.add(position);
+                }
+            }
+            // entries in between the uncached positions 8 and 16, and 32 and 40, which other cursors will read
+            toCache.add(added.get(12));
+            toCache.add(added.get(36));
+            for (Position position : toCache) {
+                // the replay positions with the expected read that the dispatcher adds for the replay
+                int expectedReadCount = positions.contains(position) ? 1 : 2;
+                CompletableFuture<Entry> read = new CompletableFuture<>();
+                ledger.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
+                    @Override
+                    public void readEntryComplete(Entry entry, Object ctx) {
+                        read.complete(entry);
+                    }
+
+                    @Override
+                    public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                        read.completeExceptionally(exception);
+                    }
+                }, null);
+                Entry entry = read.get(10, TimeUnit.SECONDS);
+                EntryImpl toInsert = EntryImpl.create(position, entry.getDataBuffer(), expectedReadCount);
+                ledger.entryCache.insert(toInsert);
+                toInsert.setDecreaseReadCountOnRelease(false);
+                toInsert.release();
+                entry.release();
+                assertEquals(cachedExpectedReadCount(ledger, position), expectedReadCount);
+            }
+        }
+        assertFalse(ledger.entryCache.hasEntry(added.get(1)));
+
+        CompletableFuture<List<Entry>> replayed = new CompletableFuture<>();
+        cursor.asyncReplayEntries(positions, new AsyncCallbacks.ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                replayed.complete(entries);
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                replayed.completeExceptionally(exception);
+            }
+        }, null, true);
+
+        List<Entry> entries = replayed.get(10, TimeUnit.SECONDS);
+        // exactly the positions, in order, with their data, each with an expected read for the replay
+        assertEquals(entries.stream().map(Entry::getPosition).toList(), new ArrayList<>(positions));
+        for (Entry entry : entries) {
+            assertEquals(new String(entry.getData(), Encoding), "entry-" + added.indexOf(entry.getPosition()));
+        }
+        if (!evictionByExpectedReadCount) {
+            entries.forEach(Entry::release);
+            return;
+        }
+        for (Entry entry : entries) {
+            assertEquals(entry.getReadCountHandler().getExpectedReadCount(), 1,
+                    "expected read count of " + entry.getPosition());
+        }
+        // the dispatcher adds the position 8 to the replay queue again, and releases the entries
+        entries.get(1).getReadCountHandler().incrementExpectedReadCount();
+        entries.forEach(Entry::release);
+        // the replay's read is done, and the position added again keeps an expected read
+        assertEquals(cachedExpectedReadCount(ledger, added.get(0)), 0);
+        assertEquals(cachedExpectedReadCount(ledger, added.get(8)), 1);
+        assertEquals(cachedExpectedReadCount(ledger, added.get(590)), 0);
+        if (partlyCached) {
+            // the entries in between that the cache had keep the other cursors' expected reads
+            assertEquals(cachedExpectedReadCount(ledger, added.get(12)), 2);
+            assertEquals(cachedExpectedReadCount(ledger, added.get(36)), 2);
+        } else {
+            // the entries in between that a range read took from storage are cached without expected reads, and the
+            // entries outside the ranges aren't read
+            assertEquals(cachedExpectedReadCount(ledger, added.get(1)), 0);
+            assertFalse(ledger.entryCache.hasEntry(added.get(589)));
+            // another cursor's read of the entry 1 has no expected read to take
+            CompletableFuture<Entry> read = new CompletableFuture<>();
+            ledger.asyncReadEntry(added.get(1), new AsyncCallbacks.ReadEntryCallback() {
+                @Override
+                public void readEntryComplete(Entry entry, Object ctx) {
+                    read.complete(entry);
+                }
+
+                @Override
+                public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                    read.completeExceptionally(exception);
+                }
+            }, null);
+            read.get(10, TimeUnit.SECONDS).release();
+            assertEquals(cachedExpectedReadCount(ledger, added.get(1)), 0);
+            // and a replay of it adds an expected read for the replay
+            CompletableFuture<List<Entry>> replayedAgain = new CompletableFuture<>();
+            cursor.asyncReplayEntries(Set.of(added.get(1)), new AsyncCallbacks.ReadEntriesCallback() {
+                @Override
+                public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                    replayedAgain.complete(entries);
+                }
+
+                @Override
+                public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                    replayedAgain.completeExceptionally(exception);
+                }
+            }, null, true);
+            Entry entry = replayedAgain.get(10, TimeUnit.SECONDS).get(0);
+            assertEquals(entry.getReadCountHandler().getExpectedReadCount(), 1);
+            entry.release();
+            assertEquals(cachedExpectedReadCount(ledger, added.get(1)), 0);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayAtReadPositionMovesReadPositionForwardOnce() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_at_read_position");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> added = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            added.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        assertEquals(cursor.getReadPosition(), added.get(0));
+
+        // a replay of the read position moves it to the next position, so that a normal read doesn't read it again
+        cursor.replayEntries(Set.of(added.get(0))).forEach(Entry::release);
+        assertEquals(cursor.getReadPosition(), added.get(1));
+
+        // a normal read of the entries 1 and 2 completes while a replay of the entry 1 compares it with the read
+        // position: the replay must neither move the read position back to the entry 2 nor past the entry 3
+        Position afterNormalRead = added.get(2).getNext();
+        Position replayed = added.get(1);
+        AtomicBoolean normalReadCompleted = new AtomicBoolean();
+        Position racingReplayPosition = new Position() {
+            @Override
+            public long getLedgerId() {
+                return replayed.getLedgerId();
+            }
+
+            @Override
+            public long getEntryId() {
+                return replayed.getEntryId();
+            }
+
+            @Override
+            public int compareTo(Position that) {
+                int result = replayed.compareTo(that);
+                if (that == cursor.readPosition && normalReadCompleted.compareAndSet(false, true)) {
+                    cursor.setReadPosition(afterNormalRead);
+                }
+                return result;
+            }
+
+            @Override
+            public boolean equals(Object obj) {
+                return replayed.equals(obj);
+            }
+
+            @Override
+            public int hashCode() {
+                return replayed.hashCode();
+            }
+        };
+        List<Entry> entries = cursor.replayEntries(Set.of(racingReplayPosition));
+        assertEquals(entries.size(), 1);
+        assertEquals(new String(entries.get(0).getData(), Encoding), "entry-1");
+        entries.forEach(Entry::release);
+        assertTrue(normalReadCompleted.get());
+        assertEquals(cursor.getReadPosition(), afterNormalRead);
+    }
+
+    @Test(timeOut = 20000)
+    void testReadsOfAnInactiveCursorAreNotCached() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setCacheEvictionByExpectedReadCount(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_inactive_cursor_reads", config);
+        ManagedCursorImpl active = (ManagedCursorImpl) ledger.openCursor("active");
+        ManagedCursorImpl inactive = (ManagedCursorImpl) ledger.openCursor("inactive");
+        List<Position> added = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            added.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        ledger.entryCache.clear();
+        inactive.setInactive();
+        // an active cursor's reads are cached with an expected read, and an inactive cursor's aren't cached
+        assertEquals(active.getNumberOfCursorsAtSamePositionOrBefore(), 1);
+        assertEquals(inactive.getNumberOfCursorsAtSamePositionOrBefore(), EntryImpl.NO_EXPECTED_READ_COUNT);
+
+        List<Entry> entries = inactive.readEntries(10);
+        assertEquals(entries.size(), 10);
+        entries.forEach(Entry::release);
+        for (Position position : added) {
+            assertFalse(ledger.entryCache.hasEntry(position));
+        }
+    }
+
+    // The expected read count of the cached entry, which reading it doesn't change
+    private static int cachedExpectedReadCount(ManagedLedgerImpl ledger, Position position) throws Exception {
+        assertTrue(ledger.entryCache.hasEntry(position));
+        CompletableFuture<Entry> read = new CompletableFuture<>();
+        ledger.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
+            @Override
+            public void readEntryComplete(Entry entry, Object ctx) {
+                read.complete(entry);
+            }
+
+            @Override
+            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                read.completeExceptionally(exception);
+            }
+        }, null);
+        EntryImpl entry = (EntryImpl) read.get(10, TimeUnit.SECONDS);
+        int expectedReadCount = entry.getReadCountHandler() != null
+                ? entry.getReadCountHandler().getExpectedReadCount() : -1;
+        entry.setDecreaseReadCountOnRelease(false);
+        entry.release();
+        return expectedReadCount;
+    }
+
+    @Test(timeOut = 20000)
     void testGetLastIndividualDeletedRange() throws Exception {
-        ManagedLedger ledger = factory.open("test_last_individual_deleted");
+        ManagedLedger ledger = factory.open("test_last_individual_deleted", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         Position markDeletedPosition = c1.getMarkDeletedPosition();
@@ -2896,7 +4541,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testTrimDeletedEntries() throws ManagedLedgerException, InterruptedException {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         Position markDeletedPosition = c1.getMarkDeletedPosition();
@@ -2944,7 +4589,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void outOfOrderAcks() throws Exception {
-        ManagedLedger ledger = factory.open("outOfOrderAcks");
+        ManagedLedger ledger = factory.open("outOfOrderAcks", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
 
         int num = 10;
@@ -2971,7 +4616,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void randomOrderAcks() throws Exception {
-        ManagedLedger ledger = factory.open("outOfOrderAcks");
+        ManagedLedger ledger = factory.open("outOfOrderAcks", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
 
         int num = 10;
@@ -2997,7 +4642,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testGetEntryAfterN() throws Exception {
-        ManagedLedger ledger = factory.open("testGetEntryAfterN");
+        ManagedLedger ledger = factory.open("testGetEntryAfterN", initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursor c1 = ledger.openCursor("c1");
 
@@ -3047,9 +4692,78 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertNull(e);
     }
 
+    @DataProvider(name = "skipOrGetNthEntry")
+    public static Object[][] skipOrGetNthEntry() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * An acknowledgment that moves the mark-delete position over the individually deleted entries must not land
+     * between reading the mark-delete position and counting the individually deleted entries. Otherwise the
+     * deleted entries counted from the old state get skipped again from the new mark-delete position, and entries
+     * that were never acknowledged get skipped.
+     */
+    @Test(timeOut = 20000, dataProvider = "skipOrGetNthEntry")
+    void testPositionAfterNIsComputedFromConsistentCursorState(boolean skip) throws Exception {
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(
+                "testPositionAfterNIsComputedFromConsistentCursorState-" + skip,
+                initManagedLedgerConfig(defaultConfig())));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        cursor.delete(positions.get(1));
+        cursor.delete(positions.get(2));
+
+        // While the position after N is being computed, acknowledge entry 0 from another thread. That moves the
+        // mark-delete position to entry 2 and removes the individually deleted range (0, 2].
+        ReentrantReadWriteLock cursorLock = (ReentrantReadWriteLock) cursor.lock;
+        Thread callerThread = Thread.currentThread();
+        AtomicBoolean armed = new AtomicBoolean(true);
+        AtomicReference<Thread> ackThread = new AtomicReference<>();
+        AtomicReference<Throwable> ackFailure = new AtomicReference<>();
+        AtomicBoolean ackBlockedByCursorLock = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (Thread.currentThread() == callerThread && armed.compareAndSet(true, false)) {
+                Thread thread = new Thread(() -> {
+                    try {
+                        cursor.delete(positions.get(0));
+                    } catch (Throwable t) {
+                        ackFailure.set(t);
+                    }
+                }, "concurrent-ack");
+                ackThread.set(thread);
+                thread.start();
+                Awaitility.await().until(() -> cursorLock.hasQueuedThread(thread) || !thread.isAlive());
+                ackBlockedByCursorLock.set(cursorLock.hasQueuedThread(thread));
+            }
+            return invocation.callRealMethod();
+        }).when(ledger).getPositionAfterN(any(), anyLong(), any());
+
+        // skip or read the 2nd entry that isn't individually deleted: entry 3
+        if (skip) {
+            cursor.skipEntries(2, IndividualDeletedEntries.Exclude);
+        } else {
+            Entry entry = cursor.getNthEntry(2, IndividualDeletedEntries.Exclude);
+            assertNotNull(entry);
+            assertEquals(entry.getPosition(), positions.get(3));
+            entry.release();
+        }
+        assertNotNull(ackThread.get());
+        ackThread.get().join();
+        assertNull(ackFailure.get());
+
+        assertTrue(ackBlockedByCursorLock.get(),
+                "the acknowledgment should wait until the position after N has been computed");
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(skip ? 3 : 2));
+        assertEquals(cursor.getNumberOfEntries(), skip ? 6 : 7);
+    }
+
     @Test(timeOut = 20000)
     void testGetEntryAfterNWithIndividualDeletedMessages() throws Exception {
-        ManagedLedger ledger = factory.open("testGetEnteryAfterNWithIndividualDeletedMessages");
+        ManagedLedger ledger = factory.open("testGetEnteryAfterNWithIndividualDeletedMessages",
+                initManagedLedgerConfig(defaultConfig()));
 
         ManagedCursor c1 = ledger.openCursor("c1");
 
@@ -3071,7 +4785,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void cancelReadOperation() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig().setMaxEntriesPerLedger(1));
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig().setMaxEntriesPerLedger(1));
 
         ManagedCursor c1 = ledger.openCursor("c1");
 
@@ -3120,7 +4834,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     public void testReopenMultipleTimes() throws Exception {
-        ManagedLedger ledger = factory.open("testReopenMultipleTimes");
+        ManagedLedger ledger = factory.open("testReopenMultipleTimes", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
 
         Position mdPosition = c1.getMarkDeletedPosition();
@@ -3128,7 +4842,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.close();
         ledger.close();
 
-        ledger = factory.open("testReopenMultipleTimes");
+        ledger = factory.open("testReopenMultipleTimes", initManagedLedgerConfig(defaultConfig()));
         c1 = ledger.openCursor("c1");
 
         // since the empty data ledger will be deleted, the cursor position should also be updated
@@ -3137,13 +4851,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.close();
         ledger.close();
 
-        ledger = factory.open("testReopenMultipleTimes");
+        ledger = factory.open("testReopenMultipleTimes", initManagedLedgerConfig(defaultConfig()));
         c1 = ledger.openCursor("c1");
     }
 
     @Test(timeOut = 20000)
     public void testOutOfOrderDeletePersistenceWithClose() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
 
         ManagedCursor c1 = ledger.openCursor("c1");
         List<Position> addedPositions = new ArrayList<>();
@@ -3166,7 +4880,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         // Re-Open
         factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
         assertEquals(c1.getNumberOfEntriesInBacklog(false), 20 - 5);
 
@@ -3188,7 +4902,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     public void testOutOfOrderDeletePersistenceAfterCrash() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
 
         ManagedCursor c1 = ledger.openCursor("c1");
         List<Position> addedPositions = new ArrayList<>();
@@ -3209,7 +4923,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // Re-Open
         @Cleanup("shutdown")
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = factory2.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory2.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
         assertEquals(c1.getNumberOfEntriesInBacklog(false), 20 - 5);
 
@@ -3239,7 +4953,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 5000)
     public void testLeakFailedLedgerOfManageCursor() throws Exception {
 
-        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig mlConfig = defaultConfig();
         ManagedLedger ledger = factory.open("my_test_ledger", mlConfig);
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
@@ -3256,15 +4970,17 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             }
         });
 
-        // update cursor-info with data which makes bad-version for existing managed-cursor
+        assertTrue(latch.await(5, TimeUnit.SECONDS));
+        // Advance the version with valid native cursor bytes, still pointing to the already published ledger.
+        // The next candidate is unreferenced and its old-version CAS is definitively fenced.
         String path = "/managed-ledgers/my_test_ledger/c1";
-        metadataStore.put(path, "".getBytes(), Optional.empty()).join();
+        byte[] validCursorInfo = metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue();
+        metadataStore.put(path, validCursorInfo, Optional.empty()).get(5, TimeUnit.SECONDS);
 
-        // try to create ledger again which will fail because managedCursorInfo znode is already updated with different
-        // version so, this call will fail with BadVersionException
+        // The cursor's local version is stale, so publishing another candidate fails with BadVersionException.
         CountDownLatch latch2 = new CountDownLatch(1);
-        // create ledger will create ledgerId = 6
-        long ledgerId = 6;
+        Set<Long> existingLedgers = new HashSet<>(bkc.getLedgerMap().keySet());
+        AtomicReference<ManagedLedgerException> publicationFailure = new AtomicReference<>();
         c1.createNewMetadataLedger(new VoidCallback() {
             @Override
             public void operationComplete() {
@@ -3273,20 +4989,950 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
             @Override
             public void operationFailed(ManagedLedgerException exception) {
+                publicationFailure.set(exception);
                 latch2.countDown();
             }
         });
 
-        // Wait until operation is completed and the failed ledger should have been deleted
-        latch2.await();
+        assertTrue(latch2.await(5, TimeUnit.SECONDS));
+        assertThat(publicationFailure.get()).isInstanceOf(MetaStoreException.BadVersionException.class);
+        assertThat(bkc.getLedgerMap().keySet()).as("only the rejected candidate is removed")
+                .containsExactlyInAnyOrderElementsOf(existingLedgers);
+    }
+
+    @Test(timeOut = 30000)
+    public void testThrowingMarkDeleteCallbackDoesNotBlockLedgerSwitchFailure() throws Exception {
+        String ledgerName = "throwing_mark_delete_callback_switch_failure";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        Position position = ledger.addEntry("entry".getBytes(Encoding));
+
+        // Make the next cursor-ledger switch fail with a MetaStoreException (stale version).
+        String path = "/managed-ledgers/" + ledgerName + "/c1";
+        byte[] cursorInfo = metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue();
+        metadataStore.put(path, cursorInfo, Optional.empty()).get(5, TimeUnit.SECONDS);
+
+        CountDownLatch secondFailed = new CountDownLatch(1);
+        MarkDeleteCallback throwing = new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                throw new IllegalStateException("callback failure");
+            }
+        };
+        MarkDeleteCallback healthy = new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                secondFailed.countDown();
+            }
+        };
+        synchronized (c1.pendingMarkDeleteOps) {
+            c1.pendingMarkDeleteOps.add(c1.new MarkDeleteEntry(position, Map.of(), throwing, null));
+            c1.pendingMarkDeleteOps.add(c1.new MarkDeleteEntry(position, Map.of(), healthy, null));
+        }
+
+        c1.startCreatingNewMetadataLedger();
+
+        assertTrue(secondFailed.await(10, TimeUnit.SECONDS),
+                "every queued mark-delete callback must be failed even if an earlier one throws");
+        Field switchField = ManagedCursorImpl.class.getDeclaredField("ledgerSwitchFuture");
+        switchField.setAccessible(true);
+        CompletableFuture<?> switchFuture = (CompletableFuture<?>) switchField.get(c1);
+        switchFuture.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerIsRetainedWhenMetadataCommitResponseIsLost() throws Exception {
+        String ledgerName = "cursor_ledger_lost_commit_response";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        long previousLedger = cursor.getCursorLedger();
+
+        failNextPut.set(true);
+        // The store reports the node's creation timestamp, so reconciliation recognizes and adopts the committed CAS.
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+
+        assertThat(committed.get()).as("the real cursor CAS committed before its response failed").isNotNull();
+        ManagedCursorInfo published = readCursorInfo(ledger, cursorName);
+        assertThat(published).as("the native cursor node remains readable").isNotNull();
+        assertThat(published.getCursorsLedgerId()).isNotEqualTo(previousLedger).isGreaterThanOrEqualTo(0);
+        assertThat(cursor.getCursorLedger()).as("the cursor adopts the committed ledger")
+                .isEqualTo(published.getCursorsLedgerId());
+        assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getStat().getVersion())
+                .isEqualTo(committed.get().getVersion());
+        assertThat(bkc.getLedgerMap()).as("a cursor ledger published by the committed CAS is not an orphan")
+                .containsKey(published.getCursorsLedgerId());
+    }
+
+    @Test(timeOut = 20000)
+    public void testAckSucceedsAfterLostFirstPublicationResponseOfNewlyCreatedCursor() throws Exception {
+        String ledgerName = "cursor_lost_first_publication_response";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 2);
+        Set<Long> ledgersBeforeAcks = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        failNextPut.set(true);
+        // The first ACK publishes the cursor's first ledger. The publication commits but its response is lost.
+        markDeleteIgnoringFailure(cursor, positions.get(0));
+        assertThat(committed.get()).as("the first publication committed before its response failed").isNotNull();
+
+        cursor.markDelete(positions.get(1));
+
+        assertAckStateIsPublishedWithoutRetainedCandidates(ledger, cursorName, ledgersBeforeAcks, positions.get(1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAckSucceedsAfterCursorNodeReadFailureAndLostFirstPublicationResponse() throws Exception {
+        String ledgerName = "cursor_node_read_failure_lost_first_publication";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        doAnswer(invocation -> {
+            if (failNextRead.compareAndSet(true, false)) {
+                return CompletableFuture.failedFuture(new MetadataStoreException("cursor node read unavailable"));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).get(eq(path));
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+
+        // The first read of the new cursor node fails, wherever the cursor performs it.
+        failNextRead.set(true);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 3);
+        Set<Long> ledgersBeforeAcks = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        failNextPut.set(true);
+        markDeleteIgnoringFailure(cursor, positions.get(0));
+        markDeleteIgnoringFailure(cursor, positions.get(1));
+        assertThat(failNextRead.get()).as("the cursor node read failed once").isFalse();
+        assertThat(committed.get()).as("the first publication committed before its response failed").isNotNull();
+
+        cursor.markDelete(positions.get(2));
+
+        assertAckStateIsPublishedWithoutRetainedCandidates(ledger, cursorName, ledgersBeforeAcks, positions.get(2));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAckSucceedsAfterLostCursorPropertiesResponseOfNewlyCreatedCursor() throws Exception {
+        String ledgerName = "cursor_lost_properties_response";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 2);
+        Set<Long> ledgersBeforeAcks = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        // The cursor node advances past the version that the new cursor holds, but the cursor does not see it.
+        failNextPut.set(true);
+        cursor.setCursorProperties(Map.of("lost", "response")).handle((ignored, error) -> null)
+                .get(5, TimeUnit.SECONDS);
+        assertThat(committed.get()).as("the properties update committed before its response failed").isNotNull();
+
+        markDeleteIgnoringFailure(cursor, positions.get(0));
+        cursor.markDelete(positions.get(1));
+
+        assertAckStateIsPublishedWithoutRetainedCandidates(ledger, cursorName, ledgersBeforeAcks, positions.get(1));
+    }
+
+    private void reportNoCreationTimestampOnCreate(FaultInjectionMetadataStore spyStore, String path) {
+        // Like ZooKeeper, report no creation timestamp for the node that a put has just created.
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+            return real.thenApply(stat -> new Stat(stat.getPath(), stat.getVersion(), 0, 0, stat.isEphemeral(), true));
+        }).when(spyStore).put(eq(path), any(byte[].class), eq(Optional.of(-1L)), anySet());
+    }
+
+    private ManagedLedgerImpl openWithOwnershipChecker(ManagedLedgerFactoryImpl factory, String ledgerName)
+            throws Exception {
+        return openWithOwnershipChecker(factory, ledgerName, () -> CompletableFuture.completedFuture(true));
+    }
+
+    private ManagedLedgerImpl openWithOwnershipChecker(ManagedLedgerFactoryImpl factory, String ledgerName,
+            Supplier<CompletableFuture<Boolean>> ownershipChecker) throws Exception {
+        CompletableFuture<ManagedLedger> opened = new CompletableFuture<>();
+        // Brokers open managed ledgers with an ownership checker.
+        factory.asyncOpen(ledgerName, defaultConfig(), new AsyncCallbacks.OpenLedgerCallback() {
+            @Override
+            public void openLedgerComplete(ManagedLedger ledger, Object context) {
+                opened.complete(ledger);
+            }
+
+            @Override
+            public void openLedgerFailed(ManagedLedgerException error, Object context) {
+                opened.completeExceptionally(error);
+            }
+        }, ownershipChecker, null);
+        return (ManagedLedgerImpl) opened.get(5, TimeUnit.SECONDS);
+    }
+
+    private List<Position> addEntriesWithUnacknowledgedTail(ManagedLedgerImpl ledger, int acknowledged)
+            throws Exception {
+        List<Position> positions = new ArrayList<>();
+        // One more entry stays unacknowledged, so a recovered mark-delete position is not moved to the next ledger.
+        for (int index = 0; index <= acknowledged; index++) {
+            positions.add(ledger.addEntry(("entry-" + index).getBytes(Encoding)));
+        }
+        return positions;
+    }
+
+    private static void markDeleteIgnoringFailure(ManagedCursorImpl cursor, Position position)
+            throws InterruptedException {
+        try {
+            cursor.markDelete(position);
+        } catch (ManagedLedgerException ignored) {
+            // An injected metadata failure may be reported to this ACK.
+        }
+    }
+
+    private void assertAckStateIsPublishedWithoutRetainedCandidates(ManagedLedgerImpl ledger, String cursorName,
+            Set<Long> ledgersBeforeAcks, Position acknowledged) throws Exception {
+        long published = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
+        Set<Long> createdLedgers = new HashSet<>(bkc.getLedgerMap().keySet());
+        createdLedgers.removeAll(ledgersBeforeAcks);
+        assertThat(createdLedgers).as("no unpublished candidate cursor ledger is retained").containsExactly(published);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledger.getName(), defaultConfig()).openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(acknowledged);
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorAckStateSurvivesLostMetadataCommitResponse() throws Exception {
+        String ledgerName = "cursor_ack_state_lost_commit_response";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        config.setMetadataMaxEntriesPerLedger(Integer.MAX_VALUE);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = new ArrayList<>();
+        for (int index = 0; index < 8; index++) {
+            positions.add(ledger.addEntry(("entry-" + index).getBytes(Encoding)));
+        }
+        cursor.markDelete(positions.get(0), Map.of("checkpoint", 31L));
+        cursor.delete(positions.get(2));
+        deleteBatchIndex(cursor, positions.get(4), 10, List.of(new IntRange().setStart(1).setEnd(3)));
+        assertThat(cursor.isMessageDeleted(positions.get(1))).isFalse();
+        assertThat(cursor.isMessageDeleted(positions.get(2))).isTrue();
+        long[] expectedBatchMask = cursor.getDeletedBatchIndexesAsLongArray(positions.get(4));
+        assertThat(expectedBatchMask).as("the fixture contains a partial batch ACK mask").isNotNull();
+        expectedBatchMask = expectedBatchMask.clone();
+        long expectedBacklog = cursor.getNumberOfEntriesInBacklog(false);
+
+        failNextPut.set(true);
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        assertThat(committed.get()).as("the real cursor CAS committed before its response failed").isNotNull();
+        ManagedCursorInfo published = readCursorInfo(ledger, cursorName);
+        assertThat(published).isNotNull();
+        assertThat(cursor.getCursorLedger()).as("the cursor adopts the committed ledger")
+                .isEqualTo(published.getCursorsLedgerId());
+        // Rollover puts the complete ranges and batch masks in the new ledger, not in this node.
+        assertThat(published.getIndividualDeletedMessagesCount()).isZero();
+        assertThat(published.getBatchedEntryDeletionIndexInfosCount()).isZero();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerImpl recoveredLedger = (ManagedLedgerImpl) recoveryFactory.open(ledgerName, config);
+        ManagedCursor recovered = recoveredLedger.openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(positions.get(0));
+        assertThat(recovered.getProperties()).containsEntry("checkpoint", 31L);
+        assertThat(recovered.isMessageDeleted(positions.get(1))).as("the original unacknowledged hole survives")
+                .isFalse();
+        assertThat(recovered.isMessageDeleted(positions.get(2))).as("the individual ACK survives recovery").isTrue();
+        assertThat(recovered.isMessageDeleted(positions.get(3))).isFalse();
+        assertThat(recovered.getDeletedBatchIndexesAsLongArray(positions.get(4)))
+                .as("partial batch ACK bits survive recovery from the published cursor ledger")
+                .containsExactly(expectedBatchMask);
+        assertThat(recovered.getNumberOfEntriesInBacklog(false)).isEqualTo(expectedBacklog);
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerIsRetainedWhenFailedMetadataWriteCommitsAfterRead() throws Exception {
+        String ledgerName = "cursor_ledger_late_metadata_commit";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<byte[]> delayedValue = new AtomicReference<>();
+        AtomicReference<Optional<Long>> delayedVersion = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (failNextPut.compareAndSet(true, false)) {
+                delayedValue.set(((byte[]) invocation.getArgument(1)).clone());
+                delayedVersion.set(invocation.getArgument(2));
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write response was lost"));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        long previousLedger = cursor.getCursorLedger();
+
+        failNextPut.set(true);
+        createCursorMetadataLedger(cursor).handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+        assertThat(delayedValue.get()).as("the original CAS remains pending on the server").isNotNull();
+        ManagedCursorInfo intended = ((MetaStoreImpl) ledger.getStore()).parseManagedCursorInfo(delayedValue.get());
+        long candidate = intended.getCursorsLedgerId();
+        assertThat(candidate).isNotEqualTo(previousLedger).isGreaterThanOrEqualTo(0);
+        assertThat(readCursorInfo(ledger, cursorName).getCursorsLedgerId())
+                .as("a read after the failed future can still observe the old pointer").isEqualTo(previousLedger);
 
         try {
-            bkc.openLedgerNoRecovery(ledgerId, DigestType.fromApiDigestType(mlConfig.getDigestType()),
-                    mlConfig.getPassword());
-            fail("ledger should have deleted due to update-cursor failure");
-        } catch (BKException e) {
-            // ok
+            // Run the original server CAS only after the native read above, without changing its expected version.
+            metadataStore.put(path, delayedValue.get(), delayedVersion.get()).get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException error) {
+            // A repair may explicitly fence the old CAS. In that case it must prove version advancement.
+            assertThat(MetadataStoreException.unwrap(error))
+                    .isInstanceOf(MetadataStoreException.BadVersionException.class);
+            assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getStat().getVersion())
+                    .isGreaterThan(delayedVersion.get().orElseThrow());
+            assertThat(readCursorInfo(ledger, cursorName).getCursorsLedgerId()).isNotEqualTo(candidate);
+            return;
         }
+        assertThat(readCursorInfo(ledger, cursorName).getCursorsLedgerId()).isEqualTo(candidate);
+        assertThat(bkc.getLedgerMap()).as("a late successful CAS must not publish a deleted candidate")
+                .containsKey(candidate);
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerIsRetainedWhenPublicationReconciliationReadFails() throws Exception {
+        String ledgerName = "cursor_ledger_reconciliation_read_failure";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        doAnswer(invocation -> {
+            if (committed.get() != null && failNextRead.compareAndSet(true, false)) {
+                return CompletableFuture.failedFuture(new MetadataStoreException("reconciliation read unavailable"));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).get(eq(path));
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+
+        failNextRead.set(true);
+        failNextPut.set(true);
+        CompletableFuture<Void> result = createCursorMetadataLedger(cursor);
+        result.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+        assertThat(result.isCompletedExceptionally()).isTrue();
+        assertThat(committed.get()).isNotNull();
+        ManagedCursorInfo published = ((MetaStoreImpl) ledger.getStore()).parseManagedCursorInfo(
+                metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue());
+        assertThat(bkc.getLedgerMap()).as("an unavailable reconciliation read cannot prove an orphan")
+                .containsKey(published.getCursorsLedgerId());
+        assertThat(bkc.getLedgerMap().get(published.getCursorsLedgerId()).getLedgerMetadata().isClosed()).isTrue();
+        try {
+            result.get(5, TimeUnit.SECONDS);
+            fail("the original publication failure must still be reported");
+        } catch (ExecutionException error) {
+            assertThat(error.getCause()).hasMessageContaining("write response was lost");
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationRequiresTheCompleteAttemptedInfo() throws Exception {
+        String ledgerName = "cursor_ledger_publication_changed_info";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<MetaStoreImpl> parser = new AtomicReference<>();
+        AtomicReference<ManagedCursorInfo> changedInfo = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (failNextPut.compareAndSet(true, false)) {
+                byte[] submitted = ((byte[]) invocation.getArgument(1)).clone();
+                @SuppressWarnings("unchecked")
+                CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+                ManagedCursorInfo changed = parser.get().parseManagedCursorInfo(submitted);
+                changed.addCursorProperty().setName("concurrent").setValue("preserve");
+                changedInfo.set(changed);
+                return real.thenCompose(stat -> metadataStore.put(path, parser.get().compressCursorInfo(changed),
+                                Optional.of(stat.getVersion())))
+                        .thenCompose(stat -> CompletableFuture.<Stat>failedFuture(
+                                new MetadataStoreException("write response was lost")));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        parser.set((MetaStoreImpl) ledger.getStore());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        long previousLedger = cursor.getCursorLedger();
+
+        failNextPut.set(true);
+        CompletableFuture<Void> result = createCursorMetadataLedger(cursor);
+        result.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+        assertThat(result.isCompletedExceptionally())
+                .as("matching only the ledger ID must not turn a different publication into success").isTrue();
+        assertThat(cursor.getCursorLedger()).isEqualTo(previousLedger);
+        ManagedCursorInfo published = readCursorInfo(ledger, cursorName);
+        assertThat(published).isEqualTo(changedInfo.get());
+        assertThat(bkc.getLedgerMap()).as("the changed native node still references the candidate")
+                .containsKey(published.getCursorsLedgerId());
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationReconciliationDoesNotReopenClosingCursor() throws Exception {
+        String ledgerName = "cursor_ledger_publication_while_closing";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        CompletableFuture<Stat> committed = new CompletableFuture<>();
+        CompletableFuture<Void> failResponse = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (failNextPut.compareAndSet(true, false)) {
+                @SuppressWarnings("unchecked")
+                CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+                return real.thenCompose(stat -> {
+                    committed.complete(stat);
+                    return failResponse.thenCompose(ignored -> CompletableFuture.<Stat>failedFuture(
+                            new MetadataStoreException("write response was lost")));
+                });
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        long previousLedger = cursor.getCursorLedger();
+
+        failNextPut.set(true);
+        CompletableFuture<Void> publication = createCursorMetadataLedger(cursor);
+        try {
+            committed.get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> closing = new CompletableFuture<>();
+            cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+                @Override
+                public void closeComplete(Object context) {
+                    closing.complete(null);
+                }
+
+                @Override
+                public void closeFailed(ManagedLedgerException error, Object context) {
+                    closing.completeExceptionally(error);
+                }
+            }, null);
+            closing.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+            assertThat(cursor.isClosed()).isTrue();
+        } finally {
+            failResponse.complete(null);
+        }
+        publication.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+        assertThat(publication.isCompletedExceptionally()).isTrue();
+        assertThat(cursor.isClosed()).as("reconciliation cannot resume a closing cursor").isTrue();
+        assertThat(cursor.getCursorLedger()).isEqualTo(previousLedger);
+        ManagedCursorInfo published = readCursorInfo(ledger, cursorName);
+        assertThat(bkc.getLedgerMap()).as("the committed ledger remains available to a later owner")
+                .containsKey(published.getCursorsLedgerId());
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationReturnsOriginalFailureWhenExecutorRejectsReconciliation() throws Exception {
+        String ledgerName = "cursor_ledger_reconciliation_executor_rejected";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        CountDownLatch ownershipEntered = new CountDownLatch(1);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        CompletableFuture<ManagedLedger> opened = new CompletableFuture<>();
+        isolatedFactory.asyncOpen(ledgerName, defaultConfig(), new AsyncCallbacks.OpenLedgerCallback() {
+            @Override
+            public void openLedgerComplete(ManagedLedger ledger, Object context) {
+                opened.complete(ledger);
+            }
+
+            @Override
+            public void openLedgerFailed(ManagedLedgerException error, Object context) {
+                opened.completeExceptionally(error);
+            }
+        }, () -> {
+            ownershipEntered.countDown();
+            return ownership;
+        }, null);
+        // Create the cursor through the spy so that its final ledger field also names the spy.
+        ManagedLedgerImpl ledgerSpy = spy((ManagedLedgerImpl) opened.get(5, TimeUnit.SECONDS));
+        ThreadBoundExecutor realExecutor = ledgerSpy.getExecutor();
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor(cursorName);
+        ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
+        Mockito.doThrow(new RejectedExecutionException("reconciliation executor stopped"))
+                .when(rejectingExecutor).execute(any(Runnable.class));
+        try {
+            failNextPut.set(true);
+            CompletableFuture<Void> publication = createCursorMetadataLedger(cursor);
+            CountDownLatch callbackCompleted = new CountDownLatch(1);
+            publication.whenComplete((ignored, error) -> callbackCompleted.countDown());
+            assertTrue(ownershipEntered.await(5, TimeUnit.SECONDS),
+                    "native publication reconciliation must reach the controlled ownership check");
+            assertThat(committed.get()).isNotNull();
+            Mockito.doReturn(rejectingExecutor).when(ledgerSpy).getExecutor();
+            ownership.complete(true);
+            assertTrue(callbackCompleted.await(5, TimeUnit.SECONDS),
+                    "executor rejection must not swallow the original publication callback");
+            try {
+                publication.get(5, TimeUnit.SECONDS);
+                fail("the original publication error must be returned when reconciliation cannot be scheduled");
+            } catch (ExecutionException error) {
+                assertThat(error.getCause()).isInstanceOf(MetaStoreException.class)
+                        .hasMessageContaining("write response was lost");
+            }
+            ManagedCursorInfo published = ((MetaStoreImpl) ledgerSpy.getStore()).parseManagedCursorInfo(
+                    metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue());
+            assertThat(bkc.getLedgerMap()).as("an executor rejection cannot prove the committed ledger is an orphan")
+                    .containsKey(published.getCursorsLedgerId());
+            assertThat(bkc.getLedgerMap().get(published.getCursorsLedgerId()).getLedgerMetadata().isClosed()).isTrue();
+        } finally {
+            Mockito.doReturn(realExecutor).when(ledgerSpy).getExecutor();
+            ownership.complete(true);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testRetainedCursorLedgerIsDeletedOnceALaterPublicationMovesTheCursorNodePastIt() throws Exception {
+        String ledgerName = "cursor_retained_ledger_reclaimed";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean timeOutNextPut = new AtomicBoolean();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithPutTimeout(path, timeOutNextPut);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        timeOutNextPut.set(true);
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write request timed out");
+        assertThat(ledgersCreatedSince(ledgersBefore)).as("a candidate whose CAS may still commit is retained")
+                .hasSize(1);
+
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        long published = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
+        assertThat(cursor.getCursorLedger()).isEqualTo(published);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("the cursor node moved past the version that the retained CAS expected, without referencing it")
+                .containsExactly(published));
+    }
+
+    @Test(timeOut = 20000)
+    public void testRetainedCursorLedgerIsKeptWhileTheCursorNodeReferencesIt() throws Exception {
+        String ledgerName = "cursor_retained_ledger_referenced";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean holdNextPut = new AtomicBoolean();
+        AtomicReference<byte[]> heldValue = new AtomicReference<>();
+        AtomicReference<Optional<Long>> heldVersion = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (holdNextPut.compareAndSet(true, false)) {
+                heldValue.set(((byte[]) invocation.getArgument(1)).clone());
+                heldVersion.set(invocation.getArgument(2));
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write request timed out"));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        holdNextPut.set(true);
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write request timed out");
+        long retainedLedger = ((MetaStoreImpl) ledger.getStore()).parseManagedCursorInfo(heldValue.get())
+                .getCursorsLedgerId();
+        // The held CAS commits after the reconciliation read, so the cursor node now references the retained ledger.
+        metadataStore.put(path, heldValue.get(), heldVersion.get()).get(5, TimeUnit.SECONDS);
+
+        // The next publication conflicts with that version and refreshes the cursor to it.
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .isInstanceOf(MetaStoreException.BadVersionException.class);
+        assertThat(readCursorInfo(ledger, cursorName).getCursorsLedgerId()).isEqualTo(retainedLedger);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("the rejected candidate is deleted and the referenced one is kept")
+                .containsExactly(retainedLedger));
+
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        long published = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
+        assertThat(published).isEqualTo(cursor.getCursorLedger()).isNotEqualTo(retainedLedger);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("the cursor node no longer references the retained ledger").containsExactly(published));
+    }
+
+    @Test(timeOut = 20000)
+    public void testRetainedCursorLedgerIsDeletedWithTheCursor() throws Exception {
+        String ledgerName = "cursor_retained_ledger_deleted_cursor";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean timeOutNextPut = new AtomicBoolean();
+        FaultInjectionMetadataStore spyStore = cursorStoreWithPutTimeout(path, timeOutNextPut);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        timeOutNextPut.set(true);
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write request timed out");
+        assertThat(ledgersCreatedSince(ledgersBefore)).hasSize(1);
+
+        ledger.deleteCursor(cursorName);
+
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("no cursor node is left to reference the retained ledger").isEmpty());
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationRecoversAfterTheCursorNodeCreationTimestampChanges() throws Exception {
+        String ledgerName = "cursor_node_creation_timestamp_changed";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean migrated = new AtomicBoolean();
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        long migratedCreationTimestamp = 1L;
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        // A metadata store migration keeps each node's version, but the new store reports its own creation timestamp.
+        // The cursor stays open across the migration.
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Stat> real = ((CompletableFuture<Stat>) invocation.callRealMethod())
+                    .thenApply(stat -> migrated.get() ? withCreationTimestamp(stat, migratedCreationTimestamp) : stat);
+            if (failNextPut.compareAndSet(true, false)) {
+                return real.thenCompose(stat -> {
+                    committed.set(stat);
+                    return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write response was lost"));
+                });
+            }
+            return real;
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            return real.thenApply(result -> !migrated.get() ? result : result.map(found -> new GetResult(
+                    found.getValue(), withCreationTimestamp(found.getStat(), migratedCreationTimestamp))));
+        }).when(spyStore).get(eq(path));
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        migrated.set(true);
+        failNextPut.set(true);
+        // The committed CAS cannot be recognized, because the node's creation timestamp no longer matches.
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write response was lost");
+        assertThat(committed.get()).isNotNull();
+        // The cursor's version is now stale, so the next publication conflicts and refreshes it.
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .isInstanceOf(MetaStoreException.BadVersionException.class);
+
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        long published = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
+        assertThat(cursor.getCursorLedger()).isEqualTo(published);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("the candidates of both failed publications are deleted once the node moves past them")
+                .containsExactly(published));
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationKeepsTheCursorPropertiesOfTheNodeItRefreshesTo() throws Exception {
+        String ledgerName = "cursor_publication_keeps_node_properties";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        // Another writer, such as the previous owner, sets a cursor property after this cursor created the node.
+        addCursorPropertyInStore(ledger, path, "written-elsewhere", "kept");
+
+        // Without the node's creation timestamp, the cursor reads the node and refreshes to it before publishing.
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+
+        ManagedCursorInfo published = readCursorInfo(ledger, cursorName);
+        assertThat(published.getCursorsLedgerId()).isEqualTo(cursor.getCursorLedger());
+        assertThat(cursorPropertiesOf(published)).containsEntry("written-elsewhere", "kept");
+        assertThat(cursor.getCursorProperties()).containsEntry("written-elsewhere", "kept");
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationKeepsTheCursorPropertiesOfTheNodeAfterAVersionConflict() throws Exception {
+        String ledgerName = "cursor_publication_conflict_keeps_node_properties";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        addCursorPropertyInStore(ledger, path, "written-elsewhere", "kept");
+
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .isInstanceOf(MetaStoreException.BadVersionException.class);
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+
+        assertThat(cursorPropertiesOf(readCursorInfo(ledger, cursorName))).containsEntry("written-elsewhere", "kept");
+        assertThat(cursor.getCursorProperties()).containsEntry("written-elsewhere", "kept");
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationKeepsTheCursorPropertiesOfTheNodeAfterAConflictingAckFallback()
+            throws Exception {
+        String ledgerName = "cursor_ack_fallback_conflict_keeps_node_properties";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 3);
+        cursor.markDelete(positions.get(0));
+        addCursorPropertyInStore(ledger, path, "written-elsewhere", "kept");
+
+        // The ACK cannot be written to the cursor ledger, and its fallback write to the cursor node conflicts.
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        markDeleteIgnoringFailure(cursor, positions.get(1));
+        // The next ACK publishes a new cursor ledger at the version that the conflict refreshed.
+        cursor.markDelete(positions.get(2));
+
+        assertThat(cursorPropertiesOf(readCursorInfo(ledger, cursorName))).containsEntry("written-elsewhere", "kept");
+        assertThat(cursor.getCursorProperties()).containsEntry("written-elsewhere", "kept");
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationDeletesAnUnreferencedCandidateWhenTheExecutorRejectsReconciliation()
+            throws Exception {
+        String ledgerName = "cursor_ledger_rejected_reconciliation_unreferenced";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        CountDownLatch ownershipEntered = new CountDownLatch(1);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        // Create the cursor through the spy so that its final ledger field also names the spy.
+        ManagedLedgerImpl ledgerSpy = spy(openWithOwnershipChecker(isolatedFactory, ledgerName, () -> {
+            ownershipEntered.countDown();
+            return ownership;
+        }));
+        ThreadBoundExecutor realExecutor = ledgerSpy.getExecutor();
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor(cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+        // Another writer advances the cursor node, so the next publication conflicts with it.
+        addCursorPropertyInStore(ledgerSpy, path, "written-elsewhere", "kept");
+        ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
+        Mockito.doThrow(new RejectedExecutionException("reconciliation executor stopped"))
+                .when(rejectingExecutor).execute(any(Runnable.class));
+        try {
+            CompletableFuture<Void> publication = createCursorMetadataLedger(cursor);
+            assertTrue(ownershipEntered.await(5, TimeUnit.SECONDS),
+                    "the version conflict must reach the controlled ownership check");
+            Mockito.doReturn(rejectingExecutor).when(ledgerSpy).getExecutor();
+            ownership.complete(true);
+
+            assertThat(publicationFailure(publication)).isInstanceOf(MetaStoreException.BadVersionException.class);
+            Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                    .as("the read proved the candidate unreferenced before the executor rejected the completion")
+                    .isEmpty());
+        } finally {
+            Mockito.doReturn(realExecutor).when(ledgerSpy).getExecutor();
+            ownership.complete(true);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorLedgerPublicationFailsWhenTheOwnershipCheckFailsDuringAConcurrentCursorUpdate()
+            throws Exception {
+        String ledgerName = "cursor_identity_ownership_lost";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean alterNextRead = new AtomicBoolean();
+        AtomicReference<MetaStoreImpl> parser = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            if (!alterNextRead.compareAndSet(true, false)) {
+                return real;
+            }
+            // The read shows content that this cursor did not write, so the cursor has to check its ownership.
+            return real.thenApply(result -> result.map(found -> new GetResult(
+                    withCursorProperty(parser.get(), found.getValue(), "unknown", "writer"), found.getStat())));
+        }).when(spyStore).get(eq(path));
+        CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        CountDownLatch ownershipEntered = new CountDownLatch(1);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName, () -> {
+            ownershipEntered.countDown();
+            return ownership;
+        });
+        parser.set((MetaStoreImpl) ledger.getStore());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        long previousLedger = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        alterNextRead.set(true);
+        CompletableFuture<Void> publication = createCursorMetadataLedger(cursor);
+        assertTrue(ownershipEntered.await(5, TimeUnit.SECONDS), "the publication must check the ownership");
+        // While the ownership check is in flight, a cursor properties update succeeds and changes the cursor's version.
+        cursor.setCursorProperties(Map.of("concurrent", "update")).get(5, TimeUnit.SECONDS);
+        ownership.complete(false);
+
+        assertThat(publicationFailure(publication)).isInstanceOf(MetaStoreException.BadVersionException.class);
+        assertThat(readCursorInfo(ledger, cursorName).getCursorsLedgerId())
+                .as("a broker that does not own the ledger publishes nothing").isEqualTo(previousLedger);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore)).isEmpty());
+    }
+
+    private FaultInjectionMetadataStore cursorStoreWithPutTimeout(String path, AtomicBoolean timeOutNextPut) {
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (timeOutNextPut.compareAndSet(true, false)) {
+                // The server never applies the write, but the cursor cannot tell this from a lost response.
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write request timed out"));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        return spyStore;
+    }
+
+    private static Throwable publicationFailure(CompletableFuture<Void> publication) throws Exception {
+        try {
+            publication.get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException error) {
+            return error.getCause();
+        }
+        throw new AssertionError("the publication must fail");
+    }
+
+    private Set<Long> ledgersCreatedSince(Set<Long> before) {
+        Set<Long> created = new HashSet<>(bkc.getLedgerMap().keySet());
+        created.removeAll(before);
+        return created;
+    }
+
+    private static Stat withCreationTimestamp(Stat stat, long creationTimestamp) {
+        return new Stat(stat.getPath(), stat.getVersion(), creationTimestamp, stat.getModificationTimestamp(),
+                stat.isEphemeral(), stat.isCreatedBySelf());
+    }
+
+    private static Map<String, String> cursorPropertiesOf(ManagedCursorInfo info) {
+        Map<String, String> properties = new HashMap<>();
+        for (int index = 0; index < info.getCursorPropertiesCount(); index++) {
+            properties.put(info.getCursorPropertyAt(index).getName(), info.getCursorPropertyAt(index).getValue());
+        }
+        return properties;
+    }
+
+    private static byte[] withCursorProperty(MetaStoreImpl store, byte[] cursorInfo, String name, String value) {
+        try {
+            ManagedCursorInfo info = store.parseManagedCursorInfo(cursorInfo);
+            info.addCursorProperty().setName(name).setValue(value);
+            return store.compressCursorInfo(info);
+        } catch (Exception error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private void addCursorPropertyInStore(ManagedLedgerImpl ledger, String path, String name, String value)
+            throws Exception {
+        GetResult current = metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow();
+        metadataStore.put(path, withCursorProperty((MetaStoreImpl) ledger.getStore(), current.getValue(), name, value),
+                Optional.of(current.getStat().getVersion())).get(5, TimeUnit.SECONDS);
+    }
+
+    private FaultInjectionMetadataStore cursorStoreWithLostPutResponse(String path, AtomicBoolean failNextPut,
+                                                                      AtomicReference<Stat> committed) {
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (failNextPut.compareAndSet(true, false)) {
+                @SuppressWarnings("unchecked")
+                CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+                return real.thenCompose(stat -> {
+                    committed.set(stat);
+                    return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write response was lost"));
+                });
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        return spyStore;
+    }
+
+    private CompletableFuture<Void> createCursorMetadataLedger(ManagedCursorImpl cursor) {
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        cursor.createNewMetadataLedger(new VoidCallback() {
+            @Override
+            public void operationComplete() {
+                result.complete(null);
+            }
+
+            @Override
+            public void operationFailed(ManagedLedgerException error) {
+                result.completeExceptionally(error);
+            }
+        });
+        return result;
     }
 
     /**
@@ -3301,7 +5947,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         final int totalAddEntries = 100;
         String ledgerName = "my_test_ledger";
         String cursorName = "c1";
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         // metaStore is allowed to store only up to 10 deleted entries range
         managedLedgerConfig.setMaxUnackedRangesToPersistInMetadataStore(10);
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, managedLedgerConfig);
@@ -3350,8 +5996,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 lh.asyncReadEntries(lastEntry, lastEntry, (rc1, lh1, seq, ctx1) -> {
                     try {
                         LedgerEntry entry = seq.nextElement();
-                        PositionInfo positionInfo;
-                        positionInfo = PositionInfo.parseFrom(entry.getEntry());
+                        PositionInfo positionInfo = new PositionInfo();
+                        positionInfo.parseFrom(entry.getEntry());
                         c1.recoverIndividualDeletedMessages(positionInfo);
                         individualDeletedMessagesCount.set(c1.getIndividuallyDeletedMessagesSet().asRanges().size());
                     } catch (Exception e) {
@@ -3389,7 +6035,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         final int totalAddEntries = 100;
         String ledgerName = "my_test_ledger_zk";
         String cursorName = "c1";
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, managedLedgerConfig);
 
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor(cursorName);
@@ -3442,7 +6088,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testInvalidMarkDelete() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
 
         ManagedCursor cursor = ledger.openCursor("c1");
         Position readPosition = cursor.getReadPosition();
@@ -3495,11 +6141,50 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(markDeletePosition, cursor.getMarkDeletedPosition());
     }
 
+    @Test(timeOut = 30000)
+    public void testMarkDeleteFailureCallbackRunsOutsideCursorLock() throws Exception {
+        ManagedLedger ledger = factory.open("testMarkDeleteFailureCallbackRunsOutsideCursorLock", defaultConfig());
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry1".getBytes(Encoding));
+        Position second = ledger.addEntry("entry2".getBytes(Encoding));
+        cursor.markDelete(second);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("mark-delete-callback"));
+        CompletableFuture<Void> callbackCompleted = new CompletableFuture<>();
+        try {
+            cursor.asyncMarkDelete(first, new MarkDeleteCallback() {
+                @Override
+                public void markDeleteComplete(Object ctx) {
+                    callbackCompleted.completeExceptionally(new AssertionError("Expected mark-delete to fail"));
+                }
+
+                @Override
+                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                    try {
+                        assertThat(exception.getCause()).isInstanceOf(IllegalArgumentException.class);
+                        // A non-empty replay acquires the cursor read lock even when every position is acknowledged.
+                        Future<Set<? extends Position>> replay = executor.submit(() -> cursor.asyncReplayEntries(
+                                Set.of(first), mock(ReadEntriesCallback.class), null));
+                        assertEquals(replay.get(10, TimeUnit.SECONDS), Set.of(first));
+                        callbackCompleted.complete(null);
+                    } catch (Exception | AssertionError e) {
+                        callbackCompleted.completeExceptionally(e);
+                    }
+                }
+            }, null);
+            callbackCompleted.get(10, TimeUnit.SECONDS);
+            assertEquals(cursor.getMarkDeletedPosition(), second);
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test
     public void testEstimatedUnackedSize() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setMaxEntriesPerLedger(10);
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
 
         ManagedCursor cursor = ledger.openCursor("c1");
 
@@ -3522,6 +6207,200 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 10 * entryData.length);
     }
 
+    @Test
+    public void testEstimatedUnackedSizeWhenLatestLedgerIsEmpty() throws Exception {
+        ManagedLedger ledger = factory.open("test_estimated_unacked_size_empty_latest_ledger",
+                initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("c1");
+
+        assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 0);
+    }
+
+    @Test
+    public void testEstimatedUnackedSizeWhenCursorCaughtUpWithLastPosition() throws Exception {
+        ManagedLedger ledger = factory.open("test_estimated_unacked_size_cursor_caught_up",
+                initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("c1");
+
+        Position lastPosition = ledger.addEntry("entry".getBytes(Encoding));
+        cursor.markDelete(lastPosition);
+
+        assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 0);
+    }
+
+    @Test
+    public void testScheduleReadCallbackUsesManagedLedgerExecutionContext() {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        when(ledger.getConfig()).thenReturn(defaultConfig());
+        when(ledger.getLogger()).thenReturn(log);
+        OrderedScheduler scheduledExecutor = mock(OrderedScheduler.class);
+        ThreadBoundExecutor executor = mock(ThreadBoundExecutor.class);
+        when(ledger.getScheduledExecutor()).thenReturn(scheduledExecutor);
+        when(ledger.getExecutor()).thenReturn(executor);
+        ManagedCursorImpl cursor = new ManagedCursorImpl(mock(BookKeeper.class), ledger, "c1");
+        Runnable callback = mock(Runnable.class);
+        ArgumentCaptor<Runnable> scheduledTask = ArgumentCaptor.forClass(Runnable.class);
+
+        cursor.scheduleReadCallback(callback, 100, TimeUnit.MILLISECONDS);
+
+        verify(scheduledExecutor).schedule(scheduledTask.capture(), eq(100L), eq(TimeUnit.MILLISECONDS));
+        scheduledTask.getValue().run();
+        verify(executor).execute(callback);
+    }
+
+    @Test
+    public void testDefaultScheduleReadCallback() throws InterruptedException {
+        ManagedCursor cursor = mock(ManagedCursor.class, Mockito.CALLS_REAL_METHODS);
+        CountDownLatch callbackExecuted = new CountDownLatch(1);
+
+        cursor.scheduleReadCallback(callbackExecuted::countDown, 0, TimeUnit.MILLISECONDS);
+
+        assertTrue(callbackExecuted.await(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testEstimatedUnackedSizeWhenCursorAdvancedToEmptyCurrentLedger() {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        when(ledger.getName()).thenReturn("test_estimated_unacked_size_empty_current_ledger");
+        when(ledger.getConfig()).thenReturn(defaultConfig());
+        when(ledger.getLogger()).thenReturn(log);
+
+        long currentLedgerId = 4;
+        Position lastPosition = PositionFactory.create(3, 9);
+        Position markDeletePosition = PositionFactory.create(currentLedgerId, -1);
+        when(ledger.getLastPosition()).thenReturn(lastPosition);
+        when(ledger.ledgerExists(lastPosition.getLedgerId())).thenReturn(true);
+
+        LedgerHandle currentLedger = mock(LedgerHandle.class);
+        when(currentLedger.getId()).thenReturn(currentLedgerId);
+        ledger.currentLedger = currentLedger;
+        ledger.currentLedgerEntries = 0;
+
+        ManagedCursorImpl cursor = new ManagedCursorImpl(mock(BookKeeper.class), ledger, "c1");
+        cursor.markDeletePosition = markDeletePosition;
+
+        assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 0);
+        verify(ledger, never()).estimateBacklogFromPosition(any());
+    }
+
+    @Test
+    public void testEstimatedUnackedSizeWhenLastPositionLedgerIsNoLongerInLedgerList() {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        when(ledger.getName()).thenReturn("test_estimated_unacked_size_last_position_ledger_removed");
+        when(ledger.getConfig()).thenReturn(defaultConfig());
+        when(ledger.getLogger()).thenReturn(log);
+
+        Position lastPosition = PositionFactory.create(3, 0);
+        Position markDeletePosition = PositionFactory.create(4, -1);
+        when(ledger.getLastPosition()).thenReturn(lastPosition);
+        when(ledger.ledgerExists(lastPosition.getLedgerId())).thenReturn(false);
+
+        ManagedCursorImpl cursor = new ManagedCursorImpl(mock(BookKeeper.class), ledger, "c1");
+        cursor.markDeletePosition = markDeletePosition;
+
+        assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 0);
+    }
+
+    @Test
+    public void testEstimatedUnackedSizeFailsWhenCursorIsUnexpectedlyAheadOfLastPosition() {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        when(ledger.getName()).thenReturn("test_estimated_unacked_size_unexpected_position");
+        when(ledger.getConfig()).thenReturn(defaultConfig());
+        when(ledger.getLogger()).thenReturn(log);
+
+        Position lastPosition = PositionFactory.create(1, 10);
+        Position markDeletePosition = PositionFactory.create(2, -1);
+        when(ledger.getLastPosition()).thenReturn(lastPosition);
+        when(ledger.ledgerExists(lastPosition.getLedgerId())).thenReturn(true);
+        when(ledger.ledgerExists(markDeletePosition.getLedgerId())).thenReturn(true);
+
+        ManagedCursorImpl cursor = new ManagedCursorImpl(mock(BookKeeper.class), ledger, "c1");
+        cursor.markDeletePosition = markDeletePosition;
+
+        IllegalArgumentException exception = Assert.expectThrows(IllegalArgumentException.class,
+                cursor::getEstimatedSizeSinceMarkDeletePosition);
+        assertTrue(exception.getMessage().contains("is ahead of the last position"));
+    }
+
+    /**
+     * Test that cursor.getEstimatedSizeSinceMarkDeletePosition() correctly accounts for individual
+     * message deletions (asyncDelete/individual ack).
+     *
+     * This verifies the fix: when messages are acknowledged out of order using asyncDelete,
+     * the backlog size is now correctly adjusted to reflect the individually deleted messages.
+     */
+    @Test(timeOut = 20000)
+    public void testEstimatedSizeWithIndividualAcks() throws Exception {
+        ManagedLedger ledger = factory.open("test_cursor_backlog_size_individual_acks",
+                initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("c1");
+
+        // Each entry is 100 bytes
+        byte[] entryData = new byte[100];
+
+        // Add 5 entries: positions should be 0:0, 0:1, 0:2, 0:3, 0:4
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(entryData));
+        }
+
+        // Initial state: 5 entries * 100 bytes = 500 bytes
+        assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 500);
+
+        // Read all entries so they can be acknowledged
+        List<Entry> entries = cursor.readEntries(5);
+        assertEquals(entries.size(), 5);
+        entries.forEach(Entry::release);
+
+        // Individual acknowledge positions 1, 3, 4 (leaving 0:0 and 0:2 unacknowledged)
+        AtomicInteger callbackCount = new AtomicInteger(0);
+        CountDownLatch latch = new CountDownLatch(3);
+
+        DeleteCallback callback = new DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+                callbackCount.incrementAndGet();
+                latch.countDown();
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+                latch.countDown();
+            }
+        };
+
+        cursor.asyncDelete(positions.get(1), callback, null);
+        cursor.asyncDelete(positions.get(3), callback, null);
+        cursor.asyncDelete(positions.get(4), callback, null);
+
+        // Wait for async operations to complete
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "Deletes should complete");
+        assertEquals(callbackCount.get(), 3, "All 3 deletes should succeed");
+
+        // Get current state
+        // After fix: should now account for individual deleted messages
+        long expectedBacklogSize = 200;  // 2 remaining entries (0:0, 0:2) * 100 bytes
+        long actualBacklogSize = cursor.getEstimatedSizeSinceMarkDeletePosition();
+        Position markDeletePos = cursor.getMarkDeletedPosition();
+
+        log.info("Backlog size after individual acks");
+        log.info().attr("expected", expectedBacklogSize).attr("actual", actualBacklogSize)
+                .log("Backlog size comparison");
+        log.info().attr("markDeletePosition", markDeletePos).log("Mark delete position");
+        log.info().attr("individualDeleted",
+                ((ManagedCursorImpl) cursor).getIndividuallyDeletedMessagesSet())
+                .log("Individual deleted messages");
+
+        // After fix: backlog size should now correctly account for individual deletions
+        assertEquals(actualBacklogSize, expectedBacklogSize,
+                "Backlog size should account for individual deletions");
+
+        // Verify both count and size are correc
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 2, "Backlog count should be 2");
+
+        ledger.close();
+    }
+
     @Test(timeOut = 20000)
     public void testRecoverCursorAheadOfLastPosition() throws Exception {
         final String mlName = "my_test_ledger";
@@ -3536,25 +6415,27 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         MetaStore mockMetaStore = mock(MetaStore.class);
         doAnswer(new Answer<Object>() {
             public Object answer(InvocationOnMock invocation) {
-                ManagedCursorInfo info = ManagedCursorInfo.newBuilder().setCursorsLedgerId(cursorsLedgerId)
+                ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(cursorsLedgerId)
                         .setMarkDeleteLedgerId(markDeleteLedgerId).setMarkDeleteEntryId(markDeleteEntryId)
-                        .setLastActive(0L).build();
+                        .setLastActive(0L);
                 Stat stat = mock(Stat.class);
+                @SuppressWarnings("unchecked")
                 MetaStoreCallback<ManagedCursorInfo> callback = (MetaStoreCallback<ManagedCursorInfo>) invocation
                         .getArguments()[2];
                 callback.operationComplete(info, stat);
                 return null;
             }
-        }).when(mockMetaStore).asyncGetCursorInfo(eq(mlName), eq(cursorName), any(MetaStoreCallback.class));
+        }).when(mockMetaStore).asyncGetCursorInfo(eq(mlName), eq(cursorName), any());
 
         ManagedLedgerImpl ml = mock(ManagedLedgerImpl.class);
         when(ml.getName()).thenReturn(mlName);
         when(ml.getStore()).thenReturn(mockMetaStore);
         when(ml.getLastPosition()).thenReturn(lastPosition);
+        when(ml.getLastPositionAndCounter()).thenReturn(Pair.of(lastPosition, 0L));
         when(ml.getNextValidLedger(markDeleteLedgerId)).thenReturn(3L);
         when(ml.getNextValidPosition(lastPosition)).thenReturn(nextPosition);
         when(ml.ledgerExists(markDeleteLedgerId)).thenReturn(false);
-        when(ml.getConfig()).thenReturn(new ManagedLedgerConfig());
+        when(ml.getConfig()).thenReturn(defaultConfig());
 
         BookKeeper mockBookKeeper = mock(BookKeeper.class);
         final ManagedCursorImpl cursor = new ManagedCursorImpl(mockBookKeeper, ml, cursorName);
@@ -3576,7 +6457,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     public void testRecoverCursorAfterResetToLatestForNewEntry() throws Exception {
-        ManagedLedger ml = factory.open("testRecoverCursorAfterResetToLatestForNewEntry");
+        ManagedLedger ml = factory.open("testRecoverCursorAfterResetToLatestForNewEntry",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursorImpl c = (ManagedCursorImpl) ml.openCursor("sub", CommandSubscribe.InitialPosition.Latest);
 
         // A new cursor starts out with these values. The rest of the test assumes this, so we assert it here.
@@ -3597,12 +6479,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // Trigger the lastConfirmedEntry to move forward
         ml.addEntry(new byte[1]);
 
-        ManagedCursorInfo info = ManagedCursorInfo.newBuilder()
+        ManagedCursorInfo info = new ManagedCursorInfo()
                 .setCursorsLedgerId(c.getCursorLedger())
                 .setMarkDeleteLedgerId(markDeleteBeforeRecover.getLedgerId())
                 .setMarkDeleteEntryId(markDeleteBeforeRecover.getEntryId())
-                .setLastActive(0L)
-                .build();
+                .setLastActive(0L);
 
         CountDownLatch latch = new CountDownLatch(1);
         AtomicBoolean failed = new AtomicBoolean(false);
@@ -3630,7 +6511,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     public void testRecoverCursorAfterResetToLatestForMultipleEntries() throws Exception {
-        ManagedLedger ml = factory.open("testRecoverCursorAfterResetToLatestForMultipleEntries");
+        ManagedLedger ml = factory.open("testRecoverCursorAfterResetToLatestForMultipleEntries",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursorImpl c = (ManagedCursorImpl) ml.openCursor("sub", CommandSubscribe.InitialPosition.Latest);
 
         // A new cursor starts out with these values. The rest of the test assumes this, so we assert it here.
@@ -3664,12 +6546,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         final Position markDeleteBeforeRecover = c.getMarkDeletedPosition();
         final Position readPositionBeforeRecover = c.getReadPosition();
 
-        ManagedCursorInfo info = ManagedCursorInfo.newBuilder()
+        ManagedCursorInfo info = new ManagedCursorInfo()
                 .setCursorsLedgerId(c.getCursorLedger())
                 .setMarkDeleteLedgerId(markDeleteBeforeRecover.getLedgerId())
                 .setMarkDeleteEntryId(markDeleteBeforeRecover.getEntryId())
-                .setLastActive(0L)
-                .build();
+                .setLastActive(0L);
 
         CountDownLatch latch = new CountDownLatch(1);
         AtomicBoolean failed = new AtomicBoolean(false);
@@ -3696,7 +6577,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
     @Test
     void testAlwaysInactive() throws Exception {
-        ManagedLedger ml = factory.open("testAlwaysInactive");
+        ManagedLedger ml = factory.open("testAlwaysInactive", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ml.openCursor("c1");
 
         assertTrue(cursor.isActive());
@@ -3711,7 +6592,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     void testNonDurableCursorActive() throws Exception {
-        ManagedLedger ml = factory.open("testInactive");
+        ManagedLedger ml = factory.open("testInactive", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ml.newNonDurableCursor(PositionFactory.LATEST, "c1");
 
         assertTrue(cursor.isActive());
@@ -3722,7 +6603,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void deleteMessagesCheckhMarkDelete() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger");
+        // The mock BookKeeper sleeps 1 ms for each add by default
+        bkc.setDefaultAddEntryDelayMillis(0);
+        ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         final int totalEntries = 1000;
         final Position[] positions = new Position[totalEntries];
@@ -3761,7 +6644,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testBatchIndexMarkdelete() throws ManagedLedgerException, InterruptedException {
-        ManagedLedger ledger = factory.open("test_batch_index_delete");
+        ManagedLedger ledger = factory.open("test_batch_index_delete", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         final int totalEntries = 100;
@@ -3791,8 +6674,55 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testBatchIndexLookupByIdsPreservesSubclassOverride() {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        when(ledger.getConfig()).thenReturn(defaultConfig());
+        when(ledger.getLogger()).thenReturn(log);
+        long[] expected = {7};
+        ManagedCursorImpl cursor = new ManagedCursorImpl(mock(BookKeeper.class), ledger, "c1") {
+            @Override
+            public long[] getDeletedBatchIndexesAsLongArray(Position position) {
+                assertEquals(position.getLedgerId(), 12L);
+                assertEquals(position.getEntryId(), 34L);
+                return expected;
+            }
+        };
+        assertEquals(cursor.getDeletedBatchIndexesAsLongArray(12, 34), expected);
+    }
+
+    @Test
+    public void testBatchIndexLookupByIdsDefaultImplementation() {
+        ManagedCursor cursor = mock(ManagedCursor.class, Mockito.CALLS_REAL_METHODS);
+        Position position = PositionFactory.create(12, 34);
+        long[] expected = {7};
+        when(cursor.getDeletedBatchIndexesAsLongArray(position)).thenReturn(expected);
+        assertEquals(cursor.getDeletedBatchIndexesAsLongArray(12, 34), expected);
+        verify(cursor).getDeletedBatchIndexesAsLongArray(position);
+    }
+
+    @Test
+    public void testBatchIndexLookupByLedgerAndEntryIds() throws Exception {
+        ManagedLedger ledger = factory.open("batch_index_lookup_ids", initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position position = ledger.addEntry("entry".getBytes(Encoding));
+        long ledgerId = position.getLedgerId();
+        long entryId = position.getEntryId();
+        assertNull(cursor.getDeletedBatchIndexesAsLongArray(ledgerId, entryId));
+
+        deleteBatchIndex(cursor, position, 10, Lists.newArrayList(new IntRange().setStart(2).setEnd(4)));
+        long[] snapshot = cursor.getDeletedBatchIndexesAsLongArray(ledgerId, entryId);
+        assertEquals(snapshot, cursor.getDeletedBatchIndexesAsLongArray(position));
+        assertNull(cursor.getDeletedBatchIndexesAsLongArray(ledgerId, entryId + 1));
+        snapshot[0] = 0;
+        assertNotEquals(cursor.getDeletedBatchIndexesAsLongArray(ledgerId, entryId)[0], 0L);
+
+        cursor.delete(position);
+        assertNull(cursor.getDeletedBatchIndexesAsLongArray(ledgerId, entryId));
+    }
+
+    @Test
     public void testBatchIndexDelete() throws ManagedLedgerException, InterruptedException {
-        ManagedLedger ledger = factory.open("test_batch_index_delete");
+        ManagedLedger ledger = factory.open("test_batch_index_delete", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c1");
 
         final int totalEntries = 100;
@@ -3847,7 +6777,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testBatchIndexesDeletionPersistAndRecover() throws ManagedLedgerException, InterruptedException {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         // Make sure the cursor metadata updated by the cursor ledger ID.
         managedLedgerConfig.setMaxUnackedRangesToPersistInMetadataStore(-1);
         ManagedLedger ledger = factory.open("test_batch_indexes_deletion_persistent", managedLedgerConfig);
@@ -3967,7 +6897,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testReadEntriesOrWaitWithMaxSize() throws Exception {
-        ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxSize");
+        ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxSize",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c = ledger.openCursor("c");
 
         for (int i = 0; i < 20; i++) {
@@ -3996,7 +6927,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     public void testReadEntriesOrWaitWithMaxPosition() throws Exception {
         int readMaxNumber = 10;
         int sendNumber = 20;
-        ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxPosition");
+        ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxPosition",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c = ledger.openCursor("c");
         Position position = PositionFactory.EARLIEST;
         Position maxCanReadPosition = PositionFactory.EARLIEST;
@@ -4044,7 +6976,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFlushCursorAfterInactivity() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setThrottleMarkDelete(1.0);
 
         ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
@@ -4089,13 +7021,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     ManagedLedger ledger2 = factory2.open("testFlushCursorAfterInactivity", config);
                     ManagedCursor c2 = ledger2.openCursor("c");
 
-                    assertEquals(c2.getMarkDeletedPosition(), positions.get(positions.size() - 1));
+                    assertThat(c2.getMarkDeletedPosition()).isGreaterThan(positions.get(positions.size() - 1));
                 });
     }
 
     @Test
     public void testFlushCursorAfterIndividualDeleteInactivity() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setThrottleMarkDelete(1.0);
 
         ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
@@ -4148,7 +7080,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     ManagedLedger ledger2 = factory2.open("testFlushCursorAfterIndDelInactivity", config);
                     ManagedCursor c2 = ledger2.openCursor("c");
 
-                    assertEquals(c2.getMarkDeletedPosition(), positions.get(positions.size() - 1));
+                    assertThat(c2.getMarkDeletedPosition()).isGreaterThan(positions.get(positions.size() - 1));
                 });
     }
 
@@ -4156,7 +7088,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFlushCursorAfterError() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setThrottleMarkDelete(1.0);
 
         ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
@@ -4173,7 +7105,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
 
         c1.markDelete(positions.get(0));
-        Thread.sleep(3000);
+        // Mark-deletes are limited to 1 per second: wait for the next one to be persisted, so that it fails
+        Thread.sleep(1500);
         // Simulate BK write error
         bkc.failNow(BKException.Code.NotEnoughBookiesException);
         metadataStore.setAlwaysFail(new MetadataStoreException.BadVersionException(""));
@@ -4200,13 +7133,14 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     ManagedLedger ledger2 = factory2.open("testFlushCursorAfterInactivity", config);
                     ManagedCursor c2 = ledger2.openCursor("c");
 
-                    assertEquals(c2.getMarkDeletedPosition(), positions.get(positions.size() - 1));
+                    assertThat(c2.getMarkDeletedPosition()).isGreaterThan(positions.get(positions.size() - 1));
                 });
     }
 
     @Test
     public void testConsistencyOfIndividualMessages() throws Exception {
-        ManagedLedger ledger1 = factory.open("testConsistencyOfIndividualMessages");
+        ManagedLedger ledger1 = factory.open("testConsistencyOfIndividualMessages",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger1.openCursor("c");
 
         Position p1 = ledger1.addEntry(new byte[1024]);
@@ -4231,7 +7165,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testCursorCheckReadPositionChanged() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
         ManagedCursor c1 = ledger.openCursor("c1");
 
         // check empty ledger
@@ -4264,7 +7198,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.close();
         ledger.close();
 
-        ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory.open("my_test_ledger", defaultConfig());
         // recover cursor
         ManagedCursor c2 = ledger.openCursor("c1");
         assertTrue(c2.checkAndUpdateReadPositionChanged());
@@ -4291,7 +7225,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testCursorGetBacklog() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setMaxEntriesPerLedger(2);
         managedLedgerConfig.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("get-backlog", managedLedgerConfig);
@@ -4307,8 +7241,10 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Field field = ManagedLedgerImpl.class.getDeclaredField("ledgers");
         field.setAccessible(true);
 
-        ((ConcurrentSkipListMap<Long, MLDataFormats.ManagedLedgerInfo.LedgerInfo>) field.get(ledger))
-                .remove(position.getLedgerId());
+        @SuppressWarnings("unchecked")
+        ConcurrentSkipListMap<Long, ManagedLedgerInfo.LedgerInfo> ledgers =
+                (ConcurrentSkipListMap<Long, ManagedLedgerInfo.LedgerInfo>) field.get(ledger);
+        ledgers.remove(position.getLedgerId());
         field = ManagedCursorImpl.class.getDeclaredField("markDeletePosition");
         field.setAccessible(true);
         field.set(managedCursor, PositionFactory.create(position1.getLedgerId(), -1));
@@ -4320,7 +7256,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testCursorNoRolloverIfNoMetadataSession() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setMaxEntriesPerLedger(2);
         managedLedgerConfig.setMetadataMaxEntriesPerLedger(2);
         managedLedgerConfig.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
@@ -4354,7 +7290,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         assertEquals(cursor.getCursorLedger(), initialLedgerId);
 
-        // After the session gets reestablished, the rollover should restart
+        // After the session gets reestablished, the rollover should restar
         metadataStore.triggerSessionEvent(SessionEvent.SessionReestablished);
 
         for (int i = 0; i < 10; i++) {
@@ -4366,8 +7302,78 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testShouldCloseLedgerObservesUpdatedMetadataMaxEntriesPerLedger() throws Exception {
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setMetadataMaxEntriesPerLedger(10_000);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testShouldCloseLedgerObservesUpdatedMetadataMaxEntriesPerLedger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        LedgerHandle lh = mock(LedgerHandle.class);
+        when(lh.getLastAddConfirmed()).thenReturn(1L);
+
+        // Cursor was created with a large rollover threshold, so a single persisted entry is not enough.
+        assertFalse(cursor.shouldCloseLedger(lh));
+
+        ManagedLedgerConfig updated = new ManagedLedgerConfig();
+        updated.setMetadataMaxEntriesPerLedger(1);
+        ledger.setConfig(updated);
+
+        // shouldCloseLedger must read the live config, not a cached derived threshold.
+        assertTrue(cursor.shouldCloseLedger(lh));
+    }
+
+    @Test
+    public void testShouldCloseLedgerObservesUpdatedLedgerRolloverTimeout() throws Exception {
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setClock(clock);
+        config.setLedgerRolloverTimeout(14400);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testShouldCloseLedgerObservesUpdatedLedgerRolloverTimeout", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        LedgerHandle lh = mock(LedgerHandle.class);
+        // Keep lastAddConfirmed below the entries threshold so only the time check can close.
+        when(lh.getLastAddConfirmed()).thenReturn(0L);
+
+        assertFalse(cursor.shouldCloseLedger(lh));
+
+        // 2s is far below 14400s, but past the 1s timeout even with 5% jitter.
+        clock.advance(2, TimeUnit.SECONDS);
+        assertFalse(cursor.shouldCloseLedger(lh));
+
+        ManagedLedgerConfig updated = new ManagedLedgerConfig();
+        updated.setClock(clock);
+        updated.setLedgerRolloverTimeout(1);
+        ledger.setConfig(updated);
+
+        assertTrue(cursor.shouldCloseLedger(lh));
+    }
+
+    @Test
+    public void testShouldCloseLedgerEntriesJitterStaysWithinConfiguredMax() throws Exception {
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setMetadataMaxEntriesPerLedger(1000);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testShouldCloseLedgerEntriesJitterStaysWithinConfiguredMax", config);
+
+        LedgerHandle belowJitterRange = mock(LedgerHandle.class);
+        when(belowJitterRange.getLastAddConfirmed()).thenReturn(949L);
+        LedgerHandle atConfiguredMax = mock(LedgerHandle.class);
+        when(atConfiguredMax.getLastAddConfirmed()).thenReturn(1000L);
+
+        // Every cursor draws its own jitter: none may roll over before 95% of the limit or go past the limit.
+        for (int i = 0; i < 50; i++) {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c" + i);
+            assertFalse(cursor.shouldCloseLedger(belowJitterRange));
+            assertTrue(cursor.shouldCloseLedger(atConfiguredMax));
+        }
+    }
+
+    @Test
     public void testReadEmptyEntryList() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setMaxEntriesPerLedger(1);
         managedLedgerConfig.setMetadataMaxEntriesPerLedger(1);
         managedLedgerConfig.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
@@ -4395,7 +7401,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         };
 
         // op readPosition is bigger than maxReadPosition
-        OpReadEntry opReadEntry = OpReadEntry.create(cursor, ledger.lastConfirmedEntry, 10, callback,
+        OpReadEntry opReadEntry = OpReadEntry.create(cursor, ledger.lastConfirmedEntry, 10, NO_MAX_SIZE_LIMIT, callback,
                 null, PositionFactory.create(lastPosition.getLedgerId(), -1), null, true);
         Field field = ManagedCursorImpl.class.getDeclaredField("readPosition");
         field.setAccessible(true);
@@ -4418,10 +7424,10 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         };
 
         @Cleanup final MockedStatic<OpReadEntry> mockedStaticOpReadEntry = Mockito.mockStatic(OpReadEntry.class);
-        mockedStaticOpReadEntry.when(() -> OpReadEntry.create(any(), any(), anyInt(), any(),
+        mockedStaticOpReadEntry.when(() -> OpReadEntry.create(any(), any(), anyInt(), anyLong(), any(),
                         any(), any(), any(), anyBoolean())).thenAnswer(__ -> createOpReadEntry.get());
 
-        final ManagedLedgerConfig ledgerConfig = new ManagedLedgerConfig();
+        final ManagedLedgerConfig ledgerConfig = defaultConfig();
         ledgerConfig.setNewEntriesCheckDelayInMillis(10);
         final ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", ledgerConfig);
         final ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("my_cursor");
@@ -4463,8 +7469,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
-    public void testLazyCursorLedgerCreation() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+    public void testEagerCursorLedgerCreation() throws Exception {
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory
                 .open("testLazyCursorLedgerCreation", managedLedgerConfig);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("test");
@@ -4488,8 +7494,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger = (ManagedLedgerImpl) factory
                 .open("testLazyCursorLedgerCreation", managedLedgerConfig);
         ManagedCursorImpl cursor1 = (ManagedCursorImpl) ledger.openCursor("test");
-        assertEquals(cursor1.getState(), "NoLedger");
-        assertEquals(cursor1.getMarkDeletedPosition(), finalLastPosition);
+        assertEquals(cursor1.getState(), "Open");
+        assertThat(cursor1.getMarkDeletedPosition()).isGreaterThan(finalLastPosition);
 
         // Verify the recovered cursor can work with new mark delete.
         lastPosition = null;
@@ -4507,9 +7513,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
-    @Test
+    @Test(timeOut = 20000)
     public void testLazyCursorLedgerCreationForSubscriptionCreation() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         ManagedLedgerImpl ledger =
                 (ManagedLedgerImpl) factory.open("testLazyCursorLedgerCreation", managedLedgerConfig);
         Position p1 = ledger.addEntry("test".getBytes());
@@ -4519,7 +7525,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger = (ManagedLedgerImpl) factory2.open("testLazyCursorLedgerCreation", managedLedgerConfig);
         assertNotNull(ledger.getCursors().get("test"));
         ManagedCursorImpl cursor1 = (ManagedCursorImpl) ledger.openCursor("test");
-        assertEquals(cursor1.getMarkDeletedPosition(), p1);
+        // Reopen ledger may move cursor to next position. See PR https://github.com/apache/pulsar/pull/25087.
+        assertThat(cursor1.getMarkDeletedPosition()).isGreaterThanOrEqualTo(p1);
         factory2.shutdown();
     }
 
@@ -4527,7 +7534,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     public void testReadEntriesWithSkip() throws ManagedLedgerException, InterruptedException, ExecutionException {
         int readMaxNumber = 10;
         int sendNumber = 20;
-        ManagedLedger ledger = factory.open("testReadEntriesWithSkip");
+        ManagedLedger ledger = factory.open("testReadEntriesWithSkip", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("c");
         Position position = PositionFactory.EARLIEST;
         Position maxCanReadPosition = PositionFactory.EARLIEST;
@@ -4636,10 +7643,138 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
-    public void testReadEntriesWithSkipDeletedEntries() throws Exception {
+    public void testFilterReadEntriesSkipsFilteringForGapBetweenIndividualAcks() throws Exception {
         @Cleanup
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testReadEntriesWithSkipDeletedEntries");
-        ledger = Mockito.spy(ledger);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testFilterReadEntriesSkipsFilteringForGapBetweenIndividualAcks", defaultConfig());
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i <= 100; i++) {
+            positions.add(ledger.addEntry(new byte[]{1}));
+        }
+        cursor.delete(Set.of(positions.get(1), positions.get(100)));
+
+        List<Entry> entries = new ArrayList<>();
+        for (int i = 40; i < 50; i++) {
+            Position position = positions.get(i);
+            Entry entry = mock(Entry.class);
+            when(entry.getPosition()).thenReturn(position);
+            when(entry.getLedgerId()).thenReturn(position.getLedgerId());
+            when(entry.getEntryId()).thenReturn(position.getEntryId());
+            entries.add(entry);
+        }
+
+        Range<Position> entriesRange = Range.closed(entries.get(0).getPosition(),
+                entries.get(entries.size() - 1).getPosition());
+        assertThat(entriesRange.isConnected(cursor.getIndividuallyDeletedMessagesSet().span())).isTrue();
+        for (Entry entry : entries) {
+            assertThat(cursor.getIndividuallyDeletedMessagesSet()
+                    .contains(entry.getLedgerId(), entry.getEntryId())).isFalse();
+        }
+
+        List<Entry> filteredEntries = cursor.filterReadEntries(entries);
+
+        assertThat(filteredEntries).isSameAs(entries);
+        for (Entry entry : entries) {
+            verify(entry, never()).release();
+        }
+    }
+
+    @Test
+    public void testFilterReadEntriesFallsBackForCrossLedgerBatch() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testFilterReadEntriesFallsBackForCrossLedgerBatch", defaultConfig());
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+
+        // Production read paths currently return ordered batches from a single ledger, so this cross-ledger batch
+        // is not expected in normal operation. If one is ever passed in, the conservative fallback must inspect
+        // every entry, remove and release the acknowledged entry, and retain the unacknowledged entries.
+        Position firstPosition = PositionFactory.create(1, 0);
+        Position deletedPosition = PositionFactory.create(2, 0);
+        Position lastPosition = PositionFactory.create(2, 1);
+        cursor.lock.writeLock().lock();
+        try {
+            cursor.getIndividuallyDeletedMessagesSet().addOpenClosed(
+                    deletedPosition.getLedgerId(), deletedPosition.getEntryId() - 1,
+                    deletedPosition.getLedgerId(), deletedPosition.getEntryId());
+        } finally {
+            cursor.lock.writeLock().unlock();
+        }
+
+        Entry firstEntry = mock(Entry.class);
+        when(firstEntry.getPosition()).thenReturn(firstPosition);
+        when(firstEntry.getLedgerId()).thenReturn(firstPosition.getLedgerId());
+        when(firstEntry.getEntryId()).thenReturn(firstPosition.getEntryId());
+        Entry deletedEntry = mock(Entry.class);
+        when(deletedEntry.getPosition()).thenReturn(deletedPosition);
+        when(deletedEntry.getLedgerId()).thenReturn(deletedPosition.getLedgerId());
+        when(deletedEntry.getEntryId()).thenReturn(deletedPosition.getEntryId());
+        Entry lastEntry = mock(Entry.class);
+        when(lastEntry.getPosition()).thenReturn(lastPosition);
+        when(lastEntry.getLedgerId()).thenReturn(lastPosition.getLedgerId());
+        when(lastEntry.getEntryId()).thenReturn(lastPosition.getEntryId());
+
+        List<Entry> filteredEntries = cursor.filterReadEntries(List.of(firstEntry, deletedEntry, lastEntry));
+
+        assertThat(filteredEntries).containsExactly(firstEntry, lastEntry);
+        verify(firstEntry, never()).release();
+        verify(deletedEntry).release();
+        verify(lastEntry, never()).release();
+    }
+
+    @Test
+    public void testFilterReadEntriesFallsBackForDescendingBatch() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testFilterReadEntriesFallsBackForDescendingBatch", defaultConfig());
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+
+        // Production read paths currently return ordered batches, so this descending batch is not expected in
+        // normal operation. If one is ever passed in, the conservative fallback must inspect every entry, remove
+        // and release the acknowledged entry, and retain the unacknowledged entries.
+        Position firstPosition = PositionFactory.create(1, 10);
+        Position deletedPosition = PositionFactory.create(1, 5);
+        Position lastPosition = PositionFactory.create(1, 1);
+        cursor.lock.writeLock().lock();
+        try {
+            cursor.getIndividuallyDeletedMessagesSet().addOpenClosed(
+                    deletedPosition.getLedgerId(), deletedPosition.getEntryId() - 1,
+                    deletedPosition.getLedgerId(), deletedPosition.getEntryId());
+        } finally {
+            cursor.lock.writeLock().unlock();
+        }
+
+        Entry firstEntry = mock(Entry.class);
+        when(firstEntry.getPosition()).thenReturn(firstPosition);
+        when(firstEntry.getLedgerId()).thenReturn(firstPosition.getLedgerId());
+        when(firstEntry.getEntryId()).thenReturn(firstPosition.getEntryId());
+        Entry deletedEntry = mock(Entry.class);
+        when(deletedEntry.getPosition()).thenReturn(deletedPosition);
+        when(deletedEntry.getLedgerId()).thenReturn(deletedPosition.getLedgerId());
+        when(deletedEntry.getEntryId()).thenReturn(deletedPosition.getEntryId());
+        Entry lastEntry = mock(Entry.class);
+        when(lastEntry.getPosition()).thenReturn(lastPosition);
+        when(lastEntry.getLedgerId()).thenReturn(lastPosition.getLedgerId());
+        when(lastEntry.getEntryId()).thenReturn(lastPosition.getEntryId());
+
+        List<Entry> filteredEntries = cursor.filterReadEntries(List.of(firstEntry, deletedEntry, lastEntry));
+
+        assertThat(filteredEntries).containsExactly(firstEntry, lastEntry);
+        verify(firstEntry, never()).release();
+        verify(deletedEntry).release();
+        verify(lastEntry, never()).release();
+    }
+
+    /**
+     * Records the entry ids of every range read issued through the batched and the sequential
+     * {@code asyncReadEntry} overloads of the given spied ledger, delegating to the real reads.
+     */
+    private static List<Long> recordActualReadEntryIds(ManagedLedgerImpl ledger) {
         List<Long> actualReadEntryIds = new ArrayList<>();
         Mockito.doAnswer(inv -> {
                     long start = inv.getArgument(1);
@@ -4651,7 +7786,31 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 })
                 .when(ledger)
                 .asyncReadEntry(Mockito.any(ReadHandle.class), Mockito.anyLong(),
-                        Mockito.anyLong(), Mockito.any(), Mockito.any());
+                        Mockito.anyLong(), Mockito.anyLong(), Mockito.any(), Mockito.any(), Mockito.any(),
+                        Mockito.anyBoolean());
+        // Reads with a single contiguous range take the sequential read overload instead of the
+        // batched one, record those reads as well.
+        Mockito.doAnswer(inv -> {
+                    long start = inv.getArgument(1);
+                    long end = inv.getArgument(2);
+                    for (long i = start; i <= end; i++) {
+                        actualReadEntryIds.add(i);
+                    }
+                    return inv.callRealMethod();
+                })
+                .when(ledger)
+                .asyncReadEntry(Mockito.any(ReadHandle.class), Mockito.anyLong(),
+                        Mockito.anyLong(), Mockito.any(OpReadEntry.class), Mockito.any());
+        return actualReadEntryIds;
+    }
+
+    @Test
+    public void testReadEntriesWithSkipDeletedEntries() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testReadEntriesWithSkipDeletedEntries",
+                initManagedLedgerConfig(defaultConfig()));
+        ledger = Mockito.spy(ledger);
+        List<Long> actualReadEntryIds = recordActualReadEntryIds(ledger);
         @Cleanup
         ManagedCursor cursor = ledger.openCursor("c");
 
@@ -4730,8 +7889,21 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertTrue(cursorReadPosition.getLedgerId() == expectReadPosition.getLedgerId()
                 && cursorReadPosition.getEntryId() == expectReadPosition.getEntryId());
 
-        assertEquals(readEntries.size(), actualReadEntryIds.size());
-        assertEquals(entries - deletedPositions.size(), actualReadEntryIds.size());
+        // Small holes of deleted entries are read through instead of splitting the range when
+        // batch reads are enabled, so the bookie reads include the deleted entries inside the
+        // merged holes while those entries are filtered out before delivery.
+        assertEquals(entries - deletedPositions.size(), readEntries.size());
+        Set<Long> deliveredEntryIds = new HashSet<>();
+        for (Entry entry : readEntries) {
+            deliveredEntryIds.add(entry.getEntryId());
+        }
+        // no entry is delivered twice
+        assertEquals(readEntries.size(), deliveredEntryIds.size());
+        // every fetched entry is either delivered or a deleted entry read through a merged hole
+        for (long actualReadEntryId : actualReadEntryIds) {
+            assertTrue(deliveredEntryIds.contains(actualReadEntryId)
+                    || deletedPositions.contains(map.get((int) actualReadEntryId)));
+        }
         for (Entry entry : readEntries) {
             long entryId = entry.getEntryId();
             assertTrue(actualReadEntryIds.contains(entryId));
@@ -4743,21 +7915,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     public void testReadEntriesWithSkipDeletedEntriesAndWithSkipConditions() throws Exception {
         @Cleanup
         ManagedLedgerImpl ledger = (ManagedLedgerImpl)
-                factory.open("testReadEntriesWithSkipDeletedEntriesAndWithSkipConditions");
+                factory.open("testReadEntriesWithSkipDeletedEntriesAndWithSkipConditions",
+                        initManagedLedgerConfig(defaultConfig()));
         ledger = Mockito.spy(ledger);
 
-        List<Long> actualReadEntryIds = new ArrayList<>();
-        Mockito.doAnswer(inv -> {
-                    long start = inv.getArgument(1);
-                    long end = inv.getArgument(2);
-                    for (long i = start; i <= end; i++) {
-                        actualReadEntryIds.add(i);
-                    }
-                    return inv.callRealMethod();
-                })
-                .when(ledger)
-                .asyncReadEntry(Mockito.any(ReadHandle.class), Mockito.anyLong(),
-                        Mockito.anyLong(), Mockito.any(), Mockito.any());
+        List<Long> actualReadEntryIds = recordActualReadEntryIds(ledger);
         @Cleanup
         ManagedCursor cursor = ledger.openCursor("c");
 
@@ -4820,8 +7982,23 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         f1.get();
 
 
-        assertEquals(actualReadEntryIds.size(), readEntries.size());
-        assertEquals(entries - deletedPositions.size() - skippedPositions.size(), actualReadEntryIds.size());
+        // Small holes of deleted or skipped entries are read through instead of splitting the
+        // range when batch reads are enabled, so the bookie reads include the deleted and
+        // skipped entries inside the merged holes while those entries are filtered out before
+        // delivery.
+        assertEquals(entries - deletedPositions.size() - skippedPositions.size(), readEntries.size());
+        Set<Long> deliveredEntryIds = new HashSet<>();
+        for (Entry entry : readEntries) {
+            deliveredEntryIds.add(entry.getEntryId());
+        }
+        // no entry is delivered twice
+        assertEquals(readEntries.size(), deliveredEntryIds.size());
+        // every fetched entry is delivered or read through a merged hole
+        for (long actualReadEntryId : actualReadEntryIds) {
+            assertTrue(deliveredEntryIds.contains(actualReadEntryId)
+                    || deletedPositions.contains(map.get((int) actualReadEntryId))
+                    || skippedPositions.contains(actualReadEntryId));
+        }
         for (Entry entry : readEntries) {
             long entryId = entry.getEntryId();
             assertTrue(actualReadEntryIds.contains(entryId));
@@ -4835,7 +8012,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testSkipNonRecoverableEntries() throws ManagedLedgerException, InterruptedException {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         int maxMessagePerLedger = 10;
         managedLedgerConfig.setMaxEntriesPerLedger(maxMessagePerLedger);
         ManagedLedger ledger = factory.open("testSkipNonRecoverableEntries", managedLedgerConfig);
@@ -4880,12 +8057,50 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
+    @Test(timeOut = 20000)
+    public void testSkipNonRecoverableEntriesDoesNotHoldCursorLockWhilePersisting() throws Exception {
+        ManagedLedger ledger = factory.open("testSkipNonRecoverableEntriesDoesNotHoldCursorLockWhilePersisting",
+                defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("my-cursor");
+        Position firstPosition = ledger.addEntry("entry-0".getBytes(Encoding));
+        Position nextPosition = ledger.addEntry("entry-1".getBytes(Encoding));
+
+        AtomicBoolean readLockAvailable = new AtomicBoolean();
+        Thread skipThread = new Thread(
+                () -> cursor.skipNonRecoverableEntries(firstPosition, nextPosition),
+                "skip-non-recoverable-entries");
+        synchronized (cursor.pendingMarkDeleteOps) {
+            skipThread.start();
+            Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> skipThread.getState() == Thread.State.BLOCKED
+                            && Arrays.stream(skipThread.getStackTrace())
+                                    .anyMatch(frame -> frame.getMethodName().equals("internalAsyncMarkDelete")));
+            if (cursor.lock.readLock().tryLock()) {
+                try {
+                    readLockAvailable.set(true);
+                } finally {
+                    cursor.lock.readLock().unlock();
+                }
+            }
+        }
+
+        skipThread.join(TimeUnit.SECONDS.toMillis(5));
+        assertFalse(skipThread.isAlive(), "skip thread did not finish");
+        Awaitility.await().atMost(Duration.ofSeconds(5))
+                .until(() -> cursor.getStats().getPersistLedgerSucceed() > 0);
+        assertTrue(readLockAvailable.get(),
+                "skipNonRecoverableEntries must not hold the cursor lock while waiting to persist mark-delete");
+
+        cursor.close();
+        ledger.close();
+    }
+
     @Test
     public void testRecoverCursorWithTerminateManagedLedger() throws Exception {
         String mlName = "my_test_ledger";
         String cursorName = "c1";
 
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(mlName, config);
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor(cursorName);
 
@@ -4942,7 +8157,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFindNewestMatching_SearchAllAvailableEntries_ByStartAndEnd() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setMaxEntriesPerLedger(2);
         managedLedgerConfig.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
         @Cleanup
@@ -4990,7 +8205,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertNotNull(positionRef.get());
         assertEquals(positionRef.get(), position1);
 
-        // find the newest entry with start
+        // find the newest entry with star
         AtomicBoolean failed1 = new AtomicBoolean(false);
         CountDownLatch latch1 = new CountDownLatch(1);
         AtomicReference<Position> positionRef1 = new AtomicReference<>();
@@ -5097,7 +8312,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFindNewestMatching_SearchActiveEntries_ByStartAndEnd() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setMaxEntriesPerLedger(2);
         managedLedgerConfig.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
         @Cleanup
@@ -5147,7 +8362,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertNotNull(positionRef.get());
         assertEquals(positionRef.get(), position3);
 
-        // find the newest entry with start
+        // find the newest entry with star
         AtomicBoolean failed1 = new AtomicBoolean(false);
         CountDownLatch latch1 = new CountDownLatch(1);
         AtomicReference<Position> positionRef1 = new AtomicReference<>();
@@ -5255,7 +8470,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testDeleteBatchedMessageWithEmptyAckSet() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setDeletionAtBatchIndexLevelEnabled(false);
         ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open("testDeleteBatchedMessageWithEmptyAckSet",
             managedLedgerConfig);
@@ -5269,9 +8484,56 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testDeleteWholeEntryOnce() throws Exception {
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
+        managedLedgerConfig.setDeletionAtBatchIndexLevelEnabled(true);
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open("testDeleteWholeEntryOnce", managedLedgerConfig);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ml.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            positions.add(ml.addEntry(new byte[1]));
+        }
+        long consumed = cursor.getMessagesConsumedCounter();
+
+        // Deleting an entry twice counts it once and leaves the deleted messages as they were
+        cursor.delete(positions.get(2));
+        assertEquals(cursor.getMessagesConsumedCounter(), consumed + 1);
+        String deleted = cursor.getIndividuallyDeletedMessagesSet().toString();
+        cursor.delete(positions.get(2));
+        assertEquals(cursor.getMessagesConsumedCounter(), consumed + 1);
+        assertEquals(cursor.getIndividuallyDeletedMessagesSet().toString(), deleted);
+
+        // A batch acknowledged in part, and then as a whole
+        Position batch = positions.get(1);
+        cursor.delete(AckSetStateUtil.createPositionWithAckSet(batch.getLedgerId(), batch.getEntryId(),
+                new long[]{0b1110L}));
+        assertNotNull(cursor.getBatchPositionAckSet(batch));
+        assertFalse(cursor.isMessageDeleted(batch));
+        cursor.delete(batch);
+        assertNull(cursor.getBatchPositionAckSet(batch));
+        assertTrue(cursor.isMessageDeleted(batch));
+        assertEquals(cursor.getMessagesConsumedCounter(), consumed + 2);
+
+        // An entry at or before the mark-delete position was deleted already
+        cursor.markDelete(positions.get(0));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(2));
+        long consumedBeforeDeletingAgain = cursor.getMessagesConsumedCounter();
+        cursor.delete(positions.get(1));
+        cursor.delete(positions.get(2));
+        assertEquals(cursor.getMessagesConsumedCounter(), consumedBeforeDeletingAgain);
+        assertTrue(cursor.getIndividuallyDeletedMessagesSet().isEmpty());
+
+        // In one call: an entry twice and one before the mark-delete position count once
+        cursor.delete(List.of(positions.get(3), positions.get(3), positions.get(1)));
+        assertEquals(cursor.getMessagesConsumedCounter(), consumedBeforeDeletingAgain + 1);
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(3));
+        ml.delete();
+    }
+
+    @Test
     public void testEstimateEntryCountBySize() throws Exception {
         final String mlName = "ml-" + UUID.randomUUID().toString().replaceAll("-", "");
-        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(mlName);
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
         int maxEntries = Integer.MAX_VALUE;
         long entryCount0 =
                 estimateEntryCountByBytesSize(maxEntries, 16,
@@ -5297,8 +8559,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             ml.addEntry(new byte[]{1, 2, 3, 4});
         }
         long ledger3 = ml.getCurrentLedger().getId();
-        MLDataFormats.ManagedLedgerInfo.LedgerInfo ledgerInfo1 = ml.getLedgersInfo().get(ledger1);
-        MLDataFormats.ManagedLedgerInfo.LedgerInfo ledgerInfo2 = ml.getLedgersInfo().get(ledger2);
+        ManagedLedgerInfo.LedgerInfo ledgerInfo1 = ml.getLedgersInfo().get(ledger1);
+        ManagedLedgerInfo.LedgerInfo ledgerInfo2 = ml.getLedgersInfo().get(ledger2);
         long average1 = ledgerInfo1.getSize() / ledgerInfo1.getEntries() + BOOKKEEPER_READ_OVERHEAD_PER_ENTRY;
         long average2 = ledgerInfo2.getSize() / ledgerInfo2.getEntries() + BOOKKEEPER_READ_OVERHEAD_PER_ENTRY;
         long average3 = ml.getCurrentLedgerSize() / ml.getCurrentLedgerEntries() + BOOKKEEPER_READ_OVERHEAD_PER_ENTRY;
@@ -5358,7 +8620,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testApplyMaxSizeCap() throws Exception {
-        var ml = factory.open("testApplyMaxSizeCap");
+        var ml = factory.open("testApplyMaxSizeCap", initManagedLedgerConfig(defaultConfig()));
         var cursor = ml.openCursor("c1");
         ml.addEntry(new byte[1000]);
         assertEquals(cursor.applyMaxSizeCap(200, Long.MAX_VALUE), 200);
@@ -5368,7 +8630,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testCallbackTimes() throws Exception {
-        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open("testCallbackTimes");
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open("testCallbackTimes",
+                initManagedLedgerConfig(defaultConfig()));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ml.openCursor("c1");
         Position position1 = ml.addEntry(new byte[1]);
         Position position2 = ml.addEntry(new byte[2]);
@@ -5396,17 +8659,17 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     void testForceCursorRecovery() throws Exception {
-        TestPulsarMockBookKeeper bk = new TestPulsarMockBookKeeper(executor);
+        TestPulsarMockBookKeeper bk = new TestPulsarMockBookKeeper(bkExecutor);
         factory.shutdown();
         factory = new ManagedLedgerFactoryImpl(metadataStore, bk);
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setLedgerForceRecovery(true);
         ManagedLedger ledger = factory.open("my_test_ledger", config);
         ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
         ledger.addEntry("entry-1".getBytes(Encoding));
         long invalidLedger = -1L;
         bk.setErrorCodeMap(invalidLedger, BKException.Code.BookieHandleNotAvailableException);
-        ManagedCursorInfo info = ManagedCursorInfo.newBuilder().setCursorsLedgerId(invalidLedger).build();
+        ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(invalidLedger);
         CountDownLatch latch = new CountDownLatch(1);
         MutableBoolean recovered = new MutableBoolean(false);
         VoidCallback callback = new VoidCallback() {
@@ -5445,7 +8708,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
                         @Override
                         public Iterator<org.apache.bookkeeper.client.api.LedgerEntry> iterator() {
-                            return EmptyIterator.INSTANCE;
+                            return EmptyIterator.emptyIterator();
                         }
 
                         @Override
@@ -5458,7 +8721,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 }
             }
         });
-        final var ml = factory.open("testReadNoEntries");
+        final var ml = factory.open("testReadNoEntries", initManagedLedgerConfig(defaultConfig()));
         final var cursor = ml.openCursor("cursor");
         cursor.setInactive(); // disable caching when adding entries
         for (int i = 0; i < 10; i++) {
@@ -5475,7 +8738,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testSkipOpenLedgerFullyAcked() throws Exception {
-        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        ManagedLedgerConfig managedLedgerConfig = defaultConfig();
         managedLedgerConfig.setMaxEntriesPerLedger(10);
         managedLedgerConfig.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
         ManagedLedger ledger = factory.open("testSkipOpenLedgerFullyAcked", managedLedgerConfig);
@@ -5507,7 +8770,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         long firstLedgerId = positions.get(0).getLedgerId();
         long secondLedgerId = positions.get(10).getLedgerId();
-        log.info("First ledger id is {}, Second ledger id is {}", firstLedgerId, secondLedgerId);
+        log.info().attr("firstLedgerId", firstLedgerId).attr("secondLedgerId", secondLedgerId).log("Ledger IDs");
 
         ManagedLedgerImpl spyLedger = spy(ledgerImpl);
 
@@ -5528,12 +8791,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
             @Override
             public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-                log.error("Read failed", exception);
+                log.error().exception(exception).log("Read failed");
                 readLatch.countDown();
             }
         };
 
-        OpReadEntry opReadEntry = OpReadEntry.create(cursorImpl, readPosition, 5, callback, null, null, null, true);
+        OpReadEntry opReadEntry = OpReadEntry.create(cursorImpl, readPosition, 5, NO_MAX_SIZE_LIMIT, callback, null,
+                null, null, true);
 
         spyLedger.asyncReadEntries(opReadEntry);
 
@@ -5546,7 +8810,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testConcurrentRead() throws Exception {
-        final var config = new ManagedLedgerConfig();
+        final var config = defaultConfig();
         config.setReadEntryTimeoutSeconds(0);
         config.setNewEntriesCheckDelayInMillis(1000);
         @Cleanup final var ledger = factory.open("testConcurrentRead", config);
@@ -5566,9 +8830,1046 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(future1.get(2, TimeUnit.SECONDS).get(0).getData(), "msg".getBytes());
     }
 
+    @Test(timeOut = 20000)
+    public void testAsyncMarkDeleteMoveToNextLedgerInNonRolloverScenario() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        int maxEntriesPerLedger = 10;
+        config.setMaxEntriesPerLedger(maxEntriesPerLedger);
+        ManagedLedger ledger = factory.open("async_mark_delete_move_to_next_ledger_in_non_rollover_test", config);
+        final ManagedCursor c1 = ledger.openCursor("c1");
+
+        final int addEntryNum = 101;
+        final CountDownLatch addEntryLatch = new CountDownLatch(addEntryNum);
+        AtomicReference<Position> secondLastPosition = new AtomicReference<>();
+        AtomicReference<Position> lastPosition = new AtomicReference<>();
+        for (int i = 0; i < addEntryNum; i++) {
+            String entryStr = "entry-" + i;
+            int index = i;
+            ledger.asyncAddEntry(entryStr.getBytes(Encoding), new AddEntryCallback() {
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    if (index == addEntryNum - 2) {
+                        secondLastPosition.set(position);
+                    }
+                    lastPosition.set(position);
+                    addEntryLatch.countDown();
+                }
+            }, null);
+        }
+        addEntryLatch.await();
+
+        assertEquals(ledger.getNumberOfEntries(), addEntryNum);
+        assertEquals(secondLastPosition.get().getEntryId(), maxEntriesPerLedger - 1);
+        assertEquals(lastPosition.get().getEntryId(), addEntryNum % maxEntriesPerLedger - 1);
+
+        final CountDownLatch c1MarkDeleteLatch = new CountDownLatch(1);
+        c1.asyncMarkDelete(secondLastPosition.get(), new MarkDeleteCallback() {
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+            }
+
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                c1MarkDeleteLatch.countDown();
+            }
+        }, null);
+        c1MarkDeleteLatch.await();
+
+        assertEquals(c1.getNumberOfEntries(), 1);
+        // Should move to lastPositionLedgerId:-1 since entries in secondLastPositionLedger are all consumed.
+        assertEquals(c1.getMarkDeletedPosition(),
+                PositionFactory.create(lastPosition.get().getLedgerId(), -1));
+
+        // Reopen
+        @Cleanup("shutdown") ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ledger = factory2.open("async_mark_delete_move_to_next_ledger_in_non_rollover_test");
+        ManagedCursor c2 = ledger.openCursor("c1");
+
+        assertEquals(c2.getNumberOfEntries(), 1);
+        assertEquals(c2.getMarkDeletedPosition(),
+                PositionFactory.create(lastPosition.get().getLedgerId(), -1));
+
+        final CountDownLatch c2MarkDeleteLatch = new CountDownLatch(1);
+        c2.asyncMarkDelete(lastPosition.get(), new MarkDeleteCallback() {
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+            }
+
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                c2MarkDeleteLatch.countDown();
+            }
+        }, null);
+        c2MarkDeleteLatch.await();
+
+        assertEquals(c2.getNumberOfEntries(), 0);
+        // Should move to nextLedgerId:-1 since entries in lastPositionLedger are all consumed.
+        // Here we can guarantee next ledger is created since the asyncOpenLedger guarantees this order.
+        assertThat(c2.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(ledger.getLedgersInfo().lastKey(), -1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAsyncMarkDeleteMayMoveToNextLedgerInRolloverScenario() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        // Make sure acked ledgers will never be trimmed in this test.
+        config.setMaxEntriesPerLedger(10);
+        config.setRetentionTime(1, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(5);
+        ManagedLedger ledger = factory.open("async_mark_delete_may_move_to_next_ledger_in_non_rollover_test", config);
+        final ManagedCursor c1 = ledger.openCursor("c1");
+        final AtomicReference<Position> lastPosition = new AtomicReference<>();
+
+        final int num = 100;
+        final CountDownLatch addEntryLatch = new CountDownLatch(num);
+        for (int i = 0; i < num; i++) {
+            ledger.asyncAddEntry("entry".getBytes(Encoding), new AddEntryCallback() {
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    lastPosition.set(position);
+                    c1.asyncMarkDelete(position, new MarkDeleteCallback() {
+                        @Override
+                        public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                        }
+
+                        @Override
+                        public void markDeleteComplete(Object ctx) {
+                            addEntryLatch.countDown();
+                        }
+                    }, null);
+                }
+            }, null);
+        }
+        addEntryLatch.await();
+
+        assertEquals(c1.getNumberOfEntries(), 0);
+        assertThat(c1.getMarkDeletedPosition()).isGreaterThanOrEqualTo(lastPosition.get());
+
+        // Reopen
+        @Cleanup("shutdown") ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedger newLedger = ManagedLedgerTestUtil.retry(
+                () -> factory2.open("async_mark_delete_may_move_to_next_ledger_in_non_rollover_test"));
+        ManagedCursor c2 = newLedger.openCursor("c1");
+
+        assertEquals(c2.getNumberOfEntries(), 0);
+        assertThat(c2.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(newLedger.getLedgersInfo().lastKey(), -1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAsyncMarkDeleteMoveToNextLedgerOneByOne() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        int maxEntriesPerLedger = 10;
+        config.setMaxEntriesPerLedger(maxEntriesPerLedger);
+        ManagedLedger ledger = factory.open("async_mark_delete_move_to_next_ledger_one_by_one_test", config);
+        final ManagedCursor c1 = ledger.openCursor("c1");
+        final AtomicReference<Position> lastPosition = new AtomicReference<>();
+
+        final int entryNum = 101;
+        final CountDownLatch addEntryLatch = new CountDownLatch(entryNum);
+        Deque<Position> positions = new ConcurrentLinkedDeque<>();
+        for (int i = 0; i < entryNum; i++) {
+            ledger.asyncAddEntry("entry".getBytes(Encoding), new AddEntryCallback() {
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    lastPosition.set(position);
+                    positions.offer(position);
+                    addEntryLatch.countDown();
+                }
+            }, null);
+        }
+        addEntryLatch.await();
+
+        for (int i = 0; i < entryNum; i++) {
+            CountDownLatch markDeleteLatch = new CountDownLatch(1);
+            Position position = positions.poll();
+            c1.asyncMarkDelete(position, new MarkDeleteCallback() {
+                @Override
+                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void markDeleteComplete(Object ctx) {
+                    markDeleteLatch.countDown();
+                }
+            }, null);
+            markDeleteLatch.await();
+            assertEquals(c1.getNumberOfEntries(), entryNum - i - 1);
+            if ((i + 1) % maxEntriesPerLedger == 0) {
+                assertThat(c1.getMarkDeletedPosition()).isGreaterThan(position);
+            } else {
+                assertThat(c1.getMarkDeletedPosition()).isEqualByComparingTo(position);
+            }
+        }
+
+        // Reopen
+        @Cleanup("shutdown") ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedger newLedger = ManagedLedgerTestUtil.retry(
+                () -> factory2.open("async_mark_delete_move_to_next_ledger_one_by_one_test"));
+        ManagedCursor c2 = newLedger.openCursor("c1");
+        assertEquals(c2.getNumberOfEntries(), 0);
+        assertThat(c2.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(newLedger.getLedgersInfo().lastKey(), -1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAsyncMarkDeleteNextLedgerMinusOneEntryIdPosition() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        int maxEntriesPerLedger = 10;
+        config.setMaxEntriesPerLedger(maxEntriesPerLedger);
+        ManagedLedger ledger = factory.open("async_mark_delete_next_ledger_minus_one_entry_id_test", config);
+        final ManagedCursor c1 = ledger.openCursor("c1");
+
+        final int entryNum = 100;
+        for (int i = 0; i < entryNum / maxEntriesPerLedger; i++) {
+            final CountDownLatch addEntryLatch = new CountDownLatch(maxEntriesPerLedger);
+            for (int j = 0; j < maxEntriesPerLedger; j++) {
+                ledger.asyncAddEntry("entry".getBytes(Encoding), new AddEntryCallback() {
+                    @Override
+                    public void addFailed(ManagedLedgerException exception, Object ctx) {
+                    }
+
+                    @Override
+                    public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                        addEntryLatch.countDown();
+                    }
+                }, null);
+            }
+            addEntryLatch.await();
+
+            // Wait for new ledger creation completed.
+            Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfo().size()).isEqualTo(2));
+
+            long ledgerId = ledger.getLedgersInfo().firstEntry().getValue().getLedgerId();
+            Position firstEntryPosition = PositionFactory.create(ledgerId, 0);
+            c1.markDelete(firstEntryPosition);
+            assertThat(c1.getMarkDeletedPosition()).isEqualTo(firstEntryPosition);
+
+            Long nextLedgerId = ledger.getLedgersInfo().lastEntry().getKey();
+            Position markDeletePosition = PositionFactory.create(nextLedgerId, -1);
+            CountDownLatch markDeleteLatch = new CountDownLatch(1);
+            c1.asyncMarkDelete(markDeletePosition, new MarkDeleteCallback() {
+                @Override
+                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                }
+
+                @Override
+                public void markDeleteComplete(Object ctx) {
+                    markDeleteLatch.countDown();
+                }
+            }, null);
+            markDeleteLatch.await();
+            assertEquals(c1.getNumberOfEntries(), 0);
+            assertThat(c1.getMarkDeletedPosition()).isEqualByComparingTo(markDeletePosition);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    void testMarkDeletePreviousLacManyTimesInRolloverScenario() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(1);
+        // Set retention in order to not trim ledger.
+        config.setRetentionTime(20, TimeUnit.SECONDS);
+        config.setRetentionSizeInMB(1);
+
+        ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) factory.open("testMarkDeletePreviousLacManyTimesInRolloverScenario", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        Position position = ledger.addEntry("entry1".getBytes(Encoding));
+        cursor.markDelete(position);
+
+        // Wait for new ledger created.
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfo().size()).isEqualTo(2));
+
+        int markDeleteTimes = 10;
+        for (int i = 0; i < markDeleteTimes; i++) {
+            cursor.markDelete(position);
+        }
+
+        assertThat(cursor.getMarkDeletedPosition()).isEqualByComparingTo(
+                PositionFactory.create(ledger.getLedgersInfo().lastKey(), -1));
+    }
+
+    @Test
+    void testMarkDeletePositionNeverExceedLacOrNextLedgerMinusOneEntryIdPos() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        int maxEntriesPerLedger = 1;
+        config.setMaxEntriesPerLedger(maxEntriesPerLedger);
+        config.setRetentionTime(0, TimeUnit.MILLISECONDS);
+        config.setRetentionSizeInMB(0);
+
+        ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) factory.open("testMarkDeletePositionNeverExceedLacOrNextLedgerMinusOneEntryIdPos",
+                        config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position p3 = ledger.addEntry("entry-3".getBytes(Encoding));
+
+        // Wait for new ledger created.
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfo().size()).isEqualTo(4));
+        long emptyLedgerId = ledger.getLedgersInfo().lastEntry().getValue().getLedgerId();
+
+        cursor.markDelete(p1);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(PositionFactory.create(p2.getLedgerId(), -1));
+
+        // If requestMarkDeleteLedgerId < lacLedgerId and the requested entryId is one past the last entry,
+        // we move markDeletePosition to nextLedgerId:-1.
+        Position lastEntryPlusOnePos = PositionFactory.create(p2.getLedgerId(), p2.getEntryId() + 1);
+        cursor.markDelete(lastEntryPlusOnePos);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(PositionFactory.create(p3.getLedgerId(), -1));
+
+        // But we can not mark delete emptyLedgerId:1, since it is a valid entry position.
+        Position invalidMarkDeletePos = PositionFactory.create(emptyLedgerId, 1);
+        Throwable thrown = expectThrows(ManagedLedgerException.class, () -> {
+            cursor.markDelete(invalidMarkDeletePos);
+        });
+        assertThat(thrown.getMessage()).contains("Invalid mark deleted position");
+    }
+
+    @Test(timeOut = 20000)
+    public void testMarkDeleteOnePastEndWithEmptyNextLedger() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2);
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("onePastEndWithEmptyNextLedger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+
+        ledger.addEntry("entry-0".getBytes(Encoding));
+        Position lastInA = ledger.addEntry("entry-1".getBytes(Encoding));
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.getLedgersInfo()).hasSize(2);
+            assertThat(ledger.getCurrentLedgerEntries()).isZero();
+        });
+        assertThat(lastInA.getEntryId()).isEqualTo(1L);
+        assertThat(ledger.getLastConfirmedEntry()).isEqualTo(lastInA);
+        long nextLedgerId = ledger.getLedgersInfo().lastKey();
+
+        cursor.markDelete(PositionFactory.create(lastInA.getLedgerId(), 2));
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(PositionFactory.create(nextLedgerId, -1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAsyncMarkDeleteBatchOnLastEntryOfRolledOverLedger() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(2);
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        // Set retention in order to not trim ledger.
+        config.setRetentionTime(20, TimeUnit.SECONDS);
+        config.setRetentionSizeInMB(1);
+
+        ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) factory.open("testAsyncMarkDeleteBatchOnLastEntryOfRolledOverLedger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
+
+        // Wait for new ledger created.
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfo().size()).isEqualTo(2));
+        long nextLedgerId = ledger.getLedgersInfo().lastKey();
+
+        // The last entry of the rolled-over ledger is a batch of 10 with indexes 5..9 not acked yet.
+        int batchSize = 10;
+        BitSet unackedIndexes = new BitSet(batchSize);
+        unackedIndexes.set(5, batchSize);
+        cursor.markDelete(AckSetStateUtil.createPositionWithAckSet(p2.getLedgerId(), p2.getEntryId(),
+                unackedIndexes.toLongArray()));
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(p1);
+        assertThat(cursor.getDeletedBatchIndexesAsLongArray(p2)).isNotNull();
+
+        // Once the whole batch is acked, the ledger is fully consumed.
+        cursor.markDelete(AckSetStateUtil.createPositionWithAckSet(p2.getLedgerId(), p2.getEntryId(),
+                new long[0]));
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(PositionFactory.create(nextLedgerId, -1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testAsyncMarkDeleteNeverLoseProperties() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(3);
+        config.setRetentionTime(20, TimeUnit.SECONDS);
+        config.setRetentionSizeInMB(5);
+
+        @Cleanup ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) factory.open("testAsyncMarkDeleteNeverLoseProperties", config);
+        @Cleanup ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        int numMessages = 20;
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < numMessages; i++) {
+            Position pos = ledger.addEntry("entry-1".getBytes(Encoding));
+            positions.add(pos);
+        }
+
+        String propertyKey = "test-property";
+        CountDownLatch latch = new CountDownLatch(numMessages);
+        for (int i = 0; i < numMessages; i++) {
+            Map<String, Long> properties = new HashMap<>();
+            properties.put(propertyKey, (long) i);
+            cursor.asyncMarkDelete(positions.get(i), properties, new MarkDeleteCallback() {
+                @Override
+                public void markDeleteComplete(Object ctx) {
+                    latch.countDown();
+                }
+
+                @Override
+                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                    fail("Mark delete should succeed");
+                }
+            }, null);
+        }
+
+        latch.await();
+
+        int lastIndex = numMessages - 1;
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(lastIndex));
+        Map<String, Long> properties = cursor.getProperties();
+        assertEquals(properties.size(), 1);
+        assertEquals(properties.get(propertyKey), lastIndex);
+    }
+
+    @Test(timeOut = 20000)
+    public void testAsyncDeleteNeverLoseMarkDeleteProperties() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(11);
+
+        @Cleanup ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) factory.open("testAsyncDeleteNeverLoseMarkDeleteProperty", config);
+        @Cleanup ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        int numMessages = 10;
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < numMessages; i++) {
+            Position pos = ledger.addEntry("entry-1".getBytes(Encoding));
+            positions.add(pos);
+        }
+
+        String propertyKey = "test-property";
+        CountDownLatch latch = new CountDownLatch(numMessages);
+        for (int i = 0; i < numMessages - 1; i++) {
+            Map<String, Long> properties = new HashMap<>();
+            properties.put(propertyKey, (long) i);
+            cursor.asyncMarkDelete(positions.get(i), properties, new MarkDeleteCallback() {
+                @Override
+                public void markDeleteComplete(Object ctx) {
+                    latch.countDown();
+                }
+
+                @Override
+                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                    fail("Mark delete should succeed");
+                }
+            }, null);
+        }
+
+        int lastIndex = numMessages - 1;
+        cursor.asyncDelete(positions.get(lastIndex), new DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+                latch.countDown();
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+                fail("Delete should succeed");
+            }
+        }, null);
+
+        latch.await();
+
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(lastIndex));
+        Map<String, Long> properties = cursor.getProperties();
+        assertEquals(properties.size(), 1);
+        assertEquals(properties.get(propertyKey), lastIndex - 1);
+    }
+
+    @DataProvider(name = "rangesTruncationScenarios")
+    public static Object[][] rangesTruncationScenarios() {
+        // maxRanges, totalEntries, shouldTruncate, persistIndividualAckAsLongArray.
+        return new Object[][] {
+                { 5, 16, true, false },   // 8 ack holes, above limit 5 → truncation
+                { 10, 6, false, false },  // 3 ack holes, limit 10 → no truncation
+                { 5, 6, false, false },   // 3 ack holes, limit 5 → no truncation
+                { 5, 16, true, true },
+                { 10, 6, false, true },
+                { 5, 6, false, true },
+        };
+    }
+
+    @Test(timeOut = 20000, dataProvider = "rangesTruncationScenarios")
+    public void testPersistUnackedRangesTruncatedCounter(int maxRanges, int totalEntries, boolean shouldTruncate,
+                                                       boolean persistIndividualAckAsLongArray) throws Exception {
+        @Cleanup
+        InMemoryMetricReader metricReader = InMemoryMetricReader.create();
+        @Cleanup
+        var openTelemetry = AutoConfiguredOpenTelemetrySdk.builder()
+                .disableShutdownHook()
+                .addPropertiesSupplier(() -> Map.of("otel.metrics.exporter", "none",
+                        "otel.traces.exporter", "none",
+                        "otel.logs.exporter", "none"))
+                .addMeterProviderCustomizer((builder, __) -> builder.registerMetricReader(metricReader))
+                .build()
+                .getOpenTelemetrySdk();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl otelFactory = new ManagedLedgerFactoryImpl(
+                metadataStore,
+                (policyConfig) -> CompletableFuture.completedFuture(bkc),
+                new ManagedLedgerFactoryConfig(), NullStatsLogger.INSTANCE, openTelemetry);
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxUnackedRangesToPersist(maxRanges);
+        config.setPersistIndividualAckAsLongArray(persistIndividualAckAsLongArray);
+        // Spread the eight holes over four ledgers to expose a partial bitmap on the old implementation.
+        config.setMaxEntriesPerLedger(4);
+        // Force persistence through the ledger path (not metadata store).
+        config.setMaxUnackedRangesToPersistInMetadataStore(0);
+
+        String ledgerName = "my-tenant/my-ns/persistent/test-persist-unacked-ranges-truncated-" + UUID.randomUUID();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < totalEntries; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        // Ack alternating positions to create ack holes in the cursor.
+        for (int i = 1; i < positions.size(); i += 2) {
+            cursor.delete(positions.get(i));
+        }
+
+        ledger.close();
+
+        long truncationCount = metricReader.collectAllMetrics().stream()
+                .filter(m -> OpenTelemetryManagedCursorStats.PERSIST_UNACKED_RANGES_TRUNCATED.equals(m.getName()))
+                .flatMap(m -> m.getLongSumData().getPoints().stream())
+                .mapToLong(point -> point.getValue())
+                .sum();
+
+        // Direction only: persist cadence during close() is not a stable contract.
+        if (shouldTruncate) {
+            assertTrue(truncationCount >= 1, "expected truncation, was " + truncationCount);
+
+            ManagedLedgerImpl reopened = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
+            ManagedCursorImpl recovered = (ManagedCursorImpl) reopened.openCursor("c1");
+            assertEquals(recovered.getIndividuallyDeletedMessagesSet().asRanges().size(), maxRanges,
+                    "persisted range count must equal maxRanges");
+        } else {
+            assertEquals(truncationCount, 0L, "expected no truncation, was " + truncationCount);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testLargeBitmapFallsBackToCompleteMessageRangesAndRecoversThem() throws Exception {
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(1024)
+                .setMaxUnackedRangesToPersist(3)
+                .setMaxUnackedRangesToPersistInMetadataStore(0)
+                .setPersistIndividualAckAsLongArray(true)
+                .setThrottleMarkDelete(0);
+        String ledgerName = "large_bitmap_falls_back_to_complete_message_ranges";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 2048; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        // Leave the first message unacknowledged to pin mark-delete across both ledgers.
+        cursor.delete(positions.subList(1, positions.size()));
+        assertEquals(cursor.getIndividuallyDeletedMessagesSet().size(), 2);
+        assertTrue(cursor.isCursorDataFullyPersistable());
+
+        long lastCursorEntry = cursor.cursorLedger.getLastAddConfirmed();
+        byte[] data = cursor.cursorLedger.readEntries(lastCursorEntry, lastCursorEntry).nextElement().getEntry();
+        PositionInfo persisted = new PositionInfo();
+        persisted.parseFrom(data);
+        assertEquals(persisted.getIndividualDeletedMessageRangesCount(), 0);
+        assertEquals(persisted.getIndividualDeletedMessagesCount(), 2,
+                "large bitmaps must fall back to complete, untruncated message ranges");
+        assertTrue(data.length < 1024, "the snapshot should contain endpoints rather than dense arrays");
+        ledger.close();
+
+        ManagedLedgerImpl recoveredLedger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl recovered = (ManagedCursorImpl) recoveredLedger.openCursor("c1");
+        assertFalse(recovered.isMessageDeleted(positions.get(0)));
+        for (Position position : positions.subList(1, positions.size())) {
+            assertTrue(recovered.isMessageDeleted(position));
+        }
+        assertEquals(recovered.getNumberOfEntriesInBacklog(true), 1L);
+        recoveredLedger.close();
+    }
+
+    @Test(timeOut = 20000)
+    public void testBitmapRangeBudgetPersistsAllAckRangesAndRecoversThem() throws Exception {
+        String ledgerName = "bitmap_range_budget_preserves_all_ack_ranges";
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(4)
+                .setMaxUnackedRangesToPersist(3)
+                .setMaxUnackedRangesToPersistInMetadataStore(0)
+                .setPersistIndividualAckAsLongArray(true)
+                .setThrottleMarkDelete(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        assertNotEquals(positions.get(1).getLedgerId(), positions.get(4).getLedgerId());
+
+        // Keep entry 1 unacknowledged so that later ACKs remain in individualDeletedMessages.
+        // Entry 2 is one ACK range and entries 4-6 are a second range: two ranges, four set bits.
+        cursor.markDelete(positions.get(0));
+        cursor.delete(List.of(positions.get(2), positions.get(4), positions.get(5), positions.get(6)));
+        assertEquals(cursor.getIndividuallyDeletedMessagesSet().size(), 2);
+        assertTrue(cursor.isMessageDeleted(positions.get(2)));
+        assertTrue(cursor.isMessageDeleted(positions.get(6)));
+        assertFalse(cursor.isMessageDeleted(positions.get(1)));
+        assertTrue(cursor.isCursorDataFullyPersistable());
+
+        long lastCursorEntry = cursor.cursorLedger.getLastAddConfirmed();
+        PositionInfo persisted = new PositionInfo();
+        persisted.parseFrom(cursor.cursorLedger.readEntries(lastCursorEntry, lastCursorEntry).nextElement().getEntry());
+        assertEquals(persisted.getIndividualDeletedMessagesCount(), 0,
+                "ACK ranges that fit the configured limit should use the complete bitmap snapshot");
+        assertEquals(persisted.getIndividualDeletedMessageRangesCount(), 2,
+                "both ledgers should be represented in the persisted bitmap snapshot");
+
+        long expectedBacklog = cursor.getNumberOfEntriesInBacklog(true);
+        assertEquals(expectedBacklog, 3L);
+        ledger.close();
+
+        ManagedLedgerImpl recoveredLedger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl recovered = (ManagedCursorImpl) recoveredLedger.openCursor("c1");
+        assertTrue(recovered.isMessageDeleted(positions.get(2)));
+        assertTrue(recovered.isMessageDeleted(positions.get(4)));
+        assertTrue(recovered.isMessageDeleted(positions.get(5)));
+        assertTrue(recovered.isMessageDeleted(positions.get(6)));
+        assertFalse(recovered.isMessageDeleted(positions.get(1)));
+        assertEquals(recovered.getIndividuallyDeletedMessagesSet().size(), 2);
+        assertEquals(recovered.getNumberOfEntriesInBacklog(true), expectedBacklog);
+        recoveredLedger.close();
+    }
+
+    @DataProvider(name = "batchIndexesTruncationScenarios")
+    public static Object[][] batchIndexesTruncationScenarios() {
+        // maxBatchIndexes, totalEntries, shouldTruncate.
+        return new Object[][] {
+                { 5, 16, true },   // 16 batch entries, above limit 5 → truncation
+                { 10, 6, false },  // 6 batch entries, limit 10 → no truncation
+                { 5, 5, false },   // 5 batch entries at exact limit → no truncation
+        };
+    }
+
+    @Test(timeOut = 20000, dataProvider = "batchIndexesTruncationScenarios")
+    public void testPersistBatchDeletedIndexesTruncatedCounter(int maxBatchIndexes, int totalEntries,
+            boolean shouldTruncate) throws Exception {
+        @Cleanup
+        InMemoryMetricReader metricReader = InMemoryMetricReader.create();
+        @Cleanup
+        var openTelemetry = AutoConfiguredOpenTelemetrySdk.builder()
+                .disableShutdownHook()
+                .addPropertiesSupplier(() -> Map.of("otel.metrics.exporter", "none",
+                        "otel.traces.exporter", "none",
+                        "otel.logs.exporter", "none"))
+                .addMeterProviderCustomizer((builder, __) -> builder.registerMetricReader(metricReader))
+                .build()
+                .getOpenTelemetrySdk();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl otelFactory = new ManagedLedgerFactoryImpl(
+                metadataStore,
+                (policyConfig) -> CompletableFuture.completedFuture(bkc),
+                new ManagedLedgerFactoryConfig(), NullStatsLogger.INSTANCE, openTelemetry);
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxBatchDeletedIndexToPersist(maxBatchIndexes);
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        config.setMaxUnackedRangesToPersistInMetadataStore(0);
+
+        String ledgerName = "my-tenant/my-ns/persistent/test-persist-batch-deleted-indexes-truncated-"
+                + UUID.randomUUID();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < totalEntries; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        // Partial-ack each position so it lands in batchDeletedIndexes rather than individualDeletedMessages.
+        for (Position position : positions) {
+            BitSet ackSet = new BitSet(10);
+            ackSet.set(0, 10);
+            ackSet.clear(0);
+            cursor.delete(AckSetStateUtil.createPositionWithAckSet(
+                    position.getLedgerId(), position.getEntryId(), ackSet.toLongArray()));
+        }
+
+        ledger.close();
+
+        long truncationCount = metricReader.collectAllMetrics().stream()
+                .filter(m -> OpenTelemetryManagedCursorStats.PERSIST_BATCH_DELETED_INDEXES_TRUNCATED
+                        .equals(m.getName()))
+                .flatMap(m -> m.getLongSumData().getPoints().stream())
+                .mapToLong(point -> point.getValue())
+                .sum();
+
+        // Direction only: persist cadence during close() is not a stable contract.
+        if (shouldTruncate) {
+            assertTrue(truncationCount >= 1, "expected truncation, was " + truncationCount);
+        } else {
+            assertEquals(truncationCount, 0L, "expected no truncation, was " + truncationCount);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testCompactionCursorResetNeverLoseMarkDeleteProperties() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testCompactionCursorResetNeverLoseMarkDeleteProperties",
+                defaultConfig().setMaxEntriesPerLedger(10));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("__compaction");
+        ManagedCursorImpl spyCursor = spy(cursor);
+        ledger.getCursors().removeCursor(cursor.getName());
+        ledger.getCursors().add(spyCursor, null);
+
+        ledger.addEntry("entry-1".getBytes(Encoding));
+        Position markDeletePosition = ledger.addEntry("entry-2".getBytes(Encoding));
+
+        String compactedLedgerProperty = "CompactedTopicLedger";
+        Map<String, Long> properties = Map.of(compactedLedgerProperty, 123456L);
+
+        CountDownLatch markDeleteEntered = new CountDownLatch(1);
+        CountDownLatch resetEntered = new CountDownLatch(1);
+        CountDownLatch markDeleteReturned = new CountDownLatch(1);
+        CountDownLatch markDeleteCompleted = new CountDownLatch(1);
+        CountDownLatch resetCompleted = new CountDownLatch(1);
+
+        doAnswer(invocation -> {
+            Map<String, Long> invocationProperties = invocation.getArgument(1);
+            if (invocationProperties != null && invocationProperties.containsKey(compactedLedgerProperty)) {
+                // Hold the compaction mark-delete after it enters internalAsyncMarkDelete, but before its
+                // properties can update lastMarkDeleteEntry.
+                markDeleteEntered.countDown();
+                assertTrue(resetEntered.await(5, TimeUnit.SECONDS));
+                try {
+                    return invocation.callRealMethod();
+                } finally {
+                    markDeleteReturned.countDown();
+                }
+            }
+
+            if (invocationProperties == null || invocationProperties.isEmpty()) {
+                // Let reset capture its properties argument first, then persist it only after the compaction
+                // mark-delete has completed the real internalAsyncMarkDelete call.
+                resetEntered.countDown();
+                assertTrue(markDeleteReturned.await(5, TimeUnit.SECONDS));
+                return invocation.callRealMethod();
+            }
+
+            return invocation.callRealMethod();
+        }).when(spyCursor).internalAsyncMarkDelete(any(Position.class), nullable(Map.class),
+                any(MarkDeleteCallback.class), nullable(Object.class), nullable(Runnable.class));
+
+        // Start compaction mark-delete from another thread because the spy intentionally blocks it.
+        CompletableFuture.runAsync(() -> spyCursor.asyncMarkDelete(
+                markDeletePosition, properties, new MarkDeleteCallback() {
+                    @Override
+                    public void markDeleteComplete(Object ctx) {
+                        markDeleteCompleted.countDown();
+                    }
+
+                    @Override
+                    public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                    }
+                }, null), cachedExecutor);
+
+        assertTrue(markDeleteEntered.await(5, TimeUnit.SECONDS));
+        // Reset the compaction cursor while the previous mark-delete with properties is still in progress.
+        spyCursor.asyncResetCursor(markDeletePosition, false, new AsyncCallbacks.ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                resetCompleted.countDown();
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+            }
+        });
+
+        assertTrue(markDeleteCompleted.await(5, TimeUnit.SECONDS));
+        assertTrue(resetCompleted.await(5, TimeUnit.SECONDS));
+
+        assertEquals(spyCursor.getMarkDeletedPosition(), markDeletePosition);
+        assertEquals(spyCursor.getProperties(), properties);
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetCursorIsNotDroppedByAckQueuedBehindIt() throws Exception {
+        CompletableFuture<Void> releaseReads = new CompletableFuture<>();
+        AtomicBoolean holdReads = new AtomicBoolean(false);
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) ->
+                holdReads.get() ? releaseReads.thenApply(__ -> entries) : CompletableFuture.completedFuture(entries));
+
+        String ledgerName = "testResetCursorIsNotDroppedByAckQueuedBehindIt";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so reads go to the bookie
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        cursor.markDelete(positions.get(4));
+
+        // Keep a read in flight, so mark-delete requests are queued
+        holdReads.set(true);
+        CompletableFuture<List<Entry>> readFuture = new CompletableFuture<>();
+        cursor.asyncReadEntries(1, new ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                readFuture.complete(entries);
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                readFuture.completeExceptionally(exception);
+            }
+        }, null, PositionFactory.LATEST);
+        Awaitility.await().until(() -> cursor.getPendingReadOpsCount() == 1);
+
+        // Queue a reset, then an ack that advances the mark-delete position behind it
+        CompletableFuture<Void> resetFuture = new CompletableFuture<>();
+        cursor.asyncResetCursor(positions.get(0), false, new AsyncCallbacks.ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                resetFuture.complete(null);
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                resetFuture.completeExceptionally(exception);
+            }
+        });
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+        cursor.asyncDelete(positions.get(5), new DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+            }
+        }, null);
+        assertEquals(cursor.pendingMarkDeleteOps.size(), 2);
+        assertEquals(cursor.pendingMarkDeleteOps.getLast().newPosition, positions.get(5));
+
+        // Completing the read flushes the queued mark-delete requests
+        releaseReads.complete(null);
+        readFuture.get(10, TimeUnit.SECONDS).forEach(Entry::release);
+        resetFuture.get(10, TimeUnit.SECONDS);
+
+        Position resetMarkDeletePosition = ((ManagedLedgerImpl) ledger).getPreviousPosition(positions.get(0));
+        assertEquals(cursor.getReadPosition(), positions.get(0));
+        assertEquals(cursor.getMarkDeletedPosition(), resetMarkDeletePosition);
+        assertEquals(cursor.getPersistentMarkDeletedPosition(), resetMarkDeletePosition);
+        assertFalse(cursor.isMessageDeleted(positions.get(5)));
+
+        // Acknowledgments after the reset are persisted
+        holdReads.set(false);
+        cursor.markDelete(positions.get(2));
+        ledger.close();
+
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getMarkDeletedPosition(), positions.get(2));
+        assertFalse(reopenedCursor.isMessageDeleted(positions.get(5)));
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testPutPropertyIsNotLostByQueuedMarkDeleteFlush() throws Exception {
+        String ledgerName = "testPutPropertyIsNotLostByQueuedMarkDeleteFlush";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+
+        // A mark-delete with properties is persisted immediately while no read is in flight, and its
+        // properties become the cursor's current properties.
+        Position firstPosition = positions.get(1);
+        Map<String, Long> properties = new HashMap<>();
+        properties.put("a", 1L);
+        cursor.markDelete(firstPosition, properties);
+        assertEquals(cursor.getProperties(), properties);
+
+        // Keep a read in flight, so the next mark-deletes are queued instead of persisted immediately.
+        cursor.readOperationStarted();
+
+        // A mark-delete queued behind the read captures the current properties {a=1} at admission time.
+        Position queuedPosition = positions.get(3);
+        CompletableFuture<Void> queuedMarkDeletePersisted = new CompletableFuture<>();
+        cursor.asyncMarkDelete(queuedPosition, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                queuedMarkDeletePersisted.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                queuedMarkDeletePersisted.completeExceptionally(exception);
+            }
+        }, null);
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+
+        // putProperty applies to the in-memory lastMarkDeleteEntry and to the queued entry.
+        assertTrue(cursor.putProperty("rs", 1L));
+        Map<String, Long> expectedProperties = new HashMap<>(properties);
+        expectedProperties.put("rs", 1L);
+        assertEquals(cursor.getProperties(), expectedProperties);
+
+        // Completing the read flushes the queued mark-delete, which now carries the new property.
+        cursor.readOperationCompleted();
+        queuedMarkDeletePersisted.get(10, TimeUnit.SECONDS);
+
+        // The property set by putProperty must be part of the next persisted cursor state, not be
+        // overwritten by the properties the queued entry captured at admission time.
+        assertEquals(cursor.getProperties().get("rs"), 1L);
+
+        // The property must also survive in the persisted (recovered) cursor state.
+        ledger.close();
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getMarkDeletedPosition(), queuedPosition);
+        assertEquals(reopenedCursor.getProperties().get("rs"), 1L);
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testRemovePropertyIsNotUndoneByQueuedMarkDeleteFlush() throws Exception {
+        String ledgerName = "testRemovePropertyIsNotUndoneByQueuedMarkDeleteFlush";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+
+        Map<String, Long> properties = new HashMap<>();
+        properties.put("a", 1L);
+        properties.put("rs", 1L);
+        cursor.markDelete(positions.get(1), properties);
+        assertEquals(cursor.getProperties(), properties);
+
+        cursor.readOperationStarted();
+
+        Position queuedPosition = positions.get(3);
+        CompletableFuture<Void> queuedMarkDeletePersisted = new CompletableFuture<>();
+        cursor.asyncMarkDelete(queuedPosition, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                queuedMarkDeletePersisted.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                queuedMarkDeletePersisted.completeExceptionally(exception);
+            }
+        }, null);
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+
+        assertTrue(cursor.removeProperty("rs"));
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
+
+        cursor.readOperationCompleted();
+        queuedMarkDeletePersisted.get(10, TimeUnit.SECONDS);
+
+        // The removed property must not be written back by the entry queued before the removal.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
+
+        ledger.close();
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getMarkDeletedPosition(), queuedPosition);
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testPutPropertyDoesNotChangeQueuedCursorReset() throws Exception {
+        String ledgerName = "testPutPropertyDoesNotChangeQueuedCursorReset";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+
+        cursor.markDelete(positions.get(3), Map.of("a", 1L));
+
+        // With a read in flight, the reset is queued instead of persisted immediately.
+        cursor.readOperationStarted();
+        CompletableFuture<Void> resetDone = new CompletableFuture<>();
+        cursor.asyncResetCursor(positions.get(1), false, new AsyncCallbacks.ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                resetDone.complete(null);
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                resetDone.completeExceptionally(exception);
+            }
+        });
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+
+        assertTrue(cursor.putProperty("rs", 1L));
+
+        // The queued reset entry itself must stay as admitted. Checking it here, before the flush, matters: once the
+        // reset is persisted, a clean close writes the aligned in-memory state again and hides a diverged entry.
+        synchronized (cursor.pendingMarkDeleteOps) {
+            assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
+            ManagedCursorImpl.MarkDeleteEntry queuedReset = cursor.pendingMarkDeleteOps.getFirst();
+            assertTrue(queuedReset.resetsCursor);
+            assertEquals(queuedReset.properties, Map.of("a", 1L));
+        }
+
+        cursor.readOperationCompleted();
+        resetDone.get(10, TimeUnit.SECONDS);
+
+        // Reset retains the properties at admission, without the later putProperty change.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
+
+        ledger.close();
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
+        reopenedLedger.close();
+    }
+
+    @SuppressWarnings("try")
     class TestPulsarMockBookKeeper extends PulsarMockBookKeeper {
         Map<Long, Integer> ledgerErrors = new HashMap<>();
 
+        @SuppressWarnings("try")
         public TestPulsarMockBookKeeper(OrderedExecutor orderedExecutor) throws Exception {
             super(orderedExecutor);
         }
@@ -5577,15 +9878,46 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             ledgerErrors.put(ledgerId, rc);
         }
 
-        public void asyncOpenLedger(final long lId, final DigestType digestType, final byte[] passwd,
-                final OpenCallback cb, final Object ctx) {
-            if (ledgerErrors.containsKey(lId)) {
-                cb.openComplete(ledgerErrors.get(lId), null, ctx);
-            } else {
-                super.asyncOpenLedger(lId, digestType, passwd, cb, ctx);
-            }
+        @Override
+        public OpenBuilder newOpenLedgerOp() {
+            OpenBuilder delegate = super.newOpenLedgerOp();
+            return new OpenBuilderBase() {
+                @Override
+                public CompletableFuture<ReadHandle> execute() {
+                    if (ledgerErrors.containsKey(ledgerId)) {
+                        return CompletableFuture.failedFuture(BKException.create(ledgerErrors.get(ledgerId)));
+                    }
+                    return delegate
+                            .withLedgerId(ledgerId)
+                            .withDigestType(digestType)
+                            .withPassword(password)
+                            .withRecovery(recovery)
+                            .withKeepUpdateMetadata(keepUpdateMetadata)
+                            .execute();
+                }
+            };
         }
     }
 
-    private static final Logger log = LoggerFactory.getLogger(ManagedCursorTest.class);
+    @Test(timeOut = 20000)
+    void testResetCursorKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        Map<String, Long> properties = Map.of("a", 1L, "rs", 1L);
+        c1.markDelete(positions.get(1), properties);
+        assertEquals(c1.getProperties(), properties);
+
+        c1.resetCursor(positions.get(3));
+        assertEquals(c1.getProperties(), properties, "cursor properties must survive resetCursor");
+
+        ledger.close();
+        ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+        assertEquals(c1.getProperties(), properties, "persisted cursor properties must survive resetCursor");
+    }
+
 }

@@ -19,6 +19,9 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.impl.OffloadPrefixTest.assertEventuallyTrue;
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -28,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -38,20 +42,20 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
+import org.apache.bookkeeper.mledger.proto.OffloadContext;
 import org.apache.bookkeeper.mledger.util.MockClock;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+@CustomLog
 public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
-    private static final Logger log = LoggerFactory.getLogger(OffloadLedgerDeleteTest.class);
 
 
     static class MockFileSystemLedgerOffloader implements LedgerOffloader {
@@ -150,11 +154,195 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider(name = "trimModes")
+    public Object[][] trimModes() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "trimModes", timeOut = 30000)
+    public void testTrimOffloadedLedgersPreservesDeletionModes(boolean truncate) throws Exception {
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(10, TimeUnit.MINUTES)
+                .setRetentionSizeInMB(10)
+                .setLedgerOffloader(offloader)
+                .setClock(clock);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(60000L);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("trimOffloadedDeletionModes", config);
+        try {
+            for (int i = 0; i < 3; i++) {
+                ledger.addEntry(new byte[] {1});
+            }
+            clock.advance(6, TimeUnit.MINUTES);
+            for (int i = 0; i < 4; i++) {
+                ledger.addEntry(new byte[] {1});
+            }
+            ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+
+            List<LedgerInfo> metadataBeforeTrim = ledger.getLedgersInfoAsList();
+            assertThat(metadataBeforeTrim).hasSize(4);
+            long firstLedgerId = metadataBeforeTrim.get(0).getLedgerId();
+            long secondLedgerId = metadataBeforeTrim.get(1).getLedgerId();
+            long thirdLedgerId = metadataBeforeTrim.get(2).getLedgerId();
+            long currentLedgerId = metadataBeforeTrim.get(3).getLedgerId();
+            assertThat(offloader.offloadedLedgers())
+                    .containsExactlyInAnyOrder(firstLedgerId, secondLedgerId, thirdLedgerId);
+
+            // Only the first ledger expires retention; every offloaded ledger exceeds the deletion lag.
+            clock.advance(5, TimeUnit.MINUTES);
+            CompletableFuture<Void> trim = new CompletableFuture<>();
+            ledger.internalTrimLedgers(truncate, trim);
+            trim.get(10, TimeUnit.SECONDS);
+
+            if (truncate) {
+                assertThat(ledger.getLedgersInfoAsList()).extracting(LedgerInfo::getLedgerId)
+                        .containsExactly(currentLedgerId);
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                    assertThat(offloader.deletedOffloads())
+                            .containsExactlyInAnyOrder(firstLedgerId, secondLedgerId, thirdLedgerId);
+                    assertThat(offloader.offloadedLedgers()).isEmpty();
+                });
+            } else {
+                assertThat(ledger.getLedgersInfoAsList()).extracting(LedgerInfo::getLedgerId)
+                        .containsExactly(secondLedgerId, thirdLedgerId, currentLedgerId);
+                for (int i = 1; i <= 2; i++) {
+                    LedgerInfo expected = new LedgerInfo().copyFrom(metadataBeforeTrim.get(i));
+                    expected.setOffloadContext().setBookkeeperDeleted(true);
+                    assertThat(ledger.getOptionalLedgerInfo(expected.getLedgerId()).orElseThrow().toByteArray())
+                            .as("retained offload metadata changes only the BookKeeper deletion flag")
+                            .containsExactly(expected.toByteArray());
+                }
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                    assertThat(offloader.deletedOffloads()).containsExactly(firstLedgerId);
+                    assertThat(offloader.offloadedLedgers())
+                            .containsExactlyInAnyOrder(secondLedgerId, thirdLedgerId);
+                });
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(bkc.getLedgers()).doesNotContain(firstLedgerId, secondLedgerId, thirdLedgerId));
+            assertThat(bkc.getLedgers()).contains(currentLedgerId);
+        } finally {
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testZeroOffloadDeletionLagRequiresElapsedTime() throws Exception {
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(10, TimeUnit.MINUTES)
+                .setRetentionSizeInMB(10)
+                .setLedgerOffloader(offloader)
+                .setClock(clock);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("zeroOffloadDeletionLag", config);
+        try {
+            for (int i = 0; i < 3; i++) {
+                ledger.addEntry(new byte[] {1});
+            }
+            ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+            LedgerInfo offloadedLedgerInfo = new LedgerInfo().copyFrom(ledger.getLedgersInfoAsList().get(0));
+            long offloadedLedgerId = offloadedLedgerInfo.getLedgerId();
+
+            CompletableFuture<Void> trimAtOffloadTime = new CompletableFuture<>();
+            ledger.internalTrimConsumedLedgers(trimAtOffloadTime);
+            trimAtOffloadTime.get(10, TimeUnit.SECONDS);
+            assertThat(bkc.getLedgers()).contains(offloadedLedgerId);
+            assertThat(ledger.getOptionalLedgerInfo(offloadedLedgerId).orElseThrow().toByteArray())
+                    .containsExactly(offloadedLedgerInfo.toByteArray());
+
+            clock.advance(1, TimeUnit.MILLISECONDS);
+            CompletableFuture<Void> trimAfterOffload = new CompletableFuture<>();
+            ledger.internalTrimConsumedLedgers(trimAfterOffload);
+            trimAfterOffload.get(10, TimeUnit.SECONDS);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(bkc.getLedgers()).doesNotContain(offloadedLedgerId));
+            offloadedLedgerInfo.setOffloadContext().setBookkeeperDeleted(true);
+            assertThat(ledger.getOptionalLedgerInfo(offloadedLedgerId).orElseThrow().toByteArray())
+                    .containsExactly(offloadedLedgerInfo.toByteArray());
+            assertThat(offloader.offloadedLedgers()).containsExactly(offloadedLedgerId);
+            assertThat(offloader.deletedOffloads()).isEmpty();
+        } finally {
+            ledger.close();
+        }
+    }
+
+    @DataProvider(name = "disabledOffloadDeletionPolicies")
+    public Object[][] disabledOffloadDeletionPolicies() {
+        return new Object[][] {
+                {"missingOffloader", 0L},
+                {"nonAppendableOffloader", 0L},
+                {"missingPolicies", 0L},
+                {"missingDeletionLag", null},
+                {"negativeDeletionLag", -1L}
+        };
+    }
+
+    @Test(dataProvider = "disabledOffloadDeletionPolicies", timeOut = 30000)
+    public void testDisabledOffloadDeletionRetainsBookKeeperCopy(String disabledPolicy, Long deletionLag)
+            throws Exception {
+        OffloadPrefixTest.MockLedgerOffloader offloader = Mockito.spy(new OffloadPrefixTest.MockLedgerOffloader());
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(10, TimeUnit.MINUTES)
+                .setRetentionSizeInMB(10)
+                .setLedgerOffloader(offloader)
+                .setClock(clock);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("disabledOffloadDeletion", config);
+        try {
+            for (int i = 0; i < 3; i++) {
+                ledger.addEntry(new byte[] {1});
+            }
+            ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+            List<LedgerInfo> metadataBeforeTrim = ledger.getLedgersInfoAsList();
+            assertThat(metadataBeforeTrim).hasSize(2);
+            long offloadedLedgerId = metadataBeforeTrim.get(0).getLedgerId();
+            assertThat(offloader.offloadedLedgers()).containsExactly(offloadedLedgerId);
+
+            offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(deletionLag);
+            if (disabledPolicy.equals("missingOffloader")) {
+                config.setLedgerOffloader(null);
+            } else if (disabledPolicy.equals("nonAppendableOffloader")) {
+                Mockito.doReturn(false).when(offloader).isAppendable();
+            } else if (disabledPolicy.equals("missingPolicies")) {
+                Mockito.doReturn(null).when(offloader).getOffloadPolicies();
+            }
+            clock.advance(1, TimeUnit.MINUTES);
+            CompletableFuture<Void> trim = new CompletableFuture<>();
+            ledger.internalTrimConsumedLedgers(trim);
+            trim.get(10, TimeUnit.SECONDS);
+
+            assertThat(ledger.getLedgersInfoAsList()).as(disabledPolicy).hasSize(metadataBeforeTrim.size());
+            for (LedgerInfo expected : metadataBeforeTrim) {
+                assertThat(ledger.getOptionalLedgerInfo(expected.getLedgerId()).orElseThrow().toByteArray())
+                        .as(disabledPolicy).containsExactly(expected.toByteArray());
+                assertThat(bkc.getLedgers()).as(disabledPolicy).contains(expected.getLedgerId());
+            }
+            assertThat(offloader.offloadedLedgers()).containsExactly(offloadedLedgerId);
+            assertThat(offloader.deletedOffloads()).isEmpty();
+        } finally {
+            config.setLedgerOffloader(offloader);
+            ledger.close();
+        }
+    }
+
     @Test
     public void testLaggedDelete() throws Exception {
         OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
 
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         MockClock clock = new MockClock();
         config.setMaxEntriesPerLedger(10);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
@@ -177,7 +365,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
 
         Assert.assertEquals(ledger.getLedgersInfoAsList().size(), 2);
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                            .filter(e -> e.getOffloadContext().getComplete())
+                            .filter(e -> e.getOffloadContext().isComplete())
                             .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                             offloader.offloadedLedgers());
         Assert.assertTrue(bkc.getLedgers().contains(firstLedgerId));
@@ -198,7 +386,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
 
         // ledger still exists in list
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                            .filter(e -> e.getOffloadContext().getComplete())
+                            .filter(e -> e.getOffloadContext().isComplete())
                             .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                             offloader.offloadedLedgers());
 
@@ -218,7 +406,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
         final long offloadThresholdSeconds = 5;
         final long offloadDeletionLagInSeconds = 1;
         OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         config.setMaxEntriesPerLedger(10);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
         config.setRetentionTime(10, TimeUnit.MINUTES);
@@ -275,14 +463,14 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
         CompletableFuture<Position> trimLedgerFuture = new CompletableFuture<Position>();
         ml.internalTrimLedgers(false, trimLedgerFuture);
         trimLedgerFuture.join();
-        MLDataFormats.ManagedLedgerInfo.LedgerInfo ledgerInfo1 = ml.getLedgerInfo(ledger1).get();
-        MLDataFormats.ManagedLedgerInfo.LedgerInfo ledgerInfo2 = ml.getLedgerInfo(ledger2).get();
-        MLDataFormats.ManagedLedgerInfo.LedgerInfo ledgerInfo3 = ml.getLedgerInfo(ledger3).get();
-        MLDataFormats.ManagedLedgerInfo.LedgerInfo ledgerInfo4 = ml.getLedgerInfo(ledger4).get();
-        Assert.assertTrue(ledgerInfo1.hasOffloadContext() && ledgerInfo1.getOffloadContext().getBookkeeperDeleted());
-        Assert.assertTrue(ledgerInfo2.hasOffloadContext() && ledgerInfo2.getOffloadContext().getBookkeeperDeleted());
-        Assert.assertTrue(ledgerInfo3.hasOffloadContext() && ledgerInfo3.getOffloadContext().getBookkeeperDeleted());
-        Assert.assertFalse(ledgerInfo4.hasOffloadContext() || ledgerInfo4.getOffloadContext().getBookkeeperDeleted());
+        LedgerInfo ledgerInfo1 = ml.getLedgerInfo(ledger1).get();
+        LedgerInfo ledgerInfo2 = ml.getLedgerInfo(ledger2).get();
+        LedgerInfo ledgerInfo3 = ml.getLedgerInfo(ledger3).get();
+        LedgerInfo ledgerInfo4 = ml.getLedgerInfo(ledger4).get();
+        Assert.assertTrue(ledgerInfo1.hasOffloadContext() && ledgerInfo1.getOffloadContext().isBookkeeperDeleted());
+        Assert.assertTrue(ledgerInfo2.hasOffloadContext() && ledgerInfo2.getOffloadContext().isBookkeeperDeleted());
+        Assert.assertTrue(ledgerInfo3.hasOffloadContext() && ledgerInfo3.getOffloadContext().isBookkeeperDeleted());
+        Assert.assertFalse(ledgerInfo4.hasOffloadContext() || ledgerInfo4.getOffloadContext().isBookkeeperDeleted());
 
         Awaitility.await().untilAsserted(() -> {
             try {
@@ -335,7 +523,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
     public void testFileSystemOffloadDeletePath() throws Exception {
         MockFileSystemLedgerOffloader offloader = new MockFileSystemLedgerOffloader();
 
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         MockClock clock = new MockClock();
         config.setMaxEntriesPerLedger(10);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
@@ -358,14 +546,14 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
 
         Assert.assertEquals(ledger.getLedgersInfoAsList().size(), 2);
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                        .filter(e -> e.getOffloadContext().getComplete())
+                        .filter(e -> e.getOffloadContext().isComplete())
                         .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                 offloader.offloadedLedgers());
         Assert.assertTrue(bkc.getLedgers().contains(firstLedgerId));
 
         // ledger still exists in list
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                        .filter(e -> e.getOffloadContext().getComplete())
+                        .filter(e -> e.getOffloadContext().isComplete())
                         .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                 offloader.offloadedLedgers());
 
@@ -383,7 +571,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
     public void testLaggedDeleteRetentionSetLower() throws Exception {
         OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
 
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         MockClock clock = new MockClock();
         config.setMaxEntriesPerLedger(10);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
@@ -406,7 +594,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
 
         Assert.assertEquals(ledger.getLedgersInfoAsList().size(), 2);
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                            .filter(e -> e.getOffloadContext().getComplete())
+                            .filter(e -> e.getOffloadContext().isComplete())
                             .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                             offloader.offloadedLedgers());
         Assert.assertTrue(bkc.getLedgers().contains(firstLedgerId));
@@ -431,7 +619,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
     public void testLaggedDeleteSlowConsumer() throws Exception {
         OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
 
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         MockClock clock = new MockClock();
         config.setMaxEntriesPerLedger(10);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
@@ -454,7 +642,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
 
         Assert.assertEquals(ledger.getLedgersInfoAsList().size(), 2);
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                            .filter(e -> e.getOffloadContext().getComplete())
+                            .filter(e -> e.getOffloadContext().isComplete())
                             .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                             offloader.offloadedLedgers());
         Assert.assertTrue(bkc.getLedgers().contains(firstLedgerId));
@@ -476,7 +664,7 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
 
         // ledger still exists in list
         Assert.assertEquals(ledger.getLedgersInfoAsList().stream()
-                            .filter(e -> e.getOffloadContext().getComplete())
+                            .filter(e -> e.getOffloadContext().isComplete())
                             .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                             offloader.offloadedLedgers());
     }
@@ -487,18 +675,17 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
         LedgerOffloader ledgerOffloader = Mockito.mock(LedgerOffloader.class);
         Mockito.when(ledgerOffloader.getOffloadPolicies()).thenReturn(offloadPolicies);
 
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        ManagedLedgerConfig config = defaultConfig();
         MockClock clock = new MockClock();
         config.setLedgerOffloader(ledgerOffloader);
         config.setClock(clock);
 
         ManagedLedgerImpl managedLedger = (ManagedLedgerImpl) factory.open("isOffloadedNeedsDeleteTest", config);
 
-        MLDataFormats.OffloadContext offloadContext = MLDataFormats.OffloadContext.newBuilder()
+        OffloadContext offloadContext = new OffloadContext()
                 .setTimestamp(config.getClock().millis() - 1000)
                 .setComplete(true)
-                .setBookkeeperDeleted(false)
-                .build();
+                .setBookkeeperDeleted(false);
 
         boolean needsDelete = managedLedger.isOffloadedNeedsDelete(offloadContext, Optional.of(offloadPolicies));
         Assert.assertFalse(needsDelete);
@@ -515,19 +702,17 @@ public class OffloadLedgerDeleteTest extends MockedBookKeeperTestCase {
         needsDelete = managedLedger.isOffloadedNeedsDelete(offloadContext, Optional.of(offloadPolicies));
         Assert.assertFalse(needsDelete);
 
-        offloadContext = MLDataFormats.OffloadContext.newBuilder()
+        offloadContext = new OffloadContext()
                 .setTimestamp(config.getClock().millis() - 1000)
                 .setComplete(false)
-                .setBookkeeperDeleted(false)
-                .build();
+                .setBookkeeperDeleted(false);
         needsDelete = managedLedger.isOffloadedNeedsDelete(offloadContext, Optional.of(offloadPolicies));
         Assert.assertFalse(needsDelete);
 
-        offloadContext = MLDataFormats.OffloadContext.newBuilder()
+        offloadContext = new OffloadContext()
                 .setTimestamp(config.getClock().millis() - 1000)
                 .setComplete(true)
-                .setBookkeeperDeleted(true)
-                .build();
+                .setBookkeeperDeleted(true);
         needsDelete = managedLedger.isOffloadedNeedsDelete(offloadContext, Optional.of(offloadPolicies));
         Assert.assertFalse(needsDelete);
 

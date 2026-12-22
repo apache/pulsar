@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.authentication.oidc;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertNull;
 import com.auth0.jwt.JWT;
@@ -26,16 +27,20 @@ import io.jsonwebtoken.SignatureAlgorithm;
 import io.jsonwebtoken.impl.DefaultJwtBuilder;
 import io.jsonwebtoken.security.Keys;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.sql.Date;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import javax.naming.AuthenticationException;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -61,6 +66,7 @@ import org.testng.annotations.Test;
 public class AuthenticationProviderOpenIDTest {
 
     // https://www.rfc-editor.org/rfc/rfc7518#section-3.1
+    @SuppressWarnings("deprecation")
     private static final Set<SignatureAlgorithm> SUPPORTED_ALGORITHMS = Set.of(
             SignatureAlgorithm.RS256,
             SignatureAlgorithm.RS384,
@@ -75,6 +81,7 @@ public class AuthenticationProviderOpenIDTest {
         return buildDataProvider(SUPPORTED_ALGORITHMS);
     }
 
+    @SuppressWarnings("deprecation")
     @DataProvider(name = "unsupportedAlgorithms")
     public static Object[][] unsupportedAlgorithms() {
         var unsupportedAlgorithms = Set.of(SignatureAlgorithm.values())
@@ -108,6 +115,7 @@ public class AuthenticationProviderOpenIDTest {
         basicProvider.close();
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testNullToken() throws IOException {
         @Cleanup
@@ -123,6 +131,7 @@ public class AuthenticationProviderOpenIDTest {
                 .hasMessage("PublicKey algorithm cannot be null");
     }
 
+    @SuppressWarnings("deprecation")
     @Test(dataProvider = "unsupportedAlgorithms")
     public void testThatUnsupportedAlgsThrowExceptions(SignatureAlgorithm unsupportedAlg) {
         var algorithm = unsupportedAlg.getValue();
@@ -132,6 +141,29 @@ public class AuthenticationProviderOpenIDTest {
                 .hasMessage("Unsupported algorithm: " + algorithm);
     }
 
+    @DataProvider(name = "outOfRangeNumericDates")
+    public static Object[][] outOfRangeNumericDates() {
+        return new Object[][] {{Long.MAX_VALUE}, {Long.MIN_VALUE}};
+    }
+
+    @Test(dataProvider = "outOfRangeNumericDates")
+    public void testOutOfRangeNumericDateFailsAuthenticationAsynchronously(long numericDate) {
+        Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
+        String header = encoder.encodeToString("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String payload = encoder.encodeToString(("{\"iss\":\"https://my-issuer.com\",\"sub\":\"my-subject\","
+                + "\"iat\":0,\"exp\":" + numericDate + "}").getBytes(StandardCharsets.UTF_8));
+        String token = header + "." + payload + "." + encoder.encodeToString(new byte[]{1});
+
+        assertThatThrownBy(() -> basicProvider.decodeJWT(token))
+                .isInstanceOf(AuthenticationException.class);
+        CompletableFuture<String> result = basicProvider.authenticateAsync(new AuthenticationDataCommand(token));
+        assertThat(result).failsWithin(Duration.ofSeconds(5))
+                .withThrowableThat()
+                .havingCause()
+                .isInstanceOf(AuthenticationException.class);
+    }
+
+    @SuppressWarnings("deprecation")
     @Test(dataProvider = "supportedAlgorithms")
     public void testThatSupportedAlgsWork(SignatureAlgorithm alg) throws AuthenticationException {
         KeyPair keyPair = Keys.keyPairFor(alg);
@@ -145,6 +177,7 @@ public class AuthenticationProviderOpenIDTest {
         Assert.assertEquals(expectedValue, actualValue);
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testThatSupportedAlgWithMismatchedPublicKeyFromDifferentAlgFamilyFails() throws IOException {
         KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
@@ -158,6 +191,7 @@ public class AuthenticationProviderOpenIDTest {
                 .hasMessage("Expected PublicKey alg [ES512] does match actual alg.");
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testThatSupportedAlgWithMismatchedPublicKeyFromSameAlgFamilyFails() {
         KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
@@ -171,6 +205,7 @@ public class AuthenticationProviderOpenIDTest {
                 .hasMessageStartingWith("JWT algorithm does not match Public Key algorithm");
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void ensureExpiredTokenFails() {
         KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
@@ -183,6 +218,7 @@ public class AuthenticationProviderOpenIDTest {
                 () -> basicProvider.verifyJWT(keyPair.getPublic(), SignatureAlgorithm.RS256.getValue(), jwt));
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void ensureFutureNBFFails() throws Exception {
         KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
@@ -196,6 +232,22 @@ public class AuthenticationProviderOpenIDTest {
                 () -> basicProvider.verifyJWT(keyPair.getPublic(), SignatureAlgorithm.RS256.getValue(), jwt));
     }
 
+    @SuppressWarnings("deprecation")
+    @Test
+    public void ensureWithoutNBFSucceeds() throws Exception {
+        KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
+        DefaultJwtBuilder defaultJwtBuilder = new DefaultJwtBuilder();
+        addValidMandatoryClaims(defaultJwtBuilder, basicProviderAudience);
+        // remove "nbf" claim
+        defaultJwtBuilder.setNotBefore(null);
+        defaultJwtBuilder.signWith(keyPair.getPrivate());
+        DecodedJWT jwt = JWT.decode(defaultJwtBuilder.compact());
+        assertThat(jwt.getNotBefore()).isNull();
+        assertThat(jwt.getClaims().get("nbf")).isNull();
+        basicProvider.verifyJWT(keyPair.getPublic(), SignatureAlgorithm.RS256.getValue(), jwt);
+    }
+
+    @SuppressWarnings("deprecation")
     @Test
     public void ensureFutureIATFails() throws Exception {
         KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
@@ -209,6 +261,7 @@ public class AuthenticationProviderOpenIDTest {
                 () -> basicProvider.verifyJWT(keyPair.getPublic(), SignatureAlgorithm.RS256.getValue(), jwt));
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void ensureRecentlyExpiredTokenWithinConfiguredLeewaySucceeds() throws Exception {
         KeyPair keyPair = Keys.keyPairFor(SignatureAlgorithm.RS256);
@@ -359,7 +412,7 @@ public class AuthenticationProviderOpenIDTest {
 
         // Build an empty JWT
         DefaultJwtBuilder defaultJwtBuilder = new DefaultJwtBuilder();
-        HashMap<String, List<String>> claims = new HashMap();
+        HashMap<String, List<String>> claims = new HashMap<>();
         claims.put("roles", Collections.singletonList("my-role"));
         defaultJwtBuilder.setClaims(claims);
         defaultJwtBuilder.setAudience(basicProviderAudience);

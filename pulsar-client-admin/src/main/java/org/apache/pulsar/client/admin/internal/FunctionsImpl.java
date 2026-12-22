@@ -22,6 +22,12 @@ import static org.asynchttpclient.Dsl.get;
 import static org.asynchttpclient.Dsl.post;
 import static org.asynchttpclient.Dsl.put;
 import com.google.gson.Gson;
+import jakarta.ws.rs.client.Entity;
+import jakarta.ws.rs.client.InvocationCallback;
+import jakarta.ws.rs.client.WebTarget;
+import jakarta.ws.rs.core.GenericType;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -30,13 +36,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
-import javax.ws.rs.client.Entity;
-import javax.ws.rs.client.InvocationCallback;
-import javax.ws.rs.client.WebTarget;
-import javax.ws.rs.core.GenericType;
-import javax.ws.rs.core.MediaType;
-import javax.ws.rs.core.Response;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.admin.Functions;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -56,6 +56,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.FunctionStatus;
 import org.asynchttpclient.AsyncCompletionHandlerBase;
 import org.asynchttpclient.HttpResponseBodyPart;
+import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.request.body.multipart.ByteArrayPart;
 import org.asynchttpclient.request.body.multipart.FilePart;
@@ -64,7 +65,7 @@ import org.glassfish.jersey.media.multipart.FormDataBodyPart;
 import org.glassfish.jersey.media.multipart.FormDataMultiPart;
 import org.glassfish.jersey.media.multipart.file.FileDataBodyPart;
 
-@Slf4j
+@CustomLog
 public class FunctionsImpl extends ComponentResource implements Functions {
 
     private final WebTarget functions;
@@ -162,8 +163,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    post(functions.path(functionConfig.getTenant()).path(functionConfig.getNamespace())
-                            .path(functionConfig.getName()).getUri().toASCIIString())
+                    post(requestUrl(functions.path(functionConfig.getTenant()).path(functionConfig.getNamespace())
+                            .path(functionConfig.getName())))
                     .addBodyPart(new StringPart("functionConfig", objectWriter()
                             .writeValueAsString(functionConfig), MediaType.APPLICATION_JSON));
 
@@ -245,9 +246,9 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    put(functions.path(functionConfig.getTenant())
+                    put(requestUrl(functions.path(functionConfig.getTenant())
                             .path(functionConfig.getNamespace())
-                            .path(functionConfig.getName()).getUri().toASCIIString())
+                            .path(functionConfig.getName())))
                     .addBodyPart(new StringPart("functionConfig", objectWriter()
                             .writeValueAsString(functionConfig), MediaType.APPLICATION_JSON));
 
@@ -364,8 +365,9 @@ public class FunctionsImpl extends ComponentResource implements Functions {
 
                         @Override
                         public void failed(Throwable throwable) {
-                            log.warn("[{}] Failed to perform http post request: {}",
-                                    path.getUri(), throwable.getMessage());
+                            log.warn().attr("uri", path.getUri())
+                                    .exceptionMessage(throwable)
+                                    .log("Failed to perform http post request");
                             future.completeExceptionally(getApiException(throwable.getCause()));
                         }
                     });
@@ -458,7 +460,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
     public CompletableFuture<Void> uploadFunctionAsync(String sourceFile, String path) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            RequestBuilder builder = post(functions.path("upload").getUri().toASCIIString())
+            RequestBuilder builder = post(requestUrl(functions.path("upload")))
                     .addBodyPart(new FilePart("data", new File(sourceFile), MediaType.APPLICATION_OCTET_STREAM))
                     .addBodyPart(new StringPart("path", path, MediaType.TEXT_PLAIN));
 
@@ -530,6 +532,9 @@ public class FunctionsImpl extends ComponentResource implements Functions {
     private CompletableFuture<Void> downloadFileAsync(String destinationPath, WebTarget target) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
+            String url = requestUrl(target);
+            // build the request before opening the file: adding the auth headers can fail
+            Request request = addAuthHeaders(functions, get(url)).build();
             File file = new File(destinationPath);
             if (!file.exists()) {
                 if (file.getParentFile() != null && !file.getParentFile().exists()) {
@@ -539,11 +544,10 @@ public class FunctionsImpl extends ComponentResource implements Functions {
             }
             FileChannel os = new FileOutputStream(new File(destinationPath)).getChannel();
 
-            RequestBuilder builder = get(target.getUri().toASCIIString());
-
-            CompletableFuture<org.asynchttpclient.Response> responseFuture =
-                    asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build(),
-                            () -> new AsyncCompletionHandlerBase() {
+            CompletableFuture<org.asynchttpclient.Response> responseFuture;
+            try {
+                responseFuture = asyncHttpRequestExecutor.executeRequest(request,
+                        () -> new AsyncCompletionHandlerBase() {
 
                             @Override
                             public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
@@ -551,6 +555,15 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                                 return State.CONTINUE;
                             }
                         });
+            } catch (Exception e) {
+                // the response future, which closes the file, does not exist: close it here
+                try {
+                    os.close();
+                } catch (IOException closeException) {
+                    e.addSuppressed(closeException);
+                }
+                throw e;
+            }
 
             responseFuture
                     .whenComplete((response, throwable) -> {
@@ -581,6 +594,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         return future;
     }
 
+    @SuppressWarnings("deprecation")
     @Override
     public List<ConnectorDefinition> getConnectorsList() throws PulsarAdminException {
         try {
@@ -595,12 +609,14 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         }
     }
 
+    @SuppressWarnings("deprecation")
     @Override
     public Set<String> getSources() throws PulsarAdminException {
         return getConnectorsList().stream().filter(c -> !StringUtils.isEmpty(c.getSourceClass()))
                 .map(ConnectorDefinition::getName).collect(Collectors.toSet());
     }
 
+    @SuppressWarnings("deprecation")
     @Override
     public Set<String> getSinks() throws PulsarAdminException {
         return getConnectorsList().stream().filter(c -> !StringUtils.isEmpty(c.getSinkClass()))
@@ -630,7 +646,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 });
         return future;
@@ -670,8 +686,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    post(functions.path(tenant).path(namespace).path(function)
-                            .path("state").path(state.getKey()).getUri().toASCIIString());
+                    post(requestUrl(functions.path(tenant).path(namespace).path(function)
+                            .path("state").path(state.getKey())));
             builder.addBodyPart(new StringPart("state", objectWriter()
                     .writeValueAsString(state), MediaType.APPLICATION_JSON));
             asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build())
@@ -709,8 +725,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    put(functions.path("leader").path(tenant).path(namespace)
-                            .path(function).getUri().toASCIIString())
+                    put(requestUrl(functions.path("leader").path(tenant).path(namespace)
+                            .path(function)))
                             .addBodyPart(new ByteArrayPart("functionMetaData", functionMetaData))
                     .addBodyPart(new StringPart("delete", Boolean.toString(delete)));
 

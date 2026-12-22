@@ -22,6 +22,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.ByteBuffer;
@@ -36,7 +37,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.testng.annotations.DataProvider;
@@ -45,17 +46,18 @@ import org.testng.annotations.Test;
 /**
  * Unit tests primitive schemas.
  */
-@Slf4j
+@CustomLog
 public class PrimitiveSchemaTest {
 
 
     @DataProvider(name = "schemas")
+    @SuppressWarnings("unchecked")
     public Object[][] schemas() {
 
         // we are not using a static initialization block, see here:
         // https://github.com/apache/pulsar/issues/11037
 
-        final Map<Schema, List<Object>> testData = new HashMap() {
+        final Map<Schema<?>, List<Object>> testData = new HashMap<>() {
             {
                 put(BooleanSchema.of(), Arrays.asList(false, true));
                 put(StringSchema.utf8(), Arrays.asList("my string"));
@@ -82,7 +84,7 @@ public class PrimitiveSchemaTest {
             }
         };
 
-        final Map<Schema, List<Object>> testData2 = new HashMap() {
+        final Map<Schema<?>, List<Object>> testData2 = new HashMap<>() {
             {
                 put(Schema.BOOL, Arrays.asList(false, true));
                 put(Schema.STRING, Arrays.asList("my string"));
@@ -108,10 +110,10 @@ public class PrimitiveSchemaTest {
             }
         };
 
-        for (Schema schema : testData.keySet()) {
+        for (Schema<?> schema : testData.keySet()) {
             assertNotNull(schema);
         }
-        for (Schema schema : testData2.keySet()) {
+        for (Schema<?> schema : testData2.keySet()) {
             assertNotNull(schema);
         }
 
@@ -119,7 +121,7 @@ public class PrimitiveSchemaTest {
     }
 
     @Test(dataProvider = "schemas")
-    public void allSchemasShouldSupportNull(Map<Schema, List<Object>> testData) {
+    public void allSchemasShouldSupportNull(Map<Schema<?>, List<Object>> testData) {
         for (Schema<?> schema : testData.keySet()) {
             byte[] bytes = null;
             ByteBuf byteBuf =  null;
@@ -137,11 +139,12 @@ public class PrimitiveSchemaTest {
     }
 
     @Test(dataProvider = "schemas")
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public void allSchemasShouldRoundtripInput(Map<Schema, List<Object>> testData) {
         for (Map.Entry<Schema, List<Object>> test : testData.entrySet()) {
-            log.info("Test schema {}", test.getKey());
+            log.info().attr("schema", test.getKey()).log("Test schema");
             for (Object value : test.getValue()) {
-                log.info("Encode : {}", value);
+                log.info().attr("value", value).log("Encode");
                 try {
                     assertEquals(value,
                         test.getKey().decode(test.getKey().encode(value)),
@@ -152,6 +155,50 @@ public class PrimitiveSchemaTest {
                         + " : " + npe.getMessage(), npe);
                 }
             }
+        }
+    }
+
+    @DataProvider
+    public Object[][] fixedWidthSchemas() {
+        return new Object[][] {
+                {BooleanSchema.of(), true},
+                {ByteSchema.of(), (byte) 42},
+                {ShortSchema.of(), (short) -1234},
+                {IntSchema.of(), 123456},
+                {LongSchema.of(), -123456789L},
+                {FloatSchema.of(), 1.25f},
+                {DoubleSchema.of(), -2.5d},
+                {LocalDateTimeSchema.of(), LocalDateTime.of(2024, 1, 2, 3, 4, 5, 6)}
+        };
+    }
+
+    @Test(dataProvider = "fixedWidthSchemas")
+    public <T> void testDecodeFromReaderIndex(AbstractSchema<T> schema, T value) {
+        byte[] encoded = schema.encode(value);
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            buffer.writeZero(Long.BYTES).writeBytes(encoded).skipBytes(Long.BYTES);
+            assertEquals(schema.decode(buffer), value);
+            assertEquals(schema.decode(buffer, null), value);
+            assertEquals(buffer.readerIndex(), Long.BYTES);
+            assertEquals(buffer.writerIndex(), Long.BYTES + encoded.length);
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    public void testDecodeDoesNotReadPastWriterIndex() {
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            buffer.writeByte(0).skipBytes(1);
+            assertThrows(IndexOutOfBoundsException.class, () -> BooleanSchema.of().decode(buffer));
+            buffer.writeLong(0);
+            assertThrows(IndexOutOfBoundsException.class, () -> LocalDateTimeSchema.of().decode(buffer));
+            assertEquals(buffer.readerIndex(), 1);
+            assertEquals(buffer.writerIndex(), 1 + Long.BYTES);
+        } finally {
+            buffer.release();
         }
     }
 

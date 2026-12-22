@@ -41,10 +41,12 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -58,21 +60,29 @@ import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertNotNull;
 import static org.testng.AssertJUnit.assertNull;
 import java.lang.reflect.Field;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import lombok.Cleanup;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
@@ -94,15 +104,20 @@ import org.apache.pulsar.client.admin.Brokers;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.TableView;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicType;
+import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
-import org.apache.pulsar.metadata.api.MetadataStoreTableView;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
+import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
+import org.mockito.Answers;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
@@ -148,6 +163,22 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
     private Brokers brokers;
 
+    // Reset before each test, so that the failures a failed test did not use cannot fail the next one
+    private final AtomicInteger remainingNamespaceBundlesUpdateFailures = new AtomicInteger();
+
+    // What the mocks and spies that the channels call return. Their answers are installed in setup, before anything
+    // calls them, and read these: Mockito stubs the method of the next call on a mock, from any thread, so a test
+    // can't stub a mock that other threads call.
+    private final AtomicBoolean failBrokerHealthChecks = new AtomicBoolean();
+    private final Map<String, CompletableFuture<?>> brokerLookups = new ConcurrentHashMap<>();
+    private final AtomicReference<CompletableFuture<Optional<String>>> selectedBroker = new AtomicReference<>();
+    private static final CompletableFuture<Void> FAILED_HEALTH_CHECK =
+            CompletableFuture.failedFuture(new RuntimeException("failed"));
+    private final AtomicReference<CompletableFuture<Void>> brokerHealthCheck =
+            new AtomicReference<>(FAILED_HEALTH_CHECK);
+    // What the registry says about its registration, or null for what it really is
+    private final AtomicReference<Boolean> brokerRegistered = new AtomicReference<>();
+
     @DataProvider(name = "serviceUnitStateTableViewClassName")
     public static Object[][] serviceUnitStateTableViewClassName() {
         return new Object[][]{
@@ -166,7 +197,10 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         conf.setAllowAutoTopicCreationType(TopicType.PARTITIONED);
         conf.setLoadBalancerDebugModeEnabled(true);
         conf.setBrokerServiceCompactionMonitorIntervalInSeconds(10);
-        conf.setLoadManagerServiceUnitStateTableViewClassName(serviceUnitStateTableViewClassName);
+        // The metadata store variant runs a subclass of its table view, for cleanTableViews()
+        conf.setLoadManagerServiceUnitStateTableViewClassName(
+                serviceUnitStateTableViewClassName.equals(ServiceUnitStateMetadataStoreTableViewImpl.class.getName())
+                        ? InitTrackingMetadataStoreTableView.class.getName() : serviceUnitStateTableViewClassName);
     }
 
     @BeforeClass
@@ -182,13 +216,32 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().createNamespace(namespaceName2);
 
         pulsar1 = pulsar;
+        failBrokerHealthChecks.set(false);
+        brokerLookups.clear();
+        selectedBroker.set(null);
+        brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        brokerRegistered.set(null);
         registry = spy(new BrokerRegistryImpl(pulsar1));
+        doAnswer(invocation -> {
+            var lookup = brokerLookups.get(invocation.getArgument(0, String.class));
+            return lookup != null ? lookup : invocation.callRealMethod();
+        }).when(registry).lookupAsync(any());
+        doAnswer(invocation -> {
+            var registered = brokerRegistered.get();
+            return registered != null ? registered : invocation.callRealMethod();
+        }).when(registry).isRegistered();
         registry.start();
         pulsarAdmin = spy(pulsar.getAdminClient());
+        doAnswer(invocation -> failBrokerHealthChecks.get() ? brokers : invocation.callRealMethod())
+                .when(pulsarAdmin).brokers();
         loadManagerContext = mock(LoadManagerContext.class);
         doReturn(mock(LoadDataStore.class)).when(loadManagerContext).brokerLoadDataStore();
         doReturn(mock(LoadDataStore.class)).when(loadManagerContext).topBundleLoadDataStore();
         loadManager = mock(ExtensibleLoadManagerImpl.class);
+        doAnswer(invocation -> {
+            var selected = selectedBroker.get();
+            return selected != null ? selected : Answers.RETURNS_DEFAULTS.answer(invocation);
+        }).when(loadManager).selectAsync(any(), any(), any());
         var conf2 = getDefaultConf();
         updateConfig(conf2);
         additionalPulsarTestContext = createAdditionalPulsarTestContext(conf2);
@@ -219,12 +272,12 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         childBundle32 = namespaceName2 + "/" + childBundle2Range;
 
         brokers = mock(Brokers.class);
-        doReturn(CompletableFuture.failedFuture(new RuntimeException("failed"))).when(brokers)
-                .healthcheckAsync(any(), any());
+        doAnswer(invocation -> brokerHealthCheck.get()).when(brokers).healthcheckAsync(any());
     }
 
     @BeforeMethod
     protected void initChannels() throws Exception {
+        remainingNamespaceBundlesUpdateFailures.set(0);
         disableChannels();
         cleanTableViews();
         cleanOwnershipMonitorCounters(channel1);
@@ -234,7 +287,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         cleanMetadataState(channel1);
         cleanMetadataState(channel2);
         enableChannels();
-        reset(pulsarAdmin);
+        failBrokerHealthChecks.set(false);
     }
 
 
@@ -279,6 +332,104 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(priority = 1)
+    public void testCompletedGetOwnerRequestDoesNotRemoveNewRequest() {
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) channel1;
+        String serviceUnit = namespaceName + "/0x10000000_0x10000001";
+        var getOwnerRequests = channel.getOwnerRequests();
+        getOwnerRequests.remove(serviceUnit);
+        CompletableFuture<String> oldRequest = channel.dedupeGetOwnerRequest(serviceUnit);
+        assertEquals(getOwnerRequests.get(serviceUnit), oldRequest);
+
+        CompletableFuture<String> newRequest = null;
+        try {
+            // State-event handlers remove the current request before completing it, allowing a later lookup
+            // to install a new request generation before the old request's completion cleanup runs.
+            assertTrue(getOwnerRequests.remove(serviceUnit, oldRequest));
+            newRequest = channel.dedupeGetOwnerRequest(serviceUnit);
+            assertTrue(newRequest != oldRequest);
+            assertTrue(getOwnerRequests.get(serviceUnit) == newRequest);
+
+            // The previous unconditional removal would remove newRequest here.
+            assertTrue(oldRequest.complete(brokerId1));
+
+            assertTrue(getOwnerRequests.get(serviceUnit) == newRequest,
+                    "A stale get-owner cleanup must not remove a newer request future");
+
+            assertTrue(newRequest.complete(brokerId2));
+            assertFalse(getOwnerRequests.containsKey(serviceUnit),
+                    "The newer request must remove itself after completion");
+        } finally {
+            getOwnerRequests.remove(serviceUnit);
+            oldRequest.cancel(false);
+            if (newRequest != null) {
+                newRequest.cancel(false);
+            }
+        }
+    }
+
+    @Test(priority = 1)
+    public void testSkippedEventDoesNotRemoveNewGetOwnerRequest() throws Exception {
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) channel1;
+        String serviceUnit = namespaceName + "/0x10000002_0x10000003";
+        var getOwnerRequests = channel.getOwnerRequests();
+        CompletableFuture<String> oldRequest = new CompletableFuture<>();
+        CompletableFuture<String> newRequest = new CompletableFuture<>();
+        try {
+            overrideTableView(channel, serviceUnit, new ServiceUnitStateData(Owned, brokerId1, 1));
+            getOwnerRequests.put(serviceUnit, oldRequest);
+            oldRequest.whenComplete((__, ___) -> getOwnerRequests.put(serviceUnit, newRequest));
+
+            channel.handleSkippedEvent(serviceUnit);
+
+            assertEquals(oldRequest.getNow(null), brokerId1);
+            assertTrue(getOwnerRequests.get(serviceUnit) == newRequest,
+                    "A stale skipped-event cleanup must not remove a newer request future");
+        } finally {
+            getOwnerRequests.remove(serviceUnit);
+            oldRequest.cancel(false);
+            overrideTableView(channel, serviceUnit, null);
+        }
+    }
+
+    @Test(priority = 1)
+    public void testCompletedCleanupJobDoesNotRemoveNewCleanupJob() {
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) channel1;
+        String broker = brokerId3;
+        var cleanupJobs = channel.getCleanupJobs();
+        cleanupJobs.remove(broker);
+        channel.scheduleCleanup(broker, 60L);
+        CompletableFuture<Void> oldJob = cleanupJobs.get(broker);
+        assertNotNull(oldJob);
+
+        CompletableFuture<Void> newJob = null;
+        try {
+            // Broker-creation handling removes a cleanup job before cancelling it. A later broker-deletion
+            // event can therefore schedule a new job before the old job's completion cleanup runs.
+            assertTrue(cleanupJobs.remove(broker, oldJob));
+            channel.scheduleCleanup(broker, 60L);
+            newJob = cleanupJobs.get(broker);
+            assertNotNull(newJob);
+            assertTrue(newJob != oldJob);
+
+            // The previous unconditional removal would remove newJob here.
+            assertTrue(oldJob.cancel(false));
+
+            assertTrue(cleanupJobs.get(broker) == newJob,
+                    "A stale cleanup job completion must not remove a newer cleanup job future");
+
+            assertTrue(newJob.cancel(false));
+            assertFalse(cleanupJobs.containsKey(broker),
+                    "The newer cleanup job must remove itself after completion");
+        } finally {
+            cleanupJobs.remove(broker);
+            oldJob.cancel(false);
+            if (newJob != null) {
+                newJob.cancel(false);
+            }
+        }
+    }
+
     @Test(priority = 100)
     public void channelValidationTest()
             throws ExecutionException, InterruptedException, IllegalAccessException, PulsarServerException,
@@ -288,7 +439,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(6, errorCnt);
         @Cleanup("shutdownNow")
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        Future startFuture = executor.submit(() -> {
+        Future<?> startFuture = executor.submit(() -> {
             try {
                 channel.start();
             } catch (PulsarServerException e) {
@@ -303,7 +454,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 ServiceUnitStateChannelImpl.ChannelState.LeaderElectionServiceStarted, true);
         assertNotNull(channel.getChannelOwnerAsync().get(2, TimeUnit.SECONDS).get());
 
-        Future closeFuture = executor.submit(() -> {
+        Future<?> closeFuture = executor.submit(() -> {
             try {
                 channel.close();
             } catch (PulsarServerException e) {
@@ -415,8 +566,11 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(getOwnerRequests1.size(), 0);
         assertEquals(getOwnerRequests2.size(), 0);
 
-        validateHandlerCounters(channel1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        validateHandlerCounters(channel2, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        // The channel of the broker that lost the assignment can miss the Assigning that the other one moves on
+        var winner = assignedAddr1.equals(brokerId1) ? channel1 : channel2;
+        var loser = winner == channel1 ? channel2 : channel1;
+        validateHandlerCounters(winner, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        validateHandlerCounters(loser, Map.of(Assigning, 1), 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         validateEventCounters(channel1, 1, 0, 0, 0, 0, 0);
         validateEventCounters(channel2, 1, 0, 0, 0, 0, 0);
     }
@@ -488,10 +642,95 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(ownerAddr1, ownerAddr2);
         assertEquals(ownerAddr1, Optional.of(brokerId2));
 
-        validateHandlerCounters(channel1, 2, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        validateHandlerCounters(channel2, 2, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        // channel1 can miss the Assigning that channel2 moves on, channel2 the first Assigning and the Releasing that
+        // channel1 moves on
+        validateHandlerCounters(channel1, Map.of(Assigning, 1), 2, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        validateHandlerCounters(channel2, Map.of(Assigning, 1, Releasing, 1),
+                2, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         validateEventCounters(channel1, 1, 0, 0, 0, 1, 0);
         validateEventCounters(channel2, 0, 0, 0, 0, 0, 0);
+    }
+
+    @Test(priority = 4)
+    public void testLaggingChannelMissesStatesItDoesNotActOn() throws Exception {
+        if (!getTableView(channel2).isMetadataStoreBased()) {
+            // The table view over the system topic hands every message to the channel
+            return;
+        }
+        // Each broker has its own metadata store client. Hold the event thread of broker 2's, which hands channel2 its
+        // notifications, while channel1 assigns the bundle to its broker.
+        var store2 = pulsar2.getLocalMetadataStore();
+        String holdPath = "/service-unit-state-channel-test-hold";
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Runnable cancelListener = store2.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(holdPath) && notification.getType() == NotificationType.Created) {
+                held.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        try {
+            store2.put(holdPath, new byte[0], Optional.empty());
+            assertTrue(held.await(10, TimeUnit.SECONDS));
+            channel1.publishAssignEventAsync(bundle, brokerId1);
+            waitUntilNewOwner(channel1, bundle, brokerId1);
+            validateHandlerCounters(channel1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        } finally {
+            release.countDown();
+            cancelListener.run();
+        }
+        store2.delete(holdPath, Optional.empty()).get(10, TimeUnit.SECONDS);
+
+        // channel2 reads the bundle once it is Owned: it misses the Assigning, which only channel1 acts on
+        waitUntilNewOwner(channel2, bundle, brokerId1);
+        assertEquals(Optional.of(brokerId1), channel2.getOwnerAsync(bundle).get(10, TimeUnit.SECONDS));
+        validateHandlerCounters(channel2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    @Test(priority = 4)
+    public void testCleanupWaitsForTheInitOfAServiceUnitThatLeftTheView() throws Exception {
+        if (!getTableView(channel1).isMetadataStoreBased()) {
+            // The cleanup clears the system topic table views directly
+            return;
+        }
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+        waitUntilNewOwner(channel2, bundle, brokerId1);
+
+        // Once the bundle's deletion has removed it from channel1's view, hold channel1 before it handles the Init
+        // event, until the cleanup first checks for the Init events the channels have yet to handle
+        var tableView1 = getInitTrackingTableView(channel1);
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        tableView1.beforeInitHandled = serviceUnit -> {
+            if (serviceUnit.equals(bundle)) {
+                held.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        tableView1.beforeAwaitingInitCheck = release::countDown;
+        var initCounter = ((ServiceUnitStateChannelImpl) channel1).handlerCounters.get(Init).getTotal();
+        try {
+            getTableView(channel2).delete(bundle).get(10, TimeUnit.SECONDS);
+            assertTrue(held.await(10, TimeUnit.SECONDS));
+            assertNull(tableView1.get(bundle));
+            long inits = initCounter.get();
+
+            cleanTableViews();
+            assertEquals(inits + 1, initCounter.get());
+        } finally {
+            release.countDown();
+            tableView1.beforeInitHandled = serviceUnit -> { };
+            tableView1.beforeAwaitingInitCheck = () -> { };
+        }
     }
 
     @Test(priority = 5)
@@ -544,8 +783,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             assertEquals(0, getOwnerRequests2.size());
 
             // recovered, check the monitor update state : Assigned -> Owned
-            doReturn(CompletableFuture.completedFuture(Optional.of(brokerId1)))
-                    .when(loadManager).selectAsync(any(), any(), any());
+            selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
         } finally {
             setTableView(channel2, tableView);
         }
@@ -587,6 +825,50 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
     }
 
+    @Test
+    public void testSplitFutureCompletesWhenExecutorIsShutDownBeforeRetry() throws Exception {
+        var channel = (ServiceUnitStateChannelImpl) channel1;
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var originalPulsar = FieldUtils.readDeclaredField(channel, "pulsar", true);
+        try {
+            var parent = mock(NamespaceBundle.class);
+            doReturn("tenant/ns/0x00000000_0xffffffff").when(parent).toString();
+            var child = mock(NamespaceBundle.class);
+            doReturn("tenant/ns/0x00000000_0x7fffffff").when(child).toString();
+            // The child is already owned, so the split goes straight to the bundle lookup, which fails with BadVersion.
+            overrideTableView(channel, child.toString(), new ServiceUnitStateData(Owned, brokerId1, 1));
+            // Swap the PulsarService only after the seeding, so that the channel does not handle the seeded event
+            // against the mock.
+            FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+            var bundleFactory = mock(NamespaceBundleFactory.class);
+            doReturn(FutureUtil.failedFuture(new MetadataStoreException.BadVersionException("bad version")))
+                    .when(bundleFactory).getBundlesAsync(any());
+            var completionFuture = new CompletableFuture<Void>();
+
+            channel.splitServiceUnitOnceAndRetry(mock(NamespaceService.class), bundleFactory, null, parent,
+                    List.of(child), null, new ServiceUnitStateData(Splitting, null, brokerId1, 1),
+                    new AtomicInteger(0), System.nanoTime(), completionFuture);
+
+            // The retry cannot be scheduled on the shut down executor, so the split must fail instead of hanging.
+            try {
+                completionFuture.get(5, TimeUnit.SECONDS);
+                fail("The split should not succeed");
+            } catch (TimeoutException e) {
+                fail("The split future was never completed after the executor rejected the retry");
+            } catch (ExecutionException e) {
+                assertTrue(e.getCause() instanceof RejectedExecutionException, String.valueOf(e.getCause()));
+            }
+        } finally {
+            FieldUtils.writeDeclaredField(channel, "pulsar", originalPulsar, true);
+            overrideTableView(channel, "tenant/ns/0x00000000_0x7fffffff", null);
+            // The channel is a spy shared with the other tests that verify its invocations.
+            clearInvocations(channel);
+        }
+    }
+
     @Test(priority = 6)
     public void splitAndRetryTest() throws Exception {
         channel1.publishAssignEventAsync(bundle, brokerId1);
@@ -598,20 +880,9 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(ownerAddr2, Optional.of(brokerId1));
         assertTrue(ownerAddr1.isPresent());
 
-        NamespaceService namespaceService = pulsar1.getNamespaceService();
-        CompletableFuture<Void> future = new CompletableFuture<>();
+        // The split's first 2 updates of the namespace bundles fail, the third succeeds
         int badVersionExceptionCount = 3;
-        AtomicInteger count = new AtomicInteger(badVersionExceptionCount);
-        future.completeExceptionally(new MetadataStoreException.BadVersionException("BadVersion"));
-        doAnswer(invocationOnMock -> {
-            if (count.decrementAndGet() > 0) {
-                return future;
-            }
-            return invocationOnMock.callRealMethod();
-        }).when(namespaceService).updateNamespaceBundles(any(), any());
-        doReturn(namespaceService).when(pulsar1).getNamespaceService();
-        doReturn(CompletableFuture.completedFuture(List.of("test-topic-1", "test-topic-2")))
-                .when(namespaceService).getOwnedTopicListForNamespaceBundle(any());
+        failNamespaceBundlesUpdates(namespaceName, badVersionExceptionCount - 1);
 
         // Assert child bundle ownerships in the channels.
 
@@ -622,8 +893,10 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         waitUntilState(channel1, bundle, Init);
         waitUntilState(channel2, bundle, Init);
 
+        // channel2 can miss the states that channel1 moves on
         validateHandlerCounters(channel1, 1, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0);
-        validateHandlerCounters(channel2, 1, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0);
+        validateHandlerCounters(channel2, Map.of(Assigning, 1, Splitting, 1, Deleted, 1),
+                1, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0);
         validateEventCounters(channel1, 1, 0, 1, 0, 0, 0);
         validateEventCounters(channel2, 0, 0, 0, 0, 0, 0);
         // Verify the retry count
@@ -731,11 +1004,87 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
     }
 
+
+    @Test
+    public void metadataStateMetricsTest() throws IllegalAccessException {
+        ServiceUnitStateChannelImpl channel1 = (ServiceUnitStateChannelImpl) this.channel1;
+
+        long now = System.currentTimeMillis();
+        long oldTimestamp = now - (MAX_CLEAN_UP_DELAY_TIME_IN_SECS * 1000) - 1;
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEvent", SessionReestablished, true);
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEventTimestamp", oldTimestamp, true);
+        long beforeMetricsCall = System.currentTimeMillis();
+        var metrics = channel1.getMetrics();
+        long afterMetricsCall = System.currentTimeMillis();
+        assertEquals(0, getMetric(metrics, "brk_sunit_state_chn_metadata_state").intValue());
+        assertEquals(1, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_is_reestablished")
+                .intValue());
+        assertEquals(oldTimestamp, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_timestamp_ms")
+                .longValue());
+        long ageSeconds = getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_age_seconds")
+                .longValue();
+        long minAgeSeconds = TimeUnit.MILLISECONDS.toSeconds(beforeMetricsCall - oldTimestamp);
+        long maxAgeSeconds = TimeUnit.MILLISECONDS.toSeconds(afterMetricsCall - oldTimestamp);
+        assertTrue(ageSeconds >= minAgeSeconds && ageSeconds <= maxAgeSeconds,
+                "Unexpected age seconds: " + ageSeconds + ", expected within [" + minAgeSeconds + ", "
+                        + maxAgeSeconds + "]");
+
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEvent", SessionReestablished, true);
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEventTimestamp", now, true);
+        metrics = channel1.getMetrics();
+        assertEquals(1, getMetric(metrics, "brk_sunit_state_chn_metadata_state").intValue());
+        assertEquals(1, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_is_reestablished")
+                .intValue());
+        assertEquals(now, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_timestamp_ms")
+                .longValue());
+        ageSeconds = getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_age_seconds")
+                .longValue();
+        assertTrue(ageSeconds >= 0 && ageSeconds <= 1, "Unexpected age seconds: " + ageSeconds);
+
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEvent", SessionLost, true);
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEventTimestamp", now, true);
+        metrics = channel1.getMetrics();
+        assertEquals(2, getMetric(metrics, "brk_sunit_state_chn_metadata_state").intValue());
+        assertEquals(0, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_is_reestablished")
+                .intValue());
+        assertEquals(now, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_timestamp_ms")
+                .longValue());
+        ageSeconds = getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_age_seconds")
+                .longValue();
+        assertTrue(ageSeconds >= 0 && ageSeconds <= 1, "Unexpected age seconds: " + ageSeconds);
+
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEvent", SessionReestablished, true);
+        FieldUtils.writeDeclaredField(channel1, "lastMetadataSessionEventTimestamp", 0L, true);
+        metrics = channel1.getMetrics();
+        assertEquals(0, getMetric(metrics, "brk_sunit_state_chn_metadata_state").intValue());
+        assertEquals(1, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_is_reestablished")
+                .intValue());
+        assertEquals(0L, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_timestamp_ms")
+                .longValue());
+        assertEquals(-1L, getMetric(metrics, "brk_sunit_state_chn_last_metadata_session_event_age_seconds")
+                .longValue());
+    }
+
+    private static Number getMetric(List<Metrics> metrics, String metricName) {
+        for (Metrics metric : metrics) {
+            Object value = metric.getMetrics().get(metricName);
+            if (value == null) {
+                continue;
+            }
+            if (!(value instanceof Number)) {
+                fail(metricName + " is not numeric: " + value);
+            }
+            return (Number) value;
+        }
+        fail("Missing " + metricName + " metric");
+        return -1L;
+    }
+
     @Test(priority = 8)
     public void handleBrokerCreationEventTest() throws IllegalAccessException {
         var cleanupJobs = getCleanupJobs(channel1);
         String broker = brokerId2;
-        var future = new CompletableFuture();
+        var future = new CompletableFuture<Void>();
         cleanupJobs.put(broker, future);
         ((ServiceUnitStateChannelImpl) channel1).handleBrokerRegistrationEvent(broker, NotificationType.Created);
         Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
@@ -743,6 +1092,57 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             assertTrue(future.isCancelled());
         });
 
+    }
+
+    @Test(priority = 8)
+    public void handleBrokerCreationEventDoesNotCancelNewCleanupJobTest() {
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) channel1;
+        var cleanupJobs = channel.getCleanupJobs();
+        String broker = brokerId2;
+        CompletableFuture<Void> healthCheck = new CompletableFuture<>();
+        cleanupJobs.remove(broker);
+        channel.scheduleCleanup(broker, 60L);
+        CompletableFuture<Void> oldJob = cleanupJobs.get(broker);
+        assertNotNull(oldJob);
+
+        clearInvocations(brokers);
+        brokerHealthCheck.set(healthCheck);
+        failBrokerHealthChecks.set(true);
+        CompletableFuture<Void> newJob = null;
+        try {
+            channel.handleBrokerRegistrationEvent(broker, NotificationType.Created);
+            verify(brokers, times(1)).healthcheckAsync(any());
+
+            // The old cleanup can finish while the asynchronous health check is still pending. A later
+            // broker-deletion event can then schedule a new cleanup job for the same broker.
+            assertTrue(oldJob.complete(null));
+            assertFalse(cleanupJobs.containsKey(broker));
+            channel.scheduleCleanup(broker, 60L);
+            newJob = cleanupJobs.get(broker);
+            assertNotNull(newJob);
+            assertTrue(newJob != oldJob);
+
+            healthCheck.complete(null);
+
+            CompletableFuture<Void> expectedNewJob = newJob;
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertTrue(cleanupJobs.get(broker) == expectedNewJob,
+                        "A stale broker-creation callback must not remove a newer cleanup job");
+                assertFalse(expectedNewJob.isCancelled());
+            });
+
+            assertTrue(newJob.cancel(false));
+            assertFalse(cleanupJobs.containsKey(broker),
+                    "The newer cleanup job must remove itself after cancellation");
+        } finally {
+            cleanupJobs.remove(broker);
+            oldJob.cancel(false);
+            if (newJob != null) {
+                newJob.cancel(false);
+            }
+            failBrokerHealthChecks.set(false);
+            brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        }
     }
 
     @Test(priority = 9)
@@ -773,8 +1173,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
         var owner1 = channel1.getOwnerAsync(bundle1);
         var owner2 = channel2.getOwnerAsync(bundle2);
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId2)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
         assertTrue(owner1.get().isEmpty());
         assertTrue(owner2.get().isEmpty());
 
@@ -800,7 +1199,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         FieldUtils.writeDeclaredField(followerChannel, "lastMetadataSessionEventTimestamp",
                 System.currentTimeMillis() - (MAX_CLEAN_UP_DELAY_TIME_IN_SECS * 1000 + 1000), true);
 
-        doReturn(brokers).when(pulsarAdmin).brokers();
+        failBrokerHealthChecks.set(true);
         leaderChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
         followerChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
 
@@ -862,7 +1261,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 3,
                 0,
                 0);
-        reset(pulsarAdmin);
+        failBrokerHealthChecks.set(false);
 
         // broker is back online
         leaderChannel.handleBrokerRegistrationEvent(broker, NotificationType.Created);
@@ -887,7 +1286,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
 
         // broker is offline again
-        doReturn(brokers).when(pulsarAdmin).brokers();
+        failBrokerHealthChecks.set(true);
         FieldUtils.writeDeclaredField(leaderChannel, "maxCleanupDelayTimeInSecs", 3, true);
         leaderChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
         followerChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
@@ -929,7 +1328,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 4,
                 0,
                 1);
-        reset(pulsarAdmin);
+        failBrokerHealthChecks.set(false);
 
         // test unstable state
         channel1.publishUnloadEventAsync(new Unload(brokerId2, bundle1, Optional.of(broker)));
@@ -1019,6 +1418,10 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                     .atMost(140, TimeUnit.SECONDS)
                     .untilAsserted(() -> {
                         channel1.publishAssignEventAsync(bundle, brokerId1);
+                        // Check now instead of waiting for the brokers' compaction monitor (every 10 s). The check
+                        // calls the compactor before returning, so this stops after the first compaction.
+                        pulsar1.getBrokerService().checkCompaction();
+                        pulsar2.getBrokerService().checkCompaction();
                         verify(compactor, times(1))
                                 .compact(eq(TOPIC), any());
                     });
@@ -1180,6 +1583,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(Optional.empty(), channel2.getOwnerAsync(bundle).get());
 
         var tableview = getTableView(channel1);
+        var tableview2 = getTableView(channel2);
         var tableviewSpy = spy(tableview);
         var future = CompletableFuture.failedFuture(new RuntimeException());
         doReturn(future).when(tableviewSpy).put(any(), any());
@@ -1188,12 +1592,11 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 "inFlightStateWaitingTimeInMillis", 3 * 1000, true);
         FieldUtils.writeDeclaredField(channel2,
                 "inFlightStateWaitingTimeInMillis", 3 * 1000, true);
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId2)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
         channel1.publishAssignEventAsync(bundle, brokerId2);
         // channel1 is broken. the assign won't be complete.
-        waitUntilState(channel1, bundle);
-        waitUntilState(channel2, bundle);
+        waitUntilState(channel1, bundle, Assigning);
+        waitUntilState(channel2, bundle, Assigning);
         var owner1 = channel1.getOwnerAsync(bundle);
         var owner2 = channel2.getOwnerAsync(bundle);
 
@@ -1205,7 +1608,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 .untilAsserted(() -> assertTrue(owner2.isCompletedExceptionally()));
 
         // recovered, check the monitor update state : Assigned -> Owned
-        setTableView(channel2, tableview);
+        setTableView(channel2, tableview2);
         FieldUtils.writeDeclaredField(channel1,
                 "inFlightStateWaitingTimeInMillis", 1, true);
         FieldUtils.writeDeclaredField(channel2,
@@ -1293,8 +1696,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
 
         var leader = channel1.isChannelOwnerAsync().get() ? channel1 : channel2;
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId1)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
         waitUntilStateWithMonitor(leader, bundle, Init);
         waitUntilStateWithMonitor(channel1, bundle, Init);
         waitUntilStateWithMonitor(channel2, bundle, Init);
@@ -1382,6 +1784,131 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewWithOwnerLookupInFlight() throws Exception {
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+
+        var tableView = getTableView(channel1);
+        // What the view of broker1 holds once a transfer to broker2 has reached it. Stubbed before the channel gets
+        // it: other threads call the channel's view.
+        var viewAfterTransfer = spy(tableView);
+        doReturn(new ServiceUnitStateData(Owned, brokerId2, brokerId1, 2)).when(viewAfterTransfer).get(bundle);
+        // From now on an owner lookup on broker1 waits for the registration of broker1
+        var registration = new CompletableFuture<Object>();
+        brokerLookups.put(brokerId1, registration);
+        try {
+            var lookupBeforeTransfer = channel1.getOwnerAsync(bundle);
+            Assertions.assertThat(lookupBeforeTransfer)
+                    .as("the owner lookup on broker1, which waits for the registration of broker1").isNotDone();
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, with an owner lookup in flight").isTrue();
+
+            // The transfer has reached the view of broker1, and the channel has not handled it yet, so the owner
+            // lookup from before the transfer is still there
+            setTableView(channel1, viewAfterTransfer);
+            var lookupAfterTransfer = channel1.getOwnerAsync(bundle);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, which names broker2").isFalse();
+
+            registration.complete(Optional.of(brokerId1));
+            Assertions.assertThat(lookupAfterTransfer.get(5, TimeUnit.SECONDS))
+                    .as("the answer of the owner lookup after the transfer, which joined the one from before it")
+                    .contains(brokerId1);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, after the owner lookup answered broker1")
+                    .isFalse();
+        } finally {
+            // Also settles the lookups that still wait for it when an assertion above failed
+            registration.complete(Optional.of(brokerId1));
+            brokerLookups.remove(brokerId1);
+            setTableView(channel1, tableView);
+        }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewByState() throws Exception {
+        var tableView = getTableView(channel1);
+        var viewData = new AtomicReference<ServiceUnitStateData>();
+        // Stubbed before the channel gets it: other threads call the channel's view
+        var view = spy(tableView);
+        doAnswer(invocation -> viewData.get()).when(view).get(bundle);
+        try {
+            setTableView(channel1, view);
+            viewData.set(new ServiceUnitStateData(Owned, brokerId1, 1));
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns a bundle that its view holds as Owned by broker1").isTrue();
+
+            for (var notOwned : List.of(
+                    new ServiceUnitStateData(Owned, brokerId2, brokerId1, 1),
+                    new ServiceUnitStateData(Assigning, brokerId1, 1),
+                    new ServiceUnitStateData(Releasing, brokerId1, brokerId2, 1),
+                    new ServiceUnitStateData(Splitting, null, brokerId1, 1),
+                    new ServiceUnitStateData(Free, null, brokerId1, 1),
+                    new ServiceUnitStateData(Deleted, null, brokerId1, 1))) {
+                viewData.set(notOwned);
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns a bundle that its view holds as %s", notOwned).isFalse();
+            }
+            viewData.set(null);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns a bundle that its view does not hold").isFalse();
+
+            // Owned by broker1 in its view, but not certain
+            viewData.set(new ServiceUnitStateData(Owned, brokerId1, 1));
+            ((ServiceUnitStateChannelImpl) channel1).disable();
+            try {
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns the bundle in its view, while its channel is disabled").isFalse();
+            } finally {
+                ((ServiceUnitStateChannelImpl) channel1).enable();
+            }
+            brokerRegistered.set(false);
+            try {
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns the bundle in its view, while broker1 is not registered").isFalse();
+            } finally {
+                brokerRegistered.set(null);
+            }
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, with the channel enabled and broker1 registered")
+                    .isTrue();
+        } finally {
+            setTableView(channel1, tableView);
+        }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewWithViewFailingDuringClose() throws Exception {
+        // A channel of its own, because the test closes it
+        var channel = createChannel(pulsar);
+        try {
+            channel.start();
+            // The built-in view throws it when close() drops its table view between the view's check and its read
+            var failure = new NullPointerException("the table view is closed");
+            var closeBeforeFailing = new AtomicBoolean();
+            // Stubbed before the channel gets it: other threads call the channel's view
+            var view = spy(channel.getTableView());
+            doAnswer(invocation -> {
+                if (closeBeforeFailing.get()) {
+                    channel.close();
+                }
+                throw failure;
+            }).when(view).get(bundle);
+            channel.setTableView(view);
+            Assertions.assertThatThrownBy(() -> channel.isOwnedInLocalView(bundle))
+                    .as("the check on a started channel whose view fails").isSameAs(failure);
+
+            closeBeforeFailing.set(true);
+            Assertions.assertThat(channel.isOwnedInLocalView(bundle))
+                    .as("whether the broker owns the bundle, with a view that fails after close() has taken the"
+                            + " channel out of the started state")
+                    .isFalse();
+        } finally {
+            channel.close();
+        }
+    }
+
     @Test(priority = 16)
     public void testGetOwnerAsync() throws Exception {
         try {
@@ -1460,21 +1987,10 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(ownerAddr2, Optional.of(brokerId1));
         assertTrue(ownerAddr1.isPresent());
 
-        NamespaceService namespaceService = pulsar1.getNamespaceService();
-        CompletableFuture<Void> future = new CompletableFuture<>();
-
-        int badVersionExceptionCount = 10;
-        AtomicInteger count = new AtomicInteger(badVersionExceptionCount);
-        future.completeExceptionally(new MetadataStoreException.BadVersionException("BadVersion"));
-        doAnswer(invocationOnMock -> {
-            if (count.decrementAndGet() > 0) {
-                return future;
-            }
-            return invocationOnMock.callRealMethod();
-        }).when(namespaceService).updateNamespaceBundles(any(), any());
-        doReturn(namespaceService).when(pulsar1).getNamespaceService();
-        doReturn(CompletableFuture.completedFuture(List.of("test-topic-1", "test-topic-2")))
-                .when(namespaceService).getOwnedTopicListForNamespaceBundle(any());
+        // The split gives up after 7 failed updates of the namespace bundles. The split the monitor retries fails
+        // the last 2, then succeeds.
+        int badVersionExceptionCount = NamespaceService.BUNDLE_SPLIT_RETRY_LIMIT + 2;
+        AtomicInteger count = failNamespaceBundlesUpdates(namespaceName2, badVersionExceptionCount);
 
         // Assert child bundle ownerships in the channels.
 
@@ -1491,12 +2007,11 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 .pollInterval(200, TimeUnit.MILLISECONDS)
                 .atMost(10, TimeUnit.SECONDS)
                 .untilAsserted(() -> {
-                    assertEquals(3, count.get());
+                    assertEquals(2, count.get());
                 });
         ServiceUnitStateChannelImpl leader =
                 (ServiceUnitStateChannelImpl) (channel1.isChannelOwnerAsync().get() ? channel1 : channel2);
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId1)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
         leader.monitorOwnerships(List.of(brokerId1, brokerId2));
 
         waitUntilState(leader, bundle3, Init);
@@ -1514,8 +2029,10 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertEquals(Optional.of(brokerId1), channel2.getOwnerAsync(childBundle32).get());
 
 
+        // channel2 can miss the states that channel1 moves on
         validateHandlerCounters(channel1, 1, 0, 3, 0, 0, 0, 2, 1, 0, 0, 1, 0, 1, 0);
-        validateHandlerCounters(channel2, 1, 0, 3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0);
+        validateHandlerCounters(channel2, Map.of(Assigning, 1, Splitting, 2, Deleted, 1),
+                1, 0, 3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0);
         validateEventCounters(channel1, 1, 0, 1, 0, 0, 0);
         validateEventCounters(channel2, 0, 0, 0, 0, 0, 0);
 
@@ -1601,8 +2118,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         }
 
         // test stable metadata state
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId2)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
         leaderChannel.handleMetadataSessionEvent(SessionReestablished);
         followerChannel.handleMetadataSessionEvent(SessionReestablished);
         FieldUtils.writeDeclaredField(leaderChannel, "lastMetadataSessionEventTimestamp",
@@ -1610,7 +2126,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         FieldUtils.writeDeclaredField(followerChannel, "lastMetadataSessionEventTimestamp",
                 System.currentTimeMillis() - (MAX_CLEAN_UP_DELAY_TIME_IN_SECS * 1000 + 1000), true);
 
-        doReturn(brokers).when(pulsarAdmin).brokers();
+        failBrokerHealthChecks.set(true);
         leaderChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
         followerChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
 
@@ -1622,12 +2138,14 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         waitUntilNewOwner(channel2, ownedBundle, brokerId2);
         assertEquals(Optional.empty(), channel2.getOwnerAsync(freeBundle).get());
         assertTrue(channel2.getOwnerAsync(deletedBundle).isCompletedExceptionally());
+        // The split ends with the parent bundle Deleted, then removed
+        waitUntilState(channel2, splittingBundle, Init);
         assertTrue(channel2.getOwnerAsync(splittingBundle).get().isEmpty());
 
         // clean-up
         FieldUtils.writeDeclaredField(leaderChannel, "maxCleanupDelayTimeInSecs", 3 * 60, true);
         cleanTableViews();
-        reset(pulsarAdmin);
+        failBrokerHealthChecks.set(false);
     }
 
     @Test(priority = 19)
@@ -1688,8 +2206,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
 
         // test stable metadata state
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId2)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
         FieldUtils.writeDeclaredField(leaderChannel, "inFlightStateWaitingTimeInMillis",
                 -1, true);
         FieldUtils.writeDeclaredField(followerChannel, "inFlightStateWaitingTimeInMillis",
@@ -1703,6 +2220,8 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
         waitUntilNewOwner(channel2, releasingBundle1, brokerId2);
         waitUntilNewOwner(channel2, releasingBundle2, brokerId2);
+        // The split ends with the parent bundle Deleted, then removed
+        waitUntilState(channel2, splittingBundle, Init);
         assertTrue(channel2.getOwnerAsync(splittingBundle).get().isEmpty());
         waitUntilNewOwner(channel2, childBundle11, brokerId2);
         waitUntilNewOwner(channel2, childBundle12, brokerId2);
@@ -1765,26 +2284,20 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         // case 5: the owner lookup gets delayed
         FieldUtils.writeDeclaredField(channel1,
                 "inFlightStateWaitingTimeInMillis", 1000, true);
-        var delayedFuture = new CompletableFuture();
-        doReturn(delayedFuture).when(registry).lookupAsync(eq(broker));
-        CompletableFuture.runAsync(() -> {
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            delayedFuture.complete(Optional.of(broker));
-        });
+        var delayedFuture = new CompletableFuture<Object>();
+        brokerLookups.put(broker, delayedFuture);
 
         // verify the owner eventually returns in inFlightStateWaitingTimeInMillis.
         long start = System.currentTimeMillis();
-        assertEquals(broker, channel1.getOwnerAsync(bundle).get().get());
+        var delayedOwner = channel1.getOwnerAsync(bundle);
+        assertFalse(delayedOwner.isDone());
+        delayedFuture.complete(Optional.of(broker));
+        assertEquals(broker, delayedOwner.get().get());
         long elapsed = System.currentTimeMillis() - start;
         assertTrue(elapsed < 1000);
 
         // case 6: the owner is inactive
-        doReturn(CompletableFuture.completedFuture(Optional.empty()))
-                .when(registry).lookupAsync(eq(broker));
+        brokerLookups.put(broker, CompletableFuture.completedFuture(Optional.empty()));
 
         // verify getOwnerAsync times out
         start = System.currentTimeMillis();
@@ -1792,8 +2305,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         assertTrue(ex.getCause() instanceof IllegalStateException);
         assertTrue(System.currentTimeMillis() - start >= 1000);
 
-        if (pulsar1.getConfig().getLoadManagerServiceUnitStateTableViewClassName()
-            .equals(ServiceUnitStateTableViewImpl.class.getName())) {
+        if (!getTableView(channel1).isMetadataStoreBased()) {
             try {
                 // verify getOwnerAsync returns immediately when not registered
                 registry.unregister();
@@ -1806,8 +2318,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             }
         }
 
-        if (pulsar1.getConfig().getLoadManagerServiceUnitStateTableViewClassName()
-                .equals(ServiceUnitStateMetadataStoreTableViewImpl.class.getName())) {
+        if (getTableView(channel1).isMetadataStoreBased()) {
             try {
                 // verify getOwnerAsync returns immediately when not registered
                 registry.unregister();
@@ -1824,8 +2335,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
 
         // case 7: the ownership cleanup(no new owner) by the leader channel
-        doReturn(CompletableFuture.completedFuture(Optional.empty()))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.empty()));
         ServiceUnitStateChannelImpl leaderChannel = (ServiceUnitStateChannelImpl) channel1;
         String leader1 = channel1.getChannelOwnerAsync().get(2, TimeUnit.SECONDS).get();
         String leader2 = channel2.getChannelOwnerAsync().get(2, TimeUnit.SECONDS).get();
@@ -1836,7 +2346,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         leaderChannel.handleMetadataSessionEvent(SessionReestablished);
         FieldUtils.writeDeclaredField(leaderChannel, "lastMetadataSessionEventTimestamp",
                 System.currentTimeMillis() - (MAX_CLEAN_UP_DELAY_TIME_IN_SECS * 1000 + 1000), true);
-        doReturn(brokers).when(pulsarAdmin).brokers();
+        failBrokerHealthChecks.set(true);
         leaderChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
 
         // verify the ownership cleanup, and channel's getOwnerAsync returns empty result without timeout
@@ -1848,7 +2358,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         waitUntilState(channel2, bundle, Init);
 
         assertTrue(System.currentTimeMillis() - start < 20_000);
-        reset(pulsarAdmin);
+        failBrokerHealthChecks.set(false);
         // case 8: simulate ownership cleanup(brokerId1 as the new owner) by the leader channel
         try {
             disableChannels();
@@ -1857,13 +2367,12 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         } finally {
             enableChannels();
         }
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId1)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
         leaderChannel.handleMetadataSessionEvent(SessionReestablished);
         FieldUtils.writeDeclaredField(leaderChannel, "lastMetadataSessionEventTimestamp",
                 System.currentTimeMillis() - (MAX_CLEAN_UP_DELAY_TIME_IN_SECS * 1000 + 1000), true);
         getCleanupJobs(leaderChannel).clear();
-        doReturn(brokers).when(pulsarAdmin).brokers();
+        failBrokerHealthChecks.set(true);
         leaderChannel.handleBrokerRegistrationEvent(broker, NotificationType.Deleted);
 
         // verify the ownership cleanup, and channel's getOwnerAsync returns brokerId1 without timeout
@@ -1875,7 +2384,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         FieldUtils.writeDeclaredField(channel1,
                 "inFlightStateWaitingTimeInMillis", 30 * 1000, true);
         cleanTableViews();
-        reset(pulsarAdmin);
+        failBrokerHealthChecks.set(false);
     }
 
     @Test(priority = 21)
@@ -1922,25 +2431,214 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             throws Exception {
         String topic = "persistent://pulsar/system/test-system-topic";
         NamespaceBundle bundleName = pulsar.getNamespaceService().getBundle(TopicName.get(topic));
-        var releasing = new ServiceUnitStateData(Releasing, pulsar2.getBrokerId(), pulsar1.getBrokerId(), 1);
-        doReturn(CompletableFuture.completedFuture(Optional.of(brokerId1)))
-                .when(loadManager).selectAsync(any(), any(), any());
+        var serviceUnit = bundleName.toString();
+        var tableView = getTableView(channel1);
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
 
         try {
             disableChannels();
-            overrideTableView(channel1, bundleName.toString(), releasing);
+            tableView.put(serviceUnit, new ServiceUnitStateData(Owned, brokerId1, true, 1)).get();
+            waitUntilState(channel1, serviceUnit, Owned);
+            tableView.put(serviceUnit, new ServiceUnitStateData(Releasing, brokerId2, brokerId1, 2)).get();
+            waitUntilState(channel1, serviceUnit, Releasing);
         } finally {
             enableChannels();
         }
 
         channel1.cleanOwnerships();
-        channel2.cleanOwnerships();
+        verify(loadManager, atLeastOnce()).selectAsync(eq(bundleName), eq(Set.of(brokerId1)), any());
+        Awaitility.await().untilAsserted(() -> {
+            var current = getTableView(channel2).get(serviceUnit);
+            assertEquals(Owned, state(current));
+            assertEquals(brokerId2, current.dstBroker());
+        });
     }
 
+    @Test(priority = 24)
+    public void testHandleExistingResolvesAssigningStateOnChannelRestart()
+            throws Exception {
+        // Regression test for: handleExisting() must immediately resolve an Assigning state
+        // targeting this broker to Owned, simulating the broker-restart recovery scenario.
+        //
+        // When a broker restarts, its ServiceUnitStateChannel calls handleExisting() for each
+        // entry in the table view during start(). Without the fix, Assigning states were silently
+        // ignored, leaving bundles stuck until the ownership monitor rescued them after
+        // inFlightStateWaitingTimeInMillis (default 30s). The fix is verified by asserting
+        // that Owned state appears within 15s — shorter than the 30s monitor threshold —
+        // which proves handleExisting() drove the resolution, not the ownership monitor.
 
-    private static ConcurrentHashMap<String, CompletableFuture<Optional<String>>> getOwnerRequests(
+        // Case 1: Assigning targeting brokerId1 with no source broker
+        //         (fresh assignment after a Free override when no broker was available)
+        String assigningBundle1 = "public/test-existing-assigning1/0xfffffff0_0xffffffff";
+        var assigningData1 = new ServiceUnitStateData(Assigning, brokerId1, null, 1);
+
+        // Case 2: Assigning targeting brokerId1 with a source broker
+        //         (transfer interrupted mid-flight by broker restart)
+        String assigningBundle2 = "public/test-existing-assigning2/0xfffffff0_0xffffffff";
+        var assigningData2 = new ServiceUnitStateData(Assigning, brokerId1, brokerId2, 1);
+
+        // Pre-populate the Assigning states in the tableview while channels are disabled.
+        // This is required for the metadata store implementation: the conflict resolver
+        // checks that the existing versionId == (new versionId - 1), so Owned(v=2) is
+        // only accepted when Assigning(v=1) is already stored. Without pre-population,
+        // shouldKeepLeft(null, Owned(v=2)) returns true (conflict) and the put is silently
+        // dropped, leaving the bundle stuck in the Init state.
+        try {
+            disableChannels();
+            overrideTableViews(assigningBundle1, assigningData1);
+            overrideTableViews(assigningBundle2, assigningData2);
+        } finally {
+            enableChannels();
+        }
+
+        var handleExistingMethod = ServiceUnitStateChannelImpl.class
+                .getDeclaredMethod("handleExisting", String.class, ServiceUnitStateData.class);
+        handleExistingMethod.setAccessible(true);
+
+        // Simulate restart: handleExisting() is called by ServiceUnitStateTableView.start() for
+        // each entry present in the tableview snapshot when the channel starts up.
+        handleExistingMethod.invoke(channel1, assigningBundle1, assigningData1);
+        handleExistingMethod.invoke(channel1, assigningBundle2, assigningData2);
+
+        try {
+            // Both bundles must reach Owned state within 15s (< inFlightStateWaitingTimeInMillis 30s).
+            // Without the fix, the tableview state would remain Assigning until the monitor runs at ~30s.
+            Awaitility.await().atMost(15, TimeUnit.SECONDS).pollInterval(200, TimeUnit.MILLISECONDS)
+                    .untilAsserted(() -> {
+                        assertEquals(Owned, state(getTableView(channel1).get(assigningBundle1)));
+                        assertEquals(Owned, state(getTableView(channel2).get(assigningBundle1)));
+                        assertEquals(Owned, state(getTableView(channel1).get(assigningBundle2)));
+                        assertEquals(Owned, state(getTableView(channel2).get(assigningBundle2)));
+                    });
+        } finally {
+            cleanTableViews();
+        }
+    }
+
+    @Test
+    public void testCleanupDrainsAssignmentsAndRejectsNewOnes() throws Exception {
+        var channel = (ServiceUnitStateChannelImpl) channel1;
+        var tableView = channel.getTableView();
+        var delayedTableView = spy(tableView);
+        String serviceUnit = namespaceName + "/0x00000000_0xffffffff";
+        String lateServiceUnit = namespaceName2 + "/0x00000000_0xffffffff";
+        var pendingAssignment = new CompletableFuture<ServiceUnitStateData>();
+        var published = new CompletableFuture<Void>();
+        var disabled = new CompletableFuture<Void>();
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.empty()));
+        doAnswer(invocation -> {
+            ServiceUnitStateData data = invocation.getArgument(1);
+            if (data.state() == Assigning && !data.force()) {
+                pendingAssignment.complete(data);
+                return published;
+            }
+            return tableView.put(serviceUnit, data);
+        }).when(delayedTableView).put(eq(serviceUnit), any(ServiceUnitStateData.class));
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            disabled.complete(null);
+            return null;
+        }).when(channel).disable();
+        channel.setTableView(delayedTableView);
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CompletableFuture<Void> cleanup = null;
+        try {
+            channel.publishAssignEventAsync(serviceUnit, brokerId1);
+            var assignment = pendingAssignment.get(10, TimeUnit.SECONDS);
+            cleanup = CompletableFuture.runAsync(channel::cleanOwnerships, executor);
+            disabled.get(10, TimeUnit.SECONDS);
+            assertFalse(cleanup.isDone(), "Cleanup must wait for the accepted assignment write");
+            var rejected = expectThrows(ExecutionException.class,
+                    () -> channel.publishAssignEventAsync(lateServiceUnit, brokerId1).get(10, TimeUnit.SECONDS));
+            assertTrue(rejected.getCause() instanceof IllegalStateException);
+            assertNull(tableView.get(lateServiceUnit));
+            tableView.put(serviceUnit, assignment).get(10, TimeUnit.SECONDS);
+            published.complete(null);
+            cleanup.get(10, TimeUnit.SECONDS);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                var remaining = tableView.get(serviceUnit);
+                assertTrue(remaining == null || remaining.state() == Free,
+                        "An accepted assignment must be included in cleanup: " + remaining);
+            });
+        } finally {
+            published.complete(null);
+            if (cleanup != null) {
+                cleanup.get(10, TimeUnit.SECONDS);
+            }
+            doCallRealMethod().when(channel).disable();
+            channel.setTableView(tableView);
+            channel.enable();
+            tableView.delete(serviceUnit).get(10, TimeUnit.SECONDS);
+            tableView.delete(lateServiceUnit).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @DataProvider
+    public Object[][] cleanupDestination() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "cleanupDestination")
+    public void testCleanupRetriesConcurrentAssignment(boolean hasDestinationBroker) throws Exception {
+        var channel = (ServiceUnitStateChannelImpl) channel1;
+        var tableView = channel.getTableView();
+        var delayedTableView = spy(tableView);
+        String serviceUnit = namespaceName + "/0x00000000_0xffffffff";
+        var pendingOwned = new CompletableFuture<ServiceUnitStateData>();
+        var ownedPublished = new CompletableFuture<Void>();
+        var conflictingOverride = new CompletableFuture<ServiceUnitStateData>();
+        selectedBroker.set(CompletableFuture.completedFuture(
+                hasDestinationBroker ? Optional.of(brokerId2) : Optional.empty()));
+        doAnswer(invocation -> {
+            ServiceUnitStateData data = invocation.getArgument(1);
+            if (data.state() == Owned && !data.force()) {
+                pendingOwned.complete(data);
+                return ownedPublished;
+            }
+            var owned = pendingOwned.getNow(null);
+            if (data.force() && owned != null && data.versionId() == owned.versionId()) {
+                // Publish the delayed Owned update before the cleanup's same-version override. Both writes
+                // succeed, but the real conflict resolver discards the stale cleanup update.
+                return tableView.put(serviceUnit, owned).thenCompose(__ -> {
+                    ownedPublished.complete(null);
+                    conflictingOverride.complete(data);
+                    return tableView.put(serviceUnit, data);
+                });
+            }
+            return tableView.put(serviceUnit, data);
+        }).when(delayedTableView).put(eq(serviceUnit), any(ServiceUnitStateData.class));
+        channel.setTableView(delayedTableView);
+        try {
+            var assignment = channel.publishAssignEventAsync(serviceUnit, brokerId1);
+            var owned = pendingOwned.get(10, TimeUnit.SECONDS);
+            assertEquals(2L, owned.versionId());
+            channel.cleanOwnerships();
+            assertEquals(owned.versionId(), conflictingOverride.get(10, TimeUnit.SECONDS).versionId());
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                var remaining = tableView.get(serviceUnit);
+                if (hasDestinationBroker) {
+                    assertNotNull(remaining);
+                    assertEquals(Owned, remaining.state());
+                    assertEquals(brokerId2, remaining.dstBroker());
+                } else {
+                    assertTrue(remaining == null || remaining.state() == Free,
+                            "Cleanup must not leave the concurrently assigned bundle owned by the stopped broker: "
+                                    + remaining);
+                }
+            });
+            assertTrue(assignment.isDone());
+        } finally {
+            ownedPublished.complete(null);
+            channel.setTableView(tableView);
+            channel.enable();
+            tableView.delete(serviceUnit).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    private static ConcurrentHashMap<String, CompletableFuture<String>> getOwnerRequests(
             ServiceUnitStateChannel channel) throws IllegalAccessException {
-        return (ConcurrentHashMap<String, CompletableFuture<Optional<String>>>)
+        return (ConcurrentHashMap<String, CompletableFuture<String>>)
                 FieldUtils.readDeclaredField(channel,
                         "getOwnerRequests", true);
     }
@@ -1963,10 +2661,37 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 FieldUtils.readField(channel, "cleanupJobs", true);
     }
 
+    /**
+     * Fails the next {@code failures} updates of the namespace bundles with a BadVersion, as a concurrent update of
+     * the namespace's local policies would. The failures are programmed into the mock ZooKeeper instead of stubbed
+     * on the broker's NamespaceService spy: Mockito stubs the method of the next call on a spy, from any thread, and
+     * broker threads call the spy at any time.
+     *
+     * @return the number of failures left
+     */
+    private AtomicInteger failNamespaceBundlesUpdates(String namespace, int failures) {
+        String localPoliciesPath = "/admin/local-policies/" + namespace;
+        remainingNamespaceBundlesUpdateFailures.set(failures);
+        for (int i = 0; i < failures; i++) {
+            // The mock ZooKeeper checks its programmed failures on its single executor thread
+            mockZooKeeper.failConditional(KeeperException.Code.BADVERSION, (op, path) -> {
+                if (op == MockZooKeeper.Op.SET && path.equals(localPoliciesPath)
+                        && remainingNamespaceBundlesUpdateFailures.get() > 0) {
+                    remainingNamespaceBundlesUpdateFailures.decrementAndGet();
+                    return true;
+                }
+                return false;
+            });
+        }
+        return remainingNamespaceBundlesUpdateFailures;
+    }
 
+
+    @SuppressWarnings("deprecation")
     private static void waitUntilNewChannelOwner(ServiceUnitStateChannel channel, String oldOwner) {
         Awaitility.await()
-                .pollInterval(200, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .pollInterval(10, TimeUnit.MILLISECONDS)
                 .atMost(10, TimeUnit.SECONDS)
                 .until(() -> { // wait until true
                     CompletableFuture<Optional<String>> owner = channel.getChannelOwnerAsync();
@@ -1978,9 +2703,11 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 });
     }
 
+    @SuppressWarnings("deprecation")
     private static void waitUntilOwnerChanges(ServiceUnitStateChannel channel, String serviceUnit, String oldOwner) {
         Awaitility.await()
-                .pollInterval(200, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .pollInterval(10, TimeUnit.MILLISECONDS)
                 .atMost(10, TimeUnit.SECONDS)
                 .until(() -> { // wait until true
                     CompletableFuture<Optional<String>> owner = channel.getOwnerAsync(serviceUnit);
@@ -1991,9 +2718,11 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 });
     }
 
+    @SuppressWarnings("deprecation")
     private static void waitUntilNewOwner(ServiceUnitStateChannel channel, String serviceUnit, String newOwner) {
         Awaitility.await()
-                .pollInterval(200, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .pollInterval(10, TimeUnit.MILLISECONDS)
                 .atMost(15, TimeUnit.SECONDS)
                 .until(() -> { // wait until true
                     try {
@@ -2010,21 +2739,21 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
     private static ServiceUnitStateTableView getTableView(ServiceUnitStateChannel channel)
             throws IllegalAccessException {
-        return (ServiceUnitStateTableView)
-                FieldUtils.readField(channel, "tableview", true);
+        return ((ServiceUnitStateChannelImpl) channel).getTableView();
     }
 
     private static void setTableView(ServiceUnitStateChannel channel,
                                      ServiceUnitStateTableView tableView)
             throws IllegalAccessException {
-        FieldUtils.writeField(channel, "tableview", tableView, true);
+        ((ServiceUnitStateChannelImpl) channel).setTableView(tableView);
     }
 
     private static void waitUntilState(ServiceUnitStateChannel channel, String key)
             throws IllegalAccessException {
         var tv = getTableView(channel);
         Awaitility.await()
-                .pollInterval(200, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .pollInterval(10, TimeUnit.MILLISECONDS)
                 .atMost(10, TimeUnit.SECONDS)
                 .until(() -> { // wait until true
                     ServiceUnitStateData actual = tv.get(key);
@@ -2040,7 +2769,8 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             throws IllegalAccessException {
         var tv = getTableView(channel);
         Awaitility.await()
-                .pollInterval(200, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .pollInterval(10, TimeUnit.MILLISECONDS)
                 .atMost(10, TimeUnit.SECONDS)
                 .until(() -> { // wait until true
                     ServiceUnitStateData data = tv.get(key);
@@ -2066,8 +2796,31 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
     private void cleanTableViews()
             throws IllegalAccessException {
-        cleanTableView(channel1);
-        cleanTableView(channel2);
+        if (serviceUnitStateTableViewClassName.equals(ServiceUnitStateTableViewImpl.class.getCanonicalName())) {
+            cleanTableView(channel1);
+            cleanTableView(channel2);
+            return;
+        }
+        // Each channel handles an Init event for each service unit that leaves its view, whichever channel deletes it,
+        // once the deletion reaches it, and a channel can still be handling the last events of a test. Wait until
+        // the channels have handled all of them, so that none counts in the next test.
+        var channels = List.of(channel1, channel2);
+        Set<String> serviceUnits = new HashSet<>();
+        for (var channel : channels) {
+            ((ServiceUnitStateChannelImpl) channel).getOwnerRequests().clear();
+            getTableView(channel).entrySet().forEach(entry -> serviceUnits.add(entry.getKey()));
+        }
+        // Ignores the service units that are already deleted
+        var tableView = getTableView(channel1);
+        for (String serviceUnit : serviceUnits) {
+            tableView.delete(serviceUnit).join();
+        }
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            for (var channel : channels) {
+                assertTrue(getTableView(channel).entrySet().isEmpty());
+                assertFalse(getInitTrackingTableView(channel).isAwaitingInit());
+            }
+        });
     }
 
     private void cleanTableView(ServiceUnitStateChannel channel) throws IllegalAccessException {
@@ -2075,39 +2828,11 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 FieldUtils.readField(channel, "getOwnerRequests", true);
         getOwnerRequests.clear();
         var tv = getTableView(channel);
-        if (serviceUnitStateTableViewClassName.equals(ServiceUnitStateTableViewImpl.class.getCanonicalName())) {
-            var tableview = (TableView<ServiceUnitStateData>)
-                    FieldUtils.readField(tv, "tableview", true);
-            var cache = (ConcurrentMap<String, ServiceUnitStateData>)
-                    FieldUtils.readField(tableview, "data", true);
-            cache.clear();
-        } else {
-            var tableview = (MetadataStoreTableView<ServiceUnitStateData>)
-                    FieldUtils.readField(tv, "tableview", true);
-            var handlerCounters =
-                    (Map<ServiceUnitState, ServiceUnitStateChannelImpl.Counters>)
-                            FieldUtils.readDeclaredField(channel, "handlerCounters", true);
-            var initCounter = handlerCounters.get(Init).getTotal();
-            var deletedCounter = new AtomicLong(initCounter.get());
-            try {
-                var set = tableview.entrySet();
-                for (var e : set) {
-                    try {
-                        tableview.delete(e.getKey()).join();
-                        deletedCounter.incrementAndGet();
-                    } catch (CompletionException ex) {
-                        if (!(ex.getCause() instanceof MetadataStoreException.NotFoundException)) {
-                            throw ex;
-                        }
-                    }
-                }
-                Awaitility.await().ignoreNoExceptions().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
-                    assertEquals(initCounter.get(), deletedCounter.get());
-                });
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-        }
+        var tableview = (TableView<ServiceUnitStateData>)
+                FieldUtils.readField(tv, "tableview", true);
+        var cache = (ConcurrentMap<String, ServiceUnitStateData>)
+                FieldUtils.readField(tableview, "data", true);
+        cache.clear();
     }
 
     private void overrideTableViews(String serviceUnit, ServiceUnitStateData val) throws IllegalAccessException {
@@ -2230,29 +2955,63 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                                                 long initT, long initF,
                                                 long deletedT, long deletedF)
             throws IllegalAccessException {
+        validateHandlerCounters(channel, Map.of(), assignedT, assignedF, ownedT, ownedF, releasedT, releasedF,
+                splittingT, splittingF, freeT, freeF, initT, initF, deletedT, deletedF);
+    }
+
+    /**
+     * Validates the handler counters of a channel that can miss up to {@code missable} events of some states.
+     *
+     * <p>A table view over the metadata store reads a service unit's state when it handles its notification, so a
+     * channel that falls behind, or whose own write completes late, sees only the latest state. It can miss a state
+     * that it does not act on, when the channel that acts on it moves on before the read. It never misses a state it
+     * acts on, since nothing moves on before it does. The table view over the system topic hands every message to
+     * the channel. A missed state is not handled later, so the counters are final once the channel has handled the
+     * last state of each service unit.
+     */
+    private static void validateHandlerCounters(ServiceUnitStateChannel channel,
+                                                Map<ServiceUnitState, Integer> missable,
+                                                long assignedT, long assignedF,
+                                                long ownedT, long ownedF,
+                                                long releasedT, long releasedF,
+                                                long splittingT, long splittingF,
+                                                long freeT, long freeF,
+                                                long initT, long initF,
+                                                long deletedT, long deletedF)
+            throws IllegalAccessException {
         var handlerCounters =
                 (Map<ServiceUnitState, ServiceUnitStateChannelImpl.Counters>)
                         FieldUtils.readDeclaredField(channel, "handlerCounters", true);
+        var maxMissed = getTableView(channel).isMetadataStoreBased() ? missable : Map.<ServiceUnitState, Integer>of();
 
         Awaitility.await()
                 .pollInterval(200, TimeUnit.MILLISECONDS)
                 .atMost(10, TimeUnit.SECONDS)
                 .untilAsserted(() -> { // wait until true
-                    assertEquals(assignedT, handlerCounters.get(Assigning).getTotal().get());
+                    assertHandled(handlerCounters, Assigning, assignedT, maxMissed);
                     assertEquals(assignedF, handlerCounters.get(Assigning).getFailure().get());
-                    assertEquals(ownedT, handlerCounters.get(Owned).getTotal().get());
+                    assertHandled(handlerCounters, Owned, ownedT, maxMissed);
                     assertEquals(ownedF, handlerCounters.get(Owned).getFailure().get());
-                    assertEquals(releasedT, handlerCounters.get(Releasing).getTotal().get());
+                    assertHandled(handlerCounters, Releasing, releasedT, maxMissed);
                     assertEquals(releasedF, handlerCounters.get(Releasing).getFailure().get());
-                    assertEquals(splittingT, handlerCounters.get(Splitting).getTotal().get());
+                    assertHandled(handlerCounters, Splitting, splittingT, maxMissed);
                     assertEquals(splittingF, handlerCounters.get(Splitting).getFailure().get());
-                    assertEquals(freeT, handlerCounters.get(Free).getTotal().get());
+                    assertHandled(handlerCounters, Free, freeT, maxMissed);
                     assertEquals(freeF, handlerCounters.get(Free).getFailure().get());
-                    assertEquals(initT, handlerCounters.get(Init).getTotal().get());
+                    assertHandled(handlerCounters, Init, initT, maxMissed);
                     assertEquals(initF, handlerCounters.get(Init).getFailure().get());
-                    assertEquals(deletedT, handlerCounters.get(Deleted).getTotal().get());
+                    assertHandled(handlerCounters, Deleted, deletedT, maxMissed);
                     assertEquals(deletedF, handlerCounters.get(Deleted).getFailure().get());
                 });
+    }
+
+    private static void assertHandled(Map<ServiceUnitState, ServiceUnitStateChannelImpl.Counters> handlerCounters,
+                                      ServiceUnitState state, long expected,
+                                      Map<ServiceUnitState, Integer> maxMissed) {
+        long handled = handlerCounters.get(state).getTotal().get();
+        long minHandled = expected - maxMissed.getOrDefault(state, 0);
+        assertTrue(handled >= minHandled && handled <= expected,
+                state + " events handled: " + handled + ", expected " + minHandled + " to " + expected);
     }
 
     private static void validateEventCounters(ServiceUnitStateChannel channel,
@@ -2363,5 +3122,90 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
     private void enableChannels() {
         ((ServiceUnitStateChannelImpl) channel1).enable();
         ((ServiceUnitStateChannelImpl) channel2).enable();
+    }
+
+    private static InitTrackingMetadataStoreTableView getInitTrackingTableView(ServiceUnitStateChannel channel)
+            throws IllegalAccessException {
+        return (InitTrackingMetadataStoreTableView) getTableView(channel);
+    }
+
+    /**
+     * The metadata store table view, recording the service units whose Init event the channel has yet to handle.
+     *
+     * <p>A service unit leaves the view before the view hands the channel its Init event, so neither the view nor the
+     * channel's handler counters tell whether the channel still has to handle it. The record keeps a service unit from
+     * the time the channel handles it into the view until the channel has handled its Init event.
+     */
+    public static class InitTrackingMetadataStoreTableView extends ServiceUnitStateMetadataStoreTableViewImpl {
+        private final Set<String> serviceUnitsAwaitingInit = ConcurrentHashMap.newKeySet();
+        private volatile Consumer<String> beforeInitHandled = serviceUnit -> { };
+        private volatile Runnable beforeAwaitingInitCheck = () -> { };
+
+        @Override
+        public void start(PulsarService pulsar,
+                          BiConsumer<String, ServiceUnitStateData> tailItemListener,
+                          BiConsumer<String, ServiceUnitStateData> existingItemListener,
+                          BiConsumer<String, ServiceUnitStateData> outdatedItemListeners)
+                throws MetadataStoreException {
+            super.start(pulsar, (serviceUnit, data) -> {
+                if (data != null) {
+                    serviceUnitsAwaitingInit.add(serviceUnit);
+                    tailItemListener.accept(serviceUnit, data);
+                    return;
+                }
+                // The service unit has left the view
+                try {
+                    beforeInitHandled.accept(serviceUnit);
+                    tailItemListener.accept(serviceUnit, null);
+                } finally {
+                    serviceUnitsAwaitingInit.remove(serviceUnit);
+                }
+            }, (serviceUnit, data) -> {
+                serviceUnitsAwaitingInit.add(serviceUnit);
+                existingItemListener.accept(serviceUnit, data);
+            }, (serviceUnit, data) -> {
+                try {
+                    outdatedItemListeners.accept(serviceUnit, data);
+                } finally {
+                    // The view drops an outdated service unit without an Init event
+                    serviceUnitsAwaitingInit.remove(serviceUnit);
+                }
+            });
+        }
+
+        boolean isAwaitingInit() {
+            beforeAwaitingInitCheck.run();
+            return !serviceUnitsAwaitingInit.isEmpty();
+        }
+    }
+
+    @Test
+    public void testHealthCheckFailsFastWhenPulsarExecutorIsShutDown() throws Exception {
+        // A channel of its own that is never started, whose PulsarService has a shut-down executor, as in
+        // PulsarService.closeAsync before the load manager is stopped
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var channel = spy(new ServiceUnitStateChannelImpl(pulsar1));
+        FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+        doReturn(pulsarAdmin).when(channel).getPulsarAdmin();
+
+        clearInvocations(brokers);
+        brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        failBrokerHealthChecks.set(true);
+        try {
+            var future = channel.healthCheckBrokerAsync("broker-x");
+
+            // The retry can't be scheduled. The future must fail with the cause, not stay pending until the
+            // caller's timeout.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(future.isDone(),
+                            "The health-check future is never completed when the executor rejects the retry"));
+            var e = expectThrows(ExecutionException.class, future::get);
+            assertTrue(e.getCause() instanceof RejectedExecutionException, "" + e.getCause());
+        } finally {
+            failBrokerHealthChecks.set(false);
+        }
     }
 }

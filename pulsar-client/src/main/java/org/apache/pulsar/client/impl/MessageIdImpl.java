@@ -22,16 +22,26 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.io.IOException;
+import java.util.BitSet;
 import java.util.Objects;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.TraceableMessageId;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.naming.TopicName;
 
-public class MessageIdImpl implements MessageIdAdv {
+public class MessageIdImpl implements MessageIdAdv, TraceableMessageId {
+    private static final long serialVersionUID = 1L;
+
     protected final long ledgerId;
     protected final long entryId;
     protected final int partitionIndex;
+
+    /**
+     * OpenTelemetry tracing span associated with this message ID.
+     * Used for distributed tracing support via the TraceableMessageId interface.
+     */
+    private transient io.opentelemetry.api.trace.Span tracingSpan;
 
     // Private constructor used only for json deserialization
     @SuppressWarnings("unused")
@@ -97,7 +107,7 @@ public class MessageIdImpl implements MessageIdAdv {
         if (idData.hasBatchIndex()) {
             if (idData.hasBatchSize()) {
                 messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                    idData.getBatchIndex(), idData.getBatchSize(), BatchMessageIdImpl.newAckSet(idData.getBatchSize()));
+                    idData.getBatchIndex(), idData.getBatchSize(), ackSetFor(idData));
             } else {
                 messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
                     idData.getBatchIndex());
@@ -132,8 +142,7 @@ public class MessageIdImpl implements MessageIdAdv {
         if (idData.hasBatchIndex()) {
             if (idData.hasBatchSize()) {
                 messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                        idData.getBatchIndex(), idData.getBatchSize(),
-                        BatchMessageIdImpl.newAckSet(idData.getBatchSize()));
+                        idData.getBatchIndex(), idData.getBatchSize(), ackSetFor(idData));
             } else {
                 messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
                         idData.getBatchIndex(), 0, null);
@@ -147,6 +156,14 @@ public class MessageIdImpl implements MessageIdAdv {
         }
 
         return messageId;
+    }
+
+    private static BitSet ackSetFor(MessageIdData idData) throws IOException {
+        final int batchSize = idData.getBatchSize();
+        if (batchSize < 0) {
+            throw new IOException("Invalid message id data: negative batch size " + batchSize);
+        }
+        return BatchMessageIdImpl.newAckSet(batchSize);
     }
 
     protected MessageIdData writeMessageIdData(MessageIdData msgId, int batchIndex, int batchSize) {
@@ -187,5 +204,17 @@ public class MessageIdImpl implements MessageIdAdv {
     public byte[] toByteArray() {
         // there is no message batch so we pass -1
         return toByteArray(-1, 0);
+    }
+
+    // TraceableMessageId implementation for OpenTelemetry support
+
+    @Override
+    public void setTracingSpan(io.opentelemetry.api.trace.Span span) {
+        this.tracingSpan = span;
+    }
+
+    @Override
+    public io.opentelemetry.api.trace.Span getTracingSpan() {
+        return this.tracingSpan;
     }
 }

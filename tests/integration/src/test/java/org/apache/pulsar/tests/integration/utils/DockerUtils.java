@@ -45,26 +45,45 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.zip.GZIPOutputStream;
+import lombok.CustomLog;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.io.IOUtils;
 import org.apache.pulsar.tests.integration.docker.ContainerExecException;
 import org.apache.pulsar.tests.integration.docker.ContainerExecResult;
 import org.apache.pulsar.tests.integration.docker.ContainerExecResultBytes;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+@CustomLog
 public class DockerUtils {
-    private static final Logger LOG = LoggerFactory.getLogger(DockerUtils.class);
+
+    /**
+     * The environment of the commands the tests run in a container. It replaces the container's PULSAR_EXTRA_OPTS and
+     * OPTS, which carry JVM options for its Pulsar service (Netty leak detection, a profiler or coverage agent), so
+     * that they don't interfere with the test.
+     *
+     * <p>The commands are mostly Pulsar tools (pulsar-admin, pulsar-client, pulsar-perf, bin/pulsar commands), which
+     * pass PULSAR_EXTRA_OPTS to their JVM. Such a JVM is short-lived and spends most of its time starting up, so it
+     * runs C1-only: C2 compilations cost CPU that rarely pays off before the JVM exits, which slows the tools down
+     * where CPUs are few, as on the CI runners.
+     */
+    private static final List<String> SHORT_LIVED_COMMAND_ENV =
+            List.of("PULSAR_EXTRA_OPTS=-XX:TieredStopAtLevel=1", "OPTS=");
+
+    /**
+     * Like {@link #SHORT_LIVED_COMMAND_ENV}, but with tiered compilation, for the commands that
+     * {@link #runCommandAsyncWithLogging} runs in the background, such as the profiling tests' pulsar-perf load
+     * generators, which run long enough for C2 to pay off.
+     */
+    private static final List<String> LONG_RUNNING_COMMAND_ENV = List.of("PULSAR_EXTRA_OPTS=", "OPTS=");
 
     private static File getTargetDirectory(String containerId) {
-        String base = System.getProperty("maven.buildDirectory");
+        String base = System.getProperty("buildDirectory");
         if (base == null) {
-            base = "target";
+            base = "build";
         }
         File directory = new File(base + "/container-logs/" + containerId);
         if (!directory.exists() && !directory.mkdirs()) {
-            LOG.error("Error creating directory for container logs.");
+            log.error("Error creating directory for container logs.");
         }
         return directory;
     }
@@ -105,10 +124,11 @@ public class DockerUtils {
             });
             future.get();
         } catch (RuntimeException | ExecutionException | IOException e) {
-            LOG.error("Error dumping log for {}", containerName, e);
+            log.error().attr("container", containerName).exception(e).log("Error dumping log");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            LOG.info("Interrupted dumping log from container {}", containerName, ie);
+            log.info().attr("container", containerName).exception(ie)
+                    .log("Interrupted dumping log from container");
         }
     }
 
@@ -120,7 +140,7 @@ public class DockerUtils {
         File file = new File(directory, prefix + suffix);
         int i = 0;
         while (file.exists()) {
-            LOG.info("{} exists, incrementing", file);
+            log.info().attr("file", file).log("File exists, incrementing");
             file = new File(directory, prefix + "_" + (i++) + suffix);
         }
         return file;
@@ -143,11 +163,13 @@ public class DockerUtils {
             IOUtils.copy(dockerStream, os);
         } catch (RuntimeException | IOException e) {
             if (!(e instanceof NotFoundException)) {
-                LOG.error("Error reading dir from container {}", containerName, e);
+                log.error().attr("container", containerName).exception(e)
+                        .log("Error reading dir from container");
             }
         }
     }
 
+    @SuppressWarnings("deprecation")
     public static void dumpContainerLogDirToTarget(DockerClient docker, String containerId,
                                                    String path) {
         File targetDirectory = getTargetDirectory(containerId);
@@ -162,7 +184,8 @@ public class DockerUtils {
                 entry = stream.getNextTarEntry();
             }
         } catch (RuntimeException | IOException e) {
-            LOG.error("Error reading logs from container {}", containerId, e);
+            log.error().attr("containerId", containerId).exception(e)
+                    .log("Error reading logs from container");
         }
     }
 
@@ -207,7 +230,7 @@ public class DockerUtils {
                                                                                DockerClient dockerClient,
                                                                                String containerId,
                                                                                String... cmd) {
-        String execId = createExecCreateCmd(dockerClient, containerId, cmd)
+        String execId = createExecCreateCmd(dockerClient, containerId, cmd, SHORT_LIVED_COMMAND_ENV)
                 .withUser(userId)
                 .exec()
                 .getId();
@@ -217,7 +240,7 @@ public class DockerUtils {
     public static CompletableFuture<ContainerExecResult> runCommandAsync(DockerClient dockerClient,
                                                                          String containerId,
                                                                          String... cmd) {
-        String execId = createExecCreateCmd(dockerClient, containerId, cmd)
+        String execId = createExecCreateCmd(dockerClient, containerId, cmd, SHORT_LIVED_COMMAND_ENV)
                 .exec()
                 .getId();
         return runCommandAsync(execId, dockerClient, containerId, cmd);
@@ -240,12 +263,15 @@ public class DockerUtils {
 
                     @Override
                     public void onStart(Closeable closeable) {
-                        LOG.info("DOCKER.exec({}:{}): Executing...", containerName, cmdString);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString).log("DOCKER.exec: Executing");
                     }
 
                     @Override
                     public void onNext(Frame object) {
-                        LOG.info("DOCKER.exec({}:{}): {}", containerName, cmdString, object);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString)
+                                .attr("frame", object).log("DOCKER.exec");
                         if (StreamType.STDOUT == object.getStreamType()) {
                             stdout.append(new String(object.getPayload(), UTF_8));
                         } else if (StreamType.STDERR == object.getStreamType()) {
@@ -260,7 +286,8 @@ public class DockerUtils {
 
                     @Override
                     public void onComplete() {
-                        LOG.info("DOCKER.exec({}:{}): Done", containerName, cmdString);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString).log("DOCKER.exec: Done");
 
                         InspectExecResponse resp = waitForExecCmdToFinish(dockerClient, execId);
                         long retCode = resp.getExitCodeLong();
@@ -269,14 +296,18 @@ public class DockerUtils {
                                 stdout.toString(),
                                 stderr.toString()
                         );
-                        LOG.info("DOCKER.exec({}:{}): completed with {}", containerName, cmdString, retCode);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString)
+                                .attr("retCode", retCode)
+                                .log("DOCKER.exec: completed");
 
                         if (retCode != 0) {
-                            LOG.error(
-                                    "DOCKER.exec({}:{}): completed with non zero return code: {}\nstdout: {}\nstderr:"
-                                            + " {}",
-                                    containerName, cmdString, result.getExitCode(), result.getStdout(),
-                                    result.getStderr());
+                            log.error().attr("container", containerName)
+                                    .attr("cmd", cmdString)
+                                    .attr("exitCode", result.getExitCode())
+                                    .attr("stdout", result.getStdout())
+                                    .attr("stderr", result.getStderr())
+                                    .log("DOCKER.exec: non zero return code");
                             future.completeExceptionally(new ContainerExecException(cmdString, containerId, result));
                         } else {
                             future.complete(result);
@@ -290,7 +321,7 @@ public class DockerUtils {
                                                                    String containerId,
                                                                    String... cmd) throws ContainerExecException {
         CompletableFuture<Boolean> future = new CompletableFuture<>();
-        String execId = createExecCreateCmd(dockerClient, containerId, cmd)
+        String execId = createExecCreateCmd(dockerClient, containerId, cmd, SHORT_LIVED_COMMAND_ENV)
                 .exec()
                 .getId();
         final String containerName = getContainerName(dockerClient, containerId);
@@ -305,7 +336,8 @@ public class DockerUtils {
 
                     @Override
                     public void onStart(Closeable closeable) {
-                        LOG.info("DOCKER.exec({}:{}): Executing...", containerName, cmdString);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString).log("DOCKER.exec: Executing");
                     }
 
                     @Override
@@ -328,7 +360,8 @@ public class DockerUtils {
 
                     @Override
                     public void onComplete() {
-                        LOG.info("DOCKER.exec({}:{}): Done", containerName, cmdString);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString).log("DOCKER.exec: Done");
                         future.complete(true);
                     }
                 });
@@ -341,7 +374,9 @@ public class DockerUtils {
                 retCode,
                 stdout.toByteArray(),
                 stderr.toByteArray());
-        LOG.info("DOCKER.exec({}:{}): completed with {}", containerName, cmdString, retCode);
+        log.info().attr("container", containerName)
+                .attr("cmd", cmdString)
+                .attr("retCode", retCode).log("DOCKER.exec: completed");
 
         if (retCode != 0) {
             throw new ContainerExecException(cmdString, containerId, null);
@@ -352,7 +387,7 @@ public class DockerUtils {
     public static CompletableFuture<Long> runCommandAsyncWithLogging(DockerClient dockerClient,
                                                                         String containerId, String... cmd) {
         CompletableFuture<Long> future = new CompletableFuture<>();
-        String execId = createExecCreateCmd(dockerClient, containerId, cmd)
+        String execId = createExecCreateCmd(dockerClient, containerId, cmd, LONG_RUNNING_COMMAND_ENV)
                 .exec()
                 .getId();
         final String containerName = getContainerName(dockerClient, containerId);
@@ -365,12 +400,15 @@ public class DockerUtils {
 
                     @Override
                     public void onStart(Closeable closeable) {
-                        LOG.info("DOCKER.exec({}:{}): Executing...", containerName, cmdString);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString).log("DOCKER.exec: Executing");
                     }
 
                     @Override
                     public void onNext(Frame object) {
-                        LOG.info("DOCKER.exec({}:{}): {}", containerName, cmdString, object);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString)
+                                .attr("frame", object).log("DOCKER.exec");
                     }
 
                     @Override
@@ -380,23 +418,27 @@ public class DockerUtils {
 
                     @Override
                     public void onComplete() {
-                        LOG.info("DOCKER.exec({}:{}): Done", containerName, cmdString);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString).log("DOCKER.exec: Done");
                         InspectExecResponse resp = waitForExecCmdToFinish(dockerClient, execId);
                         long retCode = resp.getExitCodeLong();
-                        LOG.info("DOCKER.exec({}:{}): completed with {}", containerName, cmdString, retCode);
+                        log.info().attr("container", containerName)
+                                .attr("cmd", cmdString)
+                                .attr("retCode", retCode)
+                                .log("DOCKER.exec: completed");
                         future.complete(retCode);
                     }
                 });
         return future;
     }
 
-    private static ExecCreateCmd createExecCreateCmd(DockerClient dockerClient, String containerId, String[] cmd) {
+    private static ExecCreateCmd createExecCreateCmd(DockerClient dockerClient, String containerId, String[] cmd,
+                                                     List<String> env) {
         return dockerClient.execCreateCmd(containerId)
                 .withCmd(cmd)
                 .withAttachStderr(true)
                 .withAttachStdout(true)
-                // Clear out PULSAR_EXTRA_OPTS and OPTS so that they don't interfere with the test
-                .withEnv(List.of("PULSAR_EXTRA_OPTS=", "OPTS="));
+                .withEnv(env);
     }
 
     private static InspectExecResponse waitForExecCmdToFinish(DockerClient dockerClient, String execId) {

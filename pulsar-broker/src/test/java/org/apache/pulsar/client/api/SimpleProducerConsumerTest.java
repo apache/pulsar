@@ -21,10 +21,8 @@ package org.apache.pulsar.client.api;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.pulsar.common.naming.TopicName.PARTITIONED_TOPIC_SUFFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.any;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -63,6 +61,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -77,28 +76,28 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import org.apache.avro.Schema.Parser;
 import org.apache.bookkeeper.common.concurrent.FutureUtils;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
-import org.apache.bookkeeper.mledger.impl.cache.EntryCacheManager;
 import org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheManagerImpl;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.PulsarVersion;
 import org.apache.pulsar.broker.BrokerTestUtil;
-import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
-import org.apache.pulsar.broker.storage.ManagedLedgerStorage;
-import org.apache.pulsar.broker.storage.ManagedLedgerStorageClass;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
+import org.apache.pulsar.client.impl.ClientBuilderImpl;
+import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConsumerBase;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -107,29 +106,34 @@ import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
 import org.apache.pulsar.client.impl.PartitionedProducerImpl;
 import org.apache.pulsar.client.impl.ProducerBase;
 import org.apache.pulsar.client.impl.ProducerImpl;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.TopicMessageImpl;
 import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
+import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.impl.schema.writer.AvroWriter;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.api.EncryptionContext.EncryptionKey;
+import org.apache.pulsar.common.api.proto.CommandError;
+import org.apache.pulsar.common.api.proto.CommandProducerSuccess;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodec;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.CursorStats;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublisherStats;
+import org.apache.pulsar.common.policies.data.TenantInfo;
+import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.tests.ThreadDumpUtil;
 import org.awaitility.Awaitility;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
@@ -138,8 +142,8 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
+@CustomLog
 public class SimpleProducerConsumerTest extends ProducerConsumerBase {
-    private static final Logger log = LoggerFactory.getLogger(SimpleProducerConsumerTest.class);
     private static final int TIMEOUT_MULTIPLIER =
             Integer.getInteger("SimpleProducerConsumerTest.receive.timeout.multiplier", 1);
     private static final int RECEIVE_TIMEOUT_SECONDS = 5 * TIMEOUT_MULTIPLIER;
@@ -171,28 +175,88 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             pulsarTestContext.getMockBookKeeper().setReadHandleInterceptor(null);
             pulsar.getConfiguration().setForceDeleteTenantAllowed(true);
             pulsar.getConfiguration().setForceDeleteNamespaceAllowed(true);
+            // A producer or a consumer that the test method left open would reconnect to the recreated namespaces and
+            // create its topic again: close them with the client
+            pulsarClient.shutdown();
+            pulsarClient = newPulsarClient(lookupUrl.toString(), 0);
 
-            for (String tenant : admin.tenants().getTenants()) {
-                for (String namespace : admin.namespaces().getNamespaces(tenant)) {
-                    deleteNamespaceWithRetry(namespace, true);
+            if (!recreateBaseNamespacesIfNothingElseChanged()) {
+                for (String tenant : admin.tenants().getTenants()) {
+                    for (String namespace : admin.namespaces().getNamespaces(tenant)) {
+                        deleteNamespaceWithRetry(namespace, true);
+                    }
+                    admin.tenants().deleteTenant(tenant, true);
                 }
-                admin.tenants().deleteTenant(tenant, true);
-            }
 
-            for (String cluster : admin.clusters().getClusters()) {
-                admin.clusters().deleteCluster(cluster);
+                for (String cluster : admin.clusters().getClusters()) {
+                    admin.clusters().deleteCluster(cluster);
+                }
+                super.producerBaseSetup();
             }
 
             pulsar.getConfiguration().setForceDeleteTenantAllowed(false);
             pulsar.getConfiguration().setForceDeleteNamespaceAllowed(false);
             configureDefaults(pulsar.getConfiguration());
-            super.producerBaseSetup();
         } catch (Exception | AssertionError e) {
-            log.warn("Failed to clean up state. Restarting broker.", e);
-            log.warn("Thread dump:\n{}", ThreadDumpUtil.buildThreadDiagnosticString());
+            log.warn().exception(e).log("Failed to clean up state. Restarting broker");
+            log.warn().attr("dump", ThreadDumpUtil.buildThreadDiagnosticString()).log("Thread dump:\n");
             cleanup();
             setup();
         }
+    }
+
+    /**
+     * Deletes and recreates the two namespaces of {@link #producerBaseSetup()}, which drops the topics the test method
+     * created in them, if the test method left the cluster and the tenants as producerBaseSetup() created them: the
+     * test methods of this class only create topics. Every metadata update waits for the next batch of the metadata
+     * store, so deleting and recreating the cluster and the tenants as well would take longer than the namespaces.
+     *
+     * @return false, without changing anything, if the test method changed the cluster or the tenants
+     */
+    private boolean recreateBaseNamespacesIfNothingElseChanged() throws Exception {
+        // As producerBaseSetup() creates them
+        ClusterData clusterData = ClusterData.builder().serviceUrl(pulsar.getWebServiceAddress()).build();
+        TenantInfo tenantInfo = new TenantInfoImpl(Sets.newHashSet("appid1", "appid2"), Sets.newHashSet("test"));
+        Map<String, String> namespaceOfTenant = Map.of("my-property", "my-property/my-ns", "public", "public/default");
+
+        List<CompletableFuture<Boolean>> checks = new ArrayList<>();
+        checks.add(admin.clusters().getClustersAsync().thenApply(List.of("test")::equals));
+        checks.add(admin.clusters().getClusterAsync("test").thenApply(clusterData::equals));
+        checks.add(admin.clusters().getFailureDomainsAsync("test").thenApply(Map::isEmpty));
+        checks.add(admin.clusters().getNamespaceIsolationPoliciesAsync("test").thenApply(Map::isEmpty)
+                // the cluster has no isolation policies
+                .exceptionally(e -> FutureUtil.unwrapCompletionException(e)
+                        instanceof PulsarAdminException.NotFoundException));
+        checks.add(admin.tenants().getTenantsAsync()
+                .thenApply(tenants -> new HashSet<>(tenants).equals(namespaceOfTenant.keySet())));
+        namespaceOfTenant.forEach((tenant, namespace) -> {
+            checks.add(admin.tenants().getTenantInfoAsync(tenant).thenApply(tenantInfo::equals));
+            checks.add(admin.namespaces().getNamespacesAsync(tenant).thenApply(List.of(namespace)::equals));
+        });
+        boolean nothingElseChanged = true;
+        for (CompletableFuture<Boolean> check : checks) {
+            // a check fails when, for example, the test method deleted a tenant
+            nothingElseChanged &= check.exceptionally(e -> false).get();
+        }
+        if (!nothingElseChanged) {
+            return false;
+        }
+        // The recreations block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService namespaceRecreationExecutor = Executors.newCachedThreadPool();
+        FutureUtil.waitForAll(namespaceOfTenant.values().stream()
+                .map(namespace -> CompletableFuture.runAsync(() -> {
+                    try {
+                        deleteNamespaceWithRetry(namespace, true);
+                        admin.namespaces().createNamespace(namespace, Set.of("test"));
+                    } catch (Exception e) {
+                        throw new CompletionException(e);
+                    }
+                }, namespaceRecreationExecutor))
+                .toList())
+                .get();
+        return true;
     }
 
     @DataProvider
@@ -235,7 +299,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
     @Test(timeOut = 100000)
     public void testPublishTimestampBatchDisabled() throws Exception {
 
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         AtomicLong ticker = new AtomicLong(0);
 
@@ -292,7 +356,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         for (int i = 0; i < numMessages; i++) {
             Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            log.info("Received message '{}'.", new String(msg.getValue(), UTF_8));
+            log.info().attr("message", new String(msg.getValue(), UTF_8)).log("Received message ' '");
             assertEquals(1L + i, msg.getPublishTime());
             assertEquals(100L * (i + 1), msg.getEventTime());
         }
@@ -346,7 +410,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
     @Test(timeOut = 100000)
     public void testPublishTimestampBatchEnabled() throws Exception {
 
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         AtomicLong ticker = new AtomicLong(0);
 
@@ -405,7 +469,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         for (int i = 0; i < numMessages; i++) {
             Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            log.info("Received message '{}'.", new String(msg.getValue(), UTF_8));
+            log.info().attr("message", new String(msg.getValue(), UTF_8)).log("Received message ' '");
             assertEquals(1L, msg.getPublishTime());
             assertEquals(100L * (i + 1), msg.getEventTime());
         }
@@ -423,7 +487,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "batch")
     public void testSyncProducerAndConsumer(int batchMessageDelayMs) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic("persistent://my-property/my-ns/my-topic1")
                 .subscriptionName("my-subscriber-name").subscribe();
@@ -448,19 +512,19 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < 10; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String receivedMessage = new String(msg.getData());
-            log.debug("Received message: [{}]", receivedMessage);
+            log.debug().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
         // Acknowledge the consumption of all messages at once
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000, dataProvider = "batchAndAckReceipt")
     public void testAsyncProducerAndAsyncAck(int batchMessageDelayMs, boolean ackReceiptEnabled) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic("persistent://my-property/my-ns/my-topic2")
                 .isAckReceiptEnabled(ackReceiptEnabled)
                 .subscriptionName("my-subscriber-name").subscribe();
@@ -493,7 +557,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < 10; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String receivedMessage = new String(msg.getData());
-            log.info("Received message: [{}]", receivedMessage);
+            log.info().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
@@ -504,12 +568,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         ackFuture.get();
         consumer.close();
         producer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(dataProvider = "batch", timeOut = 100000)
     public void testMessageListener(int batchMessageDelayMs) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int numMessages = 100;
         final CountDownLatch latch = new CountDownLatch(numMessages);
@@ -518,7 +582,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 .subscriptionName("my-subscriber-name").messageListener((c1, msg) -> {
                     Assert.assertNotNull(msg, "Message cannot be null");
                     String receivedMessage = new String(msg.getData());
-                    log.debug("Received message [{}] in the listener", receivedMessage);
+                    log.debug().attr("message", receivedMessage).log("Received message in the listener");
                     c1.acknowledgeAsync(msg);
                     latch.countDown();
                 }).subscribe();
@@ -549,12 +613,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         log.info("Waiting for message listener to ack all messages");
         assertTrue(latch.await(numMessages, TimeUnit.SECONDS), "Timed out waiting for message listener acks");
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testPauseAndResume() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int receiverQueueSize = 20;     // number of permits broker has when consumer initially subscribes
 
@@ -566,7 +630,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 .subscriptionName("my-subscriber-name").messageListener((c1, msg) -> {
                     Assert.assertNotNull(msg, "Message cannot be null");
                     String receivedMessage = new String(msg.getData());
-                    log.debug("Received message [{}] in the listener", receivedMessage);
+                    log.debug().attr("message", receivedMessage).log("Received message in the listener");
                     c1.acknowledgeAsync(msg);
                     received.incrementAndGet();
                     latch.get().countDown();
@@ -575,6 +639,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         Producer<byte[]> producer = pulsarClient.newProducer()
                 .topic("persistent://my-property/my-ns/my-topic-pr").create();
 
+        awaitInitialPermitsAtBroker(consumer, receiverQueueSize);
         consumer.pause();
 
         for (int i = 0; i < receiverQueueSize * 2; i++) {
@@ -600,7 +665,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         consumer.close();
         producer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 30000)
@@ -619,6 +684,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                     received.incrementAndGet();
                     latch.get().countDown();
                 }).subscribe();
+        awaitInitialPermitsAtBroker(consumer, receiverQueueSize);
         consumer.pause();
 
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
@@ -648,7 +714,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "batch")
     public void testBackoffAndReconnect(int batchMessageDelayMs) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         // Create consumer and producer
         Consumer<byte[]> consumer = pulsarClient.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic4")
@@ -670,7 +736,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         // Produce messages
         for (int i = 0; i < 10; i++) {
             producer.sendAsync(("my-message-" + i).getBytes()).thenApply(msgId -> {
-                log.info("Published message id: {}", msgId);
+                log.info().attr("id", msgId).log("Published message id");
                 return msgId;
             });
         }
@@ -680,7 +746,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         Message<byte[]> msg;
         for (int i = 0; i < 10; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            log.info("Received: [{}]", new String(msg.getData()));
+            log.info().attr("data", new String(msg.getData())).log("Received");
         }
 
         // Restart the broker and wait for the backoff to kick in. The client library will try to reconnect, and once
@@ -692,17 +758,17 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         log.info("Receiving duplicate messages..");
         for (int i = 0; i < 10; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            log.info("Received: [{}]", new String(msg.getData()));
+            log.info().attr("data", new String(msg.getData())).log("Received");
             Assert.assertNotNull(msg, "Message cannot be null");
         }
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000, dataProvider = "batch")
     public void testSendTimeout(int batchMessageDelayMs) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic("persistent://my-property/my-ns/my-topic5")
                 .subscriptionName("my-subscriber-name").subscribe();
@@ -731,16 +797,18 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         startBroker();
 
-        // We should not have received any message
-        Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        // We should not have received any message. A producer resends its pending messages before it is connected
+        // again, so wait for the reconnections first.
+        Awaitility.await().until(() -> producer.isConnected() && consumer.isConnected());
+        Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
         Assert.assertNull(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000, dataProvider = "batch")
     public void testSendTimeoutAndRecover(int batchMessageDelayMs) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int numPartitions = 6;
         TopicName topicName = TopicName.get("persistent://my-property/my-ns/sendTimeoutAndRecover-1");
@@ -798,8 +866,10 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         startBroker();
 
-        // 5. We should not have received any message
-        Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        // 5. We should not have received any message. A producer resends its pending messages before it is connected
+        // again, so wait for the reconnections first.
+        Awaitility.await().until(() -> partitionedProducer.isConnected() && consumer.isConnected());
+        Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
         Assert.assertNull(msg);
 
         // 6. We keep sending data after connection reconnected.
@@ -812,12 +882,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         Assert.assertNotNull(msg);
         Assert.assertEquals(new String(msg.getData()), message);
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testInvalidSequence() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         PulsarClient client1 = PulsarClient.builder().serviceUrl(pulsar.getWebServiceAddress()).build();
         client1.close();
@@ -1064,7 +1134,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000)
     public void testSendBigMessageSize() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topic = "persistent://my-property/my-ns/bigMsg";
         @Cleanup
@@ -1084,7 +1154,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     /**
      * Verifies non-batch message size being validated after performing compression while batch-messaging validates
-     * before compression of message
+     * before compression of message.
      *
      * <pre>
      * send msg with size > MAX_SIZE (5 MB)
@@ -1099,7 +1169,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testSendBigMessageSizeButCompressed() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topic = "persistent://my-property/my-ns/bigMsg";
 
@@ -1166,26 +1236,6 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
     }
 
 
-    @Override
-    protected void beforePulsarStart(PulsarService pulsar) throws Exception {
-        super.beforePulsarStart(pulsar);
-        ManagedLedgerStorage managedLedgerStorage = pulsar.getManagedLedgerStorage();
-        doAnswer(invocation -> {
-            ManagedLedgerStorageClass managedLedgerStorageClass =
-                    (ManagedLedgerStorageClass) spy(invocation.callRealMethod());
-            doAnswer(i0 -> {
-                ManagedLedgerFactory factory = (ManagedLedgerFactory) spy(i0.callRealMethod());
-                doAnswer(i1 -> {
-                    EntryCacheManager manager = (EntryCacheManager) spy(i1.callRealMethod());
-                    doAnswer(i2 -> spy(i2.callRealMethod())).when(manager).getEntryCache(any());
-                    return manager;
-                }).when(factory).getEntryCacheManager();
-                return factory;
-            }).when(managedLedgerStorageClass).getManagedLedgerFactory();
-            return managedLedgerStorageClass;
-        }).when(managedLedgerStorage).getDefaultStorageClass();
-    }
-
     /**
      * Usecase 1: Only 1 Active Subscription - 1 subscriber - Produce Messages - EntryCache should be used -
      * entries should be eligible for eviction : Once active subscription consumes messages.
@@ -1199,7 +1249,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testActiveAndInActiveConsumerEntryCacheBehavior() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final long batchMessageDelayMs = 100;
         final int receiverSize = 10;
@@ -1209,8 +1259,11 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         // Make the test fail if there's a cache miss
         pulsarTestContext.getMockBookKeeper().setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
-            log.error("Attempting to read from BK when cache should be used. {}:{} to {}:{}", ledgerId, firstEntry,
-                    ledgerId, lastEntry);
+            log.error()
+                    .attr("ledgerId", ledgerId)
+                    .attr("firstEntry", firstEntry)
+                    .attr("lastEntry", lastEntry)
+                    .log("Attempting to read from BK when cache should be used");
             return CompletableFuture.failedFuture(
                     new ManagedLedgerException.NonRecoverableLedgerException(
                             "Should not read from BK since cache should be used."));
@@ -1296,12 +1349,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         subscriber2.close();
         subscriber1.close();
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 5000)
     public void testAsyncProducerAndConsumer() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final int totalMsg = 100;
         final Set<String> produceMsgs = new HashSet<>();
@@ -1336,12 +1389,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         producer.close();
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 5000)
     public void testAsyncProducerAndConsumerWithZeroQueueSize() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final int totalMsg = 100;
         final Set<String> produceMsgs = new HashSet<>();
@@ -1375,12 +1428,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         producer.close();
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testSendCallBackReturnSequenceId() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         ProducerBuilder<byte[]> producerBuilder = pulsarClient.newProducer()
                 .enableBatching(false)
@@ -1421,12 +1474,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
 
         startBroker();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testSendCallBack() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final int totalMsg = 100;
         @Cleanup
@@ -1440,7 +1493,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             final AtomicInteger msgLength = new AtomicInteger();
             CompletableFuture<MessageId> future = producer.sendAsync(message.getBytes()).handle((r, ex) -> {
                 if (ex != null) {
-                    log.error("Message send failed:", ex);
+                    log.error().exception(ex).log("Message send failed");
                 } else {
                     msgLength.set(len);
                 }
@@ -1459,7 +1512,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(dataProvider = "ackReceiptEnabled", timeOut = 30000)
     public void testSharedConsumerAckDifferentConsumer(boolean ackReceiptEnabled) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         ConsumerBuilder<byte[]> consumerBuilder = pulsarClient.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic1").subscriptionName("my-subscriber-name")
@@ -1502,9 +1555,13 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             }
         });
 
+        // the acks reach the consumer each message was dispatched to, so the broker has nothing to redeliver
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(getBrokerConsumer(consumer1).getUnackedMessages(), 0);
+            assertEquals(getBrokerConsumer(consumer2).getUnackedMessages(), 0);
+        });
         consumer1.redeliverUnacknowledgedMessages();
         consumer2.redeliverUnacknowledgedMessages();
-        Thread.sleep(1000L);
 
         try {
             if (consumer1.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS) != null
@@ -1516,7 +1573,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             consumer2.close();
         }
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     private void receiveAsync(Consumer<byte[]> consumer, int totalMessage, int currentMessage, CountDownLatch latch,
@@ -1548,6 +1605,83 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
     }
 
     /**
+     * Receives messages until the broker has blocked the consumer on its unacked messages limit and the consumer has
+     * received every message dispatched to it. The broker dispatches nothing more to a blocked consumer, so a short
+     * receive is enough to check that the consumer stops receiving.
+     *
+     * <p>The blocked flag and the unacked count are read separately, and the broker can process pending acks or a
+     * redelivery in between, clearing the flag. A consumer that is still blocked holds at least its limit of unacked
+     * messages, so the loop checks that too.
+     */
+    private <T> List<Message<T>> receiveUntilBlockedOnUnackedMessages(Consumer<T> consumer) throws Exception {
+        org.apache.pulsar.broker.service.Consumer brokerConsumer = getBrokerConsumer(consumer);
+        List<Message<T>> messages = new ArrayList<>();
+        while (!brokerConsumer.isBlocked() || brokerConsumer.getUnackedMessages() != messages.size()
+                || messages.size() < brokerConsumer.getMaxUnackedMessages()) {
+            Message<T> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (msg == null) {
+                fail("Consumer not blocked after " + messages.size() + " messages: blocked="
+                        + brokerConsumer.isBlocked() + ", unacked=" + brokerConsumer.getUnackedMessages()
+                        + ", limit=" + brokerConsumer.getMaxUnackedMessages());
+            }
+            messages.add(msg);
+        }
+        assertNull(consumer.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
+        return messages;
+    }
+
+    private org.apache.pulsar.broker.service.Consumer getBrokerConsumer(Consumer<?> consumer) throws Exception {
+        PersistentTopic topic =
+                (PersistentTopic) pulsar.getBrokerService().getTopicReference(consumer.getTopic()).get();
+        return topic.getSubscription(consumer.getSubscription()).getConsumers().stream()
+                .filter(c -> c.consumerName().equals(consumer.getConsumerName()))
+                .findFirst().get();
+    }
+
+    private long getMsgBacklog(Consumer<?> consumer) throws Exception {
+        return admin.topics().getStats(consumer.getTopic()).getSubscriptions().get(consumer.getSubscription())
+                .getMsgBacklog();
+    }
+
+    /**
+     * Waits until the broker has the initial permits of a consumer whose topic has no messages yet. The subscribe
+     * future completes before the consumer sends them, and a paused consumer doesn't send them, so a consumer paused
+     * right after subscribe() can get no messages at all instead of its receiver queue size.
+     */
+    private void awaitInitialPermitsAtBroker(Consumer<?> consumer, int receiverQueueSize) {
+        Awaitility.await().untilAsserted(
+                () -> assertEquals(getBrokerConsumer(consumer).getAvailablePermits(), receiverQueueSize));
+    }
+
+    /**
+     * Waits until none of the consumers of the multi-topics consumer has permits left at the broker, so the broker
+     * dispatches nothing more to it.
+     */
+    private void awaitNoPermitsAtBroker(MultiTopicsConsumerImpl<?> consumer) {
+        Awaitility.await().untilAsserted(() -> {
+            for (ConsumerImpl<?> topicConsumer : consumer.getConsumers()) {
+                assertEquals(getBrokerConsumer(topicConsumer).getAvailablePermits(), 0, topicConsumer.getTopic());
+            }
+        });
+    }
+
+    /**
+     * Waits until the broker has dispatched every message published to the topics of the consumer exactly once, so
+     * none is in flight or left to dispatch.
+     */
+    private void awaitAllMessagesDispatched(Consumer<?> consumer) {
+        List<String> topics = consumer instanceof MultiTopicsConsumerImpl<?> multiTopicsConsumer
+                ? multiTopicsConsumer.getConsumers().stream().map(ConsumerImpl::getTopic).toList()
+                : List.of(consumer.getTopic());
+        Awaitility.await().untilAsserted(() -> {
+            for (String topic : topics) {
+                TopicStats stats = admin.topics().getStats(topic);
+                assertEquals(stats.getMsgOutCounter(), stats.getMsgInCounter(), topic);
+            }
+        });
+    }
+
+    /**
      * Verify: Consumer stops receiving msg when reach unack-msg limit and starts receiving once acks messages 1.
      * Produce X (600) messages 2. Consumer has receive size (10) and receive message without acknowledging 3. Consumer
      * will stop receiving message after unAckThreshold = 500 4. Consumer acks messages and starts consuming remaining
@@ -1557,7 +1691,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000, dataProvider = "ackReceiptEnabled")
     public void testConsumerBlockingWithUnAckedMessages(boolean ackReceiptEnabled) {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -1581,17 +1715,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             }
 
             // (2) try to consume messages: but will be able to consume number of messages = unAckedMessagesBufferSize
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages.add(msg);
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(consumer);
             // client must receive number of messages = unAckedMessagesBufferSize rather all produced messages
             assertEquals(messages.size(), unAckedMessagesBufferSize);
 
@@ -1601,7 +1725,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             // try to consume remaining messages
             int remainingMessages = totalProducedMsgs - messages.size();
             for (int i = 0; i < remainingMessages; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (msg != null) {
                     messages.add(msg);
                     log.info("Received message: " + new String(msg.getData()));
@@ -1612,7 +1736,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertEquals(totalProducedMsgs, messages.size());
             producer.close();
             consumer.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -1630,7 +1754,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000, dataProvider = "ackReceiptEnabled")
     public void testConsumerBlockingWithUnAckedMessagesMultipleIteration(boolean ackReceiptEnabled) {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -1660,17 +1784,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             // (2) Receive Messages
             for (int j = 0; j < totalReceiveIteration; j++) {
 
-                Message<byte[]> msg;
-                List<Message<byte[]>> messages = new ArrayList<>();
-                for (int i = 0; i < totalProducedMsgs; i++) {
-                    msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                    if (msg != null) {
-                        messages.add(msg);
-                        log.info("Received message: " + new String(msg.getData()));
-                    } else {
-                        break;
-                    }
-                }
+                List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(consumer);
                 // client must receive number of messages = unAckedMessagesBufferSize rather all produced messages
                 assertEquals(messages.size(), unAckedMessagesBufferSize);
 
@@ -1689,7 +1803,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertEquals(totalReceivedMessages, totalProducedMsgs);
             producer.close();
             consumer.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -1699,9 +1813,13 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(dataProvider = "ackReceiptEnabledAndSubscriptionTypes")
     public void testMaxUnAckMessagesLowerThanPermits(boolean ackReceiptEnabled, SubscriptionType subType)
-            throws PulsarClientException {
+            throws Exception {
         final int maxUnacks = 10;
+        int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         pulsar.getConfiguration().setMaxUnackedMessagesPerConsumer(maxUnacks);
+        @Cleanup
+        Closeable restoreMaxUnackedMessages =
+                () -> pulsar.getConfiguration().setMaxUnackedMessagesPerConsumer(unAckedMessages);
         final String topic = "persistent://my-property/my-ns/testMaxUnAckMessagesLowerThanPermits";
 
         @Cleanup
@@ -1724,16 +1842,21 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         }
         producer.flush();
         List<MessageId> receives = new ArrayList<>();
-        for (int i = 0; i < maxUnacks; i++) {
-            Message<String> received =  consumer.receive();
-            log.info("Received message {} with message ID {}", received.getValue(), received.getMessageId());
+        for (Message<String> received : receiveUntilBlockedOnUnackedMessages(consumer)) {
+            log.info()
+                    .attr("message", received.getValue())
+                    .attr("iD", received.getMessageId())
+                    .log("Received message with message ID");
             receives.add(received.getMessageId());
         }
-        assertNull(consumer.receive(3, TimeUnit.SECONDS));
+        assertEquals(receives.size(), maxUnacks);
         consumer.acknowledge(receives);
         for (int i = 0; i < messages - maxUnacks; i++) {
             Message<String> received =  consumer.receive();
-            log.info("Received message {} with message ID {}", received.getValue(), received.getMessageId());
+            log.info()
+                    .attr("message", received.getValue())
+                    .attr("iD", received.getMessageId())
+                    .log("Received message with message ID");
             consumer.acknowledge(received);
         }
     }
@@ -1745,7 +1868,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000, dataProvider = "ackReceiptEnabled")
     public void testMultipleSharedConsumerBlockingWithUnActedMessages(boolean ackReceiptEnabled) {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -1778,63 +1901,40 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
             // (2) Consumer1: consume without ack:
             // try to consume messages: but will be able to consume number of messages = maxUnackedMessages
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages.add(msg);
-                    totalReceiveMessages++;
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(consumer1);
+            totalReceiveMessages += messages.size();
             // client must receive number of messages = unAckedMessagesBufferSize rather all produced messages
             assertEquals(messages.size(), maxUnackedMessages);
 
             // (3.1) Consumer2 will start consuming messages without ack: it should stop after maxUnackedMessages
-            messages.clear();
-            for (int i = 0; i < totalProducedMsgs - maxUnackedMessages; i++) {
-                msg = consumer2.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages.add(msg);
-                    totalReceiveMessages++;
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            messages = receiveUntilBlockedOnUnackedMessages(consumer2);
+            totalReceiveMessages += messages.size();
             assertEquals(messages.size(), maxUnackedMessages);
             // (3.2) ack for all maxUnackedMessages
-            messages.forEach(m -> {
-                try {
-                    consumer2.acknowledge(m);
-                } catch (PulsarClientException e) {
-                    fail("shouldn't have failed ", e);
-                }
-            });
+            FutureUtil.waitForAll(messages.stream().map(consumer2::acknowledgeAsync).toList()).get();
 
             // (4) Consumer2 consumer and ack: so it should consume all remaining messages
             messages.clear();
+            List<CompletableFuture<Void>> ackFutures = new ArrayList<>();
             for (int i = 0; i < totalProducedMsgs - (2 * maxUnackedMessages); i++) {
-                msg = consumer2.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                Message<byte[]> msg = consumer2.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (msg != null) {
                     messages.add(msg);
                     totalReceiveMessages++;
-                    consumer2.acknowledge(msg);
+                    ackFutures.add(consumer2.acknowledgeAsync(msg));
                     log.info("Received message: " + new String(msg.getData()));
                 } else {
                     break;
                 }
             }
+            FutureUtil.waitForAll(ackFutures).get();
 
             // verify total-consumer messages = total-produce messages
             assertEquals(totalProducedMsgs, totalReceiveMessages);
             producer.close();
             consumer1.close();
             consumer2.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -1844,7 +1944,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000)
     public void testShouldNotBlockConsumerIfRedeliverBeforeReceive() {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         int totalReceiveMsg = 0;
@@ -1890,7 +1990,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertEquals(totalProducedMsgs, totalReceiveMsg);
             producer.close();
             consumer.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -1900,7 +2000,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "ackReceiptEnabled")
     public void testUnackBlockRedeliverMessages(boolean ackReceiptEnabled) {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         int totalReceiveMsg = 0;
@@ -1925,40 +2025,31 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             }
 
             // (2) try to consume messages: but will be able to consume number of messages = unAckedMessagesBufferSize
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages.add(msg);
-                    totalReceiveMsg++;
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(consumer);
+            totalReceiveMsg += messages.size();
 
             consumer.redeliverUnacknowledgedMessages();
 
-            Thread.sleep(1000);
             int alreadyConsumedMessages = messages.size();
             messages.clear();
+            List<CompletableFuture<Void>> ackFutures = new ArrayList<>();
             for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                Message<byte[]> msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (msg != null) {
-                    consumer.acknowledge(msg);
+                    ackFutures.add(consumer.acknowledgeAsync(msg));
                     totalReceiveMsg++;
                     log.info("Received message: " + new String(msg.getData()));
                 } else {
                     break;
                 }
             }
+            FutureUtil.waitForAll(ackFutures).get();
 
             // total received-messages should match to produced messages
             assertEquals(totalProducedMsgs + alreadyConsumedMessages, totalReceiveMsg);
             producer.close();
             consumer.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -1968,7 +2059,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "batchAndAckReceipt")
     public void testUnackedBlockAtBatch(int batchMessageDelayMs, boolean ackReceiptEnabled) {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -2007,33 +2098,17 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
             // (2) Consumer1: consume without ack:
             // try to consume messages: but will be able to consume number of messages = maxUnackedMessages
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages.add(msg);
-                    totalReceiveMessages++;
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(consumer1);
+            totalReceiveMessages += messages.size();
             // should be blocked due to unack-msgs and should not consume all msgs
             assertNotEquals(messages.size(), totalProducedMsgs);
             // ack for all maxUnackedMessages
-            messages.forEach(m -> {
-                try {
-                    consumer1.acknowledge(m);
-                } catch (PulsarClientException e) {
-                    fail("shouldn't have failed ", e);
-                }
-            });
+            FutureUtil.waitForAll(messages.stream().map(consumer1::acknowledgeAsync).toList()).get();
 
             // (3) Consumer consumes and ack: so it should consume all remaining messages
             messages.clear();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            while (totalReceiveMessages < totalProducedMsgs) {
+                Message<byte[]> msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (msg != null) {
                     messages.add(msg);
                     totalReceiveMessages++;
@@ -2045,9 +2120,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             }
             // verify total-consumer messages = total-produce messages
             assertEquals(totalProducedMsgs, totalReceiveMessages);
+            // every message is acked, so the broker has nothing left to dispatch: no more messages arrive
+            Awaitility.await().untilAsserted(() -> assertEquals(getMsgBacklog(consumer1), 0));
+            assertNull(consumer1.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
             producer.close();
             consumer1.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -2062,7 +2140,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testBlockUnackConsumerAckByDifferentConsumer() {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -2089,18 +2167,8 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
             // (2) Consumer1: consume without ack:
             // try to consume messages: but will be able to consume number of messages = maxUnackedMessages
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages.add(msg);
-                    totalReceiveMessages++;
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(consumer1);
+            totalReceiveMessages += messages.size();
 
             assertEquals(messages.size(), maxUnackedMessages); // consumer1
 
@@ -2113,9 +2181,11 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 }
             });
 
-            // (4) consumer1 will consumer remaining msgs and consumer2 will ack those messages
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            // (4) consumer1 will consumer remaining msgs and consumer2 will ack those messages. The messages the
+            // broker dispatched to consumer2 fill its receiver queue, so the broker dispatches it no more.
+            int dispatchedToConsumer2 = getBrokerConsumer(consumer2).getUnackedMessages();
+            while (totalReceiveMessages < totalProducedMsgs - dispatchedToConsumer2) {
+                Message<byte[]> msg = consumer1.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (msg != null) {
                     totalReceiveMessages++;
                     consumer2.acknowledge(msg);
@@ -2125,8 +2195,8 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 }
             }
 
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer2.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            while (totalReceiveMessages < totalProducedMsgs) {
+                Message<byte[]> msg = consumer2.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (msg != null) {
                     totalReceiveMessages++;
                     log.info("Received message: " + new String(msg.getData()));
@@ -2137,10 +2207,15 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
             // verify total-consumer messages = total-produce messages
             assertEquals(totalProducedMsgs, totalReceiveMessages);
+            // only the messages consumer2 received are left unacked, so the broker has nothing left to dispatch: no
+            // more messages arrive
+            Awaitility.await().untilAsserted(() -> assertEquals(getMsgBacklog(consumer1), dispatchedToConsumer2));
+            assertNull(consumer1.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
+            assertNull(consumer2.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
             producer.close();
             consumer1.close();
             consumer2.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -2150,7 +2225,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000)
     public void testEnabledChecksumClient() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final int totalMsg = 10;
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic("persistent://my-property/my-ns/my-topic1")
@@ -2173,14 +2248,14 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < totalMsg; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String receivedMessage = new String(msg.getData());
-            log.debug("Received message: [{}]", receivedMessage);
+            log.debug().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
         // Acknowledge the consumption of all messages at once
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     /**
@@ -2192,7 +2267,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testBlockUnackedConsumerRedeliverySpecificMessagesProduceWithPause() {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -2216,17 +2291,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             }
 
             // (2) try to consume messages: but will be able to consume number of messages = unAckedMessagesBufferSize
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages1 = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages1.add(msg);
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages1 = receiveUntilBlockedOnUnackedMessages(consumer);
 
             // client should not receive all produced messages and should be blocked due to unack-messages
             assertEquals(messages1.size(), unAckedMessagesBufferSize);
@@ -2235,18 +2300,9 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
             // (3) redeliver all consumed messages
             consumer.redeliverUnacknowledgedMessages(Sets.newHashSet(redeliveryMessages));
-            Thread.sleep(1000);
 
-            Set<MessageIdImpl> messages2 = new HashSet<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages2.add((MessageIdImpl) msg.getMessageId());
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            Set<MessageIdImpl> messages2 = receiveUntilBlockedOnUnackedMessages(consumer).stream().map(m ->
+                    (MessageIdImpl) m.getMessageId()).collect(Collectors.toCollection(HashSet::new));
 
             assertEquals(messages1.size(), messages2.size());
             // (4) Verify: redelivered all previous unacked-consumed messages
@@ -2254,7 +2310,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertEquals(messages2.size(), 0);
             producer.close();
             consumer.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -2272,7 +2328,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testBlockUnackedConsumerRedeliverySpecificMessagesCloseConsumerWhileProduce() {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int unAckedMessages = pulsar.getConfiguration().getMaxUnackedMessagesPerConsumer();
         try {
@@ -2303,17 +2359,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                     .receiverQueueSize(receiverQueueSize).subscriptionType(SubscriptionType.Shared).subscribe();
 
             // (2) try to consume messages: but will be able to consume number of messages = unAckedMessagesBufferSize
-            Message<byte[]> msg;
-            List<Message<byte[]>> messages1 = new ArrayList<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages1.add(msg);
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            List<Message<byte[]>> messages1 = receiveUntilBlockedOnUnackedMessages(consumer);
 
             // client should not receive all produced messages and should be blocked due to unack-messages
             Set<MessageIdImpl> redeliveryMessages = messages1.stream().map(m ->
@@ -2321,18 +2367,9 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
             // (3) redeliver all consumed messages
             consumer.redeliverUnacknowledgedMessages(Sets.newHashSet(redeliveryMessages));
-            Thread.sleep(1000);
 
-            Set<MessageIdImpl> messages2 = new HashSet<>();
-            for (int i = 0; i < totalProducedMsgs; i++) {
-                msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (msg != null) {
-                    messages2.add((MessageIdImpl) msg.getMessageId());
-                    log.info("Received message: " + new String(msg.getData()));
-                } else {
-                    break;
-                }
-            }
+            Set<MessageIdImpl> messages2 = receiveUntilBlockedOnUnackedMessages(consumer).stream().map(m ->
+                    (MessageIdImpl) m.getMessageId()).collect(Collectors.toCollection(HashSet::new));
 
             assertEquals(messages1.size(), messages2.size());
             // (4) Verify: redelivered all previous unacked-consumed messages
@@ -2340,7 +2377,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertEquals(messages2.size(), 0);
             producer.close();
             consumer.close();
-            log.info("-- Exiting {} test --", methodName);
+            log.info().attr("method", methodName).log("Exiting test");
         } catch (Exception e) {
             fail();
         } finally {
@@ -2350,7 +2387,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000)
     public void testPriorityConsumer() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         Consumer<byte[]> consumer1 = pulsarClient.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic2").subscriptionName("my-subscriber-name")
                 .subscriptionType(SubscriptionType.Shared).receiverQueueSize(5).priorityLevel(1).subscribe();
@@ -2413,7 +2450,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         consumer2.close();
         consumer3.close();
         consumer4.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     /**
@@ -2430,7 +2467,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 30000)
     public void testSharedSamePriorityConsumer() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         final int queueSize = 5;
         int maxUnAckMsgs = pulsar.getConfiguration().getMaxConcurrentLookupRequest();
         pulsar.getConfiguration().setMaxUnackedMessagesPerConsumer(queueSize);
@@ -2440,15 +2477,20 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
 
+        // Close the clients together: closing a client waits for its event loop to shut down
+        List<PulsarClient> clients = new ArrayList<>();
         @Cleanup
+        Closeable closeClients = () ->
+                FutureUtil.waitForAll(clients.stream().map(PulsarClient::closeAsync).toList()).join();
         PulsarClient newPulsarClient = newPulsarClient(lookupUrl.toString(), 0); // Creates new client connection
+        clients.add(newPulsarClient);
         Consumer<byte[]> c1 = newPulsarClient.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic2").subscriptionName("my-subscriber-name")
                 .subscriptionType(SubscriptionType.Shared).receiverQueueSize(queueSize)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
-        @Cleanup
         PulsarClient newPulsarClient1 = newPulsarClient(lookupUrl.toString(), 0); // Creates new client connection
+        clients.add(newPulsarClient1);
         Consumer<byte[]> c2 = newPulsarClient1.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic2").subscriptionName("my-subscriber-name")
                 .subscriptionType(SubscriptionType.Shared).receiverQueueSize(queueSize)
@@ -2468,45 +2510,29 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             future.get();
         }
 
-        List<Message<byte[]>> messages = new ArrayList<>();
-
         // let consumer1 and consumer2 consume messages up to the queue will be full
-        for (int i = 0; i < totalPublishMessages; i++) {
-            Message<byte[]> msg = c1.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
-            if (msg != null) {
-                messages.add(msg);
-            } else {
-                break;
-            }
-        }
-        for (int i = 0; i < totalPublishMessages; i++) {
-            Message<byte[]> msg = c2.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
-            if (msg != null) {
-                messages.add(msg);
-            } else {
-                break;
-            }
-        }
+        List<Message<byte[]>> messages = receiveUntilBlockedOnUnackedMessages(c1);
+        messages.addAll(receiveUntilBlockedOnUnackedMessages(c2));
 
         Assert.assertEquals(queueSize * 2, messages.size());
 
         // create new consumers with the same priority
-        @Cleanup
         PulsarClient newPulsarClient2 = newPulsarClient(lookupUrl.toString(), 0); // Creates new client connection
+        clients.add(newPulsarClient2);
         Consumer<byte[]> c3 = newPulsarClient2.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic2").subscriptionName("my-subscriber-name")
                 .subscriptionType(SubscriptionType.Shared).receiverQueueSize(queueSize)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
-        @Cleanup
         PulsarClient newPulsarClient3 = newPulsarClient(lookupUrl.toString(), 0); // Creates new client connection
+        clients.add(newPulsarClient3);
         Consumer<byte[]> c4 = newPulsarClient3.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic2").subscriptionName("my-subscriber-name")
                 .subscriptionType(SubscriptionType.Shared).receiverQueueSize(queueSize)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
-        @Cleanup
         PulsarClient newPulsarClient4 = newPulsarClient(lookupUrl.toString(), 0); // Creates new client connection
+        clients.add(newPulsarClient4);
         Consumer<byte[]> c5 = newPulsarClient4.newConsumer()
                 .topic("persistent://my-property/my-ns/my-topic2").subscriptionName("my-subscriber-name")
                 .subscriptionType(SubscriptionType.Shared).receiverQueueSize(queueSize)
@@ -2514,25 +2540,10 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         // c1 and c2 are blocked: so, let c3, c4 and c5 consume rest of the messages
 
-        for (int i = 0; i < totalPublishMessages; i++) {
-            Message<byte[]> msg = c4.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
-            if (msg != null) {
-                messages.add(msg);
-            } else {
-                break;
-            }
-        }
+        messages.addAll(receiveUntilBlockedOnUnackedMessages(c4));
+        messages.addAll(receiveUntilBlockedOnUnackedMessages(c5));
 
-        for (int i = 0; i < totalPublishMessages; i++) {
-            Message<byte[]> msg = c5.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
-            if (msg != null) {
-                messages.add(msg);
-            } else {
-                break;
-            }
-        }
-
-        for (int i = 0; i < totalPublishMessages; i++) {
+        while (messages.size() < totalPublishMessages) {
             Message<byte[]> msg = c3.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
             if (msg != null) {
                 messages.add(msg);
@@ -2541,6 +2552,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 break;
             }
         }
+        assertNull(c3.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS));
 
         // total messages must be consumed by all consumers
         Assert.assertEquals(messages.size(), totalPublishMessages);
@@ -2553,12 +2565,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         c4.close();
         c5.close();
         pulsar.getConfiguration().setMaxUnackedMessagesPerConsumer(maxUnAckMsgs);
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000, dataProvider = "ackReceiptEnabled", groups = "quarantine")
     public void testRedeliveryFailOverConsumer(boolean ackReceiptEnabled) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final int receiverQueueSize = 10;
 
@@ -2630,13 +2642,13 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         producer.close();
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
 
     }
 
     @Test(timeOut = 10000)
     public void testFailReceiveAsyncOnConsumerClose() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         // (1) simple consumers
         Consumer<byte[]> consumer = pulsarClient.newConsumer()
@@ -2666,12 +2678,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertTrue(e.getCause() instanceof PulsarClientException.AlreadyClosedException);
         }
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testECDSAEncryption() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         String topicName = "persistent://my-property/my-ns/myecdsa-topic1-" + System.currentTimeMillis();
 
         class EncKeyReader implements CryptoKeyReader {
@@ -2745,7 +2757,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < totalMsg; i++) {
             msg = cryptoConsumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String receivedMessage = new String(msg.getData());
-            log.debug("Received message: [{}]", receivedMessage);
+            log.debug().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
@@ -2753,12 +2765,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         // Acknowledge the consumption of all messages at once
         cryptoConsumer.acknowledgeCumulative(msg);
         cryptoConsumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testRSAEncryption() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         String topicName = "persistent://my-property/my-ns/myrsa-topic1-" + System.currentTimeMillis();
 
         class EncKeyReader implements CryptoKeyReader {
@@ -2842,15 +2854,16 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             msg.getEncryptionCtx()
                     .orElseThrow(() -> new IllegalStateException("encryption-ctx not present for encrypted message"));
             String receivedMessage = new String(msg.getData());
-            log.info("Received message: [{}]", receivedMessage);
+            log.info().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
         // Acknowledge the consumption of all messages at once
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
+    @SuppressWarnings("deprecation")
 
     @Test(timeOut = 100000)
     public void testCryptoWithChunking() throws Exception {
@@ -2876,7 +2889,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         byte[] data = RandomUtils.nextBytes(5100);
         MessageId id = producer1.send(data);
-        log.info("Message Id={}", id);
+        log.info().attr("id", id).log("Message Id");
 
         MessageImpl<byte[]> message;
         message = (MessageImpl<byte[]>) consumer1.receive();
@@ -3027,7 +3040,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, groups = "quarantine")
     public void testRedeliveryOfFailedMessages() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String encryptionKeyName = "client-rsa.pem";
         final String encryptionKeyVersion = "1.0";
@@ -3170,12 +3183,12 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         consumer1.close();
         consumer2.close();
         consumer3.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testEncryptionFailure() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         class EncKeyReader implements CryptoKeyReader {
 
@@ -3189,7 +3202,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                         keyInfo.setKey(Files.readAllBytes(Paths.get(certFilePath)));
                         return keyInfo;
                     } catch (IOException e) {
-                        log.error("Failed to read certificate from {}", certFilePath);
+                        log.error().attr("certificate", certFilePath).log("Failed to read certificate from");
                     }
                 }
                 return null;
@@ -3203,7 +3216,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                         keyInfo.setKey(Files.readAllBytes(Paths.get(certFilePath)));
                         return keyInfo;
                     } catch (IOException e) {
-                        log.error("Failed to read certificate from {}", certFilePath);
+                        log.error().attr("certificate", certFilePath).log("Failed to read certificate from");
                     }
                 }
                 return null;
@@ -3246,8 +3259,9 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         }
 
         // 3. KeyReder is not set by consumer
-        // Receive should fail since key reader is not setup
-        msg = (MessageImpl<byte[]>) consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        // Receive should fail since key reader is not setup: the consumer drops every message the broker dispatches
+        awaitAllMessagesDispatched(consumer);
+        msg = (MessageImpl<byte[]>) consumer.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
         Assert.assertNull(msg, "Receive should have failed with no keyreader");
 
         // 4. Set consumer config to consume even if decryption fails
@@ -3292,7 +3306,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             Assert.assertFalse(ctx.isEncrypted(),
                 "isEncrypted should be false when CryptoKeyReader is properly configured and decryption succeeds");
             String receivedMessage = new String(msg.getData());
-            log.debug("Received message: [{}]", receivedMessage);
+            log.debug().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
@@ -3305,17 +3319,19 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 .subscriptionName("my-subscriber-name").cryptoFailureAction(ConsumerCryptoFailureAction.DISCARD)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
-        // Receive should proceed and discard encrypted messages
-        msg = (MessageImpl<byte[]>) consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        // Receive should proceed and discard encrypted messages: the consumer acks the messages it discards
+        Consumer<byte[]> discardingConsumer = consumer;
+        Awaitility.await().untilAsserted(() -> assertEquals(getMsgBacklog(discardingConsumer), 0));
+        msg = (MessageImpl<byte[]>) consumer.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS);
         Assert.assertNull(msg, "Message received even aftet ConsumerCryptoFailureAction.DISCARD is set.");
 
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testEncryptionConsumerWithoutCryptoReader() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String encryptionKeyName = "client-rsa.pem";
         final String encryptionKeyVersion = "1.0";
@@ -3385,7 +3401,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         assertEquals(message, receivedMessage);
 
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     private String decryptMessage(TopicMessageImpl<byte[]> msg,
@@ -3450,7 +3466,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000)
     public void testConsumerSubscriptionInitialize() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         String topicName = "persistent://my-property/my-ns/test-subscription-initialize-topic";
 
         Producer<byte[]> producer = pulsarClient.newProducer()
@@ -3494,12 +3510,143 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         admin.topics().delete(topicName, true);
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
+    }
+
+    @Test(timeOut = 100000)
+    public void testConsumerImplHasMessageAvailableDoesNotThrowBeforeReceive() throws Exception {
+        log.info().attr("method", methodName).log("Starting test");
+        String topicName = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/has-message-available");
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+        producer.send("existing-message".getBytes(UTF_8));
+
+        // hasMessageAvailable is exposed by ConsumerImpl, not the Consumer public API.
+        @Cleanup
+        ConsumerImpl<byte[]> latestConsumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName("test-has-message-available-latest")
+                .receiverQueueSize(0)
+                .subscribe();
+        assertThat(latestConsumer.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(false);
+        assertThatCode(latestConsumer::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertFalse(latestConsumer.hasMessageAvailable());
+
+        @Cleanup
+        ConsumerImpl<byte[]> earliestConsumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName("test-has-message-available-earliest")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(0)
+                .subscribe();
+        assertThat(earliestConsumer.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(true);
+        assertThatCode(earliestConsumer::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertTrue(earliestConsumer.hasMessageAvailable());
+
+        log.info().attr("method", methodName).log("Exiting test");
+    }
+
+    @Test(timeOut = 100000)
+    public void testReaderHasMessageAvailableDoesNotThrowBeforeRead() throws Exception {
+        log.info().attr("method", methodName).log("Starting test");
+        String topicName = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/reader-has-message-available");
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+        producer.send("existing-message".getBytes(UTF_8));
+
+        @Cleanup
+        Reader<byte[]> latestReader = pulsarClient.newReader()
+                .topic(topicName)
+                .startMessageId(MessageId.latest)
+                .receiverQueueSize(0)
+                .create();
+        assertThat(latestReader.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(false);
+        assertThatCode(latestReader::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertFalse(latestReader.hasMessageAvailable());
+
+        @Cleanup
+        Reader<byte[]> earliestReader = pulsarClient.newReader()
+                .topic(topicName)
+                .startMessageId(MessageId.earliest)
+                .receiverQueueSize(0)
+                .create();
+        assertThat(earliestReader.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(true);
+        assertThatCode(earliestReader::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertTrue(earliestReader.hasMessageAvailable());
+
+        log.info().attr("method", methodName).log("Exiting test");
+    }
+
+    @Test(timeOut = 100000)
+    public void testHasMessageAvailableDoesNotThrowOnEmptyTopic() throws Exception {
+        log.info().attr("method", methodName).log("Starting test");
+        String topicName = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/empty-has-message-available");
+
+        @Cleanup
+        ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName("test-empty-has-message-available")
+                .receiverQueueSize(0)
+                .subscribe();
+        assertThat(consumer.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(false);
+        assertThatCode(consumer::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertFalse(consumer.hasMessageAvailable());
+
+        @Cleanup
+        Reader<byte[]> latestReader = pulsarClient.newReader()
+                .topic(topicName)
+                .startMessageId(MessageId.latest)
+                .receiverQueueSize(0)
+                .create();
+        assertThat(latestReader.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(false);
+        assertThatCode(latestReader::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertFalse(latestReader.hasMessageAvailable());
+
+        @Cleanup
+        Reader<byte[]> earliestReader = pulsarClient.newReader()
+                .topic(topicName)
+                .startMessageId(MessageId.earliest)
+                .receiverQueueSize(0)
+                .create();
+        assertThat(earliestReader.hasMessageAvailableAsync())
+                .succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(false);
+        assertThatCode(earliestReader::hasMessageAvailable)
+                .doesNotThrowAnyException();
+        assertFalse(earliestReader.hasMessageAvailable());
+
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testMultiTopicsConsumerImplPauseForPartitionNumberChange() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         String topicName = "persistent://my-property/my-ns/partition-topic";
 
         admin.topics().createPartitionedTopic(topicName, 1);
@@ -3530,7 +3677,13 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                     ("my-message-" + counter).getBytes());
         }
 
-        // 2. pause multi-topic consumer
+        // 2. pause multi-topic consumer. The last receive made room for message 4, and the internal consumer of
+        // partition 0 gives the broker a permit back when it hands message 4 over, unless it is already paused. A
+        // pause doesn't take back the permits the broker has, so wait for that permit: the pause then always comes
+        // after the hand-over
+        ConsumerImpl<?> partition0Consumer = ((MultiTopicsConsumerImpl<?>) consumer).getConsumers().get(0);
+        Awaitility.await().untilAsserted(
+                () -> assertEquals(getBrokerConsumer(partition0Consumer).getAvailablePermits(), 1));
         consumer.pause();
 
         // 3. update partition
@@ -3539,7 +3692,8 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         // 4. wait for client to update partitions
         Awaitility.await().until(() -> ((MultiTopicsConsumerImpl) consumer).getConsumers().size() == 3);
 
-        // 5. produce 5 more messages
+        // 5. produce 5 more messages: partition 0 gets at least one of them, whether or not the producer has seen the
+        // new partitions yet
         for (int i = 5; i < 10; i++) {
             final String message = "my-message-" + i;
             producer.send(message.getBytes());
@@ -3550,28 +3704,39 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertEquals(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS).getData(),
                 ("my-message-" + counter++).getBytes());
         }
+        // and receive the message that the permit of partition 0 lets the broker dispatch
+        Message<byte[]> permittedMessage = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        assertNotNull(permittedMessage);
+        assertEquals(permittedMessage.getTopicName(), partition0Consumer.getTopic());
+        counter++;
 
-        // 7. should not consume any messages
-        assertNull(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        // 7. should not consume any more messages: the paused consumers, including the ones for the new partitions,
+        // give the broker no permits
+        awaitNoPermitsAtBroker((MultiTopicsConsumerImpl<?>) consumer);
+        assertNull(consumer.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
 
 
         // 8. resume multi-topic consumer
         consumer.resume();
 
         // 9. continue to consume
-        while (consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS) != null) {
-           counter++;
+        while (counter < 10) {
+            assertNotNull(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            counter++;
         }
+        // every message was dispatched once, so no more arrive
+        awaitAllMessagesDispatched(consumer);
+        assertNull(consumer.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
         assertEquals(counter, 10);
 
         producer.close();
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testMultiTopicsConsumerImplPauseForManualSubscription() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         String topicNameBase = "persistent://my-property/my-ns/my-topic-";
 
 
@@ -3588,15 +3753,18 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             .enableBatching(false)
             .create();
 
-        // 1. produce 5 messages per topic
-        for (int i = 0; i < 5; i++) {
+        int receiverQueueSize = 6;
+        // 1. produce fewer messages per topic than half the receiver queue. An internal consumer asks the broker for
+        // more messages once it has handed half its receiver queue over to the multi-topics consumer, so none asks
+        // for more before the pause, whether the pause lands before or after the hand-overs
+        int messagesBeforePause = receiverQueueSize / 2 - 1;
+        for (int i = 0; i < messagesBeforePause; i++) {
             final String message = "my-message-" + i;
             producer1.send(message.getBytes(UTF_8));
             producer2.send(message.getBytes(UTF_8));
             producer3.send(message.getBytes(UTF_8));
         }
 
-        int receiverQueueSize = 6;
         Consumer<byte[]> consumer = pulsarClient
             .newConsumer()
             .topics(Lists.newArrayList(topicNameBase + "1", topicNameBase + "2"))
@@ -3605,12 +3773,6 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             .subscriptionName("test-multi-topic-consumer")
             .subscribe();
 
-        int counter = 0;
-        for (; counter < 2 * (5 - receiverQueueSize); counter++) {
-            assertThat(new String(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS).getData(), UTF_8))
-                .startsWith("my-message-");
-        }
-
         // 2. pause multi-topic consumer
         consumer.pause();
 
@@ -3618,42 +3780,51 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         ((MultiTopicsConsumerImpl) consumer).subscribeAsync(topicNameBase + "3", true).join();
 
         // 4. produce 5 more messages per topic
-        for (int i = 5; i < 10; i++) {
+        for (int i = messagesBeforePause; i < messagesBeforePause + 5; i++) {
             final String message = "my-message-" + i;
             producer1.send(message.getBytes(UTF_8));
             producer2.send(message.getBytes(UTF_8));
             producer3.send(message.getBytes(UTF_8));
         }
 
-        // 5. empty receiver queues
+        // 5. empty receiver queues: the initial permits of each of the first two consumers let the broker dispatch
+        // a receiver queue of messages to it
+        int counter = 0;
         for (int i = 0; i < 2 * receiverQueueSize; i++) {
             assertThat(new String(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS).getData(), UTF_8))
                 .startsWith("my-message-");
             counter++;
         }
 
-        // 6. should not consume any messages
-        Awaitility.await().untilAsserted(() -> assertNull(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS)));
+        // 6. should not consume any messages: the paused consumers, including the one added manually, give the broker
+        // no permits
+        awaitNoPermitsAtBroker((MultiTopicsConsumerImpl<?>) consumer);
+        assertNull(consumer.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
 
         // 7. resume multi-topic consumer
         consumer.resume();
 
         // 8. continue to consume
-        while (consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS) != null) {
+        int totalMessages = 3 * (messagesBeforePause + 5);
+        while (counter < totalMessages) {
+            assertNotNull(consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS));
             counter++;
         }
-        assertEquals(counter, 30);
+        // every message was dispatched once, so no more arrive
+        awaitAllMessagesDispatched(consumer);
+        assertNull(consumer.receive(RECEIVE_TIMEOUT_SHORT_MILLIS, TimeUnit.MILLISECONDS));
+        assertEquals(counter, totalMessages);
 
         producer1.close();
         producer2.close();
         producer3.close();
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testFlushBatchEnabled() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         Consumer<byte[]> consumer = pulsarClient.newConsumer()
             .topic("persistent://my-property/my-ns/test-flush-enabled")
@@ -3678,19 +3849,19 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < 10; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String receivedMessage = new String(msg.getData());
-            log.debug("Received message: [{}]", receivedMessage);
+            log.debug().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
         // Acknowledge the consumption of all messages at once
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000)
     public void testFlushBatchDisabled() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         Consumer<byte[]> consumer = pulsarClient.newConsumer()
             .topic("persistent://my-property/my-ns/test-flush-disabled")
@@ -3714,14 +3885,14 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < 10; i++) {
             msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String receivedMessage = new String(msg.getData());
-            log.debug("Received message: [{}]", receivedMessage);
+            log.debug().attr("message", receivedMessage).log("Received message");
             String expectedMessage = "my-message-" + i;
             testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
         }
         // Acknowledge the consumption of all messages at once
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     // Issue 1452: https://github.com/apache/pulsar/issues/1452
@@ -3744,7 +3915,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             .messageListener(new MessageListener() {
                 @Override
                 public void reachedEndOfTopic(Consumer consumer) {
-                    log.info("called reachedEndOfTopic  {}", methodName);
+                    log.info().attr("reachedEndOfTopic", methodName).log("called reachedEndOfTopic");
                     latch.countDown();
                 }
 
@@ -3777,7 +3948,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testFailOverConsumerPriority() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topicName = "persistent://my-property/my-ns/priority-topic";
         final String subscriptionName = "my-sub";
@@ -3850,7 +4021,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         consumer3.close();
         consumer4.close();
         consumer5.close();
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     /**
@@ -3865,7 +4036,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testPartitionedTopicWithOnePartition() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topicName = "persistent://my-property/my-ns/one-partitioned-topic";
         final String subscriptionName = "my-sub-";
@@ -3880,7 +4051,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             .subscriptionName(subscriptionName + 1)
             .consumerName("aaa")
             .subscribe();
-        log.info("Consumer1 created. topic: {}", consumer1.getTopic());
+        log.info().attr("topic", consumer1.getTopic()).log("Consumer1 created. topic");
 
         @Cleanup
         Consumer<byte[]> consumer2 = pulsarClient.newConsumer()
@@ -3888,21 +4059,21 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             .subscriptionName(subscriptionName + 2)
             .consumerName("bbb")
             .subscribe();
-        log.info("Consumer2 created. topic: {}", consumer2.getTopic());
+        log.info().attr("topic", consumer2.getTopic()).log("Consumer2 created. topic");
 
         @Cleanup
         Producer<byte[]> producer1 = pulsarClient.newProducer()
             .topic(topicName)
             .enableBatching(false)
             .create();
-        log.info("Producer1 created. topic: {}", producer1.getTopic());
+        log.info().attr("topic", producer1.getTopic()).log("Producer1 created. topic");
 
         @Cleanup
         Producer<byte[]> producer2 = pulsarClient.newProducer()
             .topic(topicName + PARTITIONED_TOPIC_SUFFIX + 0)
             .enableBatching(false)
             .create();
-        log.info("Producer2 created. topic: {}", producer2.getTopic());
+        log.info().attr("topic", producer2.getTopic()).log("Producer2 created. topic");
 
         final int numMessages = 10;
         for (int i = 0; i < numMessages; i++) {
@@ -3918,17 +4089,17 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         for (int i = 0; i < numMessages * 2; i++) {
             Message<byte[]> msg = consumer1.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
             assertNotNull(msg);
-            log.info("Consumer1 Received message '{}'.", new String(msg.getValue(), UTF_8));
+            log.info().attr("message", new String(msg.getValue(), UTF_8)).log("Consumer1 Received message ' '");
 
             msg = consumer2.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS);
             assertNotNull(msg);
-            log.info("Consumer2 Received message '{}'.", new String(msg.getValue(), UTF_8));
+            log.info().attr("message", new String(msg.getValue(), UTF_8)).log("Consumer2 Received message ' '");
         }
 
         assertNull(consumer1.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS));
         assertNull(consumer2.receive(RECEIVE_TIMEOUT_MEDIUM_MILLIS, TimeUnit.MILLISECONDS));
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000, dataProvider = "variationsForExpectedPos")
@@ -3957,7 +4128,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                         if (e != null) {
                             fail("send msg failed due to " + e.getMessage());
                         } else {
-                            log.info("send msg with id {}", p.getRight());
+                            log.info().attr("id", p.getRight()).log("send msg with id");
                             if (p.getLeft() == resetIndex) {
                                 resetPos.set(p.getRight());
                             }
@@ -3977,7 +4148,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         Consumer<byte[]> consumer = consumerBuilder.subscriptionName("my-subscriber-name").subscribe();
         consumer.seek(resetPos.get());
-        log.info("reset cursor to {}", resetPos.get());
+        log.info().attr("cursor", resetPos.get()).log("reset cursor to");
         Set<String> messageSet = new HashSet<>();
         for (int i = firstMessage; i < numOfMessages; i++) {
             Message<byte[]> message = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -4003,7 +4174,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 100000)
     public void testReleaseSemaphoreOnFailMessages() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int maxPendingMessages = 10;
         ProducerBuilder<byte[]> producerBuilder = pulsarClient.newProducer().enableBatching(false)
@@ -4025,7 +4196,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 assertTrue(e.getCause() instanceof PulsarClientException.InvalidMessageException);
             }
         }
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 10000)
@@ -4402,7 +4573,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         Awaitility.await().untilAsserted(() -> {
             long size = ((ConsumerBase<byte[]>) consumer).getIncomingMessageSize();
-            log.info("Check the incoming message size should greater that 0, current size is {}", size);
+            log.info().attr("size", size).log("Check the incoming message size should greater that 0, current size is");
             Assert.assertTrue(size > 0);
         });
 
@@ -4412,12 +4583,13 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         Awaitility.await().untilAsserted(() -> {
             long size = ((ConsumerBase<byte[]>) consumer).getIncomingMessageSize();
-            log.info("Check the incoming message size should be 0, current size is {}", size);
+            log.info().attr("size", size).log("Check the incoming message size should be 0, current size is");
             Assert.assertEquals(size, 0);
         });
     }
 
     @Test(timeOut = 100000)
+    @SuppressWarnings("unchecked")
     public void testNegativeIncomingMessageSize() throws Exception {
         final String topicName = "persistent://my-property/my-ns/testIncomingMessageSize-"
                 + UUID.randomUUID().toString();
@@ -4448,7 +4620,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         Awaitility.await().untilAsserted(() -> {
             long size = ((ConsumerBase<byte[]>) consumer).getIncomingMessageSize();
-            log.info("Check the incoming message size should greater that 0, current size is {}", size);
+            log.info().attr("size", size).log("Check the incoming message size should greater that 0, current size is");
             Assert.assertTrue(size > 0);
         });
 
@@ -4460,7 +4632,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         Awaitility.await().untilAsserted(() -> {
             long size = ((ConsumerBase<byte[]>) consumer).getIncomingMessageSize();
-            log.info("Check the incoming message size should be 0, current size is {}", size);
+            log.info().attr("size", size).log("Check the incoming message size should be 0, current size is");
             Assert.assertEquals(size, 0);
         });
 
@@ -4469,7 +4641,9 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         List<ConsumerImpl<byte[]>> list = multiTopicsConsumer.getConsumers();
         for (ConsumerImpl<byte[]> subConsumer : list) {
             long size = subConsumer.getIncomingMessageSize();
-            log.info("Check the sub consumer incoming message size should be 0, current size is {}", size);
+            log.info()
+                    .attr("size", size)
+                    .log("Check the sub consumer incoming message size should be 0, current size is");
             Assert.assertEquals(size, 0);
         }
     }
@@ -4487,7 +4661,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "enableBatching")
     public void testSendCompressedWithDeferredSchemaSetup(boolean enableBatching) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topic = "persistent://my-property/my-ns/deferredSchemaCompressed";
         Consumer<GenericRecord> consumer = pulsarClient.newConsumer(Schema.AUTO_CONSUME())
@@ -4515,7 +4689,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 (org.apache.avro.generic.GenericRecord) res.getNativeObject();
         org.apache.avro.Schema schema = nativeRecord.getSchema();
         for (org.apache.pulsar.client.api.schema.Field f : res.getFields()) {
-            log.info("field {} {}", f.getName(), res.getField(f));
+            log.info().attr("field", f.getName()).attr("res", res.getField(f)).log("field");
             assertEquals("field", f.getName());
             assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaa", res.getField(f));
             assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaa", nativeRecord.get(f.getName()).toString());
@@ -4526,7 +4700,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "enableBatching")
     public void testNativeAvroSendCompressedWithDeferredSchemaSetup(boolean enableBatching) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topic = "persistent://my-property/my-ns/deferredSchemaCompressed";
         Consumer<GenericRecord> consumer = pulsarClient.newConsumer(Schema.AUTO_CONSUME())
@@ -4559,7 +4733,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 (org.apache.avro.generic.GenericRecord) res.getNativeObject();
         org.apache.avro.Schema schema = nativeRecord.getSchema();
         for (org.apache.pulsar.client.api.schema.Field f : res.getFields()) {
-            log.info("field {} {}", f.getName(), res.getField(f));
+            log.info().attr("field", f.getName()).attr("res", res.getField(f)).log("field");
             assertEquals("field", f.getName());
             assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaa", res.getField(f));
             assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaa", nativeRecord.get(f.getName()).toString());
@@ -4575,7 +4749,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000, dataProvider = "avroSchemaProvider")
     public void testAccessAvroSchemaMetadata(Schema<MyBean> schema) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topic = "persistent://my-property/my-ns/accessSchema";
         Consumer<GenericRecord> consumer = pulsarClient.newConsumer(Schema.AUTO_CONSUME())
@@ -4606,7 +4780,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 assertNotNull(nativeJsonRecord);
             }
             for (org.apache.pulsar.client.api.schema.Field f : res.getFields()) {
-                log.info("field {} {}", f.getName(), res.getField(f));
+                log.info().attr("field", f.getName()).attr("res", res.getField(f)).log("field");
                 assertEquals("field", f.getName());
                 assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaa", res.getField(f));
 
@@ -4666,7 +4840,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 20000)
     public void testPartitionTopicsOnSeparateListener() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topicName = "persistent://my-property/my-ns/one-partitioned-topic";
         final String subscriptionName = "my-sub-";
@@ -4694,19 +4868,19 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         @Cleanup
         Consumer<byte[]> consumer1 = pulsarClient.newConsumer().topic(topicName).messageListener(messageListener)
                 .subscriptionName(subscriptionName + 1).consumerName("aaa").subscribe();
-        log.info("Consumer1 created. topic: {}", consumer1.getTopic());
+        log.info().attr("topic", consumer1.getTopic()).log("Consumer1 created. topic");
 
         @Cleanup
         Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName)
                 .messageRoutingMode(MessageRoutingMode.RoundRobinPartition).enableBatching(false).create();
-        log.info("Producer1 created. topic: {}", producer1.getTopic());
+        log.info().attr("topic", producer1.getTopic()).log("Producer1 created. topic");
 
         for (int i = 0; i < totalMessages; i++) {
             producer1.newMessage().value(("one-partitioned-topic-value-producer1-" + i).getBytes(UTF_8)).send();
         }
         latch.await();
         assertTrue(listenerThreads.size() >= 1);
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 30000)
@@ -4732,7 +4906,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 .receiverQueueSize(10)
                 .consumerName("c1")
                 .messageListener((MessageListener<Integer>) (consumer, msg) -> {
-                    log.info("c1 received : {}", msg.getValue());
+                    log.info().attr("value", msg.getValue()).log("c1 received");
                     try {
                         resultSet.add(msg.getValue());
                         r1.incrementAndGet();
@@ -4741,7 +4915,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                     } catch (InterruptedException ignore) {
                         //
                     } catch (PulsarClientException ex) {
-                        log.error("c1 acknowledge error", ex);
+                        log.error().exception(ex).log("c1 acknowledge error");
                     }
                 })
                 .subscribe();
@@ -4760,7 +4934,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 .receiverQueueSize(10)
                 .consumerName("c2")
                 .messageListener((MessageListener<Integer>) (consumer, msg) -> {
-                    log.info("c2 received : {}", msg.getValue());
+                    log.info().attr("value", msg.getValue()).log("c2 received");
                     try {
                         resultSet.add(msg.getValue());
                         r2.incrementAndGet();
@@ -4769,7 +4943,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                     } catch (InterruptedException ignore) {
                         //
                     } catch (PulsarClientException ex) {
-                        log.error("c2 acknowledge error", ex);
+                        log.error().exception(ex).log("c2 acknowledge error");
                     }
                 })
                 .subscribe();
@@ -4783,7 +4957,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(timeOut = 100000)
     public void testPartitionsAutoUpdate() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         int numPartitions = 3;
         TopicName topicName = TopicName.get("persistent://my-property/my-ns/partitionsAutoUpdate-1");
@@ -4826,7 +5000,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             assertFalse(partitionedProducer.getPartitionsAutoUpdateFuture().isCompletedExceptionally());
         });
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
     }
 
     @Test(timeOut = 100000, invocationCount = 5)
@@ -4938,7 +5112,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
         // Verify all messages will be consumed.
         Set<String> receivedMessages = new HashSet<>();
-        while (true) {
+        while (receivedMessages.size() < messagesCount) {
             Message<String> msg = consumer.receive(2, TimeUnit.SECONDS);
             if (msg != null) {
                 receivedMessages.add(msg.getValue());
@@ -4961,8 +5135,8 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 {false}
         };
     }
-
     @Test(dataProvider = "enableBatchSend")
+    @SuppressWarnings({"deprecation", "unchecked"})
     public void testPublishWithCreateMessageManually(boolean enableBatchSend) throws Exception {
         final int messageCount = 10;
         final List<MessageImpl> messageArrayBeforeSend = Collections.synchronizedList(new ArrayList<>());
@@ -4978,7 +5152,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             @Override
             public Message beforeSend(Producer producer, Message message) {
                 MessageImpl msgImpl = (MessageImpl) message;
-                log.info("payload.refCnf before send: {}", msgImpl.getDataBuffer().refCnt());
+                log.info().attr("refCnt", msgImpl.getDataBuffer().refCnt()).log("payload.refCnt before send");
                 if (msgImpl.getDataBuffer().refCnt() < 1) {
                     payloadWasReleasedWhenIntercept.set(true);
                 }
@@ -4987,10 +5161,13 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             }
 
             @Override
+            @SuppressWarnings("unchecked")
             public void onSendAcknowledgement(Producer producer, Message message, MessageId msgId,
                                               Throwable exception) {
                 MessageImpl msgImpl = (MessageImpl) message;
-                log.info("payload.refCnf on send acknowledgement: {}", msgImpl.getDataBuffer().refCnt());
+                log.info()
+                        .attr("refCount", msgImpl.getDataBuffer().refCnt())
+                        .log("payload.refCnf on send acknowledgement");
                 if (msgImpl.getDataBuffer().refCnt() < 1) {
                     payloadWasReleasedWhenIntercept.set(true);
                 }
@@ -5013,11 +5190,11 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             // Create message payload, refCnf = 1 now.
             ByteBuf payload = PulsarByteBufAllocator.DEFAULT.heapBuffer(1);
             payloads[i] = payload;
-            log.info("payload_{}.refCnf 1st: {}", i,  payload.refCnt());
+            log.info().attr("payload", i).attr("refCnt", payload.refCnt()).log("Payload refCnt (1st)");
             payload.writeByte(i);
             // refCnf = 2 now.
             payload.retain();
-            log.info("payload_{}.refCnf 2nd: {}", i,  payload.refCnt());
+            log.info().attr("payload", i).attr("refCnt", payload.refCnt()).log("Payload refCnt (2nd)");
             MessageMetadata messageMetadata = new MessageMetadata();
             messageMetadata.setUncompressedSize(1);
             MessageImpl<byte[]> message1 = MessageImpl.create(topic, null, messageMetadata, payload, Optional.empty(),
@@ -5029,20 +5206,23 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             final int indexForLog = i;
             future.whenComplete((v, ex) -> {
                 message1.release();
-                log.info("payload_{}.refCnf 3rd after_complete_refCnf: {}, ex: {}", indexForLog, payload.refCnt(),
-                        ex == null ? "null" : ex.getMessage());
+                log.info()
+                        .attr("payload", indexForLog)
+                        .attr("refCnf", payload.refCnt())
+                        .attr("ex", ex == null ? "null" : ex.getMessage())
+                        .log("Payload refCnt (3rd)");
             });
         }
         sendFutureList.get(messageCount - 1).join();
 
-        // Left 2 seconds to wait the code in the finally-block, which is using to avoid this test to be flaky.
-        Thread.sleep(1000 * 2);
-
-        // Verify: payload's refCnf.
-        for (int i = 0; i < messageCount; i++) {
-            log.info("payload_{}.refCnf 4th: {}", i, payloads[i].refCnt());
-            assertEquals(payloads[i].refCnt(), 1);
-        }
+        // Verify: payload's refCnf, once the producer released its reference in the finally-block that runs after the
+        // send completes.
+        Awaitility.await().untilAsserted(() -> {
+            for (int i = 0; i < messageCount; i++) {
+                log.info().attr("payload", i).attr("th", payloads[i].refCnt()).log("Payload refCnt (4th)");
+                assertEquals(payloads[i].refCnt(), 1);
+            }
+        });
 
         // Verify: the messages has not been released when calling interceptor.
         assertFalse(payloadWasReleasedWhenIntercept.get());
@@ -5107,7 +5287,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
     */
    @Test
    public void testEncryptionFailureWithBatchPublish() throws Exception {
-       log.info("-- Starting {} test --", methodName);
+       log.info().attr("method", methodName).log("Starting test");
        String topicName = "persistent://my-property/my-ns/batchFailureTest-" + System.currentTimeMillis();
 
        class EncKeyReader implements CryptoKeyReader {
@@ -5153,7 +5333,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
        @Cleanup
        Consumer<byte[]> normalConsumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subName)
                .messageListener((c, msg) -> {
-                   log.info("Failed to consume message {}", msg.getMessageId());
+                   log.info().attr("messageId", msg.getMessageId()).log("Failed to consume message");
                    c.acknowledgeAsync(msg);
                }).cryptoFailureAction(ConsumerCryptoFailureAction.DISCARD).ackTimeout(1, TimeUnit.SECONDS)
                .receiverQueueSize(totalMsg / 20).subscribe();
@@ -5175,7 +5355,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
            assertEquals(getMessageId(readPosition, 0, 1), (getMessageId(internalStats.lastConfirmedEntry, 0, 0)));
        });
 
-       log.info("-- Exiting {} test --", methodName);
+       log.info().attr("method", methodName).log("Exiting test");
    }
 
    private MessageId getMessageId(String messageId, long subLedgerId, long subEntryId) {
@@ -5207,7 +5387,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test
     public void testFencedLedger() throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
 
         final String topic = "persistent://my-property/my-ns/fencedLedger";
 
@@ -5332,7 +5512,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
 
     @Test(dataProvider = "trueFalse")
     public void testResourceSharingEndToEnd(boolean usePulsarBinaryProtocol) throws Exception {
-        log.info("-- Starting {} test --", methodName);
+        log.info().attr("method", methodName).log("Starting test");
         String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/my-topic");
         int numberOfClients = 50;
         List<PulsarClient> clients = new ArrayList<>();
@@ -5342,7 +5522,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                 try {
                     client.close();
                 } catch (PulsarClientException e) {
-                    log.error("Failed to close client {}", client, e);
+                    log.error().attr("client", client).exception(e).log("Failed to close client");
                 }
             }
         };
@@ -5375,7 +5555,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             for (int i = 0; i < 10; i++) {
                 msg = consumer.receive(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 String receivedMessage = new String(msg.getData());
-                log.debug("Received message: [{}]", receivedMessage);
+                log.debug().attr("message", receivedMessage).log("Received message");
                 String expectedMessage = "my-message-" + i;
                 testMessageOrderAndDuplicates(messageSet, receivedMessage, expectedMessage);
             }
@@ -5384,6 +5564,186 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
             consumer.close();
         }
 
-        log.info("-- Exiting {} test --", methodName);
+        log.info().attr("method", methodName).log("Exiting test");
+    }
+
+    @DataProvider
+    public Object[][] trimLedgerBeforeGetStats() {
+        return new Object[][] {
+                {true},
+                {false}
+        };
+    }
+
+    @Test(dataProvider = "trimLedgerBeforeGetStats")
+    public void testBacklogAfterCreatedSubscription(boolean trimLegderBeforeGetStats) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/tp");
+        String mlName = TopicName.get(topic).getPersistenceNamingEncoding();
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setMaxEntriesPerLedger(2);
+        config.setMinimumRolloverTime(100, TimeUnit.MILLISECONDS);
+        if (!trimLegderBeforeGetStats) {
+            config.setRetentionTime(3600, TimeUnit.SECONDS);
+        }
+        ManagedLedgerFactory factory = pulsar.getDefaultManagedLedgerFactory();
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(mlName, config);
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+        for (int i = 0; i < 4; i++) {
+            producer.send("message-" + i);
+            // outlast the minimum rollover time, so that every second message rolls the ledger over
+            Thread.sleep(200);
+        }
+        // the last message rolled the ledger over to an empty one
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getCurrentLedgerEntries(), 0));
+        producer.close();
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).get();
+        assertEquals(persistentTopic.getManagedLedger(), ml);
+
+        if (trimLegderBeforeGetStats) {
+            CompletableFuture<Void> trimLedgerFuture = new CompletableFuture<>();
+            ml.trimConsumedLedgersInBackground(trimLedgerFuture);
+            trimLedgerFuture.join();
+            assertEquals(ml.getLedgersInfo().size(), 1);
+            assertEquals(ml.getCurrentLedgerEntries(), 0);
+        }
+
+        admin.topics().createSubscription(topic, "sub1", MessageId.latest);
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub1").getMsgBacklog(), 0);
+
+        // cleanup
+        admin.topics().delete(topic, false);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testTopicPartitionCannotBeCreatedAfterTopicDeleted() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
+        admin.topics().createPartitionedTopic(topic, 1);
+
+        // Inject an delay: delay to handle channel inactive event, to let the producer delay to reconnect.
+        ClientBuilderImpl clientBuilder = (ClientBuilderImpl) PulsarClient.builder()
+                .serviceUrl(lookupUrl.toString())
+                .statsInterval(0, TimeUnit.SECONDS)
+                .connectionsPerBroker(1);
+        CountDownLatch countDownLatch = new CountDownLatch(1);
+        List<String> serverErrors = new CopyOnWriteArrayList<>();
+        PulsarClientImpl pulsarClient = InjectedClientCnxClientBuilder.create(clientBuilder, (conf, eventLoopGroup) -> {
+
+            return new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup) {
+
+                @Override
+                public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+                    // Delay receiving the event, let producer will not reconnect immediately.
+                    log.info("channel inactive");
+                    countDownLatch.await();
+                    super.channelInactive(ctx);
+                }
+
+                @Override
+                protected void handleError(CommandError error) {
+                    serverErrors.add(error.getMessage());
+                    super.handleError(error);
+                }
+            };
+        });
+
+        // Producer connected.
+        Producer producer = pulsarClient.newProducer(Schema.BYTES)
+                .topic(topic)
+                .create();
+        PersistentTopic persistentTopic1 = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topic + "-partition-0", false)
+                .get(5, TimeUnit.SECONDS).get();
+        Awaitility.await().untilAsserted(() -> {
+            Assert.assertEquals(persistentTopic1.getProducers().values().size(), 1);
+        });
+
+        // Make a network issue which leads to the connection breaks.
+        org.apache.pulsar.broker.service.Producer serviceProducer = persistentTopic1.getProducers().values()
+                .iterator().next();
+        ServerCnx servercnx = (ServerCnx) serviceProducer.getCnx();
+        servercnx.ctx().close();
+        // After the connection is break, and before the producer reconnects, the partitioned topic can be deleted
+        // without "--force".
+        admin.topics().deletePartitionedTopic(topic);
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(persistentTopic1.isClosingOrDeleting());
+        });
+
+        // Verify: the partition can not be loaded up once the partitioned topic was deleted, so the broker rejects the
+        // reconnecting producer.
+        countDownLatch.countDown();
+        Awaitility.await().untilAsserted(() -> assertThat(serverErrors)
+                .anyMatch(error -> error.contains("Partition metadata not found")));
+        assertFalse(producer.isConnected());
+        assertFalse(pulsar.getBrokerService().getTopics().containsKey(topic + "-partition-0"));
+
+        // cleanup.
+        producer.close();
+        pulsarClient.close();
+    }
+
+    /**
+     * The internal producer of replicator will resend messages after reconnected. This test guarantees that the
+     * internal producer will continuously resent messages even though the client side encounters the following bugs.
+     * - The client side issue causes `message.metadata.numMessagesInBatch` being `0`, such as
+     *   https://github.com/streamnative/pulsar-rs/issues/376.
+     * - Before the fix, the resend mechanism relies on `message.metadata.numMessagesInBatch`, after the fix, the
+     *   producer only care about whether there are pending messages.
+     * see also https://github.com/apache/pulsar/pull/25106.
+     */
+    @Test
+    public void testResendMessagesWhichNumMessagesInBatchIsZero() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/tp");
+        final String subscriptionName = "s1";
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, subscriptionName, MessageId.earliest);
+
+        // Create a producer which can be paused to publish.
+        AtomicBoolean stuckProducerReconnection = new AtomicBoolean(false);
+        ClientBuilderImpl clientBuilder = (ClientBuilderImpl) PulsarClient.builder().serviceUrl(lookupUrl.toString());
+        PulsarClient client = InjectedClientCnxClientBuilder.create(clientBuilder, (conf, eventLoopGroup) ->
+            new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup) {
+                protected void handleProducerSuccess(CommandProducerSuccess success) {
+                    if (stuckProducerReconnection.get()) {
+                        synchronized (stuckProducerReconnection) {
+                            super.handleProducerSuccess(success);
+                        }
+                    } else {
+                        super.handleProducerSuccess(success);
+                    }
+                }
+            });
+        ProducerImpl<byte[]> producer1 = (ProducerImpl<byte[]>) client.newProducer().topic(topic)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .enableBatching(false).create();
+
+        // Trigger a resending by unloading topics.
+        AtomicReference<CompletableFuture<MessageId>> latestPublishing = new AtomicReference<>();
+        synchronized (stuckProducerReconnection) {
+            stuckProducerReconnection.set(true);
+            admin.topics().unload(topic);
+            for (int i = 0; i < 10; i++) {
+                ByteBuf payload = PulsarByteBufAllocator.DEFAULT.heapBuffer(1);
+                MessageMetadata messageMetadata = new MessageMetadata();
+                messageMetadata.setUncompressedSize(1);
+                MessageImpl<byte[]> message1 = MessageImpl.create(topic, null, messageMetadata, payload,
+                        Optional.empty(), null, Schema.BYTES, 0, true, 0);
+                // Mock bugs, which publish messages with 0 numMessagesInBatch.
+                message1.getMessageBuilder().setNumMessagesInBatch(0);
+                latestPublishing.set(producer1.sendAsync(message1));
+            }
+            stuckProducerReconnection.set(false);
+        }
+
+        // Verify: no messages being stuck.
+        latestPublishing.get().get(10, TimeUnit.SECONDS);
+
+        // cleanup.
+        producer1.close();
+        client.close();
+        admin.topics().delete(topic, false);
     }
 }

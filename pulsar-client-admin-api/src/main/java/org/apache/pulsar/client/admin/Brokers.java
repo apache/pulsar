@@ -25,14 +25,23 @@ import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotAuthorizedException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
-import org.apache.pulsar.common.naming.TopicVersion;
 import org.apache.pulsar.common.policies.data.BrokerInfo;
 import org.apache.pulsar.common.policies.data.NamespaceOwnershipStatus;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 
 /**
  * Admin interface for brokers management.
  */
 public interface Brokers {
+
+    /**
+     * Start temporary publish tracing. Retry transient failures up to three times, returning the first
+     * confirmed success for each target and the outstanding failures in first-seen target order.
+     */
+    default CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Publish tracing is unsupported"));
+    }
     /**
      * Get the list of active brokers in the local cluster.
      * <p/>
@@ -305,21 +314,12 @@ public interface Brokers {
      *
      * @throws PulsarAdminException if the healthcheck fails.
      */
-    @Deprecated
     void healthcheck() throws PulsarAdminException;
 
     /**
      * Run a healthcheck on the broker asynchronously.
      */
-    @Deprecated
     CompletableFuture<Void> healthcheckAsync();
-
-    /**
-     * Run a healthcheck on the broker.
-     *
-     * @throws PulsarAdminException if the healthcheck fails.
-     */
-    void healthcheck(TopicVersion topicVersion) throws PulsarAdminException;
 
     /**
      * Run a healthcheck on the target broker or on the broker.
@@ -327,12 +327,13 @@ public interface Brokers {
      *
      * @throws PulsarAdminException if the healthcheck fails.
      */
-    void healthcheck(TopicVersion topicVersion, Optional<String> brokerId) throws PulsarAdminException;
+    void healthcheck(Optional<String> brokerId) throws PulsarAdminException;
 
     /**
-     * Run a healthcheck on the broker asynchronously.
+     * Run a healthcheck on the target broker or on the broker asynchronously.
+     * @param brokerId target broker id to check the health. If empty, it checks the health on the connected broker.
      */
-    CompletableFuture<Void> healthcheckAsync(TopicVersion topicVersion, Optional<String> brokerId);
+    CompletableFuture<Void> healthcheckAsync(Optional<String> brokerId);
 
 
     /**

@@ -40,17 +40,22 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.PulsarStats;
 import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.TopicLoadingContext;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.OpenTelemetryTopicStats;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
+import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBuffer;
+import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBufferState;
 import org.apache.pulsar.broker.transaction.buffer.utils.TransactionBufferTestImpl;
@@ -69,17 +74,19 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.naming.TopicName;
-import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStore;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStoreState;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionMetadataStore;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class TopicTransactionBufferTest extends TransactionTestBase {
@@ -178,8 +185,12 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
                 .newTopic(Mockito.eq(topic), Mockito.any(), Mockito.eq(brokerService),
                         Mockito.eq(PersistentTopic.class));
 
-        brokerService.createPersistentTopic0(new TopicLoadingContext(TopicName.get(topic), true,
-                new CompletableFuture<>()));
+        // This direct fixture bypasses the load entry point. Ownership is not its target; allow the pre-open
+        // check explicitly so that the deduplication failure below still exercises transaction-buffer cleanup.
+        TopicLoadingContext context = new TopicLoadingContext(TopicName.get(topic), true,
+                new CompletableFuture<>(), Mockito.mock(PulsarStats.class));
+        context.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        brokerService.createPersistentTopic0(context);
 
         Awaitility.waitAtMost(1, TimeUnit.MINUTES).until(() -> reference.get() != null);
         PersistentTopic persistentTopic = reference.get();
@@ -221,7 +232,8 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
         Assert.assertTrue(buffer instanceof TopicTransactionBuffer);
         TopicTransactionBuffer ttb = (TopicTransactionBuffer) buffer;
         TopicTransactionBufferState.State expectState = TopicTransactionBufferState.State.Close;
-        Assert.assertEquals(ttb.getState(), expectState);
+        // The broker closes the topic, whose load timed out, once its initialization after newTopic completes
+        Awaitility.await().untilAsserted(() -> Assert.assertEquals(ttb.getState(), expectState));
         Assert.assertTrue(f.isCompletedExceptionally());
     }
 
@@ -488,6 +500,7 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
      * Send some messages before transaction buffer ready and then send some messages after transaction buffer ready,
      * these messages should be received in order.
      */
+    @SuppressWarnings("deprecation")
     @Test
     public void testMessagePublishInOrder() throws Exception {
         // 1. Prepare test environment.
@@ -513,14 +526,6 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
                 .withTransactionTimeout(5, TimeUnit.HOURS)
                 .build().get();
 
-        // 2. Set a new future in transaction buffer as `transactionBufferFuture` to simulate whether the
-        // transaction buffer recover completely.
-        TransactionBufferTestImpl topicTransactionBuffer = (TransactionBufferTestImpl) persistentTopic
-                .getTransactionBuffer();
-        CompletableFuture<Position> completableFuture = new CompletableFuture<>();
-        CompletableFuture<Position> originalFuture = topicTransactionBuffer.getPublishFuture();
-        topicTransactionBuffer.setPublishFuture(completableFuture);
-        topicTransactionBuffer.setState(TopicTransactionBufferState.State.Ready);
         // Register this topic to the transaction in advance to avoid the sending request pending here.
         ((TransactionImpl) transaction).registerProducedTopic(topic).get(5, TimeUnit.SECONDS);
         // 3. Test the messages sent before transaction buffer ready is in order.
@@ -528,7 +533,6 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
             producer.newMessage(transaction).value(i).sendAsync();
         }
         // 4. Test the messages sent after transaction buffer ready is in order.
-        completableFuture.complete(originalFuture.get());
         for (int i = 50; i < 100; i++) {
             producer.newMessage(transaction).value(i).sendAsync();
         }
@@ -569,19 +573,81 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
                 .get(5, TimeUnit.SECONDS);
         Awaitility.await().untilAsserted(() -> Assert.assertEquals(byteBuf2.refCnt(), 1));
         // 2.3 Test sending message failed.
-        topicTransactionBuffer.setPublishFuture(FutureUtil.failedFuture(new Exception("fail")));
+        topicTransactionBuffer.setFollowingInternalAppendBufferToTxnFail(true);
         ByteBuf byteBuf3 = Unpooled.buffer();
+        var trace = new PublishTrace(0);
+        var context = Mockito.mock(PublishContext.class);
+        when(context.getPublishTrace()).thenReturn(trace);
         try {
-            topicTransactionBuffer.appendBufferToTxn(new TxnID(1, 1), 1L, byteBuf1)
+            topicTransactionBuffer.appendBufferToTxn(new TxnID(1, 1), 1L, byteBuf3, context)
                     .get(5, TimeUnit.SECONDS);
-            fail();
+            fail("this appending should fail because we injected an error");
         } catch (Exception e) {
-            assertEquals(e.getCause().getMessage(), "fail");
+            assertEquals(e.getCause().getMessage(), "failed because an injected error for test");
         }
         Awaitility.await().untilAsserted(() -> Assert.assertEquals(byteBuf3.refCnt(), 1));
+        topicTransactionBuffer.setFollowingInternalAppendBufferToTxnFail(false);
         // 3. release resource
         byteBuf1.release();
         byteBuf2.release();
         byteBuf3.release();
+    }
+
+    @Test(dataProvider = "traceProviders")
+    public void traceNativeTransactionalReceipt(boolean legacyProvider) throws Exception {
+        String topic = "persistent://" + NAMESPACE1 + "/traced";
+        if (legacyProvider) {
+            pulsarServiceList.forEach(service ->
+                    service.setTransactionBufferProvider(new InMemTransactionBufferProvider()));
+        }
+        admin.topics().createNonPartitionedTopic(topic);
+        pulsarServiceList.get(0).getBrokerService().getOrCreateTopic(topic).get();
+        var request = new PublishTraceRequest(topic, 1, 0, 60);
+        assertEquals(admin.topics().startPublishTraceAsync(request).get().results().get(0).status(), "started");
+        try (var logs = TestLogAppender.create(Optional.empty());
+             var producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            var transaction = pulsarClient.newTransaction().build().get();
+            producer.newMessage(transaction).value(new byte[1]).send();
+            Awaitility.await().untilAsserted(() -> {
+                var messages = logs.getEvents().stream().map(e -> e.getMessage().getFormattedMessage())
+                        .filter(s -> s.startsWith("{") && s.contains(topic) && s.contains("broker_publish_trace"))
+                        .toList();
+                assertEquals(messages.size(), 1);
+                String message = messages.get(0);
+                assertTrue(message.contains("topic_complete") && message.contains("receipt_send"));
+                assertEquals(message.contains("bookkeeper_add_to_callback"), !legacyProvider);
+                assertEquals(message.contains("transaction_buffer_post_append"), !legacyProvider);
+                assertTrue(message.contains(legacyProvider ? "custom_txn" : "topic_v4_txn"));
+            });
+            transaction.abort().get();
+        }
+    }
+
+    @DataProvider
+    public Object[][] traceProviders() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 10000)
+    public void testAppendBufferToTxnWithInMemTransactionBuffer() throws Exception {
+        // 1. Prepare test resource
+        this.pulsarServiceList.forEach(pulsarService ->  {
+            pulsarService.setTransactionBufferProvider(new InMemTransactionBufferProvider());
+        });
+        String topic = "persistent://" + NAMESPACE1 + "/testAppendBufferToTxnWithInMemTransactionBuffer";
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) pulsarServiceList.get(0).getBrokerService()
+                .getTopic(topic, false)
+                .get()
+                .get();
+        InMemTransactionBuffer topicTransactionBuffer = (InMemTransactionBuffer) persistentTopic
+                .getTransactionBuffer();
+        ByteBuf byteBuf = Unpooled.buffer();
+        Position position = topicTransactionBuffer.appendBufferToTxn(new TxnID(1, 1), 1L, byteBuf)
+                .get(5, TimeUnit.SECONDS);
+        // 2.position should be PositionFactory.EARLIEST with InMemTransactionBuffer
+        assertEquals(PositionFactory.EARLIEST, position);
+        // 3. release resource
+        byteBuf.release();
     }
 }

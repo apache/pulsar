@@ -24,19 +24,25 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.intercept.CounterBrokerInterceptor;
+import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminBuilder;
 import org.apache.pulsar.client.api.ClientBuilder;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicDomain;
@@ -51,7 +57,7 @@ import org.apache.pulsar.tests.TestRetrySupport;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 
-@Slf4j
+@CustomLog
 public abstract class TransactionTestBase extends TestRetrySupport {
     public static final String CLUSTER_NAME = "test";
 
@@ -100,6 +106,7 @@ public abstract class TransactionTestBase extends TestRetrySupport {
         return builder.build();
     }
 
+    @SuppressWarnings("deprecation")
     protected void setUpBase(int numBroker, int numPartitionsOfTC, String topic, int numPartitions) throws Exception{
         setBrokerCount(numBroker);
         internalSetup();
@@ -185,7 +192,6 @@ public abstract class TransactionTestBase extends TestRetrySupport {
         }
     }
 
-
     protected final void internalCleanup() {
         markCurrentSetupNumberCleaned();
         try {
@@ -210,7 +216,7 @@ public abstract class TransactionTestBase extends TestRetrySupport {
                 serviceConfigurationList.clear();
             }
         } catch (Exception e) {
-            log.warn("Failed to clean up mocked pulsar service:", e);
+            log.warn().exception(e).log("Failed to clean up mocked pulsar service");
         }
     }
 
@@ -230,6 +236,31 @@ public abstract class TransactionTestBase extends TestRetrySupport {
         MockedPulsarServiceBaseTest.deleteNamespaceWithRetry(ns, force, admin);
     }
 
+    /**
+     * Asserts that the consumer receives no more messages. A message can only reach the consumer while the broker
+     * has one left to dispatch: one waiting to be redelivered, or an entry that the subscription's cursor has not read
+     * yet, up to the position the transaction buffer lets it read. This waits until the broker has none left on any
+     * topic of the consumer, so a short receive is enough to check that none is still on its way.
+     */
+    protected void assertNoMoreMessages(Consumer<?> consumer) throws Exception {
+        List<String> topics = consumer instanceof MultiTopicsConsumerImpl<?> multiTopicsConsumer
+                ? multiTopicsConsumer.getConsumers().stream().map(ConsumerImpl::getTopic).toList()
+                : List.of(consumer.getTopic());
+        Awaitility.await().untilAsserted(() -> {
+            for (String topic : topics) {
+                PersistentTopic persistentTopic = (PersistentTopic) getPulsarServiceList().get(0).getBrokerService()
+                        .getTopicReference(TopicName.get(topic).toString()).orElseThrow();
+                PersistentSubscription subscription = persistentTopic.getSubscription(consumer.getSubscription());
+                if (subscription.getDispatcher() instanceof AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+                    Assert.assertEquals(dispatcher.getNumberOfMessagesInReplay(), 0, topic);
+                }
+                Assert.assertTrue(subscription.getCursor().getReadPosition()
+                        .compareTo(persistentTopic.getMaxReadPosition()) > 0, topic);
+            }
+        });
+        Assert.assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
+    }
+
     public void checkSnapshotPublisherCount(String namespace, int expectCount) {
         TopicName snTopicName = TopicName.get(TopicDomain.persistent.value(), NamespaceName.get(namespace),
                 SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT);
@@ -237,6 +268,7 @@ public abstract class TransactionTestBase extends TestRetrySupport {
                 .atMost(5, TimeUnit.SECONDS)
                 .pollInterval(100, TimeUnit.MILLISECONDS)
                 .untilAsserted(() -> {
+                    @SuppressWarnings("unchecked")
                     List<PublisherStats> publisherStatsList =
                             (List<PublisherStats>) admin.topics()
                                     .getStats(snTopicName.getPartitionedTopicName()).getPublishers();

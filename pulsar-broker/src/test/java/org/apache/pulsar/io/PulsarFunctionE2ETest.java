@@ -76,8 +76,10 @@ import org.zeroturnaround.zip.ZipUtil;
 /**
  * Test Pulsar sink on function.
  */
+@lombok.CustomLog
 @Test(groups = "broker-io")
 public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
+    @SuppressWarnings("deprecation")
 
     protected static FunctionConfig createFunctionConfig(String tenant, String namespace, String functionName,
                              boolean isBuiltin, String sourceTopic, String sinkTopic, String subscriptionName) {
@@ -120,7 +122,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create a producer that creates a topic at broker
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic).create();
@@ -260,7 +262,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
         final int messageNum = 20;
         final int maxKeys = 10;
         // 1 Setup producer
@@ -299,12 +301,13 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         consumerConfig.setConsumerProperties(consumerProperties);
         inputSpecs.put(sourceTopic, consumerConfig);
         functionConfig.setInputSpecs(inputSpecs);
+        // Subscribe before the function starts: it publishes its results as soon as it reads the input
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(sinkTopic)
+                .subscriptionName("sink-sub").subscribe();
         String jarFilePathUrl = getPulsarApiExamplesJar().toURI().toString();
         admin.functions().createFunctionWithUrl(functionConfig, jarFilePathUrl);
 
         // 5 Function should only read compacted value, so we will only receive compacted messages
-        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(sinkTopic)
-                .subscriptionName("sink-sub").subscribe();
         int count = 0;
         while (true) {
             Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
@@ -321,6 +324,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         consumer.close();
         producer.close();
     }
+    @SuppressWarnings("deprecation")
 
     @Test(timeOut = 20000)
     public void testPulsarFunctionAsyncStatTime() throws Exception {
@@ -332,7 +336,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         FunctionConfig functionConfig = new FunctionConfig();
         functionConfig.setTenant(tenant);
@@ -384,19 +388,19 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
             SubscriptionStats subStats = admin.topics().getStats(sourceTopic).getSubscriptions().get(subscriptionName);
             assertEquals(subStats.getUnackedMessages(), 0);
         });
-        int count = 0;
-        while (true) {
+        for (int i = 0; i < cntMsg; i++) {
             Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
-            if (message == null) {
-                break;
-            }
+            assertNotNull(message);
             consumer.acknowledge(message);
-            count++;
         }
-        Assert.assertEquals(count, cntMsg);
+        // The function acknowledges an input once its output is stored: when it has acknowledged them all, the
+        // output topic has every message the function will publish
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(sourceTopic).getSubscriptions().get(subscriptionName).getMsgBacklog(), 0));
+        assertEquals(admin.topics().getStats(sinkTopic).getMsgInCounter(), cntMsg);
 
         String prometheusMetrics = TestPulsarFunctionUtils.getPrometheusMetrics(pulsar.getListenPortHTTP().get());
-        LOG.info("prometheus metrics: {}", prometheusMetrics);
+        log.info().attr("prometheusMetrics", prometheusMetrics).log("prometheus metrics");
         Map<String, TestPulsarFunctionUtils.Metric> statsMetrics =
                 TestPulsarFunctionUtils.parseMetrics(prometheusMetrics);
 
@@ -430,7 +434,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create a producer that creates a topic at broker
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic).create();
@@ -495,7 +499,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
 
         // validate prometheus metrics empty
         String prometheusMetrics = TestPulsarFunctionUtils.getPrometheusMetrics(pulsar.getListenPortHTTP().get());
-        LOG.info("prometheus metrics: {}", prometheusMetrics);
+        log.info().attr("prometheusMetrics", prometheusMetrics).log("prometheus metrics");
 
         Map<String, TestPulsarFunctionUtils.Metric> metrics = TestPulsarFunctionUtils.parseMetrics(prometheusMetrics);
         TestPulsarFunctionUtils.Metric m = metrics.get("pulsar_function_received_total");
@@ -668,7 +672,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
 
         // validate prometheus metrics
         prometheusMetrics = TestPulsarFunctionUtils.getPrometheusMetrics(pulsar.getListenPortHTTP().get());
-        LOG.info("prometheus metrics: {}", prometheusMetrics);
+        log.info().attr("prometheusMetrics", prometheusMetrics).log("prometheus metrics");
 
         metrics = TestPulsarFunctionUtils.parseMetrics(prometheusMetrics);
         m = metrics.get("pulsar_function_received_total");
@@ -790,7 +794,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create a producer that creates a topic at broker
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic).create();
@@ -868,7 +872,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         String roleName = validRoleName ? "superUser" : "invalid";
 
@@ -918,7 +922,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create source topic
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic).create();
@@ -987,7 +991,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String functionName = "PulsarFunction-test";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create a producer that creates a topic at broker
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic).create();
@@ -1149,7 +1153,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String functionName = "PulsarFunction-test";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create a producer that creates a topic at broker
         @Cleanup
@@ -1260,6 +1264,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
             }
         }, 50, 150));
     }
+    @SuppressWarnings("deprecation")
 
     @Test(timeOut = 20000)
     public void testE2EPulsarFunctionMessagePooled() throws Exception {
@@ -1273,7 +1278,7 @@ public class PulsarFunctionE2ETest extends AbstractPulsarE2ETest {
         final String subscriptionName = "test-sub";
         admin.namespaces().createNamespace(replNamespace);
         Set<String> clusters = Sets.newHashSet(Lists.newArrayList("use"));
-        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters);
+        admin.namespaces().setNamespaceReplicationClusters(replNamespace, clusters, false);
 
         // create a producer that creates a topic at broker
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(sourceTopic).create();

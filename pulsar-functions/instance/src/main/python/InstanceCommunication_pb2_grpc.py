@@ -4,13 +4,12 @@ import grpc
 import warnings
 
 import InstanceCommunication_pb2 as InstanceCommunication__pb2
-from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
 
-GRPC_GENERATED_VERSION = '1.73.1'
+GRPC_GENERATED_VERSION = '1.86.1'
 GRPC_VERSION = grpc.__version__
 
 
-class InstanceControlStub(object):
+class InstanceControlStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -21,32 +20,32 @@ class InstanceControlStub(object):
         """
         self.GetFunctionStatus = channel.unary_unary(
                 '/proto.InstanceControl/GetFunctionStatus',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=InstanceCommunication__pb2.Empty.SerializeToString,
                 response_deserializer=InstanceCommunication__pb2.FunctionStatus.FromString,
                 _registered_method=True)
         self.GetAndResetMetrics = channel.unary_unary(
                 '/proto.InstanceControl/GetAndResetMetrics',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=InstanceCommunication__pb2.Empty.SerializeToString,
                 response_deserializer=InstanceCommunication__pb2.MetricsData.FromString,
                 _registered_method=True)
         self.ResetMetrics = channel.unary_unary(
                 '/proto.InstanceControl/ResetMetrics',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
-                response_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                request_serializer=InstanceCommunication__pb2.Empty.SerializeToString,
+                response_deserializer=InstanceCommunication__pb2.Empty.FromString,
                 _registered_method=True)
         self.GetMetrics = channel.unary_unary(
                 '/proto.InstanceControl/GetMetrics',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=InstanceCommunication__pb2.Empty.SerializeToString,
                 response_deserializer=InstanceCommunication__pb2.MetricsData.FromString,
                 _registered_method=True)
         self.HealthCheck = channel.unary_unary(
                 '/proto.InstanceControl/HealthCheck',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=InstanceCommunication__pb2.Empty.SerializeToString,
                 response_deserializer=InstanceCommunication__pb2.HealthCheckResult.FromString,
                 _registered_method=True)
 
 
-class InstanceControlServicer(object):
+class InstanceControlServicer:
     """Missing associated documentation comment in .proto file."""
 
     def GetFunctionStatus(self, request, context):
@@ -84,27 +83,27 @@ def add_InstanceControlServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'GetFunctionStatus': grpc.unary_unary_rpc_method_handler(
                     servicer.GetFunctionStatus,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=InstanceCommunication__pb2.Empty.FromString,
                     response_serializer=InstanceCommunication__pb2.FunctionStatus.SerializeToString,
             ),
             'GetAndResetMetrics': grpc.unary_unary_rpc_method_handler(
                     servicer.GetAndResetMetrics,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=InstanceCommunication__pb2.Empty.FromString,
                     response_serializer=InstanceCommunication__pb2.MetricsData.SerializeToString,
             ),
             'ResetMetrics': grpc.unary_unary_rpc_method_handler(
                     servicer.ResetMetrics,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
-                    response_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                    request_deserializer=InstanceCommunication__pb2.Empty.FromString,
+                    response_serializer=InstanceCommunication__pb2.Empty.SerializeToString,
             ),
             'GetMetrics': grpc.unary_unary_rpc_method_handler(
                     servicer.GetMetrics,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=InstanceCommunication__pb2.Empty.FromString,
                     response_serializer=InstanceCommunication__pb2.MetricsData.SerializeToString,
             ),
             'HealthCheck': grpc.unary_unary_rpc_method_handler(
                     servicer.HealthCheck,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=InstanceCommunication__pb2.Empty.FromString,
                     response_serializer=InstanceCommunication__pb2.HealthCheckResult.SerializeToString,
             ),
     }
@@ -115,7 +114,7 @@ def add_InstanceControlServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class InstanceControl(object):
+class InstanceControl:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
@@ -133,7 +132,7 @@ class InstanceControl(object):
             request,
             target,
             '/proto.InstanceControl/GetFunctionStatus',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            InstanceCommunication__pb2.Empty.SerializeToString,
             InstanceCommunication__pb2.FunctionStatus.FromString,
             options,
             channel_credentials,
@@ -160,7 +159,7 @@ class InstanceControl(object):
             request,
             target,
             '/proto.InstanceControl/GetAndResetMetrics',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            InstanceCommunication__pb2.Empty.SerializeToString,
             InstanceCommunication__pb2.MetricsData.FromString,
             options,
             channel_credentials,
@@ -187,8 +186,8 @@ class InstanceControl(object):
             request,
             target,
             '/proto.InstanceControl/ResetMetrics',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
-            google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+            InstanceCommunication__pb2.Empty.SerializeToString,
+            InstanceCommunication__pb2.Empty.FromString,
             options,
             channel_credentials,
             insecure,
@@ -214,7 +213,7 @@ class InstanceControl(object):
             request,
             target,
             '/proto.InstanceControl/GetMetrics',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            InstanceCommunication__pb2.Empty.SerializeToString,
             InstanceCommunication__pb2.MetricsData.FromString,
             options,
             channel_credentials,
@@ -241,7 +240,7 @@ class InstanceControl(object):
             request,
             target,
             '/proto.InstanceControl/HealthCheck',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            InstanceCommunication__pb2.Empty.SerializeToString,
             InstanceCommunication__pb2.HealthCheckResult.FromString,
             options,
             channel_credentials,

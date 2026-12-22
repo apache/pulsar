@@ -18,12 +18,16 @@
  */
 package org.apache.bookkeeper.mledger;
 
+import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.collect.Range;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import org.apache.bookkeeper.common.annotation.InterfaceAudience;
 import org.apache.bookkeeper.common.annotation.InterfaceStability;
@@ -35,12 +39,21 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.SkipEntriesCallback;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * A ManagedCursor is a persisted cursor inside a ManagedLedger.
  *
  * <p/>The ManagedCursor is used to read from the ManagedLedger and to signal when the consumer is done with the
  * messages that it has read before.
+ *
+ * <p>Depending on the completion policy in {@link ManagedLedgerConfig}, successful read callbacks may run before the
+ * asynchronous read method returns, including on the calling thread for a cache hit, or on another completing thread.
+ * Failure callbacks can run inline regardless of that policy. Callers must coordinate reads advancing the cursor and
+ * processing of their results: finish processing a result, or safely hand off its ownership, before the next read.
+ * The next read may be initiated from a callback, but callers must account for reentrant completion. Do not infer
+ * callback ordering or exclusive access to caller state from the order of entries within a result or the callback
+ * thread. See {@link ReadEntriesCallback} for completion and entry ownership responsibilities.
  */
 @InterfaceAudience.LimitedPrivate
 @InterfaceStability.Stable
@@ -77,6 +90,16 @@ public interface ManagedCursor {
      *
      */
     void updateLastActive();
+
+    /**
+     * Mark the cursor as idle, e.g. because its subscription has no consumers anymore. A cursor that is already idle
+     * stays idle since the same time. The last active time of an idle cursor is the time since which it is idle: unlike
+     * the last active time of a cursor in use, it is persisted with the cursor position and kept when the cursor is
+     * recovered, until {@link #updateLastActive()} is called again.
+     */
+    default void markIdle() {
+        updateLastActive();
+    }
 
     /**
      * Return any properties that were associated with the last stored position.
@@ -121,6 +144,60 @@ public interface ManagedCursor {
     CompletableFuture<Void> removeCursorProperty(String key);
 
     /**
+     * Modify the cursor properties with a read-modify-write function. The function receives a
+     * copy of the current properties and returns the complete new map; the read it observes and
+     * the write it produces are applied against the same snapshot, so a concurrent write that
+     * changed the state the function observed cannot be overwritten by this update. The returned
+     * map must not be {@code null} and must not contain {@code null} keys or values; a violation
+     * fails the returned future with the original exception and leaves the properties untouched.
+     *
+     * <p>On a durable cursor, even an unchanged update can advance the metadata version
+     * or fail with {@link ManagedLedgerException.BadVersionException}. Callers should be
+     * prepared to retry on a version conflict. After a failed write the cursor best-effort
+     * refreshes the cached snapshot from the store while it still owns the ledger, and completes
+     * the call successfully when the refresh finds the write committed, which it recognizes by the
+     * publication id the managed ledger's metadata store stamps on every cursor-info write. On a ledger
+     * without an ownership checker only the cursor's own committed write is adopted, so a
+     * conflict there is not refreshed. The refresh can itself fail or miss a write that commits
+     * after it, so a caller deciding from {@link #getCursorProperties()} after a failure treats
+     * the outcome as unknown. The function must be side-effect free and must not retain the
+     * passed map.
+     *
+     * The default implementation is a best-effort, non-atomic fallback that applies the per-key
+     * differences through the individual property operations; implementations with an atomic
+     * variant should override it.
+     *
+     * @param updateFunction the read-modify-write function
+     * @return a handle to the result of the operation
+     */
+    default CompletableFuture<Void> updateCursorProperties(
+            Function<Map<String, String>, Map<String, String>> updateFunction) {
+        // The diff baseline is the snapshot the closure read: an implementation can return a live
+        // map, and diffing against it would turn another writer's concurrent change into a stale
+        // overwrite even when the closure changed nothing.
+        final Map<String, String> baseline =
+                getCursorProperties() == null ? Map.of() : Map.copyOf(getCursorProperties());
+        final Map<String, String> modified;
+        try {
+            modified = Map.copyOf(updateFunction.apply(new HashMap<>(baseline)));
+        } catch (Exception e) {
+            return FutureUtil.failedFuture(e);
+        }
+        CompletableFuture<Void> result = CompletableFuture.completedFuture(null);
+        for (Map.Entry<String, String> entry : modified.entrySet()) {
+            if (!entry.getValue().equals(baseline.get(entry.getKey()))) {
+                result = result.thenCompose(__ -> putCursorProperty(entry.getKey(), entry.getValue()));
+            }
+        }
+        for (String key : baseline.keySet()) {
+            if (!modified.containsKey(key)) {
+                result = result.thenCompose(__ -> removeCursorProperty(key));
+            }
+        }
+        return result;
+    }
+
+    /**
      * Add a property associated with the last stored position.
      */
     boolean putProperty(String key, Long value);
@@ -160,8 +237,11 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger.
      *
+     * <p>The byte limit estimates the entry count using average entry sizes; it is not a strict limit on the returned
+     * entries' total size. A logical read may use multiple storage requests to retrieve the requested entry range.
+     *
      * @param numberOfEntriesToRead maximum number of entries to return
-     * @param maxSizeBytes          max size in bytes of the entries to return
+     * @param maxSizeBytes          estimated maximum size in bytes of the entries to return
      * @param callback              callback object
      * @param ctx                   opaque context
      * @param maxPosition           max position can read
@@ -370,6 +450,25 @@ public interface ManagedCursor {
     long getNumberOfEntriesInBacklog(boolean isPrecise);
 
     /**
+     * Return whether this cursor has non-deleted messages in backlog.
+     *
+     * @return true if there is at least one entry in backlog
+     */
+    default boolean hasBacklog() {
+        return hasBacklog(true);
+    }
+
+    /**
+     * Return whether this cursor has non-deleted messages in backlog.
+     *
+     * @param isPrecise set to true to get a precise backlog check
+     * @return true if there is at least one entry in backlog
+     */
+    default boolean hasBacklog(boolean isPrecise) {
+        return getNumberOfEntriesInBacklog(isPrecise) > 0;
+    }
+
+    /**
      * This signals that the reader is done with all the entries up to "position" (included). This can potentially
      * trigger a ledger deletion, if all the other cursors are done too with the underlying ledger.
      *
@@ -397,6 +496,9 @@ public interface ManagedCursor {
     /**
      * Asynchronous mark delete.
      *
+     * <p>The properties of the cursor are replaced with an empty map. To keep the existing properties, use
+     * {@link #asyncMarkDelete(Position, Map, MarkDeleteCallback, Object)} with {@code null} properties.
+     *
      * @see #markDelete(Position)
      * @param position
      *            the last position that have been successfully consumed
@@ -414,7 +516,8 @@ public interface ManagedCursor {
      * @param position
      *            the last position that have been successfully consumed
      * @param properties
-     *            additional user-defined properties that can be associated with a particular cursor position
+     *            additional user-defined properties that can be associated with a particular cursor position;
+     *            {@code null} keeps the existing properties of the cursor
      * @param callback
      *            callback object
      * @param ctx
@@ -504,6 +607,11 @@ public interface ManagedCursor {
      * @return the mark deleted position
      */
     Position getMarkDeletedPosition();
+
+    /** Local Unix time in milliseconds of the latest forward mark-delete movement, or zero if unobserved. */
+    default long getLastMarkDeleteAdvancedAt() {
+        return 0;
+    }
 
     /**
      * Get the persistent newest mark deleted position on this cursor.
@@ -774,7 +882,7 @@ public interface ManagedCursor {
     /**
      * Get the first position.
      *
-     * @return the first position
+     * @return the first position, or {@code null} if the managed ledger has no data ledgers
      */
     Position getFirstPosition();
 
@@ -861,6 +969,20 @@ public interface ManagedCursor {
     ManagedLedger getManagedLedger();
 
     /**
+     * Schedule a continuation of a read callback.
+     *
+     * <p>Implementations that deliver read callbacks on a dedicated execution context should override this method
+     * to run the continuation on that same execution context.
+     *
+     * @param callback the callback continuation
+     * @param delay the delay before executing the continuation
+     * @param unit the time unit of the delay
+     */
+    default void scheduleReadCallback(Runnable callback, long delay, TimeUnit unit) {
+        CompletableFuture.delayedExecutor(delay, unit).execute(catchingAndLoggingThrowables(callback));
+    }
+
+    /**
      * Get last individual deleted range.
      * @return range
      */
@@ -875,6 +997,14 @@ public interface ManagedCursor {
      * Get deleted batch indexes list for a batch message.
      */
     long[] getDeletedBatchIndexesAsLongArray(Position position);
+
+    /**
+     * Get deleted batch indexes using ledger and entry IDs. Implementations may avoid creating a position when
+     * no batch-index acknowledgements are recorded. The default preserves existing cursor implementations.
+     */
+    default long[] getDeletedBatchIndexesAsLongArray(long ledgerId, long entryId) {
+        return getDeletedBatchIndexesAsLongArray(PositionFactory.create(ledgerId, entryId));
+    }
 
     /**
      * @return the managed cursor stats MBean

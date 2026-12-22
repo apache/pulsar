@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.channel.ChannelHandlerContext;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,13 +36,17 @@ import org.apache.bookkeeper.common.util.JsonUtil;
 import org.apache.pulsar.client.impl.ConsumerBase;
 import org.apache.pulsar.client.impl.PartitionedProducerImpl;
 import org.apache.pulsar.client.impl.ProducerBase;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse.LookupType;
 import org.apache.pulsar.common.api.proto.ServerError;
+import org.apache.pulsar.common.naming.Metadata;
+import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
@@ -70,10 +76,10 @@ public class ClientErrorsTest {
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
         try {
-            Consumer<byte[]> consumer = client.newConsumer().topic("persistent://prop/use/ns/t1")
+            Consumer<byte[]> consumer = client.newConsumer().topic("persistent://prop/ns/t1")
                     .subscriptionName("sub1").subscribe();
 
-            Producer<byte[]> producer = client.newProducer().topic("persistent://prop/use/ns/t1").create();
+            Producer<byte[]> producer = client.newProducer().topic("persistent://prop/ns/t1").create();
             Thread.sleep(ASYNC_EVENT_COMPLETION_WAIT);
             producer.send("message".getBytes());
             Thread.sleep(ASYNC_EVENT_COMPLETION_WAIT);
@@ -87,14 +93,125 @@ public class ClientErrorsTest {
         }
     }
 
+    @DataProvider(name = "legacyFailoverMetadata")
+    public Object[][] legacyFailoverMetadata() {
+        return new Object[][]{{false, 0, 1000}, {true, 0, 1024}, {false, 2, 1000}, {true, 2, 1024}};
+    }
+
+    @Test(dataProvider = "legacyFailoverMetadata")
+    public void testFailoverMetadataWithLegacyBroker(boolean hasFeatureFlags, int partitions, int applicationSize)
+            throws Exception {
+        Map<String, String> properties = Map.of("k", "x".repeat(applicationSize - 1));
+        Map<String, Map<String, String>> receivedMetadata = new ConcurrentHashMap<>();
+        mockBrokerService.setHandleConnect((ctx, connect) -> {
+            BaseCommand response = new BaseCommand().setType(BaseCommand.Type.CONNECTED);
+            response.setConnected().setServerVersion("legacy").setProtocolVersion(connect.getProtocolVersion());
+            if (hasFeatureFlags) {
+                response.getConnected().setFeatureFlags().setSupportsTopicWatchers(true);
+            }
+            ctx.writeAndFlush(Commands.serializeWithSize(response));
+        });
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(partitions, request.getRequestId())));
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> {
+            Map<String, String> metadata = CommandUtils.metadataFromCommand(subscribe);
+            receivedMetadata.put(subscribe.getTopic(), metadata);
+            try {
+                // Legacy brokers charge the entire wire metadata map against the application limit.
+                Metadata.validateMetadata(metadata, 1024);
+                ctx.writeAndFlush(Commands.newSuccess(subscribe.getRequestId()));
+            } catch (IllegalArgumentException e) {
+                ctx.writeAndFlush(Commands.newError(subscribe.getRequestId(), ServerError.MetadataError,
+                        e.getMessage()));
+            }
+        });
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress())
+                .operationTimeout(5, TimeUnit.SECONDS).build()) {
+            try (Consumer<byte[]> consumer = client.newConsumer().topic("persistent://prop/ns/failover-legacy")
+                    .subscriptionName("sub1").subscriptionType(SubscriptionType.Failover)
+                    .properties(properties).subscribe()) {
+                assertThat(consumer.isConnected()).isTrue();
+                assertThat(receivedMetadata).hasSize(partitions == 0 ? 1 : partitions)
+                        .allSatisfy((topic, metadata) -> assertThat(metadata).isEqualTo(properties));
+            }
+        } finally {
+            mockBrokerService.resetHandleConnect();
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleSubscribe();
+        }
+    }
+
+    @Test
+    public void testFailoverInstanceIdSurvivesLegacyBrokerReconnect() throws Exception {
+        String applicationKey = "__pulsar_consumer_instance_id";
+        Map<String, String> properties = Map.of(applicationKey, "x".repeat(1024 - applicationKey.length()));
+        Map<String, Map<String, String>> receivedMetadata = new ConcurrentHashMap<>();
+        Map<String, String> instanceIds = new ConcurrentHashMap<>();
+        AtomicBoolean hasFeatureFlags = new AtomicBoolean(true);
+        AtomicReference<ChannelHandlerContext> channel = new AtomicReference<>();
+        AtomicInteger subscriptions = new AtomicInteger();
+        mockBrokerService.setHandleConnect((ctx, connect) -> {
+            channel.set(ctx);
+            BaseCommand response = new BaseCommand().setType(BaseCommand.Type.CONNECTED);
+            response.setConnected().setServerVersion("legacy").setProtocolVersion(connect.getProtocolVersion());
+            if (hasFeatureFlags.get()) {
+                response.getConnected().setFeatureFlags().setSupportsTopicWatchers(true);
+            }
+            ctx.writeAndFlush(Commands.serializeWithSize(response));
+        });
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(2, request.getRequestId())));
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> {
+            Map<String, String> metadata = CommandUtils.metadataFromCommand(subscribe);
+            receivedMetadata.put(subscribe.getTopic(), metadata);
+            instanceIds.put(subscribe.getTopic(), subscribe.getConsumerInstanceId());
+            try {
+                // Legacy brokers ignore the optional identity field and validate the unchanged metadata map.
+                Metadata.validateMetadata(metadata, 1024);
+                ctx.writeAndFlush(Commands.newSuccess(subscribe.getRequestId()));
+                subscriptions.incrementAndGet();
+            } catch (IllegalArgumentException e) {
+                ctx.writeAndFlush(Commands.newError(subscribe.getRequestId(), ServerError.MetadataError,
+                        e.getMessage()));
+            }
+        });
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress())
+                .operationTimeout(5, TimeUnit.SECONDS).build()) {
+            try (Consumer<byte[]> consumer = client.newConsumer().topic("persistent://prop/ns/failover-reconnect")
+                    .subscriptionName("sub1").subscriptionType(SubscriptionType.Failover)
+                    .properties(properties).subscribe()) {
+                assertThat(instanceIds).hasSize(2);
+                String instanceId = instanceIds.values().iterator().next();
+                assertThat(instanceId).hasSize(Commands.MAX_CONSUMER_INSTANCE_ID_LENGTH);
+                assertThat(instanceIds.values()).containsOnly(instanceId);
+                for (int phase = 0; phase < 2; phase++) {
+                    hasFeatureFlags.set(phase != 0);
+                    channel.get().close().sync();
+                    int expectedSubscriptions = (phase + 2) * 2;
+                    Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                        assertThat(subscriptions.get()).isGreaterThanOrEqualTo(expectedSubscriptions);
+                        assertThat(consumer.isConnected()).isTrue();
+                        assertThat(instanceIds.values()).containsOnly(instanceId);
+                        assertThat(receivedMetadata.values()).allSatisfy(metadata ->
+                                assertThat(metadata).isEqualTo(properties));
+                    });
+                }
+            }
+        } finally {
+            mockBrokerService.resetHandleConnect();
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleSubscribe();
+        }
+    }
+
     @Test
     public void testProducerCreateFailWithoutRetry() throws Exception {
-        producerCreateFailWithoutRetry("persistent://prop/use/ns/t1");
+        producerCreateFailWithoutRetry("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedProducerCreateFailWithoutRetry() throws Exception {
-        producerCreateFailWithoutRetry("persistent://prop/use/ns/part-t1");
+        producerCreateFailWithoutRetry("persistent://prop/ns/part-t1");
     }
 
     private void producerCreateFailWithoutRetry(String topic) throws Exception {
@@ -125,12 +242,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testProducerCreateSuccessAfterRetry() throws Exception {
-        producerCreateSuccessAfterRetry("persistent://prop/use/ns/t1");
+        producerCreateSuccessAfterRetry("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedProducerCreateSuccessAfterRetry() throws Exception {
-        producerCreateSuccessAfterRetry("persistent://prop/use/ns/part-t1");
+        producerCreateSuccessAfterRetry("persistent://prop/ns/part-t1");
     }
 
     private void producerCreateSuccessAfterRetry(String topic) throws Exception {
@@ -158,12 +275,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testProducerCreateFailAfterRetryTimeout() throws Exception {
-        producerCreateFailAfterRetryTimeout("persistent://prop/use/ns/t1");
+        producerCreateFailAfterRetryTimeout("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedProducerCreateFailAfterRetryTimeout() throws Exception {
-        producerCreateFailAfterRetryTimeout("persistent://prop/use/ns/part-t1");
+        producerCreateFailAfterRetryTimeout("persistent://prop/ns/part-t1");
     }
 
     private void producerCreateFailAfterRetryTimeout(String topic) throws Exception {
@@ -204,12 +321,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testCreatedProducerSendsCloseProducerAfterTimeout() throws Exception {
-        producerCreatedThenFailsRetryTimeout("persistent://prop/use/ns/t1");
+        producerCreatedThenFailsRetryTimeout("persistent://prop/ns/t1");
     }
 
     @Test
     public void testCreatedPartitionedProducerSendsCloseProducerAfterTimeout() throws Exception {
-        producerCreatedThenFailsRetryTimeout("persistent://prop/use/ns/part-t1");
+        producerCreatedThenFailsRetryTimeout("persistent://prop/ns/part-t1");
     }
 
     private void producerCreatedThenFailsRetryTimeout(String topic) throws Exception {
@@ -218,14 +335,15 @@ public class ClientErrorsTest {
                 .operationTimeout(1, TimeUnit.SECONDS).build();
         final AtomicInteger producerCounter = new AtomicInteger(0);
         final AtomicInteger closeProducerCounter = new AtomicInteger(0);
+        final AtomicReference<Runnable> triggerReconnect = new AtomicReference<>();
 
         mockBrokerService.setHandleProducer((ctx, producer) -> {
             int producerCount = producerCounter.incrementAndGet();
             if (producerCount == 1) {
+                long producerId = producer.getProducerId();
+                triggerReconnect.set(() -> ctx.writeAndFlush(Commands.newCloseProducer(producerId, -1)));
                 ctx.writeAndFlush(Commands.newProducerSuccess(producer.getRequestId(), "producer1",
                         SchemaVersion.Empty));
-                // Trigger reconnect
-                ctx.writeAndFlush(Commands.newCloseProducer(producer.getProducerId(), -1));
             } else if (producerCount != 2) {
                 // Respond to subsequent requests to prevent timeouts
                 ctx.writeAndFlush(Commands.newProducerSuccess(producer.getRequestId(), "producer1",
@@ -239,10 +357,12 @@ public class ClientErrorsTest {
             ctx.writeAndFlush(Commands.newSuccess(closeProducer.getRequestId()));
         });
 
-        // Create producer should succeed then upon closure, it should reattempt creation. The first request will
-        // time out, which triggers CloseProducer. The client might send the third Producer command before the
-        // below assertion, so we pass with 2 or 3.
+        // Finish initial creation before triggering reconnect. Closing with the first success can supersede the
+        // queued resend task and make initial creation time out instead of testing a reconnect timeout.
         client.newProducer().topic(topic).create();
+        triggerReconnect.get().run();
+        // The reconnect request times out and triggers CloseProducer. The third Producer command may arrive
+        // before the assertion, so either 2 or 3 requests is valid.
         Awaitility.await().until(() -> closeProducerCounter.get() == 1);
         Awaitility.await().until(() -> producerCounter.get() == 2 || producerCounter.get() == 3);
         mockBrokerService.resetHandleProducer();
@@ -251,12 +371,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testCreatedConsumerSendsCloseConsumerAfterTimeout() throws Exception {
-        consumerCreatedThenFailsRetryTimeout("persistent://prop/use/ns/t1");
+        consumerCreatedThenFailsRetryTimeout("persistent://prop/ns/t1");
     }
 
     @Test
     public void testCreatedPartitionedConsumerSendsCloseConsumerAfterTimeout() throws Exception {
-        consumerCreatedThenFailsRetryTimeout("persistent://prop/use/ns/part-t1");
+        consumerCreatedThenFailsRetryTimeout("persistent://prop/ns/part-t1");
     }
 
     private void consumerCreatedThenFailsRetryTimeout(String topic) throws Exception {
@@ -296,12 +416,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testProducerFailDoesNotFailOtherProducer() throws Exception {
-        producerFailDoesNotFailOtherProducer("persistent://prop/use/ns/t1", "persistent://prop/use/ns/t2");
+        producerFailDoesNotFailOtherProducer("persistent://prop/ns/t1", "persistent://prop/ns/t2");
     }
 
     @Test
     public void testPartitionedProducerFailDoesNotFailOtherProducer() throws Exception {
-        producerFailDoesNotFailOtherProducer("persistent://prop/use/ns/part-t1", "persistent://prop/use/ns/part-t2");
+        producerFailDoesNotFailOtherProducer("persistent://prop/ns/part-t1", "persistent://prop/ns/part-t2");
     }
 
     private void producerFailDoesNotFailOtherProducer(String topic1, String topic2) throws Exception {
@@ -338,12 +458,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testProducerContinuousRetryAfterSendFail() throws Exception {
-        producerContinuousRetryAfterSendFail("persistent://prop/use/ns/t1");
+        producerContinuousRetryAfterSendFail("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedProducerContinuousRetryAfterSendFail() throws Exception {
-        producerContinuousRetryAfterSendFail("persistent://prop/use/ns/part-t1");
+        producerContinuousRetryAfterSendFail("persistent://prop/ns/part-t1");
     }
 
     private void producerContinuousRetryAfterSendFail(String topic) throws Exception {
@@ -385,12 +505,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testSubscribeFailWithoutRetry() throws Exception {
-        subscribeFailWithoutRetry("persistent://prop/use/ns/t1");
+        subscribeFailWithoutRetry("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedSubscribeFailWithoutRetry() throws Exception {
-        subscribeFailWithoutRetry("persistent://prop/use/ns/part-t1");
+        subscribeFailWithoutRetry("persistent://prop/ns/part-t1");
     }
 
     @Test
@@ -398,7 +518,7 @@ public class ClientErrorsTest {
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
         final AtomicInteger counter = new AtomicInteger(0);
-        String topic = "persistent://prop/use/ns/t1";
+        String topic = "persistent://prop/ns/t1";
 
         mockBrokerService.setHandlePartitionLookup((ctx, lookup) -> {
             ctx.writeAndFlush(Commands.newPartitionMetadataResponse(0, lookup.getRequestId()));
@@ -457,12 +577,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testSubscribeSuccessAfterRetry() throws Exception {
-        subscribeSuccessAfterRetry("persistent://prop/use/ns/t1");
+        subscribeSuccessAfterRetry("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedSubscribeSuccessAfterRetry() throws Exception {
-        subscribeSuccessAfterRetry("persistent://prop/use/ns/part-t1");
+        subscribeSuccessAfterRetry("persistent://prop/ns/part-t1");
     }
 
     private void subscribeSuccessAfterRetry(String topic) throws Exception {
@@ -489,12 +609,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testSubscribeFailAfterRetryTimeout() throws Exception {
-        subscribeFailAfterRetryTimeout("persistent://prop/use/ns/t1");
+        subscribeFailAfterRetryTimeout("persistent://prop/ns/t1");
     }
 
     @Test
     public void testPartitionedSubscribeFailAfterRetryTimeout() throws Exception {
-        subscribeFailAfterRetryTimeout("persistent://prop/use/ns/part-t1");
+        subscribeFailAfterRetryTimeout("persistent://prop/ns/part-t1");
     }
 
     private void subscribeFailAfterRetryTimeout(String topic) throws Exception {
@@ -527,12 +647,12 @@ public class ClientErrorsTest {
 
     @Test
     public void testSubscribeFailDoesNotFailOtherConsumer() throws Exception {
-        subscribeFailDoesNotFailOtherConsumer("persistent://prop/use/ns/t1", "persistent://prop/use/ns/t2");
+        subscribeFailDoesNotFailOtherConsumer("persistent://prop/ns/t1", "persistent://prop/ns/t2");
     }
 
     @Test
     public void testPartitionedSubscribeFailDoesNotFailOtherConsumer() throws Exception {
-        subscribeFailDoesNotFailOtherConsumer("persistent://prop/use/ns/part-t1", "persistent://prop/use/ns/part-t2");
+        subscribeFailDoesNotFailOtherConsumer("persistent://prop/ns/part-t1", "persistent://prop/ns/part-t2");
     }
 
     private void subscribeFailDoesNotFailOtherConsumer(String topic1, String topic2) throws Exception {
@@ -587,7 +707,7 @@ public class ClientErrorsTest {
             client.newProducer()
                     .enableLazyStartPartitionedProducers(true)
                     .accessMode(ProducerAccessMode.Shared)
-                    .topic("persistent://prop/use/ns/multi-part-t1").create();
+                    .topic("persistent://prop/ns/multi-part-t1").create();
             fail("Should have failed with an authorization error");
         } catch (Exception e) {
             assertTrue(e instanceof PulsarClientException.AuthorizationException);
@@ -597,6 +717,7 @@ public class ClientErrorsTest {
         mockBrokerService.resetHandleProducer();
         mockBrokerService.resetHandleCloseProducer();
     }
+    @SuppressWarnings("deprecation")
 
     // failed to connect to partition at sending step if a producer which connects to broker as lazy-loading mode
     @Test
@@ -605,7 +726,7 @@ public class ClientErrorsTest {
         PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getHttpAddress()).build();
         final AtomicInteger producerCounter = new AtomicInteger(0);
         final AtomicInteger closeCounter = new AtomicInteger(0);
-        final String topicName = "persistent://prop/use/ns/multi-part-t1";
+        final String topicName = "persistent://prop/ns/multi-part-t1";
 
         mockBrokerService.setHandleProducer((ctx, producer) -> {
             if (producerCounter.incrementAndGet() == 2) {
@@ -684,7 +805,7 @@ public class ClientErrorsTest {
         });
 
         try {
-            client.newProducer().topic("persistent://prop/use/ns/multi-part-t1").create();
+            client.newProducer().topic("persistent://prop/ns/multi-part-t1").create();
             fail("Should have failed with an authorization error");
         } catch (Exception e) {
             assertTrue(e instanceof PulsarClientException.AuthorizationException);
@@ -720,7 +841,7 @@ public class ClientErrorsTest {
         });
 
         try {
-            client.newConsumer().topic("persistent://prop/use/ns/multi-part-t1").subscriptionName("sub1").subscribe();
+            client.newConsumer().topic("persistent://prop/ns/multi-part-t1").subscriptionName("sub1").subscribe();
             fail("Should have failed with an authorization error");
         } catch (PulsarClientException.AuthorizationException e) {
         }
@@ -752,7 +873,7 @@ public class ClientErrorsTest {
             }
         });
 
-        client.newConsumer().topic("persistent://prop/use/ns/multi-part-t1").subscriptionName("sub1").subscribe();
+        client.newConsumer().topic("persistent://prop/ns/multi-part-t1").subscriptionName("sub1").subscribe();
 
         if (fail.get()) {
             fail("Flow command should have been sent after all 4 partitions subscribe successfully");
@@ -770,7 +891,7 @@ public class ClientErrorsTest {
         AtomicBoolean msgSent = new AtomicBoolean();
         mockBrokerService.setHandleConnect((ctx, connect) -> {
             channelCtx.set(ctx);
-            ctx.writeAndFlush(Commands.newConnected(connect.getProtocolVersion(), false));
+            ctx.writeAndFlush(Commands.newConnected(connect.getProtocolVersion(), false, false));
             if (numOfConnections.incrementAndGet() == 2) {
                 // close the cnx immediately when trying to connect the 2nd time
                 ctx.channel().close();
@@ -789,7 +910,7 @@ public class ClientErrorsTest {
 
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
-        Producer<byte[]> producer = client.newProducer().topic("persistent://prop/use/ns/t1").create();
+        Producer<byte[]> producer = client.newProducer().topic("persistent://prop/ns/t1").create();
 
         // close the cnx after creating the producer
         channelCtx.get().channel().close().get();
@@ -811,7 +932,7 @@ public class ClientErrorsTest {
         CountDownLatch latch = new CountDownLatch(1);
         mockBrokerService.setHandleConnect((ctx, connect) -> {
             channelCtx.set(ctx);
-            ctx.writeAndFlush(Commands.newConnected(connect.getProtocolVersion(), false));
+            ctx.writeAndFlush(Commands.newConnected(connect.getProtocolVersion(), false, false));
             if (numOfConnections.incrementAndGet() == 2) {
                 // close the cnx immediately when trying to connect the 2nd time
                 ctx.channel().close();
@@ -827,7 +948,7 @@ public class ClientErrorsTest {
 
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
-        client.newConsumer().topic("persistent://prop/use/ns/t1").subscriptionName("sub1").subscribe();
+        client.newConsumer().topic("persistent://prop/ns/t1").subscriptionName("sub1").subscribe();
 
         // close the cnx after creating the producer
         channelCtx.get().channel().close();
@@ -840,6 +961,7 @@ public class ClientErrorsTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testCommandErrorMessageIsNull() throws Exception {
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
@@ -853,7 +975,7 @@ public class ClientErrorsTest {
         });
 
         try {
-            client.newProducer().topic("persistent://prop/use/ns/t1").create();
+            client.newProducer().topic("persistent://prop/ns/t1").create();
             fail();
         } catch (Exception e) {
             assertTrue(e instanceof PulsarClientException.AuthorizationException);

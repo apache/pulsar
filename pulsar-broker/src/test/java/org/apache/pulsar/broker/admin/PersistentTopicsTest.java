@@ -19,24 +19,38 @@
 
 package org.apache.pulsar.broker.admin;
 
+import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_CONSUMABLE;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.ws.rs.InternalServerErrorException;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -46,19 +60,20 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import javax.ws.rs.InternalServerErrorException;
-import javax.ws.rs.WebApplicationException;
-import javax.ws.rs.container.AsyncResponse;
-import javax.ws.rs.core.Response;
-import javax.ws.rs.core.UriInfo;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import lombok.Cleanup;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.commons.collections4.MapUtils;
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.BrokerTestUtil;
-import org.apache.pulsar.broker.admin.v2.ExtPersistentTopics;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.v2.NonPersistentTopics;
 import org.apache.pulsar.broker.admin.v2.PersistentTopics;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -68,6 +83,7 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -93,34 +109,41 @@ import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ProducerBase;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.ResetCursorData;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.compression.CompressionCodec;
+import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.AuthAction;
+import org.apache.pulsar.common.policies.data.AutoSubscriptionCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.zookeeper.KeeperException;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
-import org.mockito.internal.util.MockUtil;
+import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "broker-admin")
 public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
     private PersistentTopics persistentTopics;
-    private ExtPersistentTopics extPersistentTopics;
     private final String testTenant = "my-tenant";
     private final String testLocalCluster = "use";
     private final String testNamespace = "my-namespace";
@@ -128,7 +151,16 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     protected Field uriField;
     protected UriInfo uriInfo;
     private NonPersistentTopics nonPersistentTopic;
-    private NamespaceResources namespaceResources;
+    private volatile NamespaceResources namespaceResourcesOverride;
+    private volatile Function<NamespaceName, CompletableFuture<List<String>>> listPersistentTopicsAsyncHandler;
+    // Spies that reference this method's broker, which Mockito's inline mock maker would keep, with the broker, until
+    // the JVM exits: released once the broker is closed.
+    private final List<Object> ownedMocks = new CopyOnWriteArrayList<>();
+
+    private <T> T ownMock(T mock) {
+        ownedMocks.add(mock);
+        return mock;
+    }
 
     @BeforeClass
     public void initPersistentTopics() throws Exception {
@@ -138,12 +170,18 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Override
+    protected void doInitConf() throws Exception {
+        configureInitialConfig(conf);
+        conf.setCreateTopicToRemoteClusterForReplication(false);
+    }
+
+    @Override
     @BeforeMethod
     protected void setup() throws Exception {
         conf.setTopicLevelPoliciesEnabled(false);
         super.internalSetup();
-        persistentTopics = spy(PersistentTopics.class);
-        persistentTopics.setServletContext(new MockServletContext());
+        persistentTopics = ownMock(spy(PersistentTopics.class));
+        persistentTopics.setServletContext(mock(ServletContext.class));
         persistentTopics.setPulsar(pulsar);
         doReturn(false).when(persistentTopics).isRequestHttps();
         doReturn(null).when(persistentTopics).originalPrincipal();
@@ -152,20 +190,10 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         doNothing().when(persistentTopics).validateAdminAccessForTenant(this.testTenant);
         doReturn(mock(AuthenticationDataHttps.class)).when(persistentTopics).clientAuthData();
 
-        extPersistentTopics = spy(ExtPersistentTopics.class);
-        extPersistentTopics.setServletContext(new MockServletContext());
-        extPersistentTopics.setPulsar(pulsar);
-        doReturn(false).when(extPersistentTopics).isRequestHttps();
-        doReturn(null).when(extPersistentTopics).originalPrincipal();
-        doReturn("test").when(extPersistentTopics).clientAppId();
-        doReturn(TopicDomain.persistent.value()).when(extPersistentTopics).domain();
-        doNothing().when(extPersistentTopics).validateAdminAccessForTenant(this.testTenant);
-        doReturn(mock(AuthenticationDataHttps.class)).when(extPersistentTopics).clientAuthData();
 
-        nonPersistentTopic = spy(NonPersistentTopics.class);
-        nonPersistentTopic.setServletContext(new MockServletContext());
+        nonPersistentTopic = ownMock(spy(NonPersistentTopics.class));
+        nonPersistentTopic.setServletContext(mock(ServletContext.class));
         nonPersistentTopic.setPulsar(pulsar);
-        namespaceResources = mock(NamespaceResources.class);
         doReturn(false).when(nonPersistentTopic).isRequestHttps();
         doReturn(null).when(nonPersistentTopic).originalPrincipal();
         doReturn("test").when(nonPersistentTopic).clientAppId();
@@ -173,10 +201,27 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         doNothing().when(nonPersistentTopic).validateAdminAccessForTenant(this.testTenant);
         doReturn(mock(AuthenticationDataHttps.class)).when(nonPersistentTopic).clientAuthData();
 
-        PulsarResources resources =
-                spy(new PulsarResources(pulsar.getLocalMetadataStore(), pulsar.getConfigurationMetadataStore()));
-        doReturn(spy(new TopicResources(pulsar.getLocalMetadataStore()))).when(resources).getTopicResources();
-        doReturn(resources).when(pulsar).getPulsarResources();
+        TopicResources topicResources = ownMock(BrokerTestUtil.spyWithoutRecordingInvocations(
+                new TopicResources(pulsar.getLocalMetadataStore())));
+        PulsarResources resources = ownMock(BrokerTestUtil.spyWithoutRecordingInvocations(
+                new PulsarResources(pulsar.getLocalMetadataStore(), pulsar.getConfigurationMetadataStore())));
+        NamespaceResources namespaceResources = resources.getNamespaceResources();
+        doAnswer(invocation -> {
+            NamespaceResources override = namespaceResourcesOverride;
+            return override != null ? override : namespaceResources;
+        }).when(resources).getNamespaceResources();
+        doReturn(topicResources).when(resources).getTopicResources();
+        doAnswer(invocation -> {
+            Function<NamespaceName, CompletableFuture<List<String>>> handler = listPersistentTopicsAsyncHandler;
+            if (handler != null) {
+                CompletableFuture<List<String>> result = handler.apply(invocation.getArgument(0));
+                if (result != null) {
+                    return result;
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(topicResources).listPersistentTopicsAsync(any());
+        FieldUtils.writeField(pulsar, "pulsarResources", resources, true);
 
         admin.clusters().createCluster("use", ClusterData.builder().serviceUrl("http://127.0.0.3:8082").build());
         admin.clusters().createCluster("test", ClusterData.builder().serviceUrl(pulsar.getWebServiceAddress()).build());
@@ -192,7 +237,14 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     @Override
     @AfterMethod(alwaysRun = true)
     protected void cleanup() throws Exception {
+        namespaceResourcesOverride = null;
+        listPersistentTopicsAsyncHandler = null;
         super.internalCleanup();
+        ownedMocks.forEach(mock -> Mockito.framework().clearInlineMock(mock));
+        ownedMocks.clear();
+        // TestNG keeps this test instance until the run ends
+        persistentTopics = null;
+        nonPersistentTopic = null;
     }
 
     @Test
@@ -315,7 +367,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
         // 1) produce numberOfMessages message to pulsar
         for (int i = 0; i < numberOfMessages; i++) {
-            log.info("Produce messages: " + producer.send(new byte[10]).toString());
+            log.info().attr("messageId", producer.send(new byte[10])).log("Produce messages");
         }
 
         // 2) Create a subscription from earliest position
@@ -334,7 +386,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, timeout(5000).times(1)).resume(statCaptor.capture());
         TopicStats topicStats = statCaptor.getValue();
         long msgBacklog = topicStats.getSubscriptions().get(subEarliest).getMsgBacklog();
-        log.info("Message back log for " + subEarliest + " is :" + msgBacklog);
+        log.info().attr("subscription", subEarliest).attr("msgBacklog", msgBacklog)
+                .log("Message back log");
         Assert.assertEquals(msgBacklog, numberOfMessages);
 
         // 3) Create a subscription with form latest position
@@ -353,7 +406,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, timeout(5000).times(1)).resume(statCaptor.capture());
         topicStats = statCaptor.getValue();
         msgBacklog = topicStats.getSubscriptions().get(subLatest).getMsgBacklog();
-        log.info("Message back log for " + subLatest + " is :" + msgBacklog);
+        log.info().attr("subscription", subLatest).attr("msgBacklog", msgBacklog)
+                .log("Message back log");
         Assert.assertEquals(msgBacklog, 0);
 
         // 4) Create a subscription without position
@@ -373,7 +427,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, timeout(5000).times(1)).resume(statCaptor.capture());
         topicStats = statCaptor.getValue();
         msgBacklog = topicStats.getSubscriptions().get(subNoneMessageId).getMsgBacklog();
-        log.info("Message back log for " + subNoneMessageId + " is :" + msgBacklog);
+        log.info().attr("subscription", subNoneMessageId).attr("msgBacklog", msgBacklog)
+                .log("Message back log");
         Assert.assertEquals(msgBacklog, 0);
 
         // 5) Create replicated subscription
@@ -435,6 +490,52 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Map<Integer, MessageId> messageIds = new ConcurrentHashMap<>();
         messageIds.put(0, new MessageIdImpl(3, -1, -1));
         verify(response, timeout(5000).times(1)).resume(messageIds);
+    }
+
+    @DataProvider(name = "partitionTerminateErrors")
+    public Object[][] partitionTerminateErrors() {
+        return new Object[][]{
+                {new PulsarAdminException.NotFoundException(
+                        new RuntimeException("Topic not found"), "Topic not found", 404), 404},
+                {new PulsarAdminException.ConflictException(
+                        new RuntimeException("Topic is fenced"), "Topic is fenced", 409), 409},
+        };
+    }
+
+    @Test(dataProvider = "partitionTerminateErrors")
+    public void testTerminatePartitionedTopicWithFailedPartition(PulsarAdminException error, int expectedStatus)
+            throws Exception {
+        String testLocalTopicName = "topic-terminate-failed-partition";
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, testLocalTopicName, 2, true);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
+        assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+
+        // Terminating partition-0 fails, terminating partition-1 succeeds
+        PulsarAdmin mockAdmin = ownMock(mock(PulsarAdmin.class));
+        Topics mockTopics = ownMock(mock(Topics.class));
+        doReturn(mockTopics).when(mockAdmin).topics();
+        doAnswer(invocation -> {
+            String topic = invocation.getArgument(0);
+            if (topic.endsWith("-partition-0")) {
+                return CompletableFuture.failedFuture(error);
+            }
+            return CompletableFuture.completedFuture(new MessageIdImpl(3, -1, -1));
+        }).when(mockTopics).terminateTopicAsync(anyString());
+        doReturn(mockAdmin).when(pulsar).getAdminClient();
+
+        response = mock(AsyncResponse.class);
+        persistentTopics.terminatePartitionedTopic(response, testTenant, testNamespace, testLocalTopicName, true);
+
+        // The response is resumed once, with the status of the failed partition
+        ArgumentCaptor<Throwable> errorCaptor = ArgumentCaptor.forClass(Throwable.class);
+        verify(response, timeout(5000).atLeastOnce()).resume(errorCaptor.capture());
+        Throwable first = errorCaptor.getAllValues().get(0);
+        assertTrue(first instanceof RestException, "Expected a RestException but got: " + first);
+        assertEquals(((RestException) first).getResponse().getStatus(), expectedStatus);
+        verify(response, after(1000).times(1)).resume(any(Throwable.class));
+        verify(response, never()).resume(any(Object.class));
     }
 
     @Test
@@ -576,7 +677,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Map<String, String> topicMetadata = new HashMap<>();
         topicMetadata.put("key1", "value1");
         PartitionedTopicMetadata metadata = new PartitionedTopicMetadata(2, topicMetadata);
-        extPersistentTopics.createPartitionedTopic(response2, testTenant, testNamespace, topicName2, metadata, true);
+        persistentTopics.createPartitionedTopic(response2, testTenant, testNamespace, topicName2, metadata, true);
         Awaitility.await().untilAsserted(() -> {
             persistentTopics.getPartitionedMetadata(response2,
                     testTenant, testNamespace, topicName2, true, false);
@@ -599,8 +700,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         CompletableFuture<Optional<Policies>> policyFuture = new CompletableFuture<>();
         Policies policies = new Policies();
         policyFuture.complete(Optional.of(policies));
-        when(pulsar.getPulsarResources().getNamespaceResources()).thenReturn(namespaceResources);
-        doReturn(policyFuture).when(namespaceResources).getPoliciesAsync(namespaceName);
+        namespaceResourcesOverride = mock(NamespaceResources.class);
+        doReturn(policyFuture).when(namespaceResourcesOverride).getPoliciesAsync(namespaceName);
         AsyncResponse response = mock(AsyncResponse.class);
         ArgumentCaptor<RestException> errCaptor = ArgumentCaptor.forClass(RestException.class);
         persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, topicName, 2, true);
@@ -612,7 +713,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         // Test policy not exist and return 'Namespace not found'
         CompletableFuture<Optional<Policies>> policyFuture2 = new CompletableFuture<>();
         policyFuture2.complete(Optional.empty());
-        doReturn(policyFuture2).when(namespaceResources).getPoliciesAsync(namespaceName);
+        doReturn(policyFuture2).when(namespaceResourcesOverride).getPoliciesAsync(namespaceName);
         response = mock(AsyncResponse.class);
         errCaptor = ArgumentCaptor.forClass(RestException.class);
         persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, topicName, 2, true);
@@ -638,6 +739,37 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testCreateTopicWithSurroundingWhitespaceIsRejected() {
+        // Clients trim topic names, so a topic created with surrounding whitespace could never be reached.
+        final String topicName = "topic-with-trailing-whitespace ";
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        ArgumentCaptor<RestException> errCaptor = ArgumentCaptor.forClass(RestException.class);
+        persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, topicName, 2, true);
+        verify(response, timeout(5000).times(1)).resume(errCaptor.capture());
+        Assert.assertEquals(errCaptor.getValue().getResponse().getStatus(),
+                Response.Status.PRECONDITION_FAILED.getStatusCode());
+        Assert.assertTrue(errCaptor.getValue().getMessage().contains("must not have leading or trailing whitespace"));
+
+        response = mock(AsyncResponse.class);
+        errCaptor = ArgumentCaptor.forClass(RestException.class);
+        nonPersistentTopic.createPartitionedTopic(response, testTenant, testNamespace, topicName, 2, true);
+        verify(response, timeout(5000).times(1)).resume(errCaptor.capture());
+        Assert.assertEquals(errCaptor.getValue().getResponse().getStatus(),
+                Response.Status.PRECONDITION_FAILED.getStatusCode());
+
+        response = mock(AsyncResponse.class);
+        errCaptor = ArgumentCaptor.forClass(RestException.class);
+        try {
+            persistentTopics.createNonPartitionedTopic(response, testTenant, testNamespace, topicName, true, null);
+            Assert.fail("Should have thrown a RestException");
+        } catch (RestException e) {
+            Assert.assertEquals(e.getResponse().getStatus(), Response.Status.PRECONDITION_FAILED.getStatusCode());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
     public void testCreatePartitionedTopicHavingNonPartitionTopicWithPartitionSuffix()
             throws KeeperException, InterruptedException {
         // Test the case in which user already has topic like topic-name-partition-123 created before we enforce the
@@ -646,12 +778,13 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         final String nonPartitionTopicName2 = "special-topic-partition-123";
         final String partitionedTopicName = "special-topic";
 
-        when(pulsar.getPulsarResources().getTopicResources()
-                .listPersistentTopicsAsync(NamespaceName.get("my-tenant/my-namespace")))
-                .thenReturn(CompletableFuture.completedFuture(List.of(
+        NamespaceName namespaceName = NamespaceName.get("my-tenant/my-namespace");
+        listPersistentTopicsAsyncHandler = namespace -> namespaceName.equals(namespace)
+                ? CompletableFuture.completedFuture(List.of(
                         "persistent://my-tenant/my-namespace/" + nonPartitionTopicName1,
                         "persistent://my-tenant/my-namespace/" + nonPartitionTopicName2
-                )));
+                ))
+                : null;
 //        doReturn(ImmutableSet.of(nonPartitionTopicName1, nonPartitionTopicName2)).when(mockZooKeeperChildrenCache)
 //        .get(anyString());
 //        doReturn(CompletableFuture.completedFuture(ImmutableSet.of(nonPartitionTopicName1, nonPartitionTopicName2))
@@ -681,7 +814,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         ArgumentCaptor<PartitionedTopicMetadata> responseCaptor =
             ArgumentCaptor.forClass(PartitionedTopicMetadata.class);
         PartitionedTopicMetadata metadata = new PartitionedTopicMetadata(2, topicMetadata);
-        extPersistentTopics.createPartitionedTopic(response, tenant, namespace, topic, metadata, true);
+        persistentTopics.createPartitionedTopic(response, tenant, namespace, topic, metadata, true);
         Awaitility.await().untilAsserted(() -> {
             persistentTopics.getPartitionedMetadata(response,
                 tenant, namespace, topic, true, false);
@@ -717,7 +850,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                 .open(TopicName.get(nonPartitionTopicName2).getPersistenceNamingEncoding());
         doAnswer(invocation -> {
             persistentTopics.namespaceName = NamespaceName.get("tenant", "namespace");
-            persistentTopics.topicName = TopicName.get("persistent", "tenant", "cluster", "namespace", "topicname");
+            persistentTopics.topicName = TopicName.get("persistent", "tenant", "namespace", "topicname");
             return null;
         }).when(persistentTopics).validatePartitionedTopicName(any(), any(), any());
 
@@ -791,6 +924,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testGetPartitionedTopicsList() throws KeeperException, InterruptedException, PulsarAdminException {
         AsyncResponse response = mock(AsyncResponse.class);
         ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
@@ -837,6 +971,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testGetList() throws Exception {
         AsyncResponse response = mock(AsyncResponse.class);
         ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
@@ -852,14 +987,14 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
         response = mock(AsyncResponse.class);
         ArgumentCaptor<List<String>> listOfStringsCaptor = ArgumentCaptor.forClass(List.class);
-        persistentTopics.getList(response, testTenant, testNamespace, null, false);
+        persistentTopics.getList(response, testTenant, testNamespace, null, false, null);
         verify(response, timeout(5000).times(1)).resume(listOfStringsCaptor.capture());
         List<String> topics = listOfStringsCaptor.getValue();
         Assert.assertEquals(topics.size(), 1);
 
         response = mock(AsyncResponse.class);
         listOfStringsCaptor = ArgumentCaptor.forClass(List.class);
-        persistentTopics.getList(response, testTenant, testNamespace, null, true);
+        persistentTopics.getList(response, testTenant, testNamespace, null, true, null);
         verify(response, timeout(5000).times(1)).resume(listOfStringsCaptor.capture());
         topics = listOfStringsCaptor.getValue();
         Assert.assertEquals(topics.size(), 2);
@@ -878,20 +1013,21 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
         response = mock(AsyncResponse.class);
         listOfStringsCaptor = ArgumentCaptor.forClass(List.class);
-        nonPersistentTopic.getList(response, testTenant, testNamespace, null, false);
+        nonPersistentTopic.getList(response, testTenant, testNamespace, null, false, null);
         verify(response, timeout(5000).times(1)).resume(listOfStringsCaptor.capture());
         topics = listOfStringsCaptor.getValue();
         Assert.assertEquals(topics.size(), 1);
 
         response = mock(AsyncResponse.class);
         listOfStringsCaptor = ArgumentCaptor.forClass(List.class);
-        nonPersistentTopic.getList(response, testTenant, testNamespace, null, true);
+        nonPersistentTopic.getList(response, testTenant, testNamespace, null, true, null);
         verify(response, timeout(5000).times(1)).resume(listOfStringsCaptor.capture());
         topics = listOfStringsCaptor.getValue();
         Assert.assertEquals(topics.size(), 2);
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testGrantNonPartitionedTopic() {
         final String topicName = "non-partitioned-topic";
         AsyncResponse response = mock(AsyncResponse.class);
@@ -934,6 +1070,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testGrantPartitionedTopic() {
         final String partitionedTopicName = "partitioned-topic";
         final int numPartitions = 5;
@@ -962,6 +1099,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testRevokeNonPartitionedTopic() {
         final String topicName = "non-partitioned-topic";
         AsyncResponse response = mock(AsyncResponse.class);
@@ -991,6 +1129,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testRevokePartitionedTopic() {
         final String partitionedTopicName = "partitioned-topic";
         final int numPartitions = 5;
@@ -1118,9 +1257,20 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
             producer.send("test" + i);
         }
 
+        admin.namespaces().setAutoSubscriptionCreation("tenant-xyz/ns-abc",
+                AutoSubscriptionCreationOverride.builder().allowAutoSubscriptionCreation(false).build());
+        PulsarAdminException.PreconditionFailedException exception = Assert.expectThrows(
+                PulsarAdminException.PreconditionFailedException.class,
+                () -> admin.topics().peekMessages(partitionedTopic, subscriptionName, 3));
+        Assert.assertEquals(exception.getStatusCode(), Response.Status.PRECONDITION_FAILED.getStatusCode());
+        Assert.assertTrue(admin.topics().getSubscriptions(partitionedTopic).isEmpty());
+
+        admin.namespaces().setAutoSubscriptionCreation("tenant-xyz/ns-abc",
+                AutoSubscriptionCreationOverride.builder().allowAutoSubscriptionCreation(true).build());
         List<Message<byte[]>> messages = admin.topics().peekMessages(partitionedTopic, subscriptionName, 3);
 
         Assert.assertEquals(messages.size(), 3);
+        Assert.assertEquals(admin.topics().getSubscriptions(partitionedTopic), List.of(subscriptionName));
 
         producer.close();
     }
@@ -1298,6 +1448,74 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testExamineCompressedMessageChecksUncompressedSize() throws Exception {
+        TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test"));
+        admin.tenants().createTenant("tenant-uncompressed-size", tenantInfo);
+        admin.namespaces().createNamespace("tenant-uncompressed-size/ns", Set.of("test"));
+        final String topicName = "persistent://tenant-uncompressed-size/ns/topic";
+        admin.topics().createNonPartitionedTopic(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).get()
+                .orElseThrow();
+        byte[] data = "data".repeat(100).getBytes();
+
+        // an uncompressed size larger than the payload decompresses to
+        publishLz4Message(topic, data, data.length + 100);
+        assertThatThrownBy(() -> admin.topics().examineMessage(topicName, "latest", 1))
+                .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
+
+        // an uncompressed size that matches the payload
+        publishLz4Message(topic, data, data.length);
+        assertEquals(admin.topics().examineMessage(topicName, "latest", 1).getData(), data);
+
+        ServiceConfiguration config = pulsar.getConfiguration();
+        int maxMessageUncompressedSize = config.getMaxMessageUncompressedSize();
+        int maxMessageSize = config.getMaxMessageSize();
+        try {
+            // a limit below maxMessageSize is raised to it, so the message is returned
+            config.setMaxMessageUncompressedSize(data.length - 1);
+            assertEquals(admin.topics().examineMessage(topicName, "latest", 1).getData(), data);
+
+            // an uncompressed size above maxMessageUncompressedSize, when maxMessageSize is lower too
+            config.setMaxMessageSize(data.length - 1);
+            assertThatThrownBy(() -> admin.topics().examineMessage(topicName, "latest", 1))
+                    .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
+        } finally {
+            config.setMaxMessageSize(maxMessageSize);
+            config.setMaxMessageUncompressedSize(maxMessageUncompressedSize);
+        }
+    }
+
+    private static void publishLz4Message(PersistentTopic topic, byte[] data, int uncompressedSize)
+            throws Exception {
+        CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(CompressionType.LZ4);
+        ByteBuf payload = codec.encode(Unpooled.wrappedBuffer(data));
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(0)
+                .setPublishTime(System.currentTimeMillis())
+                .setCompression(CompressionCodecProvider.convertToWireProtocol(CompressionType.LZ4))
+                .setUncompressedSize(uncompressedSize);
+        ByteBuf entry = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+        payload.release();
+        CompletableFuture<Void> published = new CompletableFuture<>();
+        topic.publishMessage(entry, new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                if (e == null) {
+                    published.complete(null);
+                } else {
+                    published.completeExceptionally(e);
+                }
+            }
+        });
+        try {
+            published.get(10, TimeUnit.SECONDS);
+        } finally {
+            entry.release();
+        }
+    }
+
+    @Test
     public void testOffloadWithNullMessageId() {
         final String topicName = "topic-123";
         AsyncResponse response = mock(AsyncResponse.class);
@@ -1393,6 +1611,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testGetMessageById() throws Exception {
         TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test"));
@@ -1431,6 +1650,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         });
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testGetMessageById4SpecialPropsInMsg() throws Exception {
         TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test"));
@@ -1606,8 +1826,10 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                     @Override
                     public void onSendAcknowledgement(Producer producer, Message message, MessageId msgId,
                                                       Throwable exception) {
-                        log.info("onSendAcknowledgement, message={}, msgId={},publish_time={},exception={}",
-                                message, msgId, message.getPublishTime(), exception);
+                        log.info().attr("message", message).attr("msgId", msgId)
+                                .attr("publishTime", message.getPublishTime())
+                                .attr("exception", exception)
+                                .log("onSendAcknowledgement");
                         publishTimeMap.put(msgId, message.getPublishTime());
 
                     }
@@ -1628,7 +1850,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
         for (MessageIdImpl messageId : ids) {
             Assert.assertTrue(publishTimeMap.containsKey(messageId));
-            log.info("MessageId={},PublishTime={}", messageId, publishTimeMap.get(messageId));
+            log.info().attr("messageId", messageId).attr("publishTime", publishTimeMap.get(messageId))
+                    .log("Message publish time");
         }
 
         //message 0, 1 are in the same batch, as batchingMaxMessages is set to 2.
@@ -1657,11 +1880,15 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     public void testDeleteTopic() throws Exception {
         final String topicName = "topic-1";
         AsyncResponse response = mock(AsyncResponse.class);
-        BrokerService brokerService = spy(pulsar.getBrokerService());
+        BrokerService brokerService = ownMock(spy(pulsar.getBrokerService()));
+        // Stub the spy once, before the broker can reach it: Mockito binds a pending doReturn(...).when(spy) to the
+        // spy's next call from any thread, so re-stubbing it while broker threads call it can stub the wrong call.
+        AtomicReference<CompletableFuture<Void>> deleteTopicResult = new AtomicReference<>();
+        doAnswer(invocation -> deleteTopicResult.get()).when(brokerService).deleteTopic(anyString(), anyBoolean());
         doReturn(brokerService).when(pulsar).getBrokerService();
         persistentTopics.createNonPartitionedTopic(response, testTenant, testNamespace, topicName, false, null);
         CompletableFuture<Void> deleteTopicFuture = CompletableFuture.completedFuture(null);
-        doReturn(deleteTopicFuture).when(brokerService).deleteTopic(anyString(), anyBoolean());
+        deleteTopicResult.set(deleteTopicFuture);
 
         response = mock(AsyncResponse.class);
         ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
@@ -1669,24 +1896,20 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
         Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
 
-        MockUtil.resetMock(brokerService);
-
         CompletableFuture<Void> deleteTopicFuture2 = new CompletableFuture<>();
         ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
         deleteTopicFuture2.completeExceptionally(new MetadataStoreException("test exception"));
-        doReturn(deleteTopicFuture2).when(brokerService).deleteTopic(anyString(), anyBoolean());
+        deleteTopicResult.set(deleteTopicFuture2);
         response = mock(AsyncResponse.class);
         persistentTopics.deleteTopic(response, testTenant, testNamespace, topicName, true, true);
         verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
         Assert.assertEquals(errorCaptor.getValue().getResponse().getStatus(),
                 Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
 
-        MockUtil.resetMock(brokerService);
-
         CompletableFuture<Void> deleteTopicFuture3 = new CompletableFuture<>();
         response = mock(AsyncResponse.class);
         deleteTopicFuture3.completeExceptionally(new MetadataStoreException.NotFoundException());
-        doReturn(deleteTopicFuture3).when(brokerService).deleteTopic(anyString(), anyBoolean());
+        deleteTopicResult.set(deleteTopicFuture3);
         persistentTopics.deleteTopic(response, testTenant, testNamespace, topicName, false, true);
         verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
         Assert.assertEquals(errorCaptor.getValue().getResponse().getStatus(),
@@ -1718,7 +1941,7 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     @Test
     public void testResetCursorReturnTimeoutWhenZKTimeout() {
         String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + "topic-2";
-        BrokerService brokerService = spy(pulsar.getBrokerService());
+        BrokerService brokerService = ownMock(spy(pulsar.getBrokerService()));
         doReturn(brokerService).when(pulsar).getBrokerService();
         CompletableFuture<Optional<Topic>> completableFuture = new CompletableFuture<>();
         doReturn(completableFuture).when(brokerService).getTopicIfExists(topic);
@@ -1853,9 +2076,9 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
         doReturn(namespaceService).when(pulsar).getNamespaceService();
 
-        PulsarAdmin adminFromPulsar = spy(pulsar.getAdminClient());
+        PulsarAdmin adminFromPulsar = ownMock(spy(pulsar.getAdminClient()));
         doReturn(adminFromPulsar).when(pulsar).getAdminClient();
-        Topics topics = spy(adminFromPulsar.topics());
+        Topics topics = ownMock(spy(adminFromPulsar.topics()));
         doReturn(topics).when(adminFromPulsar).topics();
 
         AsyncResponse response = mock(AsyncResponse.class);
@@ -1868,8 +2091,254 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testGetReplicatedSubscriptionStatusDoesNotLogRedirectAsError() throws Exception {
+        // A 307 means this broker does not own the partition and the caller is being sent to the one that
+        // does. That is normal routing rather than a failure, so it must not be reported at ERROR level: a
+        // broker that fans out per-partition admin calls would otherwise log a stack trace per redirect.
+        // The logger is the one inherited from PulsarWebResource, not PersistentTopicsBase: the inherited
+        // field is derived via LOG.with().build(), and slog keeps the parent's name when deriving.
+        @Cleanup
+        TestLogAppender logAppender = TestLogAppender.create(PulsarWebResource.class);
+
+        String topicName = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testGetReplicatedSubscriptionStatusDoesNotLogRedirectAsError";
+        String subName = "sub_testGetReplicatedSubscriptionStatusDoesNotLogRedirectAsError";
+        TopicName partition = TopicName.get(topicName).getPartition(0);
+        admin.topics().createPartitionedTopic(topicName, 1);
+        admin.topics().createSubscription(topicName, subName, MessageId.latest);
+
+        // validateTopicOwnershipAsync() builds the redirect location from the request URI.
+        uriField.set(persistentTopics, uriInfo);
+        doReturn(URI.create(pulsar.getWebServiceAddress() + "/admin/v2/persistent/" + testTenant + "/"
+                + testNamespaceLocal + "/" + partition.getLocalName() + "/subscription/" + subName
+                + "/replicatedSubscriptionStatus")).when(uriInfo).getRequestUri();
+
+        // Pretend the partition moved to another broker between the lookup and this call.
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        doReturn(CompletableFuture.completedFuture(false))
+                .when(namespaceService).isServiceUnitOwnedAsync(partition);
+        doReturn(namespaceService).when(pulsar).getNamespaceService();
+
+        logAppender.clearEvents();
+
+        // Passing the partition name directly routes straight into
+        // internalGetReplicatedSubscriptionStatusForNonPartitionedTopic, whose handler is the one under
+        // test. The outer handler in internalGetReplicatedSubscriptionStatus is not chained to this call,
+        // so an ERROR captured here can only have come from the inner one.
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.getReplicatedSubscriptionStatus(response, testTenant, testNamespaceLocal,
+                partition.getLocalName(), subName, false);
+
+        ArgumentCaptor<WebApplicationException> captor = ArgumentCaptor.forClass(WebApplicationException.class);
+        verify(response, timeout(5000).times(1)).resume(captor.capture());
+        assertEquals(captor.getValue().getResponse().getStatus(),
+                Response.Status.TEMPORARY_REDIRECT.getStatusCode());
+
+        assertTrue(logAppender.getEvents().stream()
+                        .noneMatch(event -> event.getLevel() == Level.ERROR
+                                && event.getMessage().toString()
+                                .contains("Failed to get replicated subscription status")),
+                "A 307 redirect must not be logged at ERROR level");
+    }
+
+    @Test
+    public void testGetStatsDoesNotLogAuthorizationFailureAsError() throws Exception {
+        // A 401 that validateTopicOperationAsync() raises for a role without GET_STATS permission answers the
+        // client: it is not a broker failure. It must not be logged at ERROR level with a stack trace, and the
+        // client must still receive the 401.
+        // The logger is the one inherited from PulsarWebResource, not PersistentTopicsBase: the inherited
+        // field is derived via LOG.with().build(), and slog keeps the parent's name when deriving.
+        @Cleanup
+        TestLogAppender logAppender = TestLogAppender.create(PulsarWebResource.class);
+
+        String topic = "testGetStatsDoesNotLogAuthorizationFailureAsError";
+        String fullTopicName = "persistent://" + testTenant + "/" + testNamespaceLocal + "/" + topic;
+        // The exception PulsarWebResource.validateTopicOperationAsync() raises when authorization denies the
+        // operation to the caller's role.
+        RestException unauthorized = new RestException(Response.Status.UNAUTHORIZED, String.format(
+                "Unauthorized to validateTopicOperation for operation [%s] on topic [%s]",
+                TopicOperation.GET_STATS, fullTopicName));
+        PersistentTopics unauthorizedTopics = new PersistentTopics() {
+            @Override
+            protected String domain() {
+                return TopicDomain.persistent.value();
+            }
+
+            @Override
+            public String clientAppId() {
+                return "test";
+            }
+
+            @Override
+            public CompletableFuture<Void> validateTopicOperationAsync(TopicName topicName,
+                    TopicOperation operation) {
+                return CompletableFuture.failedFuture(unauthorized);
+            }
+        };
+        unauthorizedTopics.setHttpRequest(mock(HttpServletRequest.class));
+
+        logAppender.clearEvents();
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        unauthorizedTopics.getStats(response, testTenant, testNamespaceLocal, topic, false, false, true, false,
+                false, false);
+
+        // The client still receives the 401 ...
+        ArgumentCaptor<WebApplicationException> captor = ArgumentCaptor.forClass(WebApplicationException.class);
+        verify(response, timeout(5000).times(1)).resume(captor.capture());
+        assertEquals(captor.getValue().getResponse().getStatus(),
+                Response.Status.UNAUTHORIZED.getStatusCode());
+
+        // ... and the authorization denial is not reported at ERROR level.
+        assertTrue(logAppender.getEvents().stream()
+                        .noneMatch(event -> event.getLevel() == Level.ERROR
+                                && event.getMessage().toString().contains("Failed to get stats")),
+                "A 401 authorization denial must not be logged at ERROR level");
+    }
+
+    @Test
+    public void testDeleteSubscriptionWithConnectedConsumersDoesNotLogError() throws Exception {
+        // Deleting a subscription whose consumers are still connected is rejected with 412: an expected
+        // precondition, retried by the caller once the consumers are gone or with force=true, not a broker
+        // failure. It must not reach the log at ERROR level, neither from the subscription nor from the
+        // fan-out over the partitions of a partitioned topic, and the response must stay a 412 carrying the
+        // same message on both paths.
+        @Cleanup
+        TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class);
+        @Cleanup
+        TestLogAppender subscriptionLog = TestLogAppender.create(PersistentSubscription.class);
+
+        String partitionedTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testDeleteSubscriptionWithConnectedConsumersDoesNotLogError-partitioned";
+        String nonPartitionedTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testDeleteSubscriptionWithConnectedConsumersDoesNotLogError";
+        String subName = "sub";
+        admin.topics().createPartitionedTopic(partitionedTopic, 3);
+        admin.topics().createNonPartitionedTopic(nonPartitionedTopic);
+        admin.topics().createSubscription(partitionedTopic, subName, MessageId.latest);
+        admin.topics().createSubscription(nonPartitionedTopic, subName, MessageId.latest);
+
+        // A consumer subscribed to the partitioned topic name attaches to every partition, so each of them
+        // refuses the delete in the same way.
+        @Cleanup
+        Consumer<String> partitionedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(partitionedTopic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+        @Cleanup
+        Consumer<String> nonPartitionedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(nonPartitionedTopic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        webResourceLog.clearEvents();
+        subscriptionLog.clearEvents();
+
+        assertBusyDeleteRejected(partitionedTopic, subName, subscriptionLog, 3);
+        assertBusyDeleteRejected(nonPartitionedTopic, subName, subscriptionLog, 1);
+
+        // Nothing of the fan-out is logged, and nothing reaches ERROR level: the only output is the warning each
+        // refusing subscription raises itself.
+        assertTrue(webResourceLog.getEvents().stream()
+                        .noneMatch(event -> event.getMessage().toString()
+                                .contains("Failed to delete subscription from partition")),
+                "The fan-out must not log each partition refusal again");
+        for (TestLogAppender appender : List.of(webResourceLog, subscriptionLog)) {
+            assertTrue(appender.getEvents().stream().noneMatch(event -> event.getLevel() == Level.ERROR),
+                    "A delete rejected because consumers are connected must not be logged at ERROR level, got: "
+                            + appender.getEvents().stream().filter(e -> e.getLevel() == Level.ERROR)
+                            .map(e -> e.getMessage().toString()).collect(Collectors.joining(", ")));
+        }
+
+        // The subscription is still there on both topics: the rejection did not delete anything.
+        assertTrue(admin.topics().getSubscriptions(partitionedTopic).contains(subName));
+        assertTrue(admin.topics().getSubscriptions(nonPartitionedTopic).contains(subName));
+
+        // And a force delete still goes through for both.
+        admin.topics().deleteSubscription(partitionedTopic, subName, true);
+        admin.topics().deleteSubscription(nonPartitionedTopic, subName, true);
+    }
+
+    private void assertBusyDeleteRejected(String topic, String subName, TestLogAppender subscriptionLog,
+                                         int expectedWarnings) {
+        long before = countBusyWarnings(subscriptionLog);
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class,
+                () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(e.getStatusCode(), Response.Status.PRECONDITION_FAILED.getStatusCode());
+        assertEquals(e.getMessage(), PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE);
+        // Each subscription that refused the delete reports it once, by itself: one per partition of a partitioned
+        // topic, one for a plain topic. Nothing else, in particular not the fan-out, adds a line on top of that. The
+        // count assumes every partition is owned by this broker, as it is in this single-broker setup: on a cluster,
+        // each partition reports on the broker that owns it.
+        assertEquals(countBusyWarnings(subscriptionLog) - before, expectedWarnings,
+                "Each refusing subscription reports the rejection once");
+    }
+
+    private static long countBusyWarnings(TestLogAppender appender) {
+        return appender.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .filter(event -> event.getMessage().toString().startsWith("Error closing subscription"))
+                .count();
+    }
+
+    @Test
+    public void testBusyIsRecognizedByTypeAndNotByResponseReason() {
+        // Every 412 of the endpoint is answered with the same reason, so the reason cannot tell a busy subscription
+        // from any other rejection: only the exception raised for it can.
+        assertTrue(AdminResource.isSubscriptionBusyException(
+                new BrokerServiceException.SubscriptionBusyException(
+                        PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE)));
+        assertTrue(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        new BrokerServiceException.SubscriptionBusyException(
+                                PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE))));
+
+        assertFalse(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE)));
+        assertFalse(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        "Can't find owner for topic persistent://t/n/t-partition-0")));
+    }
+
+    @Test
+    public void testRepeatedDeleteOfPartitionedSubscriptionLogsNoError() throws Exception {
+        // A delete repeated on a subscription that is already gone is answered with 404 for every partition. That is
+        // a routine retry: it must not turn into a stack trace per partition, nor add anything to the request-level
+        // log the parent endpoint already produces.
+        @Cleanup
+        TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class);
+
+        String topic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testRepeatedDeleteOfPartitionedSubscriptionLogsNoError";
+        String subName = "sub";
+        admin.topics().createPartitionedTopic(topic, 3);
+        admin.topics().createSubscription(topic, subName, MessageId.latest);
+        admin.topics().deleteSubscription(topic, subName);
+
+        webResourceLog.clearEvents();
+
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class,
+                () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(e.getStatusCode(), Response.Status.NOT_FOUND.getStatusCode());
+
+        // The fan-out adds nothing, and the 404 is the answer to the caller, so the endpoint does not log it at ERROR
+        // either.
+        assertEquals(webResourceLog.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.ERROR)
+                .filter(event -> event.getMessage().toString().contains("Failed to delete subscription from partition"))
+                .count(), 0);
+        assertEquals(webResourceLog.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.ERROR)
+                .filter(event -> event.getMessage().toString().contains("Failed to delete subscription from topic"))
+                .count(), 0);
+    }
+
+    @Test
     public void testNamespaceResources() throws Exception {
-        String ns1V1 = "test/" + testNamespace + "v1";
+        String ns1V1 = testNamespace + "v1";
         String ns1V2 = testNamespace + "v2";
         admin.namespaces().createNamespace(testTenant + "/" + ns1V1);
         admin.namespaces().createNamespace(testTenant + "/" + ns1V2);
@@ -1948,6 +2417,72 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testNonPersistentNonPartitionedTopicWithTransactionSuffixIsNotRejected() {
+        // NonPersistentTopics inherits createNonPartitionedTopic from PersistentTopics, so this guards the
+        // non-partitioned non-persistent path against the transaction-internal-name check. If validateCreateTopic
+        // wrongly rejected the transaction-internal suffix here, the async response would resume with an error
+        // status rather than NO_CONTENT.
+        AsyncResponse response = mock(AsyncResponse.class);
+        nonPersistentTopic.createNonPartitionedTopic(response, testTenant, testNamespace,
+                "foo__transaction_pending_ack", true, null);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+    }
+
+    @Test
+    public void testPeekMessageOnSubscriptionStartingWithReplicatorPrefix() throws Exception {
+        // A subscription whose name merely starts with the replicator prefix (default "pulsar.repl") is an
+        // ordinary subscription, not a replicator cursor, so peeking it must read the subscription rather
+        // than route to the replicator lookup (which returns 404 and surfaces as an empty backlog).
+        String topicName = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testPeekReplicatorPrefixSibling";
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        producer.send("replay-message".getBytes());
+
+        List<Message<byte[]>> peeked = admin.topics().peekMessages(topicName, "pulsar.replay", 1);
+        assertEquals(peeked.size(), 1);
+        assertEquals(new String(peeked.get(0).getData()), "replay-message");
+    }
+
+    @Test
+    public void testSubscriptionStartingWithReplicatorPrefixIsAdmittedAndSurvivesReload() throws Exception {
+        // A consumer subscription whose name merely starts with the replicator prefix (default "pulsar.repl")
+        // is an ordinary subscription: it must be admitted on persistent and non-persistent topics and survive a
+        // persistent-topic reload. This exercises the admission and reload sites the peek-path test does not.
+        final String persistentTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testReplicatorPrefixSiblingAdmission";
+        admin.topics().createNonPartitionedTopic(persistentTopic);
+
+        // Admission on a persistent topic (PersistentTopic.subscribe); a bare-prefix check would throw here.
+        Consumer<byte[]> persistentConsumer = pulsarClient.newConsumer()
+                .topic(persistentTopic)
+                .subscriptionName("pulsar.replay")
+                .subscribe();
+        assertTrue(admin.topics().getSubscriptions(persistentTopic).contains("pulsar.replay"));
+
+        // Reload: close the consumer, unload the topic, and assert the durable subscription is restored by the
+        // reload path (createPersistentSubscriptions) before any reconnect, so a fresh subscribe cannot mask it.
+        persistentConsumer.close();
+        admin.topics().unload(persistentTopic);
+        Awaitility.await().untilAsserted(() ->
+                assertTrue(admin.topics().getSubscriptions(persistentTopic).contains("pulsar.replay")));
+
+        // Admission on a non-persistent topic (NonPersistentTopic.subscribe).
+        final String nonPersistentTopicName = "non-persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testReplicatorPrefixSiblingNonPersistent";
+        @Cleanup
+        Consumer<byte[]> nonPersistentConsumer = pulsarClient.newConsumer()
+                .topic(nonPersistentTopicName)
+                .subscriptionName("pulsar.replay")
+                .subscribe();
+        assertTrue(admin.topics().getSubscriptions(nonPersistentTopicName).contains("pulsar.replay"));
+    }
+
+    @Test
     public void testPeekMessageWithProperties() throws Exception {
         String topicName = "persistent://" + testTenant + "/" + testNamespaceLocal + "/testPeekMessageWithProperties";
         admin.topics().createNonPartitionedTopic(topicName);
@@ -1971,10 +2506,11 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
         Message<byte[]> peekedMessage = admin.topics().peekMessages(topicName, "sub-peek", 1).get(0);
         assertEquals(new String(peekedMessage.getData()), "non-batch-message");
-        assertEquals(peekedMessage.getProperties().size(), 3);
+        assertEquals(peekedMessage.getProperties().size(), 4);
         assertEquals(peekedMessage.getProperties().get("key1"), "value1");
         assertEquals(peekedMessage.getProperties().get("KEY2"), "VALUE2");
         assertEquals(peekedMessage.getProperties().get("KeY3"), "VaLuE3");
+        assertEquals(peekedMessage.getProperties().get(TXN_CONSUMABLE), "true");
 
         admin.topics().truncate(topicName);
 
@@ -2009,13 +2545,31 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
             Message<byte[]> batchMessage = peekedMessages.get(i);
             assertEquals(new String(batchMessage.getData()), "batch-message-" + (i + 1));
             assertEquals(batchMessage.getProperties().size(),
-                    3 + 2 // 3 properties from the message + 2 properties from the batch
+                    3 + 2 + 1 // 3 properties from the message + 2 properties from the batch + 1 property from TNX
             );
             assertEquals(batchMessage.getProperties().get("X-Pulsar-num-batch-message"), "2");
             assertNotNull(batchMessage.getProperties().get("X-Pulsar-batch-size"));
+            assertEquals(peekedMessage.getProperties().get(TXN_CONSUMABLE), "true");
             assertEquals(batchMessage.getProperties().get("batch-key1"), "batch-value1");
             assertEquals(batchMessage.getProperties().get("BATCH-KEY2"), "BATCH-VALUE2");
             assertEquals(batchMessage.getProperties().get("BaTcH-kEy3"), "BaTcH-vAlUe3");
         }
+    }
+
+    @Test
+    public void testCreateNonPersistentPartitionedTopic() {
+        AsyncResponse response = mock(AsyncResponse.class);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        nonPersistentTopic.createPartitionedTopic(response, testTenant, testNamespace, "test-topic", 3, true);
+        verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+
+        response = mock(AsyncResponse.class);
+        ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
+        nonPersistentTopic.createPartitionedTopic(response, testTenant, testNamespace, "test-topic-partition-0", 3,
+                true);
+        verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
+        Assert.assertEquals(errorCaptor.getValue().getResponse().getStatus(),
+                Response.Status.PRECONDITION_FAILED.getStatusCode());
     }
 }

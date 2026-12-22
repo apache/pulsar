@@ -23,9 +23,11 @@ import io.netty.util.concurrent.Promise;
 import java.net.SocketAddress;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.common.api.proto.FeatureFlags;
+import org.apache.pulsar.common.api.proto.ScalableConsumerAssignment;
 
 public interface TransportCnx {
 
@@ -59,12 +61,50 @@ public interface TransportCnx {
 
     void removedProducer(Producer producer);
 
+    default void notifyProducerClosed(Producer producer) {
+    }
+
+    /**
+     * Run {@link #notifyProducerClosed} on the connection event loop, so plugin code does not run under the caller's
+     * topic/subscription locks. If the event loop rejects the task (shutdown), it runs on the calling thread, which
+     * may hold those locks; see {@link #executeOrRunInline}.
+     */
+    default void scheduleNotifyProducerClosed(Producer producer) {
+        executeOrRunInline(() -> notifyProducerClosed(producer));
+    }
+
     void closeProducer(Producer producer);
     void closeProducer(Producer producer, Optional<BrokerLookupData> assignedBrokerLookupData);
 
     void execute(Runnable runnable);
 
     void removedConsumer(Consumer consumer);
+
+    default void notifyConsumerClosed(Consumer consumer) {
+    }
+
+    /**
+     * Run {@link #notifyConsumerClosed} on the connection event loop, so plugin code does not run under the caller's
+     * topic/subscription locks. If the event loop rejects the task (shutdown), it runs on the calling thread, which
+     * may hold those locks; see {@link #executeOrRunInline}.
+     */
+    default void scheduleNotifyConsumerClosed(Consumer consumer) {
+        executeOrRunInline(() -> notifyConsumerClosed(consumer));
+    }
+
+    /**
+     * Queues the task on the connection event loop, or runs it on the calling thread if the event loop rejects it
+     * (it is shutting down), so lifecycle callbacks are not lost at shutdown. In that case the task runs under any
+     * locks the caller holds (e.g. the topic or subscription lock in {@code Producer#closeNow} or
+     * {@code Consumer#close}).
+     */
+    default void executeOrRunInline(Runnable task) {
+        try {
+            execute(task);
+        } catch (RejectedExecutionException e) {
+            task.run();
+        }
+    }
 
     void closeConsumer(Consumer consumer, Optional<BrokerLookupData> assignedBrokerLookupData);
 
@@ -98,4 +138,17 @@ public interface TransportCnx {
         return getFeatures() != null && getFeatures().hasSupportsReplDedupByLidAndEid()
                 && getFeatures().isSupportsReplDedupByLidAndEid();
     }
+
+    /**
+     * Send a scalable-topic consumer an assignment pushed by its controller: as the response to the
+     * consumer's subscribe while that is unanswered on this connection, as an assignment update
+     * otherwise.
+     */
+    void sendScalableConsumerAssignment(long consumerId, ScalableConsumerAssignment assignment);
+
+    /**
+     * Make a scalable-topic consumer subscribe again: the controller holding its session stopped
+     * serving as the leader, and the consumer must subscribe with the one that leads now.
+     */
+    void closeScalableConsumerSession(long consumerId);
 }

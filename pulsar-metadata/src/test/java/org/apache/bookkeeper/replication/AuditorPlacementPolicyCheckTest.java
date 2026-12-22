@@ -30,6 +30,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.bookkeeper.bookie.BookieImpl;
 import org.apache.bookkeeper.client.LedgerMetadataBuilder;
 import org.apache.bookkeeper.client.RackawareEnsemblePlacementPolicy;
@@ -59,6 +60,7 @@ import org.apache.bookkeeper.test.TestStatsProvider.TestStatsLogger;
 import org.apache.bookkeeper.util.StaticDNSResolver;
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.apache.zookeeper.KeeperException;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -101,6 +103,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
         super.tearDown();
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testPlacementPolicyCheckWithBookiesFromDifferentRacks() throws Exception {
         int numOfBookies = 5;
@@ -216,6 +219,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
         }
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testPlacementPolicyCheckWithLedgersNotAdheringToPlacementPolicy() throws Exception {
         int numOfBookies = 5;
@@ -299,6 +303,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
         }
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testPlacementPolicyCheckWithLedgersNotAdheringToPlacementPolicyAndNotMarkToUnderreplication()
             throws Exception {
@@ -366,11 +371,13 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
             }
             regManager.close();
         }
+        @Cleanup
         LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
         long unnderReplicateLedgerId = underreplicationManager.pollLedgerToRereplicate();
         assertEquals(unnderReplicateLedgerId, -1);
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testPlacementPolicyCheckWithLedgersNotAdheringToPlacementPolicyAndMarkToUnderreplication()
             throws Exception {
@@ -432,6 +439,17 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
                     .getGauge(ReplicationStats.NUM_LEDGERS_SOFTLY_ADHERING_TO_PLACEMENT_POLICY);
             assertEquals("NUM_LEDGERS_SOFTLY_ADHERING_TO_PLACEMENT_POLICY guage value",
                     0, ledgersSoftlyAdheringToPlacementPolicyGuage.getSample());
+            /*
+             * placementPolicyCheck marks the ledger underreplicated with a fire-and-forget async write which
+             * it doesn't await before recording its stats, so the mark isn't necessarily visible once the
+             * check reports success. pollLedgerToRereplicate() is a one-shot scan, so poll it until the mark
+             * shows up, and do so while the auditor is still up so that the wait doesn't race auditor
+             * shutdown and the periodic check can retry a write that failed.
+             */
+            @Cleanup
+            LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
+            Awaitility.await().untilAsserted(
+                    () -> assertEquals(1L, underreplicationManager.pollLedgerToRereplicate()));
         } finally {
             Auditor auditor = auditorRef.getValue();
             if (auditor != null) {
@@ -439,9 +457,6 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
             }
             regManager.close();
         }
-        LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
-        long unnderReplicateLedgerId = underreplicationManager.pollLedgerToRereplicate();
-        assertEquals(unnderReplicateLedgerId, 1L);
     }
 
     @Test
@@ -454,6 +469,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
         testPlacementPolicyCheckWithURLedgers(false);
     }
 
+    @SuppressWarnings("deprecation")
     public void testPlacementPolicyCheckWithURLedgers(boolean timeElapsed) throws Exception {
         int numOfBookies = 4;
         /*
@@ -473,6 +489,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
         LedgerManager lm = mFactory.newLedgerManager();
+        @Cleanup
         LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
         int ensembleSize = 4;
         int writeQuorumSize = 3;
@@ -578,6 +595,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
         }
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testPlacementPolicyCheckWithLedgersNotAdheringToPolicyWithMultipleSegments() throws Exception {
         int numOfBookies = 7;
@@ -682,6 +700,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
         }
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testZoneawarePlacementPolicyCheck() throws Exception {
         int numOfBookies = 6;
@@ -830,6 +849,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
             MutableObject<Auditor> auditorRef) throws MetadataException, CompatibilityException, KeeperException,
             InterruptedException, UnavailableException, UnknownHostException {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
         TestStatsProvider statsProvider = new TestStatsProvider();
         TestStatsLogger statsLogger = statsProvider.getStatsLogger(AUDITOR_SCOPE);

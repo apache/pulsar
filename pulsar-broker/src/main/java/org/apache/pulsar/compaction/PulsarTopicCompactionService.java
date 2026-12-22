@@ -51,11 +51,23 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
 
     private final Supplier<Compactor> compactorSupplier;
 
+    private final long maxUncompressedSize;
+
     public PulsarTopicCompactionService(String topic, BookKeeper bookKeeper,
                                         Supplier<Compactor> compactorSupplier) {
+        this(topic, bookKeeper, compactorSupplier, Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE);
+    }
+
+    /**
+     * @param maxUncompressedSize the largest accepted uncompressed size of a compacted batch payload; a value less
+     *                            than or equal to 0 disables the limit
+     */
+    public PulsarTopicCompactionService(String topic, BookKeeper bookKeeper,
+                                        Supplier<Compactor> compactorSupplier, long maxUncompressedSize) {
         this.topic = topic;
         this.compactedTopic = new CompactedTopicImpl(bookKeeper);
         this.compactorSupplier = compactorSupplier;
+        this.maxUncompressedSize = maxUncompressedSize;
     }
 
     @Override
@@ -104,7 +116,16 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
 
     @Override
     public CompletableFuture<Position> getLastCompactedPosition() {
-        return CompletableFuture.completedFuture(compactedTopic.getCompactionHorizon().orElse(null));
+        CompletableFuture<CompactedTopicContext> context;
+        Position horizon;
+        synchronized (compactedTopic) {
+            context = compactedTopic.getCompactedTopicContextFuture();
+            horizon = compactedTopic.getCompactionHorizon().orElse(null);
+        }
+        // A missing compacted ledger is not the same as a topic that has never been compacted.
+        // Propagate open failures even if the reader's position is already beyond the horizon:
+        // retention may have advanced it past data that now exists only in the compacted ledger.
+        return context == null ? CompletableFuture.completedFuture(null) : context.thenApply(ignored -> horizon);
     }
 
     @Override
@@ -148,7 +169,13 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
                 if (metadata.hasCompression()) {
                     final var codec = CompressionCodecProvider.getCompressionCodec(metadata.getCompression());
                     final var uncompressedSize = metadata.getUncompressedSize();
-                    uncompressedPayload = codec.decode(payload, uncompressedSize);
+                    try {
+                        uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
+                    } catch (IOException e) {
+                        // Compaction keeps a batch that cannot be decompressed as it is, like an encrypted batch
+                        return new MessagePosition(entry.getLedgerId(), entry.getEntryId(), batchSize - 1,
+                                publishTime);
+                    }
                 } else {
                     uncompressedPayload = payload.retain();
                 }
@@ -156,7 +183,7 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
                     SingleMessageMetadata singleMessageMetadata = new SingleMessageMetadata();
                     int batchIndex = -1;
                     for (int i = 0; i < batchSize; i++){
-                        final var singleMessagePayload = Commands.deSerializeSingleMessageInBatch(payload,
+                        final var singleMessagePayload = Commands.deSerializeSingleMessageInBatch(uncompressedPayload,
                                 singleMessageMetadata, i, batchSize);
                         singleMessagePayload.release();
                         if (singleMessageMetadata.isCompactedOut()){

@@ -30,7 +30,7 @@ import java.util.List;
 import java.util.Set;
 import javax.crypto.SecretKey;
 import lombok.Cleanup;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderToken;
 import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
@@ -51,7 +51,8 @@ import org.testng.annotations.Test;
 /**
  * Unit tests for schema admin api.
  */
-@Slf4j
+@SuppressWarnings("deprecation")
+@CustomLog
 @Test(groups = "broker-admin")
 public class AdminApiSchemaWithAuthTest extends MockedPulsarServiceBaseTest {
 
@@ -146,6 +147,11 @@ public class AdminApiSchemaWithAuthTest extends MockedPulsarServiceBaseTest {
         assertThrows(PulsarAdminException.class, () -> adminWithoutPermission.schemas()
                 .testCompatibility(topicName, schemaInfo2));
         assertTrue(adminWithAdminPermission.schemas().testCompatibility(topicName, schemaInfo2).isCompatibility());
+        assertTrue(adminWithConsumePermission.schemas().testCompatibility(topicName, schemaInfo2).isCompatibility());
+        assertTrue(adminWithProducePermission.schemas().testCompatibility(topicName, schemaInfo2).isCompatibility());
+        admin.topics().revokePermissions(topicName, "producer");
+        assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> adminWithProducePermission.schemas().testCompatibility(topicName, schemaInfo2));
 
         assertThrows(PulsarAdminException.class, () -> adminWithoutPermission.schemas()
                 .getVersionBySchema(topicName, si));

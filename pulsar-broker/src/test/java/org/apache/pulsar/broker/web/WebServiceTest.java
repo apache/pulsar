@@ -36,11 +36,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -56,6 +61,7 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.broker.PulsarService;
@@ -72,14 +78,12 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
-import org.apache.pulsar.common.util.SecurityUtility;
+import org.apache.pulsar.common.util.tls.PemReader;
 import org.apache.pulsar.utils.ResourceUtils;
 import org.asynchttpclient.AsyncHttpClient;
 import org.asynchttpclient.BoundRequestBuilder;
 import org.asynchttpclient.DefaultAsyncHttpClient;
 import org.asynchttpclient.Response;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
@@ -89,6 +93,7 @@ import org.testng.annotations.Test;
  * tests for now as this test class was added quite a bit after the class was written.
  */
 @Test(groups = "broker")
+@CustomLog
 public class WebServiceTest {
 
     private PulsarTestContext pulsarTestContext;
@@ -106,7 +111,6 @@ public class WebServiceTest {
             ResourceUtils.getAbsolutePath("certificate-authority/client-keys/admin.cert.pem");
     private static final String CLIENT_KEY_FILE_PATH =
             ResourceUtils.getAbsolutePath("certificate-authority/client-keys/admin.key-pk8.pem");
-
 
     @Test
     public void testWebExecutorMetrics() throws Exception {
@@ -269,12 +273,13 @@ public class WebServiceTest {
 
     @Test
     public void testRateLimiting() throws Exception {
-        setupEnv(false, false, false, false, 10.0, false);
+        double rateLimit = 10.0;
+        setupEnv(false, false, false, false, rateLimit, false);
 
-        // setupEnv makes a HTTP call to create the cluster.
+        // setupEnv makes HTTP calls to create the cluster, tenant, and namespace.
         var metrics = pulsarTestContext.getOpenTelemetryMetricReader().collectAllMetrics();
         assertMetricLongSumValue(metrics, RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME,
-                Result.ACCEPTED.attributes, 1);
+                Result.ACCEPTED.attributes, 3);
         assertThat(metrics).noneSatisfy(metricData -> assertThat(metricData)
                 .hasName(RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME)
                 .hasLongSumSatisfying(
@@ -283,17 +288,19 @@ public class WebServiceTest {
         // Make requests without exceeding the max rate
         for (int i = 0; i < 5; i++) {
             makeHttpRequest(false, false);
-            Thread.sleep(200);
+            Thread.sleep(rateLimitPauseMillis(rateLimit));
         }
 
         metrics = pulsarTestContext.getOpenTelemetryMetricReader().collectAllMetrics();
         assertMetricLongSumValue(metrics, RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME,
-                Result.ACCEPTED.attributes, 6);
+                Result.ACCEPTED.attributes, 8);
         assertThat(metrics).noneSatisfy(metricData -> assertThat(metricData)
                 .hasName(RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME)
                 .hasLongSumSatisfying(
                         sum -> sum.hasPointsSatisfying(point -> point.hasAttributes(Result.REJECTED.attributes))));
 
+        // The Prometheus counter is static, so earlier brokers in this JVM may have moved it: compare to now.
+        double rejectedBefore = scrapeRejectedRequests();
         try {
             for (int i = 0; i < 500; i++) {
                 makeHttpRequest(false, false);
@@ -306,9 +313,24 @@ public class WebServiceTest {
 
         metrics = pulsarTestContext.getOpenTelemetryMetricReader().collectAllMetrics();
         assertMetricLongSumValue(metrics, RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME,
-                Result.ACCEPTED.attributes, value -> assertThat(value).isGreaterThan(6));
+                Result.ACCEPTED.attributes, value -> assertThat(value).isGreaterThan(8));
         assertMetricLongSumValue(metrics, RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME,
                 Result.REJECTED.attributes, value -> assertThat(value).isPositive());
+        assertTrue(scrapeRejectedRequests() > rejectedBefore,
+                "the rejected requests must also reach the Prometheus counter");
+    }
+
+    /** The deprecated Prometheus counter of rate limited requests, read through the broker scrape. */
+    private double scrapeRejectedRequests() throws Exception {
+        ByteArrayOutputStream statsOut = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsar, false, false, false, statsOut);
+        String metricsStr = statsOut.toString();
+        assertTrue(metricsStr.contains("# TYPE pulsar_broker_http_rejected_requests_total counter\n"));
+        Collection<Metric> samples = parseMetrics(metricsStr).get("pulsar_broker_http_rejected_requests_total");
+        assertEquals(samples.size(), 1);
+        Metric sample = samples.iterator().next();
+        Assert.assertNotNull(sample.tags.get("cluster"));
+        return sample.value;
     }
 
     @Test
@@ -406,7 +428,7 @@ public class WebServiceTest {
 
         String metricsUrl = pulsar.getWebServiceAddress() + "/metrics/";
 
-        URL url = new URL(metricsUrl);
+        URL url = URI.create(metricsUrl).toURL();
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("GET");
         connection.setRequestProperty("Accept-Encoding", "gzip");
@@ -422,10 +444,10 @@ public class WebServiceTest {
                 }
             }
 
-            log.info("Response Content: {}", content);
+            log.info().attr("responseContent", content).log("Response Content");
             assertTrue(content.toString().contains("process_cpu_seconds_total"));
         } catch (IOException e) {
-            log.error("Failed to decompress the content, likely the content is not compressed ", e);
+            log.error().exception(e).log("Failed to decompress the content, likely the content is not compressed ");
             fail();
         } finally {
             connection.disconnect();
@@ -438,7 +460,7 @@ public class WebServiceTest {
 
         String metricsUrl = pulsar.getWebServiceAddress() + "/metrics/";
 
-        URL url = new URL(metricsUrl);
+        URL url = URI.create(metricsUrl).toURL();
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("GET");
 
@@ -460,7 +482,7 @@ public class WebServiceTest {
             connection.disconnect();
         }
 
-        log.info("Response Content: {}", content);
+        log.info().attr("responseContent", content).log("Response Content");
 
         assertTrue(content.toString().contains("process_cpu_seconds_total"));
     }
@@ -471,8 +493,8 @@ public class WebServiceTest {
             if (useTls) {
                 KeyManager[] keyManagers = null;
                 if (useAuth) {
-                    Certificate[] tlsCert = SecurityUtility.loadCertificatesFromPemFile(CLIENT_CERT_FILE_PATH);
-                    PrivateKey tlsKey = SecurityUtility.loadPrivateKeyFromPemFile(CLIENT_KEY_FILE_PATH);
+                    Certificate[] tlsCert = PemReader.loadCertificatesFromPemFile(CLIENT_CERT_FILE_PATH);
+                    PrivateKey tlsKey = PemReader.loadPrivateKeyFromPemFile(CLIENT_KEY_FILE_PATH);
 
                     KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
                     ks.load(null, null);
@@ -486,16 +508,36 @@ public class WebServiceTest {
                 SSLContext sslCtx = SSLContext.getInstance("TLS");
                 sslCtx.init(keyManagers, trustManagers, new SecureRandom());
                 HttpsURLConnection.setDefaultSSLSocketFactory(sslCtx.getSocketFactory());
-                response = new URL(brokerLookUpUrlTls).openStream();
+                response = URI.create(brokerLookUpUrlTls).toURL().openStream();
             } else {
-                response = new URL(brokerLookUpUrl).openStream();
+                response = URI.create(brokerLookUpUrl).toURL().openStream();
             }
             String resp = CharStreams.toString(new InputStreamReader(response));
-            log.info("Response: {}", resp);
+            log.info().attr("response", resp).log("Response");
             return resp;
         } finally {
             Closeables.close(response, false);
         }
+    }
+
+    @Test
+    public void testRequestPathWithDotSegmentsIsRejected() throws Exception {
+        setupEnv(false, false, false, false, -1, false);
+        String baseUrl = "http://localhost:" + pulsar.getListenPortHTTP().get();
+        @Cleanup
+        HttpClient httpClient = HttpClient.newHttpClient();
+
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/my-property")).isEqualTo(200);
+        // dot segments, literal or percent-encoded, are rejected before the request is routed
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/other/../my-property")).isEqualTo(400);
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/./my-property")).isEqualTo(400);
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/other/%2e%2e/my-property")).isEqualTo(400);
+    }
+
+    private static int getStatus(HttpClient httpClient, String url) throws Exception {
+        // java.net.http.HttpClient sends the path as given, without removing dot segments
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
     private void setupEnv(boolean enableFilter, boolean enableTls, boolean enableAuth, boolean allowInsecure,
@@ -561,9 +603,9 @@ public class WebServiceTest {
         }
 
         brokerLookUpUrl = brokerUrlBase
-                + "/lookup/v2/destination/persistent/my-property/local/my-namespace/my-topic";
+                + "/lookup/v2/topic/persistent/my-property/my-namespace/my-topic";
         brokerLookUpUrlTls = brokerUrlBaseTls
-                + "/lookup/v2/destination/persistent/my-property/local/my-namespace/my-topic";
+                + "/lookup/v2/topic/persistent/my-property/my-namespace/my-topic";
         @Cleanup
         PulsarAdmin pulsarAdmin = adminBuilder.serviceHttpUrl(serviceUrl).build();
 
@@ -573,6 +615,32 @@ public class WebServiceTest {
         } catch (ConflictException ce) {
             // This is OK.
         }
+        sleepForRateLimiter(rateLimit);
+
+        try {
+            pulsarAdmin.tenants().createTenant("my-property",
+                    TenantInfo.builder().allowedClusters(Sets.newHashSet(config.getClusterName())).build());
+        } catch (Exception e) {
+            // This is OK.
+        }
+        sleepForRateLimiter(rateLimit);
+
+        try {
+            pulsarAdmin.namespaces().createNamespace("my-property/my-namespace");
+        } catch (Exception e) {
+            // This is OK.
+        }
+        sleepForRateLimiter(rateLimit);
+    }
+
+    private static void sleepForRateLimiter(double rateLimit) throws InterruptedException {
+        if (rateLimit > 0) {
+            Thread.sleep(rateLimitPauseMillis(rateLimit));
+        }
+    }
+
+    private static long rateLimitPauseMillis(double rateLimit) {
+        return (long) Math.ceil((1000.0 / rateLimit) * 2);
     }
 
     @AfterMethod(alwaysRun = true)
@@ -588,5 +656,4 @@ public class WebServiceTest {
         pulsar = null;
     }
 
-    private static final Logger log = LoggerFactory.getLogger(WebServiceTest.class);
 }

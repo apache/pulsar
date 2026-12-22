@@ -18,9 +18,14 @@
  */
 package org.apache.pulsar.proxy.server;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.google.common.collect.Multimap;
+import jakarta.ws.rs.client.Client;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.core.Response;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -34,7 +39,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.Future;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
@@ -43,13 +49,14 @@ import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.ProducerMessage;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.BufferUtil;
-import org.eclipse.jetty.websocket.api.Session;
-import org.eclipse.jetty.websocket.api.WebSocketAdapter;
-import org.eclipse.jetty.websocket.api.WebSocketPingPongListener;
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.annotations.OnWebSocketMessage;
+import org.eclipse.jetty.websocket.api.annotations.OnWebSocketPong;
 import org.eclipse.jetty.websocket.api.annotations.WebSocket;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
 import org.testng.annotations.AfterClass;
@@ -88,6 +95,7 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
     @BeforeClass
     protected void setup() throws Exception {
         internalSetup();
+        setupDefaultTenantAndNamespace();
         serviceStarter = new ProxyServiceStarter(getArgs(), null, true);
         serviceStarter.getConfig().setBrokerServiceURL(pulsar.getBrokerServiceUrl());
         serviceStarter.getConfig().setBrokerWebServiceURL(pulsar.getWebServiceAddress());
@@ -120,7 +128,7 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
 
         @Cleanup
         Producer<byte[]> producer = client.newProducer()
-                .topic("persistent://sample/test/local/websocket-topic")
+                .topic("persistent://public/default/websocket-topic")
                 .create();
 
         for (int i = 0; i < 10; i++) {
@@ -134,6 +142,48 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testMetricsEndpointExposesEachNettyDirectMemoryGaugeOnce() {
+        // A broker in this JVM and the proxy both register the two gauges on the same registry through
+        // NettyDirectMemoryGauges, which puts each of them there once. A proxy that registered them on another
+        // registry would show each of them twice.
+        @Cleanup
+        Client httpClient = ClientBuilder.newClient();
+        @Cleanup
+        Response response = httpClient.target(serviceStarter.getServer().getServiceUri()).path("/metrics")
+                .request().get();
+        assertThat(response.getStatus()).as("status of the proxy /metrics").isEqualTo(200);
+        Multimap<String, ProxyPrometheusMetricsTest.Metric> metrics =
+                ProxyPrometheusMetricsTest.parseMetrics(response.readEntity(String.class).trim());
+
+        assertThat(metrics.get("jvm_memory_direct_bytes_max"))
+                .as("jvm_memory_direct_bytes_max samples in the proxy /metrics")
+                .singleElement()
+                .satisfies(max -> assertThat(max.value).isEqualTo(DirectMemoryUtils.jvmMaxDirectMemory()));
+        assertThat(metrics.get("jvm_memory_direct_bytes_used"))
+                .as("jvm_memory_direct_bytes_used samples in the proxy /metrics")
+                .singleElement()
+                .satisfies(used -> assertThat(used.value).as("-1 means the JVM cannot estimate it")
+                        .isGreaterThanOrEqualTo(-1));
+    }
+
+    @Test
+    public void testCloseDoesNotWaitOutEventLoopQuietPeriods() throws Exception {
+        ProxyServiceStarter proxyStarter = new ProxyServiceStarter(getArgs(), null, true);
+        proxyStarter.getConfig().setBrokerServiceURL(pulsar.getBrokerServiceUrl());
+        proxyStarter.getConfig().setBrokerWebServiceURL(pulsar.getWebServiceAddress());
+        proxyStarter.getConfig().setWebServicePort(Optional.of(0));
+        proxyStarter.getConfig().setServicePort(Optional.of(0));
+        proxyStarter.getConfig().setClusterName(configClusterName);
+        proxyStarter.start();
+
+        long startNs = System.nanoTime();
+        proxyStarter.close();
+        long closeTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        // Netty's default 2 s quiet period, waited out by the acceptor and then the worker event loops, took 4 s
+        assertThat(closeTimeMs).as("proxy close time in ms").isLessThan(2000);
+    }
+
+    @Test
     public void testProduceAndConsumeMessageWithWebsocket() throws Exception {
         @Cleanup("stop")
         HttpClient producerClient = new HttpClient();
@@ -141,8 +191,9 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
         WebSocketClient producerWebSocketClient = new WebSocketClient(producerClient);
         producerWebSocketClient.start();
         MyWebSocket producerSocket = new MyWebSocket();
-        String produceUri = computeWsBasePath() + "/producer/persistent/sample/test/local/websocket-topic";
-        Future<Session> producerSession = producerWebSocketClient.connect(producerSocket, URI.create(produceUri));
+        String produceUri = computeWsBasePath() + "/v2/producer/persistent/public/default/websocket-topic";
+        CompletableFuture<org.eclipse.jetty.websocket.api.Session>
+                producerSession = producerWebSocketClient.connect(producerSocket, URI.create(produceUri));
 
         ProducerMessage produceRequest = new ProducerMessage();
         produceRequest.setContext("context");
@@ -154,44 +205,28 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
         WebSocketClient consumerWebSocketClient = new WebSocketClient(consumerClient);
         consumerWebSocketClient.start();
         MyWebSocket consumerSocket = new MyWebSocket();
-        String consumeUri = computeWsBasePath() + "/consumer/persistent/sample/test/local/websocket-topic/my-sub";
-        Future<Session> consumerSession = consumerWebSocketClient.connect(consumerSocket, URI.create(consumeUri));
-        consumerSession.get().getRemote().sendPing(ByteBuffer.wrap("ping".getBytes()));
-        producerSession.get().getRemote().sendString(ObjectMapperFactory.getMapper().writer()
-                .writeValueAsString(produceRequest));
+        String consumeUri = computeWsBasePath() + "/v2/consumer/persistent/public/default/websocket-topic/my-sub";
+        CompletableFuture<org.eclipse.jetty.websocket.api.Session>
+                consumerSession = consumerWebSocketClient.connect(consumerSocket, URI.create(consumeUri));
+        consumerSession.get().sendPing(ByteBuffer.wrap("ping".getBytes()), Callback.NOOP);
+        producerSession.get()
+                .sendText(ObjectMapperFactory.getMapper().writer().writeValueAsString(produceRequest), Callback.NOOP);
         assertTrue(consumerSocket.getResponse().contains("ping"));
-        ProducerMessage message = ObjectMapperFactory.getMapper().reader().readValue(consumerSocket.getResponse(),
-                ProducerMessage.class);
+        ProducerMessage message =
+                ObjectMapperFactory.getMapper().reader().readValue(consumerSocket.getResponse(), ProducerMessage.class);
         assertEquals(new String(Base64.getDecoder().decode(message.getPayload())), "my payload");
     }
 
     @WebSocket
-    public static class MyWebSocket extends WebSocketAdapter implements WebSocketPingPongListener {
-
+    public static class MyWebSocket  {
         ArrayBlockingQueue<String> incomingMessages = new ArrayBlockingQueue<>(10);
 
-        @Override
+        @OnWebSocketMessage
         public void onWebSocketText(String message) {
             incomingMessages.add(message);
         }
 
-        @Override
-        public void onWebSocketClose(int i, String s) {
-        }
-
-        @Override
-        public void onWebSocketConnect(Session session) {
-        }
-
-        @Override
-        public void onWebSocketError(Throwable throwable) {
-        }
-
-        @Override
-        public void onWebSocketPing(ByteBuffer payload) {
-        }
-
-        @Override
+        @OnWebSocketPong
         public void onWebSocketPong(ByteBuffer payload) {
             incomingMessages.add(BufferUtil.toDetailString(payload));
         }
@@ -248,6 +283,7 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
             return "org.apache.pulsar.proxy.server.ProxyConfigurationTest.ExceptionAuthentication1";
         }
 
+        @SuppressWarnings("deprecation")
         @Override
         public void configure(Map<String, String> authParams) {
             // no-op
@@ -271,6 +307,7 @@ public class ProxyServiceStarterTest extends MockedPulsarServiceBaseTest {
             return "org.apache.pulsar.proxy.server.ProxyConfigurationTest.ExceptionAuthentication2";
         }
 
+        @SuppressWarnings("deprecation")
         @Override
         public void configure(Map<String, String> authParams) {
             // no-op

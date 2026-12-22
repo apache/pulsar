@@ -19,6 +19,7 @@
 package org.apache.pulsar.common.policies.data;
 
 import static org.apache.pulsar.common.policies.data.OffloadPoliciesImpl.EXTRA_CONFIG_PREFIX;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import java.io.DataInputStream;
@@ -26,12 +27,15 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -94,6 +98,52 @@ public class OffloadPoliciesTest {
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadDeletionLagInMillis(),
                 Long.valueOf(offloadDeletionLagInMillis));
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadThresholdInSeconds(), offloadThresholdInSeconds);
+    }
+
+    @Test
+    public void testAliyunOssConfiguration() {
+        final String driver = "aliyun-oss";
+        final String region = "test-region";
+        final String bucket = "test-bucket";
+        final String role = "test-role";
+        final String roleSessionName = "test-role-session-name";
+        final String credentialId = "test-credential-id";
+        final String credentialSecret = "test-credential-secret";
+        final String endPoint = "test-endpoint";
+        final Integer maxBlockSizeInBytes = 5 * M;
+        final Integer readBufferSizeInBytes = 2 * M;
+        final Long offloadThresholdInBytes = 10L * M;
+        final Long offloadThresholdInSeconds = 1000L;
+        final Long offloadDeletionLagInMillis = 5L * MIN;
+
+        OffloadPoliciesImpl offloadPolicies = OffloadPoliciesImpl.create(
+                driver,
+                region,
+                bucket,
+                endPoint,
+                role,
+                roleSessionName,
+                credentialId,
+                credentialSecret,
+                maxBlockSizeInBytes,
+                readBufferSizeInBytes,
+                offloadThresholdInBytes,
+                offloadThresholdInSeconds,
+                offloadDeletionLagInMillis,
+                OffloadedReadPriority.TIERED_STORAGE_FIRST
+        );
+
+        Assert.assertTrue(offloadPolicies.isS3Driver());
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadDriver(), driver);
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadRegion(), region);
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadBucket(), bucket);
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadServiceEndpoint(), endPoint);
+        // The CLI create() path must carry the credentials under the s3-prefixed keys the
+        // S3-compatible aliyun-oss offloader reads, not silently drop them.
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadCredentialId(), credentialId);
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadCredentialSecret(), credentialSecret);
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadMaxBlockSizeInBytes(), maxBlockSizeInBytes);
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadReadBufferSizeInBytes(), readBufferSizeInBytes);
     }
 
     @Test
@@ -328,9 +378,193 @@ public class OffloadPoliciesTest {
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadDeletionLagInMillis(), nsDeletionLag);
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadThresholdInBytes(), brokerOffloadThreshold);
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadMaxThreads(), brokerOffloadMaxThreads);
-        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadPrefetchRounds(),
-                Integer.valueOf(OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_PREFETCH_ROUNDS));
+        Assert.assertNull(offloadPolicies.getManagedLedgerOffloadPrefetchRounds());
         Assert.assertNull(offloadPolicies.getS3ManagedLedgerOffloadRegion());
+    }
+
+    @Test
+    public void testBrokerConfiguredReadThreadsAreNotShadowedByStoredPolicy() {
+        // broker.conf leaves managedLedgerOffloadDriver empty and sets managedLedgerOffloadReadThreads=16.
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadReadThreads", "16");
+
+        // A namespace policy stored via `set-offload-policies`, which has no option for read threads,
+        // is built with `new OffloadPoliciesImpl()` and therefore carries the field default (2).
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadDriver("aws-s3");
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+        Assert.assertNotNull(offloadPolicies);
+        // The broker.conf value must win over the default carried by a stored policy.
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(16));
+
+        // A value set explicitly at the namespace level still wins over broker.conf.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(8);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(8));
+
+        // When no level sets it, the merged (applied) policy reports the default that the broker will use.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(null);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, new Properties());
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(),
+                Integer.valueOf(OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS));
+    }
+
+    @Test
+    public void testMergeConfigurationFallsBackToBrokerPropertiesForFieldsUnsetInStoredPolicy() {
+        // The namespace policies that set-offload-threshold creates.
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadThresholdInBytes(100L * M);
+
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("offloadersDirectory", "/opt/pulsar/offloaders");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadMaxBlockSizeInBytes", "" + (128 * M));
+        brokerProperties.setProperty("s3ManagedLedgerOffloadReadBufferSizeInBytes", "" + (2 * M));
+        brokerProperties.setProperty("gcsManagedLedgerOffloadMaxBlockSizeInBytes", "" + (256 * M));
+        brokerProperties.setProperty("gcsManagedLedgerOffloadReadBufferSizeInBytes", "" + (2 * M));
+
+        OffloadPoliciesImpl merged =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(merged);
+        Assert.assertEquals(merged.getManagedLedgerOffloadThresholdInBytes(), Long.valueOf(100L * M));
+        Assert.assertEquals(merged.getOffloadersDirectory(), "/opt/pulsar/offloaders");
+        Assert.assertEquals(merged.getS3ManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(128 * M));
+        Assert.assertEquals(merged.getS3ManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * M));
+        Assert.assertEquals(merged.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(256 * M));
+        Assert.assertEquals(merged.getGcsManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * M));
+    }
+
+    @Test
+    public void brokerMaxThreadsAndPrefetchRoundsMergeTest() {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadMaxThreads", "20");
+        brokerProperties.setProperty("managedLedgerOffloadPrefetchRounds", "10");
+
+        // The namespace policies that set-offload-threshold creates.
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadThresholdInBytes(0L);
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        assertThat(offloadPolicies.getManagedLedgerOffloadMaxThreads())
+                .as("managedLedgerOffloadMaxThreads from the broker").isEqualTo(20);
+        assertThat(offloadPolicies.getManagedLedgerOffloadPrefetchRounds())
+                .as("managedLedgerOffloadPrefetchRounds from the broker").isEqualTo(10);
+    }
+
+    @Test
+    public void testRoleSessionNameFromBrokerConfigNotShadowedByStoredPolicy() {
+        // broker.conf sets the STS role session name
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRole", "my-role");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRoleSessionName", "my-session");
+
+        // a stored policy that never set the session name, for example the policy created by
+        // `pulsar-admin namespaces set-offload-threshold`, which stores a new OffloadPoliciesImpl()
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        // the broker-level value must not be shadowed by the default stored in a fresh policy
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
+    }
+
+    @Test
+    public void testRoleSessionNameOfLegacyStoredPolicy() throws Exception {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRoleSessionName", "my-session");
+
+        // A policy stored before the default was removed carries the previous default as if it was configured.
+        // It cannot be told apart from an explicit value, so it keeps taking precedence over the broker value.
+        OffloadPoliciesImpl legacyPolicies = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"s3ManagedLedgerOffloadRoleSessionName\":\"pulsar-s3-offload\"}", OffloadPoliciesImpl.class);
+        Assert.assertEquals(OffloadPoliciesImpl.mergeConfiguration(null, legacyPolicies, brokerProperties)
+                .getS3ManagedLedgerOffloadRoleSessionName(), "pulsar-s3-offload");
+
+        // A policy stored without the field, or re-stored after the default was removed, defers to the broker.
+        OffloadPoliciesImpl policiesWithoutSessionName = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"managedLedgerOffloadThresholdInBytes\":0}", OffloadPoliciesImpl.class);
+        Assert.assertEquals(
+                OffloadPoliciesImpl.mergeConfiguration(null, policiesWithoutSessionName, brokerProperties)
+                        .getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
+    }
+
+    @Test
+    public void brokerExtraConfigMergeTest() {
+        final String bucketPrefix = "o-123/c-456";
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty(EXTRA_CONFIG_PREFIX + "tieredStorageBucketPrefix", bucketPrefix);
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, null, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        assertEquals(offloadPolicies.getManagedLedgerExtraConfigurations(),
+                Map.of("tieredStorageBucketPrefix", bucketPrefix));
+    }
+
+    @Test
+    public void higherLevelExtraConfigOverridesBrokerExtraConfigMergeTest() {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty(EXTRA_CONFIG_PREFIX + "tieredStorageBucketPrefix", "broker-prefix");
+        brokerProperties.setProperty(EXTRA_CONFIG_PREFIX + "brokerOnly", "broker-value");
+
+        OffloadPoliciesImpl topicLevelPolicies = new OffloadPoliciesImpl();
+        topicLevelPolicies.getManagedLedgerExtraConfigurations().put("tieredStorageBucketPrefix", "topic-prefix");
+        topicLevelPolicies.getManagedLedgerExtraConfigurations().put("topicOnly", "topic-value");
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(topicLevelPolicies, null, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        assertEquals(offloadPolicies.getManagedLedgerExtraConfigurations(),
+                Map.of("tieredStorageBucketPrefix", "topic-prefix",
+                        "brokerOnly", "broker-value",
+                        "topicOnly", "topic-value"));
+    }
+
+    @Test
+    public void emptyHigherLevelExtraConfigInheritsBrokerExtraConfigMergeTest() {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty(EXTRA_CONFIG_PREFIX + "tieredStorageBucketPrefix", "broker-prefix");
+
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        assertEquals(offloadPolicies.getManagedLedgerExtraConfigurations(),
+                Map.of("tieredStorageBucketPrefix", "broker-prefix"));
+    }
+
+    @Test
+    public void emptyHigherLevelExtraConfigOverridesBrokerExtraConfigMergeTest() {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty(EXTRA_CONFIG_PREFIX + "tieredStorageBucketPrefix", "broker-prefix");
+
+        OffloadPoliciesImpl topicLevelPolicies = new OffloadPoliciesImpl();
+        topicLevelPolicies.getManagedLedgerExtraConfigurations().put("tieredStorageBucketPrefix", "");
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(topicLevelPolicies, null, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        assertEquals(offloadPolicies.getManagedLedgerExtraConfigurations(),
+                Map.of("tieredStorageBucketPrefix", ""));
     }
 
 
@@ -400,6 +634,36 @@ public class OffloadPoliciesTest {
         Assert.assertEquals(method.invoke(o), true);
     }
 
+    /**
+     * Convert a {@code file:} URL to a filesystem path.
+     * Use {@code Paths.get(url.toURI())} rather than {@code URL.getPath()}, which is not a filesystem path.
+     */
+    static Path pathFromFileUrl(URL url) throws URISyntaxException {
+        return Paths.get(url.toURI());
+    }
+
+    @Test
+    public void testPathFromFileUrlDecodesPercentEncodedCharacters() throws Exception {
+        // Issue 21868: on Windows, URL.getPath() of a file URL looks like "/C:/...", and Paths.get
+        // throws InvalidPathException (illegal ':' at index 2). That exception cannot be reproduced
+        // on Linux, where ':' is a legal path character. This test covers the same class of bug
+        // that is reproducible here: URL.getPath() keeps percent-encoding, so a directory whose
+        // name contains a space is not found.
+        Path dir = Files.createTempDirectory("offload policies");
+        try {
+            URL url = dir.toUri().toURL();
+            Path resolved = pathFromFileUrl(url).toAbsolutePath().normalize();
+            assertThat(resolved)
+                    .as("file URL with a percent-encoded space must resolve to the real directory")
+                    .isEqualTo(dir.toAbsolutePath().normalize());
+            assertThat(resolved.toString())
+                    .as("resolved path must not retain a percent-encoded space from URL.getPath()")
+                    .doesNotContain("%20");
+        } finally {
+            Files.deleteIfExists(dir);
+        }
+    }
+
     // this is used for the testSupportExtraOffloadDrivers. Because we need to change the system property,
     // we need to reload the class to read the system property.
     static class TestClassLoader extends ClassLoader {
@@ -412,12 +676,20 @@ public class OffloadPoliciesTest {
         }
 
         private Class<?> getClass(String name) {
-            String file = name.replace('.', File.separatorChar) + ".class";
-            Path targetPath = Paths.get(getClass().getClassLoader().getResource(".").getPath()).getParent();
-            file = Paths.get(targetPath.toString(), "classes", file).toString();
-            byte[] byteArr = null;
+            String classFile = name.replace('.', File.separatorChar) + ".class";
             try {
-                byteArr = loadClassData(file);
+                URL testClassesUrl = getClass().getClassLoader().getResource(".");
+                Path testClassesDir = pathFromFileUrl(testClassesUrl);
+                Path mainClassesDir;
+                if (testClassesDir.endsWith(Paths.get("classes", "java", "test"))) {
+                    // Gradle layout: build/classes/java/test -> build/classes/java/main
+                    mainClassesDir = testClassesDir.getParent().resolve("main");
+                } else {
+                    // Maven layout: target/test-classes -> target/classes
+                    mainClassesDir = testClassesDir.getParent().resolve("classes");
+                }
+                String file = mainClassesDir.resolve(classFile).toString();
+                byte[] byteArr = loadClassData(file);
                 Class<?> c = defineClass(name, byteArr, 0, byteArr.length);
                 resolveClass(c);
                 return c;
@@ -483,5 +755,7 @@ public class OffloadPoliciesTest {
         assertNull(offloadPolicies.getManagedLedgerOffloadDeletionLagInMillis());
         assertNull(offloadPolicies.getManagedLedgerOffloadThresholdInSeconds());
         assertNull(offloadPolicies.getManagedLedgerOffloadThresholdInBytes());
+        assertNull(offloadPolicies.getManagedLedgerOffloadMaxThreads());
+        assertNull(offloadPolicies.getManagedLedgerOffloadPrefetchRounds());
     }
 }

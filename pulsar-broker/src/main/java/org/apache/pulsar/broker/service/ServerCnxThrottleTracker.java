@@ -19,8 +19,8 @@
 package org.apache.pulsar.broker.service;
 
 import com.google.common.annotations.VisibleForTesting;
+import lombok.CustomLog;
 import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.ServiceConfiguration;
 
 /**
@@ -78,7 +78,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
  * @see ThrottleRes
  * @see ServerCnx
  */
-@Slf4j
+@CustomLog
 public final class ServerCnxThrottleTracker {
 
     private final ServerCnx serverCnx;
@@ -254,7 +254,7 @@ public final class ServerCnxThrottleTracker {
      *
      * @return {@code true} if any throttling condition is active, {@code false} otherwise
      */
-    private boolean hasThrottled() {
+    boolean hasThrottled() {
         for (int stat : states) {
             if (stat > 0) {
                 return true;
@@ -306,10 +306,7 @@ public final class ServerCnxThrottleTracker {
         ThrottleRes res = doMarkThrottled(type);
         recordMetricsAfterThrottling(type, res);
         if (res == ThrottleRes.ConnectionStateChanged && isChannelActive()) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Setting auto read to false", serverCnx.toString());
-            }
-            serverCnx.ctx().channel().config().setAutoRead(false);
+            serverCnx.updateReadPermission();
         }
     }
 
@@ -338,10 +335,7 @@ public final class ServerCnxThrottleTracker {
         ThrottleRes res = doUnmarkThrottled(type);
         recordMetricsAfterUnthrottling(type, res);
         if (res == ThrottleRes.ConnectionStateChanged && isChannelActive()) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Setting auto read to true", serverCnx.toString());
-            }
-            serverCnx.ctx().channel().config().setAutoRead(true);
+            serverCnx.updateReadPermission();
         }
     }
 

@@ -26,8 +26,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
-import lombok.extern.slf4j.Slf4j;
-import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import lombok.CustomLog;
+import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
@@ -40,28 +40,19 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-@Slf4j
-public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest {
-    @BeforeMethod(alwaysRun = true)
-    @Override
-    protected void setup() throws Exception {
-        super.internalSetup();
-        setupDefaultTenantAndNamespace();
-    }
+@CustomLog
+public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
 
-    @AfterMethod(alwaysRun = true)
     @Override
-    protected void cleanup() throws Exception {
-        super.internalCleanup();
+    protected boolean checkClientHandlesClosed() {
+        return true;
     }
 
     @Test
     public void testConsumerImpl() throws PulsarClientException {
-        String topic = "persistent://public/default/testConsumerImpl" + System.currentTimeMillis();
+        String topic = "persistent://" + getNamespace() + "/testConsumerImpl" + System.currentTimeMillis();
         @Cleanup
         ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
                 .topic(topic)
@@ -78,12 +69,16 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
         producer.send(data);
         Awaitility.await().until(consumer.scaleReceiverQueueHint::get);
         Assert.assertNotNull(consumer.receive());
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
 
         //this will trigger receiver queue size expanding.
         Assert.assertNull(consumer.receive(0, TimeUnit.MILLISECONDS));
 
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
         Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 2);
         Assert.assertFalse(consumer.scaleReceiverQueueHint.get());
 
@@ -109,7 +104,7 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
 
     @Test
     public void testConsumerImplBatchReceive() throws PulsarClientException {
-        String topic = "persistent://public/default/testConsumerImplBatchReceive" + System.currentTimeMillis();
+        String topic = "persistent://" + getNamespace() + "/testConsumerImplBatchReceive" + System.currentTimeMillis();
         @Cleanup
         ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
                 .topic(topic)
@@ -131,11 +126,16 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
                 producer.send(data);
             }
             Awaitility.await().until(() -> consumer.incomingMessages.size() == 5);
-            log.info("i={},expandReceiverQueueHint:{},local permits:{}",
-                    i, consumer.scaleReceiverQueueHint.get(), consumer.getAvailablePermits());
+            log.info()
+                    .attr("i", i)
+                    .attr("expandReceiverQueueHint", consumer.scaleReceiverQueueHint.get())
+                    .attr("permits", consumer.getAvailablePermits())
+                    .log("i= ,expandReceiverQueueHint: ,local permits");
             Assert.assertEquals(consumer.batchReceive().size(), 5);
             Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), currentSize);
-            log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+            log.info()
+                    .attr("getCurrentReceiverQueueSize", consumer.getCurrentReceiverQueueSize())
+                    .log("getCurrentReceiverQueueSize");
         }
 
         //clear local available permits.
@@ -156,12 +156,14 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
         //trigger expanding
         consumer.batchReceiveAsync();
         Awaitility.await().until(() -> consumer.getCurrentReceiverQueueSize() == currentSize * 2);
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
     }
 
     @Test
     public void testMultiConsumerImpl() throws Exception {
-        String topic = "persistent://public/default/testMultiConsumerImpl" + System.currentTimeMillis();
+        String topic = "persistent://" + getNamespace() + "/testMultiConsumerImpl" + System.currentTimeMillis();
         admin.topics().createPartitionedTopic(topic, 3);
         @Cleanup
         MultiTopicsConsumerImpl<byte[]> consumer = (MultiTopicsConsumerImpl<byte[]>) pulsarClient.newConsumer()
@@ -186,13 +188,17 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
             Assert.assertNotNull(consumer.receive());
         }
         Assert.assertTrue(consumer.scaleReceiverQueueHint.get());
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
         Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 3); // queue size no change
 
         //this will trigger receiver queue size expanding.
         Assert.assertNull(consumer.receive(0, TimeUnit.MILLISECONDS));
 
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
         Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 6);
         Assert.assertFalse(consumer.scaleReceiverQueueHint.get()); //expandReceiverQueueHint is reset.
 
@@ -203,8 +209,11 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
             for (int j = 0; j < 6; j++) {
                 Assert.assertNotNull(consumer.receive());
             }
-            log.info("i={},currentReceiverQueueSize={},expandReceiverQueueHint={}", i,
-                    consumer.getCurrentReceiverQueueSize(), consumer.scaleReceiverQueueHint);
+            log.info()
+                    .attr("i", i)
+                    .attr("currentReceiverQueueSize", consumer.getCurrentReceiverQueueSize())
+                    .attr("expandReceiverQueueHint", consumer.scaleReceiverQueueHint)
+                    .log("i= ,currentReceiverQueueSize= ,expandReceiverQueueHint");
             // queue maybe full, but no empty receive, so no expanding
             Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 6);
         }
@@ -218,13 +227,16 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
         }
         Assert.assertNull(consumer.receive(0, TimeUnit.MILLISECONDS));
         // queue is full, with empty receive, expanding to max size
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
         Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 10);
     }
 
     @Test
     public void testMultiConsumerImplBatchReceive() throws PulsarClientException, PulsarAdminException {
-        String topic = "persistent://public/default/testMultiConsumerImplBatchReceive" + System.currentTimeMillis();
+        String topic = "persistent://" + getNamespace() + "/testMultiConsumerImplBatchReceive"
+                + System.currentTimeMillis();
         admin.topics().createPartitionedTopic(topic, 3);
         @Cleanup
         MultiTopicsConsumerImpl<byte[]> consumer = (MultiTopicsConsumerImpl<byte[]>) pulsarClient.newConsumer()
@@ -247,12 +259,17 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
             for (int j = 0; j < 5; j++) {
                 producer.send(data);
             }
-            log.info("i={},expandReceiverQueueHint:{},local permits:{}",
-                    i, consumer.scaleReceiverQueueHint.get(), consumer.getAvailablePermits());
+            log.info()
+                    .attr("i", i)
+                    .attr("expandReceiverQueueHint", consumer.scaleReceiverQueueHint.get())
+                    .attr("permits", consumer.getAvailablePermits())
+                    .log("i= ,expandReceiverQueueHint: ,local permits");
             Awaitility.await().until(consumer::hasEnoughMessagesForBatchReceive);
             Assert.assertEquals(consumer.batchReceive().size(), 5);
             Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), currentSize);
-            log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+            log.info()
+                    .attr("getCurrentReceiverQueueSize", consumer.getCurrentReceiverQueueSize())
+                    .log("getCurrentReceiverQueueSize");
         }
 
         for (int i = 0; i < currentSize; i++) {
@@ -265,19 +282,24 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
         //trigger expanding
         consumer.batchReceiveAsync();
         Awaitility.await().until(() -> consumer.getCurrentReceiverQueueSize() == currentSize * 2);
-        log.info("getCurrentReceiverQueueSize={}", consumer.getCurrentReceiverQueueSize());
+        log.info()
+                .attr("queueSize", consumer.getCurrentReceiverQueueSize())
+                .log("Current receiver queue size");
     }
 
     @Test
     public void testNegativeClientMemory() throws Exception {
-        final String topicName = "persistent://public/default/testMemory-"
+        final String topicName = "persistent://" + getNamespace() + "/testMemory-"
                 + UUID.randomUUID().toString();
         final String subName = "my-sub";
 
         admin.topics().createPartitionedTopic(topicName, 3);
 
+        // a client of its own, as the check is that this client's memory usage goes back to zero
         @Cleanup
-        Producer<byte[]> producer = pulsarClient.newProducer()
+        PulsarClient client = newPulsarClient();
+        @Cleanup
+        Producer<byte[]> producer = client.newProducer()
                 .topic(topicName)
                 .enableBatching(false)
                 .create();
@@ -291,7 +313,7 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
 
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
                 .topic(topicName)
                 .subscriptionName(subName)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
@@ -301,7 +323,7 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
 
         Awaitility.await().untilAsserted(() -> {
             long size = ((ConsumerBase<byte[]>) consumer).getIncomingMessageSize();
-            log.info("Check the incoming message size should greater that 0, current size is {}", size);
+            log.info().attr("size", size).log("Check the incoming message size should greater that 0, current size is");
             Assert.assertTrue(size > 0);
         });
 
@@ -312,12 +334,12 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
 
         Awaitility.await().untilAsserted(() -> {
             long size = ((ConsumerBase<byte[]>) consumer).getIncomingMessageSize();
-            log.info("Check the incoming message size should be 0, current size is {}", size);
+            log.info().attr("size", size).log("Check the incoming message size should be 0, current size is");
             Assert.assertEquals(size, 0);
         });
 
 
-        MemoryLimitController controller = ((PulsarClientImpl) pulsarClient).getMemoryLimitController();
+        MemoryLimitController controller = ((PulsarClientImpl) client).getMemoryLimitController();
         Assert.assertEquals(controller.currentUsage(), 0);
         Assert.assertEquals(controller.currentUsagePercent(), 0);
     }
@@ -327,10 +349,10 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
         @Cleanup
         PulsarClient clientWithoutMemoryLimit = PulsarClient.builder()
                 .memoryLimit(0, SizeUnit.BYTES)
-                .serviceUrl(pulsar.getBrokerServiceUrl())
+                .serviceUrl(getBrokerServiceUrl())
                 .build();
 
-        String topic = "persistent://public/default/testWithoutMemoryLimit";
+        String topic = "persistent://" + getNamespace() + "/testWithoutMemoryLimit";
         @Cleanup
         ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) clientWithoutMemoryLimit.newConsumer()
                 .topic(topic)

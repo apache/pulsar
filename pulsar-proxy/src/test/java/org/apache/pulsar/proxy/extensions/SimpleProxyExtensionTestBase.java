@@ -19,6 +19,8 @@
 package org.apache.pulsar.proxy.extensions;
 
 import static org.apache.pulsar.common.util.PortManager.nextLockedFreePort;
+import static org.apache.pulsar.common.util.PortManager.releaseLockedPort;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.testng.Assert.assertEquals;
 import io.netty.buffer.ByteBuf;
@@ -42,7 +44,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -50,7 +52,6 @@ import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationFactory;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
-import org.apache.pulsar.common.util.PortManager;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.proxy.server.ProxyConfiguration;
 import org.apache.pulsar.proxy.server.ProxyService;
@@ -59,13 +60,16 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "proxy")
 public abstract class SimpleProxyExtensionTestBase extends MockedPulsarServiceBaseTest {
 
     public static final class MyProxyExtension implements ProxyExtension {
 
         private ProxyConfiguration conf;
+        private ProxyService service;
+        private int closeCount;
+        private boolean workerGroupShuttingDownAtClose;
 
         private final List<Integer> ports = new ArrayList<>();
 
@@ -86,10 +90,13 @@ public abstract class SimpleProxyExtensionTestBase extends MockedPulsarServiceBa
 
         @Override
         public void start(ProxyService service) {
+            this.service = service;
         }
 
         @Override
         public Map<InetSocketAddress, ChannelInitializer<SocketChannel>> newChannelInitializers() {
+            // Pre-allocate a free port: extension handlers need to register a listener at a known
+            // address before the proxy calls back into them.
             int port = nextLockedFreePort();
             this.ports.add(port);
             return Collections.singletonMap(new InetSocketAddress(conf.getBindAddress(), port),
@@ -107,7 +114,7 @@ public abstract class SimpleProxyExtensionTestBase extends MockedPulsarServiceBa
                         }
                         @Override
                         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-                            log.error("error", cause);
+                            log.error().exception(cause).log("error");
                             ctx.close();
                         }
                     });
@@ -117,7 +124,9 @@ public abstract class SimpleProxyExtensionTestBase extends MockedPulsarServiceBa
 
         @Override
         public void close() {
-            ports.removeIf(PortManager::releaseLockedPort);
+            closeCount++;
+            workerGroupShuttingDownAtClose = service.getWorkerGroup().isShuttingDown();
+            ports.removeIf(p -> releaseLockedPort(p));
         }
     }
 
@@ -151,13 +160,18 @@ public abstract class SimpleProxyExtensionTestBase extends MockedPulsarServiceBa
                 proxyConfig.getBrokerClientAuthenticationParameters());
         proxyClientAuthentication.start();
 
-        proxyService = Mockito.spy(new ProxyService(proxyConfig, new AuthenticationService(
+        proxyService = startProxyService();
+    }
+
+    private ProxyService startProxyService() throws Exception {
+        ProxyService service = Mockito.spy(new ProxyService(proxyConfig, new AuthenticationService(
                 PulsarConfigurationLoader.convertFrom(proxyConfig)), proxyClientAuthentication));
-        doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeper))).when(proxyService).createLocalMetadataStore();
-        doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeperGlobal))).when(proxyService)
+        doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeper))).when(service).createLocalMetadataStore();
+        doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeperGlobal))).when(service)
                 .createConfigurationMetadataStore();
 
-        proxyService.start();
+        service.start();
+        return service;
     }
 
     @Test
@@ -176,6 +190,18 @@ public abstract class SimpleProxyExtensionTestBase extends MockedPulsarServiceBa
             String res = IOUtils.toString(socket.getInputStream(), StandardCharsets.UTF_8);
             assertEquals(res, "ok");
         }
+    }
+
+    @Test
+    public void testCloseClosesExtensions() throws Exception {
+        ProxyService service = startProxyService();
+        MyProxyExtension extension = (MyProxyExtension) service.getProxyExtensions().extension("test");
+
+        service.close();
+
+        assertThat(extension.closeCount).isEqualTo(1);
+        // The proxy's event loops were still running, so the extension could use them while closing
+        assertThat(extension.workerGroupShuttingDownAtClose).isFalse();
     }
 
     @AfterClass(alwaysRun = true)

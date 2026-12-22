@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
@@ -33,25 +34,33 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.AllArgsConstructor;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.common.policies.data.Policies;
-import org.apache.pulsar.common.util.BackoffBuilder;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.CacheGetResult;
@@ -62,18 +71,24 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException;
+import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.ContentDeserializationException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
-import org.apache.pulsar.metadata.cache.impl.MetadataCacheImpl;
+import org.apache.pulsar.metadata.impl.DualMetadataCache;
+import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.ZooDefs;
+import org.apache.zookeeper.data.ACL;
 import org.awaitility.Awaitility;
 import org.mockito.stubbing.Answer;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 public class MetadataCacheTest extends BaseMetadataStoreTest {
 
     @Data
@@ -186,20 +201,23 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
         @Cleanup
         MetadataStore store2 = MetadataStoreFactory.create(urlSupplier.get(), MetadataStoreConfig.builder().build());
 
-        MetadataCacheImpl<MyClass> objCache1 = (MetadataCacheImpl<MyClass>) store1.getMetadataCache(MyClass.class);
+        MetadataCache<MyClass> objCache1 = store1.getMetadataCache(MyClass.class);
 
-        MetadataCacheImpl<MyClass> objCache2 = (MetadataCacheImpl<MyClass>) store2.getMetadataCache(MyClass.class);
+        MetadataCache<MyClass> objCache2 = store2.getMetadataCache(MyClass.class);
         AtomicReference<MyClass> storeObj = new AtomicReference<MyClass>();
-        store2.registerListener(n -> {
+        // The listener's task blocks, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService listenerExecutor = Executors.newSingleThreadExecutor();
+        store2.registerCancellableListener(n -> {
             if (n.getType() == NotificationType.Modified) {
                 CompletableFuture.runAsync(() -> {
                     try {
                         MyClass obj = objCache2.get(n.getPath()).get().get();
                         storeObj.set(obj);
                     } catch (Exception e) {
-                        log.error("Got exception {}", e.getMessage());
+                        log.error().attr("message", e.getMessage()).log("Got exception");
                     }
-                });
+                }, listenerExecutor);
             }
         });
 
@@ -282,6 +300,30 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
 
         assertEquals(objCache.getIfCached(key1), Optional.empty());
         assertEquals(objCache.get(key1).join(), Optional.empty());
+    }
+
+    @Test
+    public void createPreservesPermissionFailure() throws Exception {
+        try (ZKMetadataStore store = new ZKMetadataStore(zks.getConnectionString(),
+                MetadataStoreConfig.builder().build(), false)) {
+            String parent = newKey();
+            String path = parent + "/child";
+            store.put(parent, new byte[0], Optional.of(-1L)).get(5, TimeUnit.SECONDS);
+            try (MetadataCache<MyClass> cache = store.getMetadataCache(MyClass.class)) {
+                store.getZkClient().setACL(parent, Collections.singletonList(
+                        new ACL(ZooDefs.Perms.READ | ZooDefs.Perms.ADMIN, ZooDefs.Ids.ANYONE_ID_UNSAFE)), -1);
+
+                assertThat(cache.create(path, new MyClass("a", 1)))
+                        .failsWithin(Duration.ofSeconds(5))
+                        .withThrowableOfType(ExecutionException.class)
+                        .havingCause().isInstanceOf(MetadataStoreException.class)
+                        .havingCause().isInstanceOf(KeeperException.NoAuthException.class);
+                assertThat(cache.get(path).get(5, TimeUnit.SECONDS)).isEmpty();
+            } finally {
+                store.getZkClient().setACL(parent, ZooDefs.Ids.OPEN_ACL_UNSAFE, -1);
+                store.deleteRecursive(parent).get(5, TimeUnit.SECONDS);
+            }
+        }
     }
 
     @Test(dataProvider = "impl")
@@ -472,12 +514,40 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
         assertEquals(newValue1.get().b, 2);
 
         // Should fail if the key does not exist
-        try {
-            objCache.readModifyUpdate(newKey(), v -> {
-                return new MyClass(v.a, v.b + 1);
-            }).join();
-        } catch (CompletionException e) {
-            assertEquals(e.getCause().getClass(), NotFoundException.class);
+        assertThat(objCache.readModifyUpdate(newKey(), v -> new MyClass(v.a, v.b + 1)))
+                .as("updating a missing key reports NotFoundException")
+                .failsWithin(Duration.ofSeconds(5))
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause().isInstanceOf(NotFoundException.class);
+    }
+
+    @Test
+    public void readModifyUpdateWithoutRetryPreservesVersionConflict() throws Exception {
+        String url = "memory:" + UUID.randomUUID();
+        try (var store = new LocalMemoryMetadataStore(url, MetadataStoreConfig.builder().build());
+                var writer = new LocalMemoryMetadataStore(url, MetadataStoreConfig.builder().build());
+                MetadataCache<MyClass> cache = store.getMetadataCache(MyClass.class, MetadataCacheConfig.builder()
+                        .retryBackoff(MetadataCacheConfig.NO_RETRY_BACKOFF_BUILDER).build())) {
+            String key = newKey();
+            cache.create(key, new MyClass("initial", 1)).get(5, TimeUnit.SECONDS);
+            MyClass competingValue = new MyClass("writer", 2);
+            byte[] competingData = ObjectMapperFactory.getMapper().writer().writeValueAsBytes(competingValue);
+            AtomicInteger modifications = new AtomicInteger();
+            AtomicReference<CompletableFuture<Stat>> competingWrite = new AtomicReference<>();
+
+            CompletableFuture<MyClass> update = cache.readModifyUpdate(key, current -> {
+                modifications.incrementAndGet();
+                // The memory store writes inline, after the cache read and before its versioned put.
+                competingWrite.set(writer.put(key, competingData, Optional.empty()));
+                return new MyClass("cache", 3);
+            });
+
+            assertThat(update).failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingCause().isInstanceOf(BadVersionException.class);
+            assertThat(competingWrite.get()).succeedsWithin(Duration.ofSeconds(5)).isNotNull();
+            assertThat(modifications.get()).as("a disabled retry must not invoke the modifier again").isEqualTo(1);
+            assertThat(cache.get(key).get(5, TimeUnit.SECONDS)).contains(competingValue);
         }
     }
 
@@ -517,23 +587,29 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
     }
 
     @Test(dataProvider = "zkImpls")
+    @SuppressWarnings("unchecked")
     public void readModifyUpdateOrCreateRetryTimeout(String provider, Supplier<String> urlSupplier) throws Exception {
         @Cleanup
         MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(), MetadataStoreConfig.builder().build());
 
         MetadataCache<MyClass> cache = store.getMetadataCache(MyClass.class, MetadataCacheConfig.builder()
-                .retryBackoff(new BackoffBuilder()
-                        .setInitialTime(5, TimeUnit.MILLISECONDS)
-                        .setMax(1, TimeUnit.SECONDS)
-                        .setMandatoryStop(3, TimeUnit.SECONDS)).build());
+                .retryBackoff(Backoff.builder()
+                        .initialDelay(Duration.ofMillis(5))
+                        .maxBackoff(Duration.ofSeconds(1))
+                        .mandatoryStop(Duration.ofSeconds(3))).build());
 
-        Field metadataCacheField = cache.getClass().getDeclaredField("objCache");
+        MetadataCache<MyClass> cacheRef = cache;
+        if (cache instanceof DualMetadataCache<?> dc) {
+            cacheRef = (MetadataCache<MyClass>) dc.getMetadataCache().get();
+        }
+
+        Field metadataCacheField = cacheRef.getClass().getDeclaredField("objCache");
         metadataCacheField.setAccessible(true);
-        var objCache = metadataCacheField.get(cache);
+        var objCache = metadataCacheField.get(cacheRef);
         var spyObjCache = (AsyncLoadingCache<?, ?>) spy(objCache);
         doAnswer((Answer<CompletableFuture<MyClass>>) invocation -> CompletableFuture.failedFuture(
                 new MetadataStoreException.BadVersionException(""))).when(spyObjCache).get(any());
-        metadataCacheField.set(cache, spyObjCache);
+        metadataCacheField.set(cacheRef, spyObjCache);
 
         // Test three times to ensure that the retry works each time.
         for (int i = 0; i < 3; i++) {
@@ -697,10 +773,10 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
         final var config = MetadataCacheConfig.builder().build();
         assertEquals(config.getRefreshAfterWriteMillis(), TimeUnit.MINUTES.toMillis(5));
         assertEquals(config.getExpireAfterWriteMillis(), TimeUnit.MINUTES.toMillis(10));
-        final var backoff = config.getRetryBackoff().create();
-        assertEquals(backoff.getInitial(), 5);
-        assertEquals(backoff.getMax(), 3000);
-        assertEquals(backoff.getMandatoryStop(), 30_000);
+        final var backoff = config.getRetryBackoff().build();
+        assertEquals(backoff.getInitial(), Duration.ofMillis(5));
+        assertEquals(backoff.getMax(), Duration.ofSeconds(3));
+        assertEquals(backoff.getMandatoryStop(), Duration.ofSeconds(30));
     }
 
     @Test
@@ -708,35 +784,49 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
         final var config = MetadataCacheConfig.builder().retryBackoff(
                 MetadataCacheConfig.NO_RETRY_BACKOFF_BUILDER).build();
 
-        final var backoff = config.getRetryBackoff().create();
+        final var backoff = config.getRetryBackoff().build();
 
-        assertEquals(backoff.getInitial(), 0);
-        assertEquals(backoff.getMax(), 0);
-        assertEquals(backoff.getMandatoryStop(), 0);
+        assertEquals(backoff.getInitial(), Duration.ZERO);
+        assertEquals(backoff.getMax(), Duration.ZERO);
+        assertEquals(backoff.getMandatoryStop(), Duration.ZERO);
         assertTrue(backoff.isMandatoryStopMade());
-        assertEquals(backoff.getFirstBackoffTimeInMillis(), 0);
-        assertEquals(backoff.next(), 0);
-        assertEquals(backoff.next(), 0);
-        assertEquals(backoff.next(), 0);
+        assertEquals(backoff.getFirstBackoffTime(), Instant.EPOCH);
+        assertEquals(backoff.next(), Duration.ZERO);
+        assertEquals(backoff.next(), Duration.ZERO);
+        assertEquals(backoff.next(), Duration.ZERO);
         assertTrue(backoff.isMandatoryStopMade());
-        assertEquals(backoff.getFirstBackoffTimeInMillis(), 0);
+        assertEquals(backoff.getFirstBackoffTime(), Instant.EPOCH);
 
         backoff.reduceToHalf();
         assertTrue(backoff.isMandatoryStopMade());
-        assertEquals(backoff.getFirstBackoffTimeInMillis(), 0);
-        assertEquals(backoff.next(), 0);
-        assertEquals(backoff.next(), 0);
-        assertEquals(backoff.next(), 0);
+        assertEquals(backoff.getFirstBackoffTime(), Instant.EPOCH);
+        assertEquals(backoff.next(), Duration.ZERO);
+        assertEquals(backoff.next(), Duration.ZERO);
+        assertEquals(backoff.next(), Duration.ZERO);
         assertTrue(backoff.isMandatoryStopMade());
-        assertEquals(backoff.getFirstBackoffTimeInMillis(), 0);
+        assertEquals(backoff.getFirstBackoffTime(), Instant.EPOCH);
 
         backoff.reset();
         assertTrue(backoff.isMandatoryStopMade());
-        assertEquals(backoff.getFirstBackoffTimeInMillis(), 0);
-        assertEquals(backoff.next(), 0);
-        assertEquals(backoff.next(), 0);
-        assertEquals(backoff.next(), 0);
+        assertEquals(backoff.getFirstBackoffTime(), Instant.EPOCH);
+        assertEquals(backoff.next(), Duration.ZERO);
+        assertEquals(backoff.next(), Duration.ZERO);
+        assertEquals(backoff.next(), Duration.ZERO);
         assertTrue(backoff.isMandatoryStopMade());
-        assertEquals(backoff.getFirstBackoffTimeInMillis(), 0);
+        assertEquals(backoff.getFirstBackoffTime(), Instant.EPOCH);
+    }
+
+    @Test
+    public void testRefreshRace() throws Exception {
+        @Cleanup final var store = new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build());
+        final var cache = store.getMetadataCache(String.class);
+        for (int i = 0; i < 500; i++) {
+            final var key = "/key" + i;
+            assertTrue(cache.get(key).get().isEmpty());
+
+            store.put(key, "\"value\"".getBytes(StandardCharsets.UTF_8), Optional.empty()).get();
+            Awaitility.await().pollInterval(Duration.ofMillis(1)).atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                assertTrue(cache.get(key).get().isPresent(), "Failed at key " + key));
+        }
     }
 }

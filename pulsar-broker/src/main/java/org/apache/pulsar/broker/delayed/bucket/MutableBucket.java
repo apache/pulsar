@@ -19,66 +19,66 @@
 package org.apache.pulsar.broker.delayed.bucket;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import com.google.protobuf.UnsafeByteOperations;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import lombok.extern.slf4j.Slf4j;
-import org.apache.bookkeeper.mledger.ManagedCursor;
-import org.apache.commons.lang3.tuple.Pair;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.delayed.proto.DelayedIndex;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegmentMetadata;
-import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.collections.LongBitmap;
+import org.apache.pulsar.common.util.collections.LongBitmaps;
 import org.apache.pulsar.common.util.collections.TripleLongPriorityQueue;
-import org.roaringbitmap.RoaringBitmap;
 
-@Slf4j
-class MutableBucket extends Bucket implements AutoCloseable {
+@CustomLog
+class MutableBucket implements AutoCloseable {
+
+    private final BucketContext ctx;
 
     private final TripleLongPriorityQueue priorityQueue;
 
-    MutableBucket(String dispatcherName, ManagedCursor cursor, FutureUtil.Sequencer<Void> sequencer,
-                  BucketSnapshotStorage bucketSnapshotStorage) {
-        super(dispatcherName, cursor, sequencer, bucketSnapshotStorage, -1L, -1L);
+    long startLedgerId = -1L;
+    long endLedgerId = -1L;
+
+    MutableBucket(BucketContext ctx) {
+        this.ctx = ctx;
         this.priorityQueue = new TripleLongPriorityQueue();
     }
 
-    Pair<ImmutableBucket, DelayedIndex> sealBucketAndAsyncPersistent(
-            long timeStepPerBucketSnapshotSegment,
-            int maxIndexesPerBucketSnapshotSegment,
-            TripleLongPriorityQueue sharedQueue) {
-        return createImmutableBucketAndAsyncPersistent(timeStepPerBucketSnapshotSegment,
-                maxIndexesPerBucketSnapshotSegment, sharedQueue,
+    ImmutableBucket sealBucketAndAsyncPersistent(
+            BucketDelayedMessageIndexStats stats, long timeStepPerBucketSnapshotSegment,
+            int maxIndexesPerBucketSnapshotSegment) {
+        return createImmutableBucketAndAsyncPersistent(stats, timeStepPerBucketSnapshotSegment,
+                maxIndexesPerBucketSnapshotSegment,
                 TripleLongPriorityDelayedIndexQueue.wrap(priorityQueue), startLedgerId, endLedgerId);
     }
 
-    Pair<ImmutableBucket, DelayedIndex> createImmutableBucketAndAsyncPersistent(
-            final long timeStepPerBucketSnapshotSegment, final int maxIndexesPerBucketSnapshotSegment,
-            TripleLongPriorityQueue sharedQueue, DelayedIndexQueue delayedIndexQueue, final long startLedgerId,
+    ImmutableBucket createImmutableBucketAndAsyncPersistent(
+            BucketDelayedMessageIndexStats stats, final long timeStepPerBucketSnapshotSegment,
+            final int maxIndexesPerBucketSnapshotSegment,
+            DelayedIndexQueue delayedIndexQueue, final long startLedgerId,
             final long endLedgerId) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] Creating bucket snapshot, startLedgerId: {}, endLedgerId: {}", dispatcherName,
-                    startLedgerId, endLedgerId);
-        }
-
-        if (delayedIndexQueue.isEmpty()) {
+            log.debug()
+                    .attr("dispatcher", ctx.dispatcherName())
+                    .attr("startLedgerId", startLedgerId)
+                    .attr("endLedgerId", endLedgerId)
+                    .log("Creating bucket snapshot");
+                if (delayedIndexQueue.isEmpty()) {
             return null;
         }
         long numMessages = 0;
 
         List<SnapshotSegment> bucketSnapshotSegments = new ArrayList<>();
         List<SnapshotSegmentMetadata> segmentMetadataList = new ArrayList<>();
-        Map<Long, RoaringBitmap> immutableBucketBitMap = new HashMap<>();
+        Map<Long, LongBitmap> immutableBucketBitMap = new HashMap<>();
 
-        Map<Long, RoaringBitmap> bitMap = new HashMap<>();
+        Map<Long, LongBitmap> bitMap = new HashMap<>();
         SnapshotSegment snapshotSegment = new SnapshotSegment();
-        SnapshotSegmentMetadata.Builder segmentMetadataBuilder = SnapshotSegmentMetadata.newBuilder();
+        SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
 
         List<Long> firstScheduleTimestamps = new ArrayList<>();
         long currentTimestampUpperLimit = 0;
@@ -97,36 +97,25 @@ class MutableBucket extends Bucket implements AutoCloseable {
             final long ledgerId = delayedIndex.getLedgerId();
             final long entryId = delayedIndex.getEntryId();
 
-            removeIndexBit(ledgerId, entryId);
-
             checkArgument(ledgerId >= startLedgerId && ledgerId <= endLedgerId);
 
-            // Move first segment of bucket snapshot to sharedBucketPriorityQueue
-            if (segmentMetadataList.size() == 0) {
-                sharedQueue.add(timestamp, ledgerId, entryId);
-            }
-
-            bitMap.computeIfAbsent(ledgerId, k -> new RoaringBitmap()).add(entryId, entryId + 1);
+            bitMap.computeIfAbsent(ledgerId, k -> LongBitmaps.create()).add(entryId);
 
             numMessages++;
 
             if (delayedIndexQueue.isEmpty() || delayedIndexQueue.peekTimestamp() > currentTimestampUpperLimit
                     || (maxIndexesPerBucketSnapshotSegment != -1
                     && snapshotSegment.getIndexesCount() >= maxIndexesPerBucketSnapshotSegment)) {
-                segmentMetadataBuilder.setMaxScheduleTimestamp(timestamp);
-                segmentMetadataBuilder.setMinScheduleTimestamp(currentFirstTimestamp);
+                segmentMetadata.setMaxScheduleTimestamp(timestamp);
+                segmentMetadata.setMinScheduleTimestamp(currentFirstTimestamp);
                 currentTimestampUpperLimit = 0;
 
-                Iterator<Map.Entry<Long, RoaringBitmap>> iterator = bitMap.entrySet().iterator();
+                Iterator<Map.Entry<Long, LongBitmap>> iterator = bitMap.entrySet().iterator();
                 while (iterator.hasNext()) {
                     final var entry = iterator.next();
                     final var lId = entry.getKey();
                     final var bm = entry.getValue();
-                    bm.runOptimize();
-                    ByteBuffer byteBuffer = ByteBuffer.allocate(bm.serializedSizeInBytes());
-                    bm.serialize(byteBuffer);
-                    byteBuffer.flip();
-                    segmentMetadataBuilder.putDelayedIndexBitMap(lId, UnsafeByteOperations.unsafeWrap(byteBuffer));
+                    segmentMetadata.putDelayedIndexBitMap(lId, bm.serialize());
                     immutableBucketBitMap.compute(lId, (__, bm0) -> {
                         if (bm0 == null) {
                             return bm;
@@ -137,47 +126,39 @@ class MutableBucket extends Bucket implements AutoCloseable {
                     iterator.remove();
                 }
 
-                segmentMetadataList.add(segmentMetadataBuilder.build());
-                segmentMetadataBuilder.clear();
+                segmentMetadataList.add(segmentMetadata);
+                segmentMetadata = new SnapshotSegmentMetadata();
 
                 bucketSnapshotSegments.add(snapshotSegment);
                 snapshotSegment = new SnapshotSegment();
             }
         }
 
-        // optimize bm
-        immutableBucketBitMap.values().forEach(RoaringBitmap::runOptimize);
-        this.delayedIndexBitMap.values().forEach(RoaringBitmap::runOptimize);
-
-        SnapshotMetadata bucketSnapshotMetadata = SnapshotMetadata.newBuilder()
-                .addAllMetadataList(segmentMetadataList)
-                .build();
+        SnapshotMetadata bucketSnapshotMetadata = new SnapshotMetadata();
+        for (SnapshotSegmentMetadata sm : segmentMetadataList) {
+            bucketSnapshotMetadata.addMetadata().copyFrom(sm);
+        }
 
         final int lastSegmentEntryId = segmentMetadataList.size();
 
-        ImmutableBucket bucket = new ImmutableBucket(dispatcherName, cursor, sequencer, bucketSnapshotStorage,
-                startLedgerId, endLedgerId);
-        bucket.setCurrentSegmentEntryId(1);
+        ImmutableBucket bucket = new ImmutableBucket(ctx, startLedgerId, endLedgerId);
+        // Segments are loaded lazily: 0 means no segment is resident, so the next load fetches
+        // segment 1 whose earliest timestamp is firstScheduleTimestamps.get(0).
+        bucket.setCurrentSegmentEntryId(0);
         bucket.setNumberBucketDelayedMessages(numMessages);
         bucket.setLastSegmentEntryId(lastSegmentEntryId);
         bucket.setFirstScheduleTimestamps(firstScheduleTimestamps);
         bucket.setDelayedIndexBitMap(immutableBucketBitMap);
 
-        // Skip first segment, because it has already been loaded
-        List<SnapshotSegment> snapshotSegments = bucketSnapshotSegments.subList(1, bucketSnapshotSegments.size());
-        bucket.setSnapshotSegments(snapshotSegments);
+        // Keep every segment resident until the create future completes: on failure the tracker
+        // downgrades the bucket to memory mode by re-queuing all of them.
+        bucket.setSnapshotSegments(bucketSnapshotSegments);
 
-        // Add the first snapshot segment last message to snapshotSegmentLastMessageTable
-        checkArgument(!bucketSnapshotSegments.isEmpty());
-        SnapshotSegment firstSnapshotSegment = bucketSnapshotSegments.get(0);
-        DelayedIndex lastDelayedIndex = firstSnapshotSegment.getIndexeAt(firstSnapshotSegment.getIndexesCount() - 1);
-        Pair<ImmutableBucket, DelayedIndex> result = Pair.of(bucket, lastDelayedIndex);
-
-        CompletableFuture<Long> future = asyncSaveBucketSnapshot(bucket,
-                bucketSnapshotMetadata, bucketSnapshotSegments);
+        CompletableFuture<Long> future = bucket.asyncSaveBucketSnapshot(
+                stats, bucketSnapshotMetadata, bucketSnapshotSegments);
         bucket.setSnapshotCreateFuture(future);
 
-        return result;
+        return bucket;
     }
 
     void moveScheduledMessageToSharedQueue(long cutoffTime, TripleLongPriorityQueue sharedBucketPriorityQueue) {
@@ -202,7 +183,6 @@ class MutableBucket extends Bucket implements AutoCloseable {
 
     void clear() {
         this.resetLastMutableBucketRange();
-        this.delayedIndexBitMap.clear();
         this.priorityQueue.clear();
     }
 
@@ -232,6 +212,5 @@ class MutableBucket extends Bucket implements AutoCloseable {
             this.startLedgerId = ledgerId;
         }
         this.endLedgerId = ledgerId;
-        putIndexBit(ledgerId, entryId);
     }
 }

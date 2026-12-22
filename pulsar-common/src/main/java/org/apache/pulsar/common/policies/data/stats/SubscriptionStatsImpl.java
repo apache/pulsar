@@ -21,7 +21,6 @@ package org.apache.pulsar.common.policies.data.stats;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -64,6 +63,16 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
 
     /** Get the publish time of the earliest message in the backlog. */
     public long earliestMsgPublishTimeInBacklog;
+
+    /**
+     * Age of oldest unacknowledged message for this subscription, in seconds.
+     * <p>
+     * This is a best-effort cached value from the broker's periodic subscription backlog-age refresh. The value is
+     * {@code -1} when it is unknown, not applicable, the subscription has no backlog, or the broker has disabled
+     * subscription backlog-age computation.
+     * </p>
+     */
+    public long oldestBacklogMessageAgeSeconds = -1;
 
     /** Number of entries in the subscription backlog that do not contain the delay messages. */
     public long msgBacklogNoDelayed;
@@ -129,9 +138,6 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
     /** Whether the Key_Shared subscription mode is AUTO_SPLIT or STICKY. */
     public String keySharedMode;
 
-    /** This is for Key_Shared subscription to get the recentJoinedConsumers in the Key_Shared subscription. */
-    public Map<String, String> consumersAfterMarkDeletePosition;
-
     /**
      * For Key_Shared AUTO_SPLIT ordered subscriptions: The current number of hashes in the draining state.
      */
@@ -191,7 +197,6 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
 
     public SubscriptionStatsImpl() {
         this.consumers = new ArrayList<>();
-        this.consumersAfterMarkDeletePosition = new LinkedHashMap<>();
         this.subscriptionProperties = new HashMap<>();
         this.bucketDelayedIndexStats = new HashMap<>();
     }
@@ -210,6 +215,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         msgDelayed = 0;
         msgInReplay = 0;
         unackedMessages = 0;
+        blockedSubscriptionOnUnackedMsgs = false;
         type = null;
         msgRateExpired = 0;
         msgExpired = 0;
@@ -217,13 +223,13 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         lastExpireTimestamp = 0L;
         lastMarkDeleteAdvancedTimestamp = 0L;
         consumers.clear();
-        consumersAfterMarkDeletePosition.clear();
         drainingHashesCount = 0;
         drainingHashesClearedTotal = 0L;
         drainingHashesUnackedMessages = 0;
         nonContiguousDeletedMessagesRanges = 0;
         nonContiguousDeletedMessagesRangesSerializedSize = 0;
         earliestMsgPublishTimeInBacklog = 0L;
+        oldestBacklogMessageAgeSeconds = -1;
         delayedMessageIndexSizeInBytes = 0;
         subscriptionProperties.clear();
         filterProcessedMsgCount = 0;
@@ -256,6 +262,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         this.msgDelayed += stats.msgDelayed;
         this.msgInReplay += stats.msgInReplay;
         this.unackedMessages += stats.unackedMessages;
+        this.blockedSubscriptionOnUnackedMsgs |= stats.blockedSubscriptionOnUnackedMsgs;
         this.type = stats.type;
         this.msgRateExpired += stats.msgRateExpired;
         this.msgExpired += stats.msgExpired;
@@ -273,7 +280,6 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
             }
         }
         this.allowOutOfOrderDelivery |= stats.allowOutOfOrderDelivery;
-        this.consumersAfterMarkDeletePosition.putAll(stats.consumersAfterMarkDeletePosition);
         this.drainingHashesCount += stats.drainingHashesCount;
         this.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
         this.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
@@ -290,6 +296,8 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
                     stats.earliestMsgPublishTimeInBacklog
             );
         }
+        this.oldestBacklogMessageAgeSeconds = Math.max(
+                this.oldestBacklogMessageAgeSeconds, stats.oldestBacklogMessageAgeSeconds);
         this.delayedMessageIndexSizeInBytes += stats.delayedMessageIndexSizeInBytes;
         this.subscriptionProperties.putAll(stats.subscriptionProperties);
         this.filterProcessedMsgCount += stats.filterProcessedMsgCount;

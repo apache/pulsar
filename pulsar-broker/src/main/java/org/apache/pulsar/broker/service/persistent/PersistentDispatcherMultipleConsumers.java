@@ -23,17 +23,23 @@ import static org.apache.pulsar.broker.service.persistent.PersistentTopic.MESSAG
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
+import io.github.merlimat.slog.Logger;
+import io.netty.channel.EventLoopGroup;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsExcep
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableBoolean;
+import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -64,10 +71,10 @@ import org.apache.pulsar.broker.service.EntryBatchIndexesAcks;
 import org.apache.pulsar.broker.service.EntryBatchSizes;
 import org.apache.pulsar.broker.service.InMemoryRedeliveryTracker;
 import org.apache.pulsar.broker.service.RedeliveryTracker;
-import org.apache.pulsar.broker.service.RedeliveryTrackerDisabled;
 import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.SharedConsumerAssignor;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.SwitchableRedeliveryTracker;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -75,13 +82,17 @@ import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.apache.pulsar.common.util.collections.ConcurrentLongPairSet;
 
 /**
  *
  */
 public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDispatcherMultipleConsumers {
+
+    private static final Logger LOG = Logger.get(PersistentDispatcherMultipleConsumers.class);
+    private static final long DELAYED_DELIVERY_TRACKER_CREATE_LOG_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(30);
+    protected final Logger log;
+
     protected final PersistentTopic topic;
     protected final ManagedCursor cursor;
     protected volatile Range<Position> lastIndividualDeletedRangeFromCursorRecovery;
@@ -90,21 +101,52 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     protected final MessageRedeliveryController redeliveryMessages;
     protected final RedeliveryTracker redeliveryTracker;
 
-    private Optional<DelayedDeliveryTracker> delayedDeliveryTracker = Optional.empty();
+    private volatile Optional<DelayedDeliveryTracker> delayedDeliveryTracker = Optional.empty();
+    // Set from the first delayed message until the asynchronously created tracker is installed. Dispatch is paused
+    // meanwhile, and the delayed messages already read wait in messagesPendingDelayedDeliveryTracker.
+    private volatile CompletableFuture<Void> delayedDeliveryTrackerCreateFuture = null;
+    // Both futures below are guarded by this and belong to the current creation and its retries.
+    private CompletableFuture<Void> delayedDeliveryTrackerRecoverySkipFuture;
+    private CompletableFuture<Void> delayedDeliveryTrackerCreateFailureFuture;
+    // Guarded by this. A concurrent map only so that stats can read its size without taking the dispatcher lock.
+    private final Map<Position, Long> messagesPendingDelayedDeliveryTracker = new ConcurrentHashMap<>();
+    // Guarded by this. True while a backlog clear is running, so positions arriving during the clear
+    // stay pending until the old tracker state has been cleared.
+    private boolean delayedDeliveryTrackerClearPending = false;
+    // Whether the last read pass was skipped because the tracker paused all deliveries, i.e. it detected fixed delays
+    // and the entries not read yet are delayed too. Volatile so that stats can read it without the dispatcher lock.
+    private volatile boolean readPausedByDelayTracker = false;
+    private final Backoff delayedDeliveryTrackerCreateBackoff = Backoff.builder()
+            .initialDelay(Duration.ofSeconds(1))
+            .maxBackoff(Duration.ofMinutes(1))
+            .build();
 
     protected volatile boolean havePendingRead = false;
     protected volatile boolean havePendingReplayRead = false;
+    // Positions removed from the replay queue while a yielded normal read is in flight, recorded so
+    // that the read's skip predicate still excludes a position that a concurrent replay dispatch
+    // drained after the read started. Null unless a yielded read is pending. Volatile so a replay
+    // dispatch thread observes the tracker even when it does not hold the dispatcher monitor.
+    private volatile ConcurrentLongPairSet replayRemovedDuringYieldedRead;
+    // The bound on how long replay priority may postpone the normal read, 0 when disabled.
+    private volatile long maxReplayPriorityDurationNanos;
+    // Whether the normal read is currently being postponed by replays, and since when (System.nanoTime
+    // scale). Written on the dispatch thread.
+    private volatile boolean normalReadStarved = false;
+    private volatile long normalReadStarvedSinceNanos;
     protected volatile Position minReplayedPosition = null;
     protected boolean shouldRewindBeforeReadingOrReplaying = false;
     protected final String name;
     private boolean sendInProgress = false;
+    // Normal and replay reads can both complete while the subscription thread is busy. Guarded by this.
+    private int pendingDispatches;
     protected static final AtomicIntegerFieldUpdater<PersistentDispatcherMultipleConsumers>
             TOTAL_AVAILABLE_PERMITS_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(PersistentDispatcherMultipleConsumers.class,
                     "totalAvailablePermits");
     protected volatile int totalAvailablePermits = 0;
     protected volatile int readBatchSize;
-    protected final Backoff readFailureBackoff;
+    protected final DispatcherReadFailureBackoff readFailureBackoff;
     private static final AtomicIntegerFieldUpdater<PersistentDispatcherMultipleConsumers>
             TOTAL_UNACKED_MESSAGES_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(PersistentDispatcherMultipleConsumers.class,
@@ -141,7 +183,6 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     protected enum ReadType {
         Normal, Replay
     }
-    private Position lastMarkDeletePositionBeforeReadMoreEntries;
     private volatile long readMoreEntriesCallCount;
 
     public PersistentDispatcherMultipleConsumers(PersistentTopic topic, ManagedCursor cursor,
@@ -156,35 +197,40 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         this.lastIndividualDeletedRangeFromCursorRecovery = cursor.getLastIndividualDeletedRange();
         this.name = topic.getName() + " / " + Codec.decode(cursor.getName());
         this.topic = topic;
+        this.log = LOG.with()
+                .attr("topic", topic.getName())
+                .attr("subscription", Codec.decode(cursor.getName()))
+                .build();
         this.dispatchMessagesThread = topic.getBrokerService().getTopicOrderedExecutor().chooseThread();
-        this.redeliveryMessages = new MessageRedeliveryController(allowOutOfOrderDelivery, false);
-        this.redeliveryTracker = this.serviceConfig.isSubscriptionRedeliveryTrackerEnabled()
-                ? new InMemoryRedeliveryTracker()
-                : RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
+        this.redeliveryMessages = new MessageRedeliveryController(allowOutOfOrderDelivery);
+        // subscriptionRedeliveryTrackerEnabled is dynamic, so it is checked on every use instead of once here.
+        this.redeliveryTracker = new SwitchableRedeliveryTracker(new InMemoryRedeliveryTracker(),
+                serviceConfig::isSubscriptionRedeliveryTrackerEnabled);
         this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
+        this.maxReplayPriorityDurationNanos =
+                TimeUnit.MILLISECONDS.toNanos(serviceConfig.getDispatcherMaxReplayPriorityDurationInMillis());
         this.initializeDispatchRateLimiterIfNeeded();
-        this.assignor = new SharedConsumerAssignor(this::getNextConsumer, this::addEntryToReplay);
+        this.assignor = new SharedConsumerAssignor(this::getNextConsumer, this::addEntryToReplay, subscription);
         ServiceConfiguration serviceConfiguration = topic.getBrokerService().pulsar().getConfiguration();
-        this.readFailureBackoff = new Backoff(
-                serviceConfiguration.getDispatcherReadFailureBackoffInitialTimeInMs(),
-                TimeUnit.MILLISECONDS,
-                1, TimeUnit.MINUTES, 0, TimeUnit.MILLISECONDS);
-        retryBackoff = new Backoff(
-                serviceConfiguration.getDispatcherRetryBackoffInitialTimeInMs(), TimeUnit.MILLISECONDS,
-                serviceConfiguration.getDispatcherRetryBackoffMaxTimeInMs(), TimeUnit.MILLISECONDS,
-                0, TimeUnit.MILLISECONDS);
+        this.readFailureBackoff = new DispatcherReadFailureBackoff(serviceConfiguration);
+        retryBackoff = Backoff.builder()
+                .initialDelay(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffInitialTimeInMs()))
+                .maxBackoff(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffMaxTimeInMs()))
+                .build();
     }
 
     @Override
     public synchronized CompletableFuture<Void> addConsumer(Consumer consumer) {
         if (IS_CLOSED_UPDATER.get(this) == TRUE) {
-            log.warn("[{}] Dispatcher is already closed. Closing consumer {}", name, consumer);
+            log.warn()
+                    .attr("consumer", consumer)
+                    .log("Dispatcher is already closed. Closing consumer");
             consumer.disconnect();
             return CompletableFuture.completedFuture(null);
         }
         if (consumerList.isEmpty()) {
-            if (havePendingRead || havePendingReplayRead) {
-                // There is a pending read from previous run. We must wait for it to complete and then rewind
+            if (havePendingRead || havePendingReplayRead || isSendInProgress()) {
+                // Wait for reads and queued dispatches from the previous run to be discarded before rewinding.
                 shouldRewindBeforeReadingOrReplaying = true;
             } else {
                 cursor.rewind();
@@ -200,17 +246,20 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
 
         if (isConsumersExceededOnSubscription()) {
-            log.warn("[{}] Attempting to add consumer to subscription which reached max consumers limit {}",
-                    name, consumer);
+            log.warn()
+                    .attr("consumer", consumer)
+                    .log("Attempting to add consumer to subscription which reached max consumers limit");
             return FutureUtil.failedFuture(new ConsumerBusyException("Subscription reached max consumers limit"));
         }
         // This is not an expected scenario, it will never happen in expected. Just print a warn log if the unexpected
         // scenario happens. See more detail: https://github.com/apache/pulsar/pull/22283.
         if (consumerSet.contains(consumer)) {
-            log.warn("[{}] Attempting to add a consumer that already registered {}", name, consumer);
+            log.warn()
+                    .attr("consumer", consumer)
+                    .log("Attempting to add a consumer that already registered");
         }
 
-        consumerList.add(consumer);
+        addConsumerToList(consumer);
         if (consumerList.size() > 1
                 && consumer.getPriorityLevel() < consumerList.get(consumerList.size() - 2).getPriorityLevel()) {
             consumerList.sort(Comparator.comparingInt(Consumer::getPriorityLevel));
@@ -227,30 +276,40 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
-        // decrement unack-message count for removed consumer
-        addUnAckedMessages(-consumer.getUnackedMessages());
-        if (consumerSet.removeAll(consumer) == 1) {
-            consumerList.remove(consumer);
-            log.info("Removed consumer {} with pending {} acks", consumer, consumer.getPendingAcks().size());
-            if (consumerList.isEmpty()) {
+        // Drop this consumer's chunk uuid mappings, otherwise its pending chunks stay unassignable forever.
+        assignor.removeConsumer(consumer);
+        if (removeConsumerInstance(consumer)) {
+            removeConsumerInstanceFromList(consumer);
+            log.info()
+                    .attr("consumer", consumer)
+                    .attr("pendingAcks", consumer.getPendingAcks().size())
+                    .log("Removed consumer with pending acks");
+            // Drain under the PendingAcksMap lock and debit exactly what was drained. A later ack finds nothing
+            // (the map is closed) and skips its debit; an ack that won the lock was debited by the ack path.
+            // Only the removal that actually unregisters the consumer may debit, otherwise a repeated removal
+            // debits the same messages again and drives the subscription counter negative.
+            boolean consumersLeft = !consumerList.isEmpty();
+            MutableInt drainedUnacked = new MutableInt(0);
+            MutableBoolean notifyAddedToReplay = new MutableBoolean(false);
+            consumer.getPendingAcks().forEachAndClose((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+                drainedUnacked.add(remainingUnacked);
+                if (consumersLeft && addMessageToReplay(ledgerId, entryId, stickyKeyHash)) {
+                    notifyAddedToReplay.setTrue();
+                }
+            });
+            addUnAckedMessages(-drainedUnacked.intValue());
+            if (!consumersLeft) {
                 clearComponentsAfterRemovedAllConsumers();
             } else {
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] Consumer are left, reading more entries", name);
-                }
-                MutableBoolean notifyAddedToReplay = new MutableBoolean(false);
-                consumer.getPendingAcks().forEachAndClose((ledgerId, entryId, batchSize, stickyKeyHash) -> {
-                    boolean addedToReplay = addMessageToReplay(ledgerId, entryId, stickyKeyHash);
-                    if (addedToReplay) {
-                        notifyAddedToReplay.setTrue();
-                    }
-                });
-                totalAvailablePermits -= consumer.getAvailablePermits();
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] Decreased totalAvailablePermits by {} in PersistentDispatcherMultipleConsumers. "
-                                    + "New dispatcher permit count is {}", name, consumer.getAvailablePermits(),
-                            totalAvailablePermits);
-                }
+                log.debug("Consumers are left, reading more entries");
+                // Restore the invariant that the dispatcher total equals the sum of the removal balances of the
+                // remaining consumers. Exclude Flow permits that have not updated the dispatcher total yet.
+                int availablePermits = consumer.getAvailablePermitsForDispatcherRemoval();
+                totalAvailablePermits -= availablePermits;
+                log.debug()
+                        .attr("availablePermits", availablePermits)
+                        .attr("totalAvailablePermits", totalAvailablePermits)
+                        .log("Decreased totalAvailablePermits");
                 if (notifyAddedToReplay.booleanValue()) {
                     notifyRedeliveryMessageAdded();
                 }
@@ -261,8 +320,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
              * Just add a defensive code to avoid the topic can not be unloaded anymore: remove the consumers which
              * are not mismatch with {@link #consumerSet}. See more detail: https://github.com/apache/pulsar/pull/22270.
              */
-            log.error("[{}] Trying to remove a non-connected consumer: {}", name, consumer);
-            consumerList.removeIf(c -> consumer.equals(c));
+            log.error().attr("consumer", consumer).log("Trying to remove a non-connected consumer");
+            // The debit belongs to the removal that unregisters the consumer; do not repeat it here.
+            // The add-consumer failure path can also unregister via internalRemoveConsumer, but that
+            // consumer has not received any messages and therefore has nothing to debit.
+            removeConsumersFromList(c -> c == consumer);
             if (consumerList.isEmpty()) {
                 clearComponentsAfterRemovedAllConsumers();
             }
@@ -270,8 +332,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     protected synchronized void internalRemoveConsumer(Consumer consumer) {
-        consumerSet.removeAll(consumer);
-        consumerList.remove(consumer);
+        removeConsumerInstance(consumer);
+        removeConsumerInstanceFromList(consumer);
     }
 
     protected synchronized void clearComponentsAfterRemovedAllConsumers() {
@@ -279,8 +341,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
         redeliveryMessages.clear();
         redeliveryTracker.clear();
+        assignor.clear();
         if (closeFuture != null) {
-            log.info("[{}] All consumers removed. Subscription is disconnected", name);
+            log.info("All consumers removed. Subscription is disconnected");
             closeFuture.complete(null);
         }
         totalAvailablePermits = 0;
@@ -288,26 +351,43 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public void consumerFlow(Consumer consumer, int additionalNumberOfMessages) {
-        topic.getBrokerService().executor().execute(() -> {
-            internalConsumerFlow(consumer, additionalNumberOfMessages);
-        });
+        EventLoopGroup flowExecutor = topic.getBrokerService().executor();
+        try {
+            flowExecutor.execute(() -> internalConsumerFlow(consumer, additionalNumberOfMessages));
+        } catch (RejectedExecutionException e) {
+            // Leave the permits pending so removal excludes this unapplied Flow during broker shutdown.
+            log.debug()
+                    .attr("consumer", consumer)
+                    .attr("executorShutdown", flowExecutor.isShuttingDown())
+                    .exception(e)
+                    .log("Unable to schedule flow control update");
+        }
     }
 
     private synchronized void internalConsumerFlow(Consumer consumer, int additionalNumberOfMessages) {
-        if (!consumerSet.contains(consumer)) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Ignoring flow control from disconnected consumer {}", name, consumer);
-            }
+        // The queued Flow task is no longer pending, even if the consumer was removed while the task was waiting.
+        consumer.completePendingDispatcherFlow(additionalNumberOfMessages);
+        if (!containsConsumerInstance(consumer)) {
+            log.debug()
+                    .attr("consumer", consumer)
+                    .log("Ignoring flow control from disconnected consumer");
             return;
         }
 
         totalAvailablePermits += additionalNumberOfMessages;
 
-        if (log.isDebugEnabled()) {
-            log.debug("[{}-{}] Trigger new read after receiving flow control message with permits {} "
-                            + "after adding {} permits", name, consumer,
-                    totalAvailablePermits, additionalNumberOfMessages);
-        }
+        log.debug()
+                .attr("consumer", consumer)
+                .attr("totalAvailablePermits", totalAvailablePermits)
+                .attr("additionalNumberOfMessages", additionalNumberOfMessages)
+                .log("Trigger new read after receiving flow control message");
+        readMoreEntriesAsync();
+    }
+
+    @Override
+    public void notifyChannelWritable(Consumer consumer) {
+        // Do not acquire the dispatcher monitor or write from Netty's writability notification stack.
+        // A fresh pass rechecks the current consumers and limits, without waiting for a pending retry timer.
         readMoreEntriesAsync();
     }
 
@@ -326,46 +406,47 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
     }
 
-    public synchronized void readMoreEntries() {
+    @Override
+    protected synchronized void internalReadMoreEntries() {
         if (cursor.isClosed()) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Cursor is already closed, skipping read more entries.", cursor.getName());
-            }
+            log.debug("Cursor is already closed, skipping read more entries");
             return;
         }
         if (isSendInProgress()) {
             // we cannot read more entries while sending the previous batch
             // otherwise we could re-read the same entries and send duplicates
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] [{}] Skipping read for the topic, Due to sending in-progress.",
-                        topic.getName(), getSubscriptionName());
-            }
+            log.debug("Skipping read due to sending in-progress");
             return;
+        }
+        if (shouldRewindBeforeReadingOrReplaying) {
+            if (havePendingRead || havePendingReplayRead) {
+                // All consumers disconnected while this read was pending: its entries are discarded when it ends,
+                // and the cursor is rewound only then, so that it can't dispatch what the rewind reads again
+                log.debug("Skipping read until the read pending before all consumers disconnected ends");
+                return;
+            }
+            cursor.rewind();
+            shouldRewindBeforeReadingOrReplaying = false;
         }
         if (shouldPauseDeliveryForDelayTracker()) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] [{}] Skipping read for the topic, Due to pause delivery for delay tracker.",
-                        topic.getName(), getSubscriptionName());
-            }
+            readPausedByDelayTracker = delayedDeliveryTrackerCreateFuture == null;
+            log.debug("Skipping read due to pause delivery for delay tracker");
             return;
         }
+        readPausedByDelayTracker = false;
         if (topic.isTransferring()) {
             // Do not deliver messages for topics that are undergoing transfer, as the acknowledgments would be ignored.
             return;
         }
 
-        // increment the counter for readMoreEntries calls, to track the number of times readMoreEntries is called
+        // Count executed passes, not conflated requests, for pending-read rescheduling.
         readMoreEntriesCallCount++;
 
-        // remove possible expired messages from redelivery tracker and pending acks
-        Position markDeletePosition = cursor.getMarkDeletedPosition();
-        if (lastMarkDeletePositionBeforeReadMoreEntries != markDeletePosition) {
-            redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
-            for (Consumer consumer : consumerList) {
-                consumer.getPendingAcks()
-                        .removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
-            }
-            lastMarkDeletePositionBeforeReadMoreEntries = markDeletePosition;
+        if (normalReadStarved && redeliveryMessages.isEmpty()
+                && !delayedDeliveryTracker.map(DelayedDeliveryTracker::hasMessageAvailable).orElse(false)) {
+            // Nothing left to replay, before the permit check below can skip the round: the
+            // postponement by replays has ended, and the next storm gets the full bound.
+            normalReadStarved = false;
         }
 
         // totalAvailablePermits may be updated by other threads
@@ -383,65 +464,172 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
             Set<Position> messagesToReplayNow =
                     canReplayMessages() ? getMessagesToReplayNow(messagesToRead, bytesToRead) : Collections.emptySet();
+            // The replays a yield gives up, to run instead when a normal-read guard then refuses.
+            Set<Position> yieldedReplays = Collections.emptySet();
+            if (!messagesToReplayNow.isEmpty() && shouldYieldToNormalRead()) {
+                // Replays have postponed the normal read for longer than the configured bound while
+                // entries are waiting: this round reads from the cursor instead (the branch below), and
+                // the replays that are due now stay queued for the next rounds.
+                log.debug()
+                        .attr("messagesToReplay", messagesToReplayNow.size())
+                        .log("Yield to the normal read postponed by replays");
+                // Keep the capped selection for the fallback that runs when a normal-read guard
+                // refuses after the yield decision. Running all replay positions there would bypass
+                // the read batch/size caps and the Key_Shared replay filter.
+                yieldedReplays = messagesToReplayNow;
+                messagesToReplayNow = Collections.emptySet();
+            } else if (messagesToReplayNow.isEmpty()) {
+                // A round without replays ends the postponement by replays, whether or not the
+                // normal read can be scheduled now: the next storm gets the full bound again.
+                normalReadStarved = false;
+            }
             if (!messagesToReplayNow.isEmpty()) {
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] Schedule replay of {} messages for {} consumers", name,
-                            messagesToReplayNow.size(), consumerList.size());
-                }
-                havePendingReplayRead = true;
-                updateMinReplayedPosition();
-                Set<? extends Position> deletedMessages = topic.isDelayedDeliveryEnabled()
-                        ? asyncReplayEntriesInOrder(messagesToReplayNow)
-                        : asyncReplayEntries(messagesToReplayNow);
-                // clear already acked positions from replay bucket
-                deletedMessages.forEach(position -> redeliveryMessages.remove(position.getLedgerId(),
-                        position.getEntryId()));
-                // if all the entries are acked-entries and cleared up from redeliveryMessages, try to read
-                // next entries as readCompletedEntries-callback was never called
-                if ((messagesToReplayNow.size() - deletedMessages.size()) == 0) {
-                    havePendingReplayRead = false;
-                    readMoreEntriesAsync();
-                }
+                scheduleReplayRead(messagesToReplayNow);
             } else if (BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.get(this) == TRUE) {
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] Dispatcher read is blocked due to unackMessages {} reached to max {}", name,
-                            totalUnackedMessages, topic.getMaxUnackedMessagesOnSubscription());
+                if (!scheduleYieldedReplays(yieldedReplays)) {
+                    log.debug()
+                            .attr("totalUnackedMessages", totalUnackedMessages)
+                            .attr("maxUnackedMessagesOnSubscription", topic.getMaxUnackedMessagesOnSubscription())
+                            .log("Dispatcher read is blocked due to unackMessages reached to max");
                 }
             } else if (doesntHavePendingRead()) {
                 if (!isNormalReadAllowed()) {
-                    handleNormalReadNotAllowed();
-                    return;
-                }
-                if (shouldPauseOnAckStatePersist(ReadType.Normal)) {
-                    if (log.isDebugEnabled()) {
-                        log.debug("[{}] [{}] Skipping read for the topic, Due to blocked on ack state persistent.",
-                                topic.getName(), getSubscriptionName());
+                    if (!scheduleYieldedReplays(yieldedReplays)) {
+                        handleNormalReadNotAllowed();
                     }
                     return;
                 }
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] Schedule read of {} messages for {} consumers", name, messagesToRead,
-                            consumerList.size());
+                if (shouldPauseOnAckStatePersist(ReadType.Normal)) {
+                    if (!scheduleYieldedReplays(yieldedReplays)) {
+                        log.debug("Skipping read due to blocked on ack state persistent");
+                    }
+                    return;
                 }
+                log.debug()
+                        .attr("messagesToRead", messagesToRead)
+                        .attr("consumersCount", consumerList.size())
+                        .log("Schedule read of messages");
                 havePendingRead = true;
-                updateMinReplayedPosition();
+                normalReadStarved = false;
+                boolean readStarted = false;
+                try {
+                    // Building and composing the skip predicate runs inside the guarded block:
+                    // it can throw (a subclass's predicate construction, for example), and a
+                    // failure after havePendingRead was set would otherwise leave the flag set
+                    // forever with no read submitted and no callback to clear it.
+                    Predicate<Position> skipCondition = createReadEntriesSkipConditionForNormalRead();
+                    if (!yieldedReplays.isEmpty()) {
+                        // The replays this round gave up keep ownership of their positions for this
+                        // read. A due delayed entry drained from the tracker into the replay queue is
+                        // no longer in the tracker, and a concurrent replay dispatch can remove it
+                        // from the queue before the read's skip predicate sees it: checking the live
+                        // queue and the positions removed since the read started covers both, while
+                        // avoiding a snapshot of the whole replay queue at yield time.
+                        ConcurrentLongPairSet replayRemoved = ConcurrentLongPairSet.newBuilder()
+                                .expectedItems(Math.max(yieldedReplays.size(), 16))
+                                .concurrencyLevel(2)
+                                .build();
+                        replayRemovedDuringYieldedRead = replayRemoved;
+                        Predicate<Position> replayOwned = position ->
+                                redeliveryMessages.contains(position.getLedgerId(), position.getEntryId())
+                                || replayRemoved.contains(position.getLedgerId(), position.getEntryId());
+                        skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
+                    }
+                    updateMinReplayedPosition();
+                    onReadStarted(ReadType.Normal);
+                    readStarted = true;
 
-                messagesToRead = Math.min(messagesToRead, getMaxEntriesReadLimit());
-                cursor.asyncReadEntriesWithSkipOrWait(messagesToRead, bytesToRead, this, ReadType.Normal,
-                        topic.getMaxReadPosition(), createReadEntriesSkipConditionForNormalRead());
-            } else {
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] Cannot schedule next read until previous one is done", name);
+                    messagesToRead = Math.min(messagesToRead, getMaxEntriesReadLimit());
+                    cursor.asyncReadEntriesWithSkipOrWait(messagesToRead, bytesToRead, this, ReadType.Normal,
+                            topic.getMaxReadPosition(), skipCondition);
+                } catch (Throwable failure) {
+                    // Nothing else would ever clear the flag after this failure (issue #26454).
+                    handleReadSchedulingFailure(failure, ReadType.Normal, readStarted);
                 }
+            } else if (!scheduleYieldedReplays(yieldedReplays)) {
+                log.debug("Cannot schedule next read until previous one is done");
             }
         } else {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Consumer buffer is full, pause reading", name);
-            }
+            log.debug("Consumer buffer is full, pause reading");
         }
     }
 
-    protected Predicate<Position> createReadEntriesSkipConditionForNormalRead() {
+    private void scheduleReplayRead(Set<Position> messagesToReplayNow) {
+        log.debug()
+                .attr("messagesToReplay", messagesToReplayNow.size())
+                .attr("consumerCount", consumerList.size())
+                .log("Schedule replay of messages for consumers");
+        markNormalReadStarved();
+        havePendingReplayRead = true;
+        Set<? extends Position> deletedMessages;
+        boolean readStarted = false;
+        try {
+            updateMinReplayedPosition();
+            onReadStarted(ReadType.Replay);
+            readStarted = true;
+            deletedMessages = topic.isDelayedDeliveryEnabled()
+                    ? asyncReplayEntriesInOrder(messagesToReplayNow)
+                    : asyncReplayEntries(messagesToReplayNow);
+        } catch (Throwable failure) {
+            // Nothing else would ever clear the flag after this failure (issue #26454).
+            handleReadSchedulingFailure(failure, ReadType.Replay, readStarted);
+            return;
+        }
+        // clear already acked positions from replay bucket
+        deletedMessages.forEach(position -> removeFromReplayQueue(position.getLedgerId(), position.getEntryId()));
+        if ((messagesToReplayNow.size() - deletedMessages.size()) == 0) {
+            // The completion of an empty replay goes through the backoff path, because no entry
+            // was processed; the next read is scheduled here instead, without a delay
+            readMoreEntriesAsync();
+        }
+    }
+
+    /**
+     * Runs the replays a yield gave up when a normal-read guard refused after the yield decision,
+     * so the round still reads; false when there were none.
+     */
+    private boolean scheduleYieldedReplays(Set<Position> yieldedReplays) {
+        if (yieldedReplays.isEmpty()) {
+            return false;
+        }
+        scheduleReplayRead(yieldedReplays);
+        return true;
+    }
+
+    /**
+     * Handles a failure that happens between setting the pending read flag and the submission of the
+     * read returning, including errors such as {@link OutOfMemoryError} which are not handled
+     * anywhere else on this path. Without this recovery no completion would ever clear the flag and
+     * the dispatcher would stop reading until the topic is unloaded (issue #26454).
+     *
+     * <p>The recovery is best-effort: the failure may also come from inside the managed cursor after
+     * it already took over the read, in which case cursor-side state, such as the pending read
+     * operations counter, can still be left behind. {@code onReadEnded} is only notified when
+     * {@code onReadStarted} was reached, to keep the read-started/read-ended notifications paired.
+     */
+    private void handleReadSchedulingFailure(Throwable failure, ReadType readType, boolean readStarted) {
+        if (readType == ReadType.Normal) {
+            havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
+            // The failure may have happened after the read was already registered inside the
+            // managed cursor to wait for new entries: cancel it so the cleared flag cannot leave
+            // the cursor waiting.
+            cursor.cancelPendingReadRequest();
+        } else {
+            havePendingReplayRead = false;
+        }
+        if (readStarted) {
+            onReadEnded(readType);
+        }
+        log.error()
+                .attr("readType", readType)
+                .exception(failure)
+                .log("Failed to schedule read of messages");
+        scheduleReadEntriesWithDelay(new ManagedLedgerException(failure), readType,
+                readFailureBackoff.next().toMillis());
+    }
+
+    protected synchronized Predicate<Position> createReadEntriesSkipConditionForNormalRead() {
         Predicate<Position> skipCondition = null;
         // Filter out and skip read delayed messages exist in DelayedDeliveryTracker
         if (delayedDeliveryTracker.isPresent()) {
@@ -491,8 +679,95 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         return true;
     }
 
+    /** The current time of the postponement bound; overridable so tests control it. */
+    protected long currentTimeNanos() {
+        return System.nanoTime();
+    }
+
+    /** Overrides the bound for tests that enable it on a dispatcher created from the default config. */
+    @VisibleForTesting
+    void setMaxReplayPriorityDurationInMillisForTesting(int maxReplayPriorityDurationInMillis) {
+        this.maxReplayPriorityDurationNanos = TimeUnit.MILLISECONDS.toNanos(maxReplayPriorityDurationInMillis);
+    }
+
+    /**
+     * Whether replays have postponed the normal read for longer than
+     * {@code dispatcherMaxReplayPriorityDurationInMillis} while readable entries are waiting. The
+     * postponement is only counted while a normal read would deliver entries: a read issued
+     * without any would only park a waiting read.
+     */
+    private boolean shouldYieldToNormalRead() {
+        if (maxReplayPriorityDurationNanos == 0 || !normalReadStarved) {
+            return false;
+        }
+        if (!hasReadableEntries()) {
+            // The postponement ended at the tail: the next entry starts a fresh clock.
+            normalReadStarved = false;
+            return false;
+        }
+        // Yield only to a normal read that will really be scheduled. Otherwise the replays must
+        // keep running: for Key_Shared they are what brings the look-ahead queue back under its
+        // limit, and a pending normal read lets replays run alongside it.
+        if (!canScheduleNormalReadNow()) {
+            return false;
+        }
+        return currentTimeNanos() - normalReadStarvedSinceNanos >= maxReplayPriorityDurationNanos;
+    }
+
+    private boolean canScheduleNormalReadNow() {
+        return BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.get(this) != TRUE
+                && doesntHavePendingRead()
+                && isNormalReadAllowed()
+                && !shouldPauseOnAckStatePersist(ReadType.Normal);
+    }
+
+    private boolean hasReadableEntries() {
+        // hasMoreEntries() ignores the transaction max read position, which can hold the entries
+        // behind the cursor back from a normal read.
+        return cursor.hasMoreEntries() && cursor.getReadPosition().compareTo(topic.getMaxReadPosition()) <= 0;
+    }
+
+    /** Starts the clock of the normal read's postponement, on the first replay round that postpones it. */
+    private void markNormalReadStarved() {
+        if (maxReplayPriorityDurationNanos == 0 || normalReadStarved || !hasReadableEntries()) {
+            return;
+        }
+        normalReadStarved = true;
+        normalReadStarvedSinceNanos = currentTimeNanos();
+    }
+
     private void updateMinReplayedPosition() {
         minReplayedPosition = getFirstPositionInReplay().orElse(null);
+    }
+
+    /**
+     * Called under the dispatcher's monitor when a normal or a replay read starts. A normal read and a replay read
+     * can be in flight at the same time. With the default direct dispatch, a read of a type doesn't start before the
+     * previous read of the same type was dispatched; with {@code dispatcherDispatchMessagesInSubscriptionThread}, it
+     * can start while the previous one's dispatch is still queued, see {@link #onDispatchQueued(ReadType)}. A read
+     * ends with the dispatch of its entries, in {@link #trySendMessagesToConsumers(ReadType, List)}, or with
+     * {@link #onReadEnded(ReadType)}.
+     */
+    protected void onReadStarted(ReadType readType) {
+    }
+
+    /**
+     * Called under the dispatcher's monitor when a completed read's dispatch is queued on the subscription's thread,
+     * with {@code dispatcherDispatchMessagesInSubscriptionThread}.
+     */
+    protected void onDispatchQueued(ReadType readType) {
+    }
+
+    /** Called under the dispatcher monitor when a queued dispatch is discarded before it starts. */
+    protected void onDispatchDiscarded(ReadType readType) {
+        onReadEnded(readType);
+    }
+
+    /**
+     * Called under the dispatcher's monitor when a read ends without its entries being dispatched: it failed, was
+     * cancelled, read only deleted entries, or completed after every consumer disconnected.
+     */
+    protected void onReadEnded(ReadType readType) {
     }
 
     private boolean shouldPauseOnAckStatePersist(ReadType readType) {
@@ -515,14 +790,14 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     protected synchronized void reScheduleReadWithBackoff() {
-        reScheduleReadInMs(retryBackoff.next());
+        reScheduleReadInMs(retryBackoff.next().toMillis());
     }
 
     protected void reScheduleReadInMs(long readAfterMs) {
         if (isRescheduleReadInProgress.compareAndSet(false, true)) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] [{}] Reschedule message read in {} ms", topic.getName(), name, readAfterMs);
-            }
+            log.debug()
+                    .attr("readAfterMs", readAfterMs)
+                    .log("Reschedule message read");
             Runnable runnable = () -> {
                 isRescheduleReadInProgress.set(false);
                 readMoreEntries();
@@ -537,7 +812,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     // left pair is messagesToRead, right pair is bytesToRead
     protected Pair<Integer, Long> calculateToRead(int currentTotalAvailablePermits) {
-        int messagesToRead = Math.min(currentTotalAvailablePermits, readBatchSize);
+        int maxReadBatchSize = Math.min(readBatchSize, serviceConfig.getDispatcherMaxReadBatchSize());
+        int messagesToRead = Math.min(currentTotalAvailablePermits, maxReadBatchSize);
         long bytesToRead = serviceConfig.getDispatcherMaxReadSizeBytes();
 
         Consumer c = getRandomConsumer();
@@ -546,15 +822,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             int avgMessagesPerEntry = Math.max(1, c.getAvgMessagesPerEntry());
             messagesToRead = Math.min(
                     (int) Math.ceil(currentTotalAvailablePermits * 1.0 / avgMessagesPerEntry),
-                    readBatchSize);
-        }
-
-        if (!isConsumerWritable()) {
-            // If the connection is not currently writable, we issue the read request anyway, but for a single
-            // message. The intent here is to keep use the request as a notification mechanism while avoiding to
-            // read and dispatch a big batch of messages which will need to wait before getting written to the
-            // socket.
-            messagesToRead = 1;
+                    maxReadBatchSize);
         }
 
         // throttle only if: (1) cursor is not active (or flag for throttle-nonBacklogConsumer is enabled) bcz
@@ -574,9 +842,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
 
         if (havePendingReplayRead) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Skipping replay while awaiting previous read to complete", name);
-            }
+            log.debug("Skipping replay while awaiting previous read to complete");
             return Pair.of(-1, -1L);
         }
 
@@ -605,6 +871,31 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     @Override
+    public void markDeletePositionMoveForward() {
+        markDeletePositionMoveForward(true);
+    }
+
+    protected void markDeletePositionMoveForward(boolean removePendingAcks) {
+        Position markDeletePosition = cursor.getMarkDeletedPosition();
+        if (markDeletePosition != null) {
+            synchronized (this) {
+                // Replay positions and sticky-key hash counts must be updated under the dispatcher lock.
+                redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
+                if (!removePendingAcks) {
+                    return;
+                }
+                // removeConsumer debits a removed consumer's unacked messages under the same lock. Holding it here
+                // keeps a consumer that removeConsumer has already debited from being debited again for the same
+                // pending acks: consumerList only holds consumers that are still registered.
+                for (Consumer consumer : consumerList) {
+                    consumer.removePendingAcksUpToPositionAndDecrementUnacked(
+                            markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
+                }
+            }
+        }
+    }
+
+    @Override
     public synchronized boolean canUnsubscribe(Consumer consumer) {
         return consumerList.size() == 1 && consumerSet.contains(consumer);
     }
@@ -615,16 +906,36 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         IS_CLOSED_UPDATER.set(this, TRUE);
 
         Optional<DelayedDeliveryTracker> delayedDeliveryTracker;
+        CompletableFuture<Void> createFuture;
         synchronized (this) {
             delayedDeliveryTracker = this.delayedDeliveryTracker;
             this.delayedDeliveryTracker = Optional.empty();
+            createFuture = this.delayedDeliveryTrackerCreateFuture;
+            this.delayedDeliveryTrackerCreateFuture = null;
+            delayedDeliveryTrackerRecoverySkipFuture = null;
+            delayedDeliveryTrackerCreateFailureFuture = null;
+            delayedDeliveryTrackerClearPending = false;
+            messagesPendingDelayedDeliveryTracker.clear();
         }
 
-        delayedDeliveryTracker.ifPresent(DelayedDeliveryTracker::close);
+        if (createFuture != null) {
+            // Releases a waiting clearDelayedMessages(). A tracker whose creation completes later is closed.
+            createFuture.complete(null);
+        }
+        CompletableFuture<Void> closeTrackerFuture = delayedDeliveryTracker
+                .map(DelayedDeliveryTracker::closeAsync)
+                .orElseGet(() -> CompletableFuture.completedFuture(null));
         dispatchRateLimiter.ifPresent(DispatchRateLimiter::close);
 
-        return disconnectConsumers
-                ? disconnectAllConsumers(false, assignedBrokerLookupData) : CompletableFuture.completedFuture(null);
+        return closeTrackerFuture.thenCompose(__ -> {
+            if (!disconnectConsumers) {
+                return CompletableFuture.completedFuture(null);
+            }
+            // A pending tracker close can resume on another thread. Use the same lock order as consumer removal.
+            synchronized (subscription) {
+                return disconnectAllConsumers(false, assignedBrokerLookupData);
+            }
+        });
     }
 
     @Override
@@ -644,9 +955,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     @Override
-    protected void cancelPendingRead() {
+    protected synchronized void cancelPendingRead() {
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
+            onReadEnded(ReadType.Normal);
         }
     }
 
@@ -672,39 +985,52 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     @Override
+    protected void onEntryRescheduled(MessageMetadata msgMetadata, Consumer consumer) {
+        // The assignor dropped the uuid of a last chunk when it assigned the chunk. The chunk is replayed, and the
+        // replay must go to the consumer that holds the earlier chunks. Key_Shared does not use the assignor.
+        if (msgMetadata != null && getType() == SubType.Shared) {
+            assignor.pinLastChunk(msgMetadata, consumer);
+        }
+    }
+
+    @Override
     public final synchronized void readEntriesComplete(List<Entry> entries, Object ctx) {
         ReadType readType = (ReadType) ctx;
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
         } else {
             havePendingReplayRead = false;
         }
 
         if (readBatchSize < serviceConfig.getDispatcherMaxReadBatchSize()) {
             int newReadBatchSize = Math.min(readBatchSize * 2, serviceConfig.getDispatcherMaxReadBatchSize());
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Increasing read batch size from {} to {}", name, readBatchSize, newReadBatchSize);
-            }
+            log.debug()
+                    .attr("readBatchSize", readBatchSize)
+                    .attr("newReadBatchSize", newReadBatchSize)
+                    .log("Increasing read batch size from to");
 
             readBatchSize = newReadBatchSize;
         }
 
         readFailureBackoff.reduceToHalf();
 
-        if (shouldRewindBeforeReadingOrReplaying && readType == ReadType.Normal) {
-            // All consumers got disconnected before the completion of the read operation
+        if (shouldRewindBeforeReadingOrReplaying) {
+            // All consumers got disconnected before the completion of the read operation. A replay read's entries
+            // are discarded too: the redelivery queue was cleared, and the rewind reads them again. The next read
+            // rewinds the cursor once no read is pending.
             entries.forEach(Entry::release);
-            cursor.rewind();
-            shouldRewindBeforeReadingOrReplaying = false;
+            onReadEnded(readType);
             readMoreEntriesAsync();
             return;
         }
 
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] Distributing {} messages to {} consumers", name, entries.size(), consumerList.size());
-        }
+        log.debug()
+                .attr("entryCount", entries.size())
+                .attr("consumerCount", consumerList.size())
+                .log("Distributing messages to consumers");
 
-        long totalBytesSize = entries.stream().mapToLong(Entry::getLength).sum();
+        long totalBytesSize = getTotalBytesSize(entries);
         updatePendingBytesToDispatch(totalBytesSize);
 
         // dispatch messages to a separate thread, but still in order for this subscription
@@ -714,6 +1040,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             // setting sendInProgress here, because sendMessagesToConsumers will be executed
             // in a separate thread, and we want to prevent more reads
             acquireSendInProgress();
+            onDispatchQueued(readType);
+            pendingDispatches++;
             dispatchMessagesThread.execute(() -> {
                 handleSendingMessagesAndReadingMore(readType, entries, false, totalBytesSize);
             });
@@ -725,18 +1053,41 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     private synchronized void handleSendingMessagesAndReadingMore(ReadType readType, List<Entry> entries,
                                                                   boolean needAcquireSendInProgress,
                                                                   long totalBytesSize) {
-        boolean triggerReadingMore = sendMessagesToConsumers(readType, entries, needAcquireSendInProgress);
+        boolean triggerReadingMore;
+        try {
+            if (shouldRewindBeforeReadingOrReplaying) {
+                // All consumers disconnected after this read queued its dispatch. The rewind will read its entries
+                // again, so don't send them to the replacement consumer as well.
+                entries.forEach(Entry::release);
+                onDispatchDiscarded(readType);
+                releaseSendInProgress();
+                readMoreEntriesAsync();
+                return;
+            }
+            triggerReadingMore = sendMessagesToConsumers(readType, entries, needAcquireSendInProgress);
+        } finally {
+            if (!needAcquireSendInProgress) {
+                pendingDispatches--;
+            }
+            updatePendingBytesToDispatch(-totalBytesSize);
+        }
         int entriesProcessed = lastNumberOfEntriesProcessed;
-        updatePendingBytesToDispatch(-totalBytesSize);
         boolean canReadMoreImmediately = false;
         if (entriesProcessed > 0 || skipNextBackoff) {
-            // Reset the backoff when messages were processed
+            // Reset the backoff when messages were processed or nothing was read: an empty read is
+            // not a failure to retry with a delay - for example the replay of positions that were
+            // all acknowledged meanwhile completes with no entries
             retryBackoff.reset();
             // Reset the possible flag to skip the backoff delay
             skipNextBackoff = false;
             canReadMoreImmediately = true;
         }
         if (triggerReadingMore) {
+            if (entriesProcessed == 0 && !isConsumerWritable()) {
+                // An in-flight read can finish after the channel becomes unwritable. Wait for the
+                // writable notification instead of polling the same backpressured consumers.
+                return;
+            }
             if (canReadMoreImmediately) {
                 // Call readMoreEntries in the same thread to trigger the next read
                 readMoreEntries();
@@ -756,7 +1107,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     protected synchronized boolean isSendInProgress() {
-        return sendInProgress;
+        return sendInProgress || pendingDispatches > 0;
     }
 
     protected final synchronized boolean sendMessagesToConsumers(ReadType readType, List<Entry> entries,
@@ -804,7 +1155,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 entries.set(i, entryAndMetadata);
             }
             if (metadata != null) {
-                remainingMessages += metadata.getNumMessagesInBatch();
+                remainingMessages += getNumMessagesInBatch(metadata, entry.getDataBuffer());
                 if (!hasChunk && metadata.hasUuid()) {
                     hasChunk = true;
                 }
@@ -827,20 +1178,13 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         while (entriesToDispatch > 0 && isAtleastOneConsumerAvailable()) {
             Consumer c = getNextConsumer();
             if (c == null) {
-                // Do nothing, cursor will be rewind at reconnection
-                log.info("[{}] rewind because no available consumer found from total {}", name, consumerList.size());
-                entries.subList(start, entries.size()).forEach(Entry::release);
-                cursor.rewind();
-                lastNumberOfEntriesProcessed = (int) totalEntriesProcessed;
-                return false;
+                // Writability can change after the availability check. Preserve the remaining positions
+                // for replay instead of rewinding entries already sent to other consumers.
+                break;
             }
             // round-robin dispatch batch size for this consumer
-            int availablePermits = c.isWritable() ? c.getAvailablePermits() : 1;
-            if (log.isDebugEnabled() && !c.isWritable()) {
-                log.debug("[{}-{}] consumer is not writable. dispatching only 1 message to {}; "
-                                + "availablePermits are {}", topic.getName(), name,
-                        c, c.getAvailablePermits());
-            }
+            // Once selected, queue this bounded batch even if a write changes channel writability.
+            int availablePermits = c.getAvailablePermits();
 
             int maxEntriesInThisBatch = getMaxEntriesInThisBatch(
                     remainingMessages, c.getMaxUnackedMessages(), c.getUnackedMessages(), avgBatchSizePerMsg,
@@ -852,7 +1196,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             // remove positions first from replay list first : sendMessages recycles entries
             if (readType == ReadType.Replay) {
                 entriesForThisConsumer.forEach(entry -> {
-                    redeliveryMessages.remove(entry.getLedgerId(), entry.getEntryId());
+                    removeFromReplayQueue(entry.getLedgerId(), entry.getEntryId());
                 });
             }
 
@@ -861,10 +1205,34 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entriesForThisConsumer.size());
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entriesForThisConsumer.size());
 
-            totalEntries += filterEntriesForConsumer(metadataArray, start,
-                    entriesForThisConsumer, batchSizes, sendMessageInfo, batchIndexesAcks, cursor,
-                    readType == ReadType.Replay, c);
+            int batchEnd = start + entriesForThisConsumer.size();
+            try {
+                totalEntries += filterEntriesForConsumer(metadataArray, start,
+                        entriesForThisConsumer, batchSizes, sendMessageInfo, batchIndexesAcks, cursor,
+                        readType == ReadType.Replay, c);
+            } catch (Throwable t) {
+                log.error()
+                        .attr("subscription", subscription.getName())
+                        .exception(t)
+                        .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
+                // The read completion only logs this failure: without handling it here, no new read would be
+                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
+                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
+                // redelivery by the filter handling itself; replay the entries that still hold memory.
+                // The batches already handed off to consumers in the previous iterations still count against the
+                // dispatch rate: charge their quota like the normal exit does. The replayed entries are not
+                // counted as delivered. The consumer handoff that recycles the pooled batch metadata never
+                // happened, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                replayUndispatchedEntries(entriesForThisConsumer);
+                replayUndispatchedEntries(entries.subList(batchEnd, entries.size()));
+                return true;
+            }
             totalEntriesProcessed += entriesForThisConsumer.size();
+            // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
+            int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
 
             c.sendMessages(entriesForThisConsumer, batchSizes, batchIndexesAcks, sendMessageInfo.getTotalMessages(),
                     sendMessageInfo.getTotalBytes(), sendMessageInfo.getTotalChunkedMessages(), redeliveryTracker);
@@ -873,13 +1241,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             remainingMessages -= msgSent;
             start += maxEntriesInThisBatch;
             entriesToDispatch -= maxEntriesInThisBatch;
-            TOTAL_AVAILABLE_PERMITS_UPDATER.addAndGet(this,
-                    -(msgSent - batchIndexesAcks.getTotalAckedIndexCount()));
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Added -({} minus {}) permits to TOTAL_AVAILABLE_PERMITS_UPDATER in "
-                                + "PersistentDispatcherMultipleConsumers",
-                        name, msgSent, batchIndexesAcks.getTotalAckedIndexCount());
-            }
+            TOTAL_AVAILABLE_PERMITS_UPDATER.addAndGet(this, -(msgSent - totalAckedIndexCount));
+            log.debug()
+                    .attr("msgSent", msgSent)
+                    .attr("totalAckedIndexCount", totalAckedIndexCount)
+                    .log("Added permits to TOTAL_AVAILABLE_PERMITS_UPDATER");
             totalMessagesSent += sendMessageInfo.getTotalMessages();
             totalBytesSent += sendMessageInfo.getTotalBytes();
         }
@@ -888,10 +1254,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
 
         if (entriesToDispatch > 0) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] No consumers found with available permits, storing {} positions for later replay", name,
-                        entries.size() - start);
-            }
+            log.debug()
+                    .attr("pending", entries.size() - start)
+                    .log("No consumers found with available permits, storing positions for later replay");
             entries.subList(start, entries.size()).forEach(this::addEntryToReplay);
         }
 
@@ -928,6 +1293,19 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         return addedToReplay;
     }
 
+    /**
+     * Put the entries that were not dispatched back to the replay list, so that a following replay read delivers
+     * them. Null entries were already settled by the entry filter handling: they were released and their outcome
+     * (acknowledge or redelivery) was recorded, so only their settlement must survive, not a replay.
+     */
+    protected void replayUndispatchedEntries(List<? extends Entry> entries) {
+        for (Entry entry : entries) {
+            if (entry != null) {
+                addEntryToReplay(entry);
+            }
+        }
+    }
+
     private boolean sendChunkedMessagesToConsumers(ReadType readType,
                                                    List<Entry> entries,
                                                    MessageMetadata[] metadataArray) {
@@ -936,22 +1314,30 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             originalEntryAndMetadataList.add(EntryAndMetadata.create(entries.get(i), metadataArray[i]));
         }
 
+        // On a normal read, an orphan chunk after the first replay position goes back to replay: its first chunk
+        // may be waiting there, see SharedConsumerAssignor#assign
+        final Position firstReplayPosition = readType == ReadType.Normal
+                ? redeliveryMessages.getFirstPositionInReplay().orElse(null) : null;
         final Map<Consumer, List<EntryAndMetadata>> assignResult =
-                assignor.assign(originalEntryAndMetadataList, consumerList.size());
+                assignor.assign(originalEntryAndMetadataList, consumerList.size(), firstReplayPosition);
         long totalMessagesSent = 0;
         long totalBytesSent = 0;
         long totalEntries = 0;
         long totalEntriesProcessed = 0;
         final AtomicInteger numConsumers = new AtomicInteger(assignResult.size());
         boolean notifyAddedToReplay = false;
-        for (Map.Entry<Consumer, List<EntryAndMetadata>> current : assignResult.entrySet()) {
+        final Iterator<Map.Entry<Consumer, List<EntryAndMetadata>>> assignIterator =
+                assignResult.entrySet().iterator();
+        while (assignIterator.hasNext()) {
+            final Map.Entry<Consumer, List<EntryAndMetadata>> current = assignIterator.next();
             final Consumer consumer = current.getKey();
             final List<EntryAndMetadata> entryAndMetadataList = current.getValue();
             final int messagesForC = Math.min(consumer.getAvailablePermits(), entryAndMetadataList.size());
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] select consumer {} with messages num {}, read type is {}",
-                        name, consumer.consumerName(), messagesForC, readType);
-            }
+            log.debug()
+                    .attr("consumerName", consumer.consumerName())
+                    .attr("messagesForC", messagesForC)
+                    .attr("readType", readType)
+                    .log("select consumer with messages num, read type is");
             if (messagesForC < entryAndMetadataList.size()) {
                 for (int i = messagesForC; i < entryAndMetadataList.size(); i++) {
                     final EntryAndMetadata entry = entryAndMetadataList.get(i);
@@ -965,15 +1351,45 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             }
             if (readType == ReadType.Replay) {
                 entryAndMetadataList.stream().limit(messagesForC)
-                        .forEach(e -> redeliveryMessages.remove(e.getLedgerId(), e.getEntryId()));
+                        .forEach(e -> removeFromReplayQueue(e.getLedgerId(), e.getEntryId()));
             }
             final SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             final EntryBatchSizes batchSizes = EntryBatchSizes.get(messagesForC);
             final EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(messagesForC);
 
-            totalEntries += filterEntriesForConsumer(entryAndMetadataList, batchSizes, sendMessageInfo,
-                    batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            try {
+                totalEntries += filterEntriesForConsumer(entryAndMetadataList, batchSizes, sendMessageInfo,
+                        batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            } catch (Throwable t) {
+                log.error()
+                        .attr("subscription", subscription.getName())
+                        .exception(t)
+                        .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
+                // The read completion only logs this failure: without handling it here, no new read would be
+                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
+                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
+                // redelivery by the filter handling itself; replay the entries that still hold memory, including
+                // those assigned to the consumers that were not reached yet.
+                // The batches already handed off to consumers keep counting against the dispatch rate, as on the
+                // normal exit. The consumer handoff that recycles the pooled batch metadata never happened for
+                // this consumer, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                // The assignor dropped the uuid of a chunked message when it assigned its last chunk: pin the
+                // replayed chunks to their consumer again, so that they are not dispatched as orphan chunks
+                assignor.restoreUuidMapping(consumer, entryAndMetadataList);
+                replayUndispatchedEntries(entryAndMetadataList);
+                while (assignIterator.hasNext()) {
+                    final Map.Entry<Consumer, List<EntryAndMetadata>> notReached = assignIterator.next();
+                    assignor.restoreUuidMapping(notReached.getKey(), notReached.getValue());
+                    replayUndispatchedEntries(notReached.getValue());
+                }
+                return true;
+            }
             totalEntriesProcessed += entryAndMetadataList.size();
+            // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
+            final int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
             consumer.sendMessages(entryAndMetadataList, batchSizes, batchIndexesAcks,
                     sendMessageInfo.getTotalMessages(), sendMessageInfo.getTotalBytes(),
                     sendMessageInfo.getTotalChunkedMessages(), getRedeliveryTracker()
@@ -984,7 +1400,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             });
 
             TOTAL_AVAILABLE_PERMITS_UPDATER.getAndAdd(this,
-                    -(sendMessageInfo.getTotalMessages() - batchIndexesAcks.getTotalAckedIndexCount()));
+                    -(sendMessageInfo.getTotalMessages() - totalAckedIndexCount));
             totalMessagesSent += sendMessageInfo.getTotalMessages();
             totalBytesSent += sendMessageInfo.getTotalBytes();
         }
@@ -998,19 +1414,27 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public synchronized void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-
         ReadType readType = (ReadType) ctx;
-        long waitTimeMillis = readFailureBackoff.next();
+        // Clear the pending read flag before anything that might throw, as readEntriesComplete does:
+        // if this callback dies midway, nothing would ever clear the flag again and the dispatcher
+        // would stall until the topic is unloaded (issue #26454).
+        if (readType == ReadType.Normal) {
+            havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
+        } else {
+            havePendingReplayRead = false;
+        }
+        onReadEnded(readType);
+
+        long waitTimeMillis = readFailureBackoff.next().toMillis();
 
         // Do not keep reading more entries if the cursor is already closed.
         if (exception instanceof ManagedLedgerException.CursorAlreadyClosedException) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Cursor is already closed, skipping read more entries", cursor.getName());
-            }
+            log.debug("Cursor is already closed, skipping read more entries");
             // Set the wait time to -1 to avoid rescheduling the read.
             waitTimeMillis = -1;
         } else if (exception instanceof NoMoreEntriesToReadException) {
-            if (cursor.getNumberOfEntriesInBacklog(false) == 0) {
+            if (!cursor.hasBacklog(false)) {
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumerList);
@@ -1018,33 +1442,31 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
                 || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Error reading transaction entries : {}, Read Type {} - Retrying to read in {} seconds",
-                        name, exception.getMessage(), readType, waitTimeMillis / 1000.0);
-            }
+            log.debug()
+                    .exceptionMessage(exception)
+                    .attr("readType", readType)
+                    .attr("retryInSeconds", waitTimeMillis / 1000.0)
+                    .log("Error reading transaction entries - Retrying to read");
         } else if (!(exception instanceof TooManyRequestsException)) {
-            log.error("[{}] Error reading entries at {} : {}, Read Type {} - Retrying to read in {} seconds", name,
-                    cursor.getReadPosition(), exception.getMessage(), readType, waitTimeMillis / 1000.0);
+            log.error()
+                    .attr("readPosition", cursor.getReadPosition())
+                    .exceptionMessage(exception)
+                    .attr("readType", readType)
+                    .attr("retryInSeconds", waitTimeMillis / 1000.0)
+                    .log("Error reading entries - Retrying to read");
         } else {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Error reading entries at {} : {}, Read Type {} - Retrying to read in {} seconds", name,
-                        cursor.getReadPosition(), exception.getMessage(), readType, waitTimeMillis / 1000.0);
-            }
+            log.debug()
+                    .attr("readPosition", cursor.getReadPosition())
+                    .exceptionMessage(exception)
+                    .attr("readType", readType)
+                    .attr("retryInSeconds", waitTimeMillis / 1000.0)
+                    .log("Error reading entries - Retrying to read");
         }
 
-        if (shouldRewindBeforeReadingOrReplaying) {
-            shouldRewindBeforeReadingOrReplaying = false;
-            cursor.rewind();
-        }
-
-        if (readType == ReadType.Normal) {
-            havePendingRead = false;
-        } else {
-            havePendingReplayRead = false;
-            if (exception instanceof ManagedLedgerException.InvalidReplayPositionException) {
-                Position markDeletePosition = cursor.getMarkDeletedPosition();
-                redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
-            }
+        if (readType == ReadType.Replay
+                && exception instanceof ManagedLedgerException.InvalidReplayPositionException) {
+            Position markDeletePosition = cursor.getMarkDeletedPosition();
+            redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
         }
 
         readBatchSize = serviceConfig.getDispatcherMinReadBatchSize();
@@ -1062,10 +1484,13 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 // another scheduled read, otherwise we'd be stuck until
                 // more messages are published.
                 if (!havePendingRead || readType == ReadType.Replay) {
-                    log.info("[{}] Retrying read operation", name);
+                    log.info("Retrying read operation");
                     readMoreEntries();
                 } else {
-                    log.info("[{}] Skipping read retry: havePendingRead {}", name, havePendingRead, e);
+                    log.info()
+                            .attr("havePendingRead", havePendingRead)
+                            .exception(e)
+                            .log("Skipping read retry: havePendingRead");
                 }
             }
         }, waitTimeMillis, TimeUnit.MILLISECONDS);
@@ -1096,7 +1521,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             return 0;
         }
         for (Consumer consumer : consumerList) {
-            if (consumer != null && !consumer.isBlocked() && consumer.cnx().isActive()) {
+            if (consumer != null && !consumer.isBlocked() && consumer.cnx().isActive() && consumer.isWritable()) {
                 int availablePermits = consumer.getAvailablePermits();
                 if (availablePermits > 0) {
                     return availablePermits;
@@ -1112,24 +1537,21 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 return true;
             }
         }
-        if (log.isDebugEnabled()) {
-            log.debug("[{}-{}] consumer is not writable", topic.getName(), name);
-        }
         return false;
     }
 
     @Override
     public boolean isConsumerAvailable(Consumer consumer) {
         return consumer != null && !consumer.isBlocked() && consumer.cnx().isActive()
-                && consumer.getAvailablePermits() > 0;
+                && consumer.isWritable() && consumer.getAvailablePermits() > 0;
     }
 
     @Override
     public synchronized void redeliverUnacknowledgedMessages(Consumer consumer, long consumerEpoch) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}-{}] Redelivering unacknowledged messages for consumer {}", name, consumer,
-                    redeliveryMessages);
-        }
+        log.debug()
+                .attr("consumer", consumer)
+                .attr("redeliveryMessages", redeliveryMessages)
+                .log("- Redelivering unacknowledged messages for consumer");
         MutableBoolean addedToReplay = new MutableBoolean(false);
         consumer.getPendingAcks().forEach((ledgerId, entryId, batchSize, stickyKeyHash) -> {
             if (addMessageToReplay(ledgerId, entryId, stickyKeyHash)) {
@@ -1144,9 +1566,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public synchronized void redeliverUnacknowledgedMessages(Consumer consumer, List<Position> positions) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}-{}] Redelivering unacknowledged messages for consumer {}", name, consumer, positions);
-        }
+        log.debug()
+                .attr("consumer", consumer)
+                .attr("positions", positions)
+                .log("- Redelivering unacknowledged messages for consumer");
         MutableBoolean addedToReplay = new MutableBoolean(false);
         positions.forEach(position -> {
             // TODO: We want to pass a sticky key hash as a third argument to guarantee the order of the messages
@@ -1167,7 +1590,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // don't block dispatching if maxUnackedMessages = 0
         if (maxUnackedMessages <= 0 && blockedDispatcherOnUnackedMsgs == TRUE
                 && BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, TRUE, FALSE)) {
-            log.info("[{}] Dispatcher is unblocked, since maxUnackedMessagesPerSubscription=0", name);
+            log.info("Dispatcher is unblocked, since maxUnackedMessagesPerSubscription=0");
             readMoreEntriesAsync();
         }
 
@@ -1175,8 +1598,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         if (unAckedMessages >= maxUnackedMessages && maxUnackedMessages > 0
                 && BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, FALSE, TRUE)) {
             // block dispatcher if it reaches maxUnAckMsg limit
-            log.debug("[{}] Dispatcher is blocked due to unackMessages {} reached to max {}", name,
-                    unAckedMessages, maxUnackedMessages);
+            log.debug()
+                    .attr("unAckedMessages", unAckedMessages)
+                    .attr("maxUnackedMessages", maxUnackedMessages)
+                    .log("Dispatcher is blocked due to unackMessages reached to max");
         } else if (topic.getBrokerService().isBrokerDispatchingBlocked()
                 && blockedDispatcherOnUnackedMsgs == TRUE) {
             // unblock dispatcher: if dispatcher is blocked due to broker-unackMsg limit and if it ack back enough
@@ -1190,7 +1615,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         } else if (blockedDispatcherOnUnackedMsgs == TRUE && unAckedMessages < maxUnackedMessages / 2) {
             // unblock dispatcher if it acks back enough messages
             if (BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, TRUE, FALSE)) {
-                log.debug("[{}] Dispatcher is unblocked", name);
+                log.debug("Dispatcher is unblocked");
                 readMoreEntriesAsync();
             }
         }
@@ -1296,32 +1721,236 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             return false;
         }
 
+        CompletableFuture<Void> createFuture;
+        CompletableFuture<Void> skipRecovery;
         synchronized (this) {
-            if (delayedDeliveryTracker.isEmpty()) {
+            if (delayedDeliveryTrackerClearPending) {
+                if (isClosed()) {
+                    // A closed dispatcher does not buffer; the message stays unacknowledged.
+                    return true;
+                }
                 if (!msgMetadata.hasDeliverAtTime()) {
-                    // No need to initialize the tracker here
                     return false;
                 }
-
-                // Initialize the tracker the first time we need to use it
-                delayedDeliveryTracker = Optional.of(
-                        topic.getBrokerService().getDelayedDeliveryTrackerFactory().newTracker(this));
+                messagesPendingDelayedDeliveryTracker.put(PositionFactory.create(ledgerId, entryId),
+                        msgMetadata.getDeliverAtTime());
+                return true;
+            }
+            if (delayedDeliveryTracker.isPresent()) {
+                delayedDeliveryTracker.get().resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
+                long deliverAtTime = msgMetadata.hasDeliverAtTime() ? msgMetadata.getDeliverAtTime() : -1L;
+                return delayedDeliveryTracker.get().addMessage(ledgerId, entryId, deliverAtTime);
+            }
+            if (!msgMetadata.hasDeliverAtTime()) {
+                // No need to initialize the tracker here
+                return false;
+            }
+            if (isClosed()) {
+                // Don't start a tracker for a closed dispatcher. The message stays unacknowledged.
+                return true;
             }
 
-            delayedDeliveryTracker.get().resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
+            // Creating the tracker can recover bucket snapshots from storage, so it is done asynchronously.
+            // The message waits until the tracker is installed.
+            messagesPendingDelayedDeliveryTracker.put(PositionFactory.create(ledgerId, entryId),
+                    msgMetadata.getDeliverAtTime());
+            if (delayedDeliveryTrackerCreateFuture != null) {
+                return true;
+            }
+            createFuture = new CompletableFuture<>();
+            delayedDeliveryTrackerCreateFuture = createFuture;
+            skipRecovery = new CompletableFuture<>();
+            delayedDeliveryTrackerRecoverySkipFuture = skipRecovery;
+            delayedDeliveryTrackerCreateFailureFuture = new CompletableFuture<>();
+        }
+        createDelayedDeliveryTracker(createFuture, skipRecovery, false);
+        return true;
+    }
 
-            long deliverAtTime = msgMetadata.hasDeliverAtTime() ? msgMetadata.getDeliverAtTime() : -1L;
-            return delayedDeliveryTracker.get().addMessage(ledgerId, entryId, deliverAtTime);
+    private void createDelayedDeliveryTracker(CompletableFuture<Void> createFuture,
+                                              CompletableFuture<Void> skipRecovery, boolean retry) {
+        long startNanos = System.nanoTime();
+        log.debug()
+                .attr("pendingDelayedMessages", messagesPendingDelayedDeliveryTracker.size())
+                .log("Creating delayed delivery tracker");
+        CompletableFuture<DelayedDeliveryTracker> trackerFuture;
+        try {
+            DelayedDeliveryTrackerFactory factory = topic.getBrokerService().getDelayedDeliveryTrackerFactory();
+            // Preserve async creation overrides in custom factory subclasses.
+            trackerFuture = factory.getClass() == BucketDelayedDeliveryTrackerFactory.class
+                    ? ((BucketDelayedDeliveryTrackerFactory) factory).newTrackerAsync(this, skipRecovery)
+                    : factory.newTrackerAsync(this);
+        } catch (Throwable t) {
+            trackerFuture = FutureUtil.failedFuture(t);
+        }
+        // A first attempt that completes inline, as with the in-memory factory, never paused the dispatch: the read
+        // that found the delayed message is still in progress
+        boolean resumeDispatch = retry || !trackerFuture.isDone();
+        if (!trackerFuture.isDone()) {
+            scheduleDelayedDeliveryTrackerCreatePendingLog(createFuture, startNanos);
+        }
+        trackerFuture
+                .handle((tracker, ex) -> {
+                    delayedDeliveryTrackerCreated(createFuture, skipRecovery, tracker, ex, startNanos, resumeDispatch);
+                    return null;
+                })
+                .exceptionally(ex -> {
+                    log.error()
+                            .exception(ex)
+                            .log("Failed to install the delayed delivery tracker");
+                    return null;
+                });
+    }
+
+    private void delayedDeliveryTrackerCreated(CompletableFuture<Void> createFuture,
+                                               CompletableFuture<Void> skipRecovery, DelayedDeliveryTracker tracker,
+                                               Throwable ex, long startNanos, boolean resumeDispatch) {
+        if (ex == null && tracker == null) {
+            ex = new IllegalStateException("The delayed delivery tracker factory returned no tracker");
+        }
+        long durationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        boolean installed = false;
+        boolean stale = false;
+        CompletableFuture<Void> failedCreation = null;
+        long retryDelayMillis = -1;
+        int pendingDelayedMessages;
+        try {
+            synchronized (this) {
+                pendingDelayedMessages = messagesPendingDelayedDeliveryTracker.size();
+                if (delayedDeliveryTrackerCreateFuture != createFuture) {
+                    // The dispatcher was closed or a cursor reset invalidated this creation
+                    stale = true;
+                } else if (ex != null) {
+                    // Keep the messages pending and dispatch paused: delivering them now would ignore their delay
+                    retryDelayMillis = delayedDeliveryTrackerCreateBackoff.next().toMillis();
+                    failedCreation = delayedDeliveryTrackerCreateFailureFuture;
+                } else {
+                    delayedDeliveryTrackerCreateFuture = null;
+                    delayedDeliveryTrackerRecoverySkipFuture = null;
+                    delayedDeliveryTrackerCreateFailureFuture = null;
+                    delayedDeliveryTrackerCreateBackoff.reset();
+                    delayedDeliveryTracker = Optional.of(tracker);
+                    installed = true;
+                    addPendingMessagesToTracker(tracker);
+                }
+            }
+        } finally {
+            if (installed) {
+                createFuture.complete(null);
+                if (resumeDispatch) {
+                    readMoreEntriesAsync();
+                }
+            }
+        }
+
+        if (failedCreation != null) {
+            failedCreation.completeExceptionally(ex);
+        }
+        if (installed) {
+            log.debug()
+                    .attr("durationMillis", durationMillis)
+                    .attr("pendingDelayedMessages", pendingDelayedMessages)
+                    .attr("trackerType", tracker.getClass().getSimpleName())
+                    .log("Created delayed delivery tracker");
+        } else if (stale) {
+            if (tracker != null) {
+                log.debug("Closing a delayed delivery tracker created after the dispatcher was closed");
+                tracker.closeAsync();
+            }
+        } else {
+            log.warn()
+                    .attr("durationMillis", durationMillis)
+                    .attr("pendingDelayedMessages", pendingDelayedMessages)
+                    .attr("retryDelayMillis", retryDelayMillis)
+                    .exception(FutureUtil.unwrapCompletionException(ex))
+                    .log("Failed to create delayed delivery tracker, dispatch stays paused until a retry succeeds");
+            try {
+                topic.getBrokerService().executor().schedule(() -> {
+                    if (delayedDeliveryTrackerCreateFuture == createFuture) {
+                        createDelayedDeliveryTracker(createFuture, skipRecovery, true);
+                    }
+                }, retryDelayMillis, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                log.debug("Not retrying the delayed delivery tracker creation, the broker is shutting down");
+            }
         }
     }
 
-    protected synchronized NavigableSet<Position> getMessagesToReplayNow(int maxMessagesToRead, long bytesToRead) {
-        int cappedMaxMessagesToRead = cursor.applyMaxSizeCap(maxMessagesToRead, bytesToRead);
-        if (cappedMaxMessagesToRead < maxMessagesToRead && log.isDebugEnabled()) {
-            log.debug("[{}] Capped max messages to read from redelivery list to {} (max was {})",
-                    name, cappedMaxMessagesToRead, maxMessagesToRead);
+    private void addPendingMessagesToTracker(DelayedDeliveryTracker tracker) {
+        tracker.resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
+        Position markDeletedPosition = cursor.getMarkDeletedPosition();
+        try {
+            var iterator = messagesPendingDelayedDeliveryTracker.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Map.Entry<Position, Long> entry = iterator.next();
+                Position position = entry.getKey();
+                if (markDeletedPosition != null && position.compareTo(markDeletedPosition) <= 0) {
+                    // The cursor moved past this position while the tracker was being created.
+                    iterator.remove();
+                    continue;
+                }
+                if (delayedDeliveryTrackerClearPending) {
+                    // The backlog clear reinstalls these positions after clearing the tracker, so
+                    // do not install or redeliver them here.
+                    continue;
+                }
+                if (!tracker.addMessage(position.getLedgerId(), position.getEntryId(), entry.getValue())) {
+                    // The delivery time has already passed
+                    redeliveryMessages.add(position.getLedgerId(), position.getEntryId());
+                }
+                iterator.remove();
+            }
+        } finally {
+            if (!delayedDeliveryTrackerClearPending) {
+                // If the tracker failed, deliver the remaining messages rather than leaving them stuck
+                messagesPendingDelayedDeliveryTracker.keySet().forEach(position ->
+                        redeliveryMessages.add(position.getLedgerId(), position.getEntryId()));
+                messagesPendingDelayedDeliveryTracker.clear();
+            }
         }
-        if (delayedDeliveryTracker.isPresent() && delayedDeliveryTracker.get().hasMessageAvailable()) {
+    }
+
+    private void scheduleDelayedDeliveryTrackerCreatePendingLog(CompletableFuture<Void> createFuture,
+                                                                long startNanos) {
+        try {
+            topic.getBrokerService().executor().schedule(() -> {
+                if (delayedDeliveryTrackerCreateFuture == createFuture) {
+                    log.warn()
+                            .attr("durationMillis", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos))
+                            .attr("pendingDelayedMessages", messagesPendingDelayedDeliveryTracker.size())
+                            .log("Delayed delivery tracker creation is still pending, dispatch is paused");
+                }
+            }, DELAYED_DELIVERY_TRACKER_CREATE_LOG_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            // The broker is shutting down
+        }
+    }
+
+    @VisibleForTesting
+    boolean isDelayedDeliveryTrackerCreatePending() {
+        return delayedDeliveryTrackerCreateFuture != null;
+    }
+
+    @VisibleForTesting
+    int getDelayedDeliveryTrackerCreatePendingMessages() {
+        return messagesPendingDelayedDeliveryTracker.size();
+    }
+
+    protected synchronized NavigableSet<Position> getMessagesToReplayNow(int maxMessagesToRead, long bytesToRead) {
+        boolean delayedMessagesAvailable =
+                delayedDeliveryTracker.isPresent() && delayedDeliveryTracker.get().hasMessageAvailable();
+        if (!delayedMessagesAvailable && redeliveryMessages.isEmpty()) {
+            // nothing to replay, the common case: skip the size cap's estimate, which the normal read computes again
+            return Collections.emptyNavigableSet();
+        }
+        int cappedMaxMessagesToRead = cursor.applyMaxSizeCap(maxMessagesToRead, bytesToRead);
+        if (cappedMaxMessagesToRead < maxMessagesToRead) {
+            log.debug()
+                    .attr("cappedMaxMessagesToRead", cappedMaxMessagesToRead)
+                    .attr("maxMessagesToRead", maxMessagesToRead)
+                    .log("Capped max messages to read from redelivery list");
+        }
+        if (delayedMessagesAvailable) {
             delayedDeliveryTracker.get().resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
             NavigableSet<Position> messagesAvailableNow =
                     delayedDeliveryTracker.get().getScheduledMessages(cappedMaxMessagesToRead);
@@ -1361,22 +1990,188 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
 
+    protected boolean shouldPauseDeliveryForDelayTracker() {
+        return delayedDeliveryTrackerCreateFuture != null
+                || delayedDeliveryTracker.map(DelayedDeliveryTracker::shouldPauseAllDeliveries).orElse(false);
+    }
 
-    protected synchronized boolean shouldPauseDeliveryForDelayTracker() {
-        return delayedDeliveryTracker.isPresent() && delayedDeliveryTracker.get().shouldPauseAllDeliveries();
+    @Override
+    public boolean isReadPausedByDelayTracker() {
+        return readPausedByDelayTracker;
     }
 
     @Override
     public long getNumberOfDelayedMessages() {
-        return delayedDeliveryTracker.map(DelayedDeliveryTracker::getNumberOfDelayedMessages).orElse(0L);
+        return delayedDeliveryTracker.map(DelayedDeliveryTracker::getNumberOfDelayedMessages).orElse(0L)
+                + messagesPendingDelayedDeliveryTracker.size();
+    }
+
+    /**
+     * Start buffering delayed entries before an ordinary backlog clear invokes the cursor clear.
+     * Entries published after the clear tail is sampled must not be installed before the cursor and
+     * tracker work settles. Only this dispatcher family tracks delayed messages, so the buffering
+     * gate lives here instead of the {@code Dispatcher} interface.
+     */
+    public void startBufferingDelayedMessagesForBacklogClear() {
+        synchronized (this) {
+            // Arm regardless of the current policy: it is read live and can change while the
+            // clear is in flight, and tracking consults the policy again anyway.
+            delayedDeliveryTrackerClearPending = true;
+        }
+    }
+
+    /**
+     * Stop buffering delayed entries and install the buffered positions. Used when the cursor clear
+     * fails or after the delayed-state cleanup settles. Idempotent.
+     */
+    public void releaseBufferedDelayedMessagesAfterBacklogClear() {
+        installPendingAfterBacklogClear();
     }
 
     @Override
-    public CompletableFuture<Void> clearDelayedMessages() {
+    public CompletableFuture<Void> clearDelayedMessagesAfterBacklogClear() {
+        synchronized (this) {
+            // An ordinary backlog clear only discards the entries up to the mark-delete position
+            // captured when the clear started. Positions published after that capture are still
+            // in the backlog and must remain pending for the retry to install. A cursor reset
+            // clears the whole buffer in clearDelayedMessagesAfterCursorReset() instead.
+            Position markDeletedPosition = cursor.getMarkDeletedPosition();
+            if (markDeletedPosition != null) {
+                messagesPendingDelayedDeliveryTracker.keySet().removeIf(position ->
+                        position.compareTo(markDeletedPosition) <= 0);
+            }
+            // Keep positions arriving during the clear pending until the old tracker state is
+            // cleared, then install them once. The release below runs regardless of the current
+            // delayed-delivery policy: the policy is read live and can change while the clear is
+            // in flight, and an armed gate must not outlive the clear.
+            delayedDeliveryTrackerClearPending = true;
+            CompletableFuture<Void> clearFuture;
+            if (!topic.isDelayedDeliveryEnabled()) {
+                clearFuture = CompletableFuture.completedFuture(null);
+            } else {
+                try {
+                    if (delayedDeliveryTrackerCreateFuture == null) {
+                        clearFuture = clearDelayedMessages();
+                    } else {
+                        clearFuture = delayedDeliveryTrackerCreateFuture
+                                .applyToEither(delayedDeliveryTrackerCreateFailureFuture, result -> result)
+                                .thenCompose(__ -> clearDelayedMessages());
+                    }
+                } catch (RuntimeException e) {
+                    // A synchronous tracker failure must still release the buffered entries, so
+                    // normalize it into the failed future the release handler is attached to.
+                    clearFuture = FutureUtil.failedFuture(e);
+                }
+            }
+            CompletableFuture<Void> skipRecovery = delayedDeliveryTrackerRecoverySkipFuture;
+            CompletableFuture<Void> tracked =
+                    clearFuture.whenComplete((__, clearEx) -> releaseBufferedDelayedMessagesAfterBacklogClear());
+            if (skipRecovery != null) {
+                skipRecovery.complete(null);
+            }
+            return tracked;
+        }
+    }
+
+    private void installPendingAfterBacklogClear() {
+        boolean installedOrStarted = false;
+        synchronized (this) {
+            delayedDeliveryTrackerClearPending = false;
+            if (isClosed()) {
+                // A closed dispatcher must not start a tracker or keep buffered positions.
+                messagesPendingDelayedDeliveryTracker.clear();
+                return;
+            }
+            if (delayedDeliveryTracker.isPresent()) {
+                addPendingMessagesToTracker(delayedDeliveryTracker.get());
+                installedOrStarted = true;
+            } else if (delayedDeliveryTrackerCreateFuture == null
+                    && !messagesPendingDelayedDeliveryTracker.isEmpty()) {
+                startDelayedDeliveryTrackerCreation();
+                installedOrStarted = true;
+            }
+        }
+        if (installedOrStarted) {
+            // Due entries moved to the replay set need a read to be dispatched; the release is not
+            // running inside a read loop, so request one.
+            readMoreEntriesAsync();
+        }
+    }
+
+    private void startDelayedDeliveryTrackerCreation() {
+        CompletableFuture<Void> createFuture;
+        CompletableFuture<Void> skipRecovery;
+        synchronized (this) {
+            if (isClosed() || delayedDeliveryTrackerCreateFuture != null
+                    || messagesPendingDelayedDeliveryTracker.isEmpty()) {
+                return;
+            }
+            createFuture = new CompletableFuture<>();
+            delayedDeliveryTrackerCreateFuture = createFuture;
+            skipRecovery = new CompletableFuture<>();
+            delayedDeliveryTrackerRecoverySkipFuture = skipRecovery;
+            delayedDeliveryTrackerCreateFailureFuture = new CompletableFuture<>();
+        }
+        createDelayedDeliveryTracker(createFuture, skipRecovery, false);
+    }
+
+    @Override
+    public CompletableFuture<Void> clearDelayedMessagesAfterCursorReset() {
+        CompletableFuture<Void> createFuture;
+        CompletableFuture<Void> createFailureFuture;
+        CompletableFuture<Void> skipRecovery;
+        synchronized (this) {
+            // Invalidate any in-flight tracker creation. The reset is fenced and may delete the
+            // snapshots that a late creation retry recovered, so the retry must close instead of
+            // installing pre-reset state. Post-reset replay starts a fresh creation.
+            createFuture = delayedDeliveryTrackerCreateFuture;
+            delayedDeliveryTrackerCreateFuture = null;
+            skipRecovery = delayedDeliveryTrackerRecoverySkipFuture;
+            delayedDeliveryTrackerRecoverySkipFuture = null;
+            createFailureFuture = delayedDeliveryTrackerCreateFailureFuture;
+            delayedDeliveryTrackerCreateFailureFuture = null;
+            // Drop every pre-reset pending position: a forward reset skips them, and a backward
+            // reset re-derives them from the replay at the new cursor position.
+            messagesPendingDelayedDeliveryTracker.clear();
+        }
+        if (createFuture != null) {
+            // Fail the old creation so any clear waiting on it does not run a second residual
+            // cleanup while the reset is deleting and republishing the same bucket keys.
+            IllegalStateException invalidated =
+                    new IllegalStateException("Tracker creation invalidated by cursor reset");
+            createFuture.completeExceptionally(invalidated);
+            if (createFailureFuture != null) {
+                // Complete the separate failure signal too: it must not outlive the creation it
+                // reports on.
+                createFailureFuture.completeExceptionally(invalidated);
+            }
+        }
+        if (skipRecovery != null) {
+            skipRecovery.complete(null);
+        }
+        // A reset must clear regardless of the current delayed-delivery policy: an installed
+        // tracker or the residual bucket cursor properties can predate a policy change, and the
+        // replay re-derives the tracker from the new baseline only if the old state is gone.
+        return clearDelayedMessagesInternal();
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> clearDelayedMessages() {
         if (!topic.isDelayedDeliveryEnabled()) {
             return CompletableFuture.completedFuture(null);
         }
+        return clearDelayedMessagesInternal();
+    }
 
+    /**
+     * Clears the delayed state without consulting the current delayed-delivery policy. The
+     * cursor-reset path uses it because it has to drop state derived from the pre-reset backlog
+     * even if the policy has been disabled since that state was created.
+     */
+    private synchronized CompletableFuture<Void> clearDelayedMessagesInternal() {
+        if (delayedDeliveryTrackerCreateFuture != null) {
+            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessagesInternal());
+        }
         if (delayedDeliveryTracker.isPresent()) {
             return this.delayedDeliveryTracker.get().clear();
         } else {
@@ -1399,9 +2194,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     protected boolean addMessageToReplay(long ledgerId, long entryId, long stickyKeyHash) {
         if (checkIfMessageIsUnacked(ledgerId, entryId)) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Adding message to replay for {}:{} hash: {}", name, ledgerId, entryId, stickyKeyHash);
-            }
+            log.debug()
+                    .attr("ledgerId", ledgerId)
+                    .attr("entryId", entryId)
+                    .attr("stickyKeyHash", stickyKeyHash)
+                    .log("Adding message to replay for: hash");
             redeliveryMessages.add(ledgerId, entryId, stickyKeyHash);
             return true;
         } else {
@@ -1414,6 +2211,20 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      */
     private void notifyRedeliveryMessageAdded() {
         readMoreEntriesAsync();
+    }
+
+    /**
+     * Removes a position from the replay queue. All replay-dispatch removals must go through this
+     * method rather than {@link MessageRedeliveryController#remove(long, long)} directly: while a
+     * yielded normal read is in flight it records the position first, so that the read's skip
+     * predicate keeps excluding it after the removal.
+     */
+    protected void removeFromReplayQueue(long ledgerId, long entryId) {
+        ConcurrentLongPairSet removed = replayRemovedDuringYieldedRead;
+        if (removed != null) {
+            removed.add(ledgerId, entryId);
+        }
+        redeliveryMessages.remove(ledgerId, entryId);
     }
 
     protected boolean addMessageToReplay(long ledgerId, long entryId) {
@@ -1438,8 +2249,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
         // consider dispatch is stuck if : dispatcher has backlog, available-permits and there is no pending read
         if (isAtleastOneConsumerAvailable() && !havePendingReplayRead && !havePendingRead
-                && cursor.getNumberOfEntriesInBacklog(false) > 0) {
-            log.warn("{}-{} Dispatcher is stuck and unblocking by issuing reads", topic.getName(), name);
+                && cursor.hasBacklog(false)) {
+            log.warn("Dispatcher is stuck and unblocking by issuing reads");
             readMoreEntriesAsync();
             return true;
         }
@@ -1456,20 +2267,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     public Map<String, TopicMetricBean> getBucketDelayedIndexStats() {
-        if (delayedDeliveryTracker.isEmpty()) {
-            return Collections.emptyMap();
-        }
-
-        if (delayedDeliveryTracker.get() instanceof BucketDelayedDeliveryTracker) {
-            return ((BucketDelayedDeliveryTracker) delayedDeliveryTracker.get()).genTopicMetricMap();
-        }
-
-        return Collections.emptyMap();
-    }
-
-    @Override
-    public boolean isClassic() {
-        return false;
+        return delayedDeliveryTracker
+                .filter(BucketDelayedDeliveryTracker.class::isInstance)
+                .map(tracker -> ((BucketDelayedDeliveryTracker) tracker).genTopicMetricMap())
+                .orElse(Collections.emptyMap());
     }
 
     public ManagedCursor getCursor() {
@@ -1498,6 +2299,4 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     public boolean isHavePendingReplayRead() {
         return havePendingReplayRead;
     }
-
-    private static final Logger log = LoggerFactory.getLogger(PersistentDispatcherMultipleConsumers.class);
 }

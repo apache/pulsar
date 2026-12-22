@@ -18,9 +18,7 @@
  */
 package org.apache.pulsar.schema;
 
-import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
 import static org.apache.pulsar.schema.compatibility.SchemaCompatibilityCheckTest.randomName;
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -31,7 +29,6 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.internal.junit.ArrayAsserts.assertArrayEquals;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.collect.Sets;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.Serializable;
@@ -41,7 +38,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -52,23 +48,24 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import lombok.EqualsAndHashCode;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.Schema.Parser;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.pulsar.broker.BrokerTestUtil;
-import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.broker.service.schema.BookkeeperSchemaStorage;
+import org.apache.pulsar.broker.service.schema.SchemaLocator;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryServiceImpl;
-import org.apache.pulsar.broker.service.schema.SchemaStorageFormat;
-import org.apache.pulsar.broker.service.schema.SchemaStorageFormat.SchemaLocator;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SchemaSerializationException;
@@ -85,12 +82,11 @@ import org.apache.pulsar.client.impl.schema.ProtobufSchema;
 import org.apache.pulsar.client.impl.schema.SchemaInfoImpl;
 import org.apache.pulsar.client.impl.schema.generic.GenericJsonRecord;
 import org.apache.pulsar.client.impl.schema.writer.AvroWriter;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
-import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.apache.pulsar.common.policies.data.SchemaMetadata;
-import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.apache.pulsar.common.schema.SchemaInfo;
@@ -101,37 +97,20 @@ import org.apache.pulsar.metadata.api.MetadataSerde;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-@Slf4j
+/**
+ * Schema tests on the shared broker, each in a namespace of its own. {@link SchemaOwnBrokerTest} has the tests that
+ * need a broker of their own.
+ */
+@CustomLog
 @Test(groups = "schema")
-public class SchemaTest extends MockedPulsarServiceBaseTest {
+public class SchemaTest extends SharedPulsarBaseTest {
 
-    private static final String CLUSTER_NAME = "test";
-
-    @BeforeMethod
     @Override
-    public void setup() throws Exception {
-        isTcpLookup = true;
-        super.internalSetup();
-
-        // Setup namespaces
-        admin.clusters().createCluster(CLUSTER_NAME, ClusterData.builder()
-                .serviceUrl(pulsar.getWebServiceAddress()).build());
-        TenantInfo tenantInfo = TenantInfo.builder()
-                .allowedClusters(Collections.singleton(CLUSTER_NAME))
-                .build();
-        admin.tenants().createTenant(PUBLIC_TENANT, tenantInfo);
-        admin.namespaces().createNamespace(PUBLIC_TENANT + "/my-ns");
-    }
-
-    @AfterMethod(alwaysRun = true)
-    @Override
-    public void cleanup() throws Exception {
-        super.internalCleanup();
+    protected boolean checkClientHandlesClosed() {
+        return true;
     }
 
     @DataProvider(name = "topicDomain")
@@ -141,23 +120,22 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testGetSchemaWhenCreateAutoProduceBytesProducer() throws Exception{
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topic = tenant + "/" + namespace + "/test-getSchema";
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME)
-        );
 
         ProtobufSchema<org.apache.pulsar.client.api.schema.proto.Test.TestMessage> protobufSchema =
                 ProtobufSchema.of(org.apache.pulsar.client.api.schema.proto.Test.TestMessage.class);
-        pulsarClient.newProducer(protobufSchema).topic(topic).create();
-        pulsarClient.newProducer(org.apache.pulsar.client.api.Schema.AUTO_PRODUCE_BYTES()).topic(topic).create();
+        @Cleanup
+        Producer<?> producer = pulsarClient.newProducer(protobufSchema).topic(topic).create();
+        @Cleanup
+        Producer<?> producer2 = pulsarClient.newProducer(org.apache.pulsar.client.api.Schema.AUTO_PRODUCE_BYTES())
+                .topic(topic).create();
     }
 
     @Test
     public void testGetSchemaWithPatternTopic() throws Exception {
-        final String topicPrefix = "persistent://public/my-ns/test-getSchema";
+        final String topicPrefix = "persistent://" + getNamespace() + "/test-getSchema";
 
         int topicNums = 10;
         for (int i = 0; i < topicNums; i++) {
@@ -185,8 +163,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testMultiTopicSetSchemaProvider() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicOne = "test-multi-version-schema-one";
         final String topicTwo = "test-multi-version-schema-two";
         final String fqtnOne = TopicName.get(
@@ -203,11 +181,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 topicTwo
         ).toString();
 
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME)
-        );
 
         admin.topics().createPartitionedTopic(fqtnOne, 3);
         admin.topics().createPartitionedTopic(fqtnTwo, 3);
@@ -248,6 +221,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 .topic(fqtnOne, fqtnTwo)
                 .subscribe();
 
+        @Cleanup
         Consumer<GenericRecord> consumer2 = pulsarClient.newConsumer(Schema.AUTO_CONSUME())
                 .subscriptionName("test2")
                 .topic(fqtnOne, fqtnTwo)
@@ -260,20 +234,20 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         assertEquals(personConsume.getName(), "Tom");
         assertEquals(personConsume.getId(), 1);
         Schema<?> schema = message.getReaderSchema().get();
-        log.info("the-schema {}", schema);
+        log.info().attr("schema", schema).log("the-schema");
         assertEquals(personTwoSchema.getSchemaInfo(), schema.getSchemaInfo());
         org.apache.avro.Schema nativeSchema = (org.apache.avro.Schema) schema.getNativeSchema().get();
-        log.info("nativeSchema-schema {}", nativeSchema);
+        log.info().attr("schema", nativeSchema).log("nativeSchema-schema");
         assertNotNull(nativeSchema);
 
         // verify that with AUTO_CONSUME we can access the original schema
         // and the Native AVRO schema
         Message<?> message2 = consumer2.receive();
         Schema<?> schema2 = message2.getReaderSchema().get();
-        log.info("the-schema {}", schema2);
+        log.info().attr("schema", schema2).log("the-schema");
         assertEquals(personTwoSchema.getSchemaInfo(), schema2.getSchemaInfo());
         org.apache.avro.Schema nativeSchema2 = (org.apache.avro.Schema) schema.getNativeSchema().get();
-        log.info("nativeSchema-schema {}", nativeSchema2);
+        log.info().attr("schema", nativeSchema2).log("nativeSchema-schema");
         assertNotNull(nativeSchema2);
 
         producer.close();
@@ -282,8 +256,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testMultiTopicSetSchemaProviderWithKeyValue() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicOne = "test-multi-version-schema-one";
         final String topicTwo = "test-multi-version-schema-two";
         final String fqtnOne = TopicName.get(
@@ -300,11 +274,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 topicTwo
         ).toString();
 
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME)
-        );
 
         admin.topics().createPartitionedTopic(fqtnOne, 3);
         admin.topics().createPartitionedTopic(fqtnTwo, 3);
@@ -349,6 +318,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 .topic(fqtnOne, fqtnTwo)
                 .subscribe();
 
+        @Cleanup
         Consumer<GenericRecord> consumer2 = pulsarClient.newConsumer(Schema.AUTO_CONSUME())
                 .subscriptionName("test2")
                 .topic(fqtnOne, fqtnTwo)
@@ -362,20 +332,20 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         assertEquals(personConsume.getName(), "Tom");
         assertEquals(personConsume.getId(), 1);
         KeyValueSchemaImpl schema = (KeyValueSchemaImpl) message.getReaderSchema().get();
-        log.info("the-schema {}", schema);
+        log.info().attr("schema", schema).log("the-schema");
         assertEquals(personTwoSchema.getSchemaInfo(), schema.getValueSchema().getSchemaInfo());
         org.apache.avro.Schema nativeSchema = (org.apache.avro.Schema) schema.getValueSchema().getNativeSchema().get();
-        log.info("nativeSchema-schema {}", nativeSchema);
+        log.info().attr("schema", nativeSchema).log("nativeSchema-schema");
         assertNotNull(nativeSchema);
 
         // verify that with AUTO_CONSUME we can access the original schema
         // and the Native AVRO schema
         Message<?> message2 = consumer2.receive();
         KeyValueSchemaImpl schema2 = (KeyValueSchemaImpl) message2.getReaderSchema().get();
-        log.info("the-schema {}", schema2);
+        log.info().attr("schema", schema2).log("the-schema");
         assertEquals(personTwoSchema.getSchemaInfo(), schema2.getValueSchema().getSchemaInfo());
         org.apache.avro.Schema nativeSchema2 = (org.apache.avro.Schema) schema.getValueSchema().getNativeSchema().get();
-        log.info("nativeSchema-schema {}", nativeSchema2);
+        log.info().attr("schema", nativeSchema2).log("nativeSchema-schema");
         assertNotNull(nativeSchema2);
 
         producer.close();
@@ -384,8 +354,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testSendAvroAndJsonPrimitiveSchema() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicOne = "test-multi-version-schema-one";
         final String fqtnOne = TopicName.get(
                 TopicDomain.persistent.value(),
@@ -395,18 +365,15 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         ).toString();
 
 
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME)
-        );
-
         admin.namespaces().setSchemaCompatibilityStrategy(tenant + "/" + namespace,
                 SchemaCompatibilityStrategy.ALWAYS_COMPATIBLE);
 
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES())
                 .topic(fqtnOne)
                 .create();
 
+        @Cleanup
         final Consumer<GenericRecord> consumer =
                 pulsarClient.newConsumer(Schema.AUTO_CONSUME()).topic(fqtnOne)
                 .subscriptionName("sub")
@@ -433,7 +400,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testAvroIntSchema() throws Exception {
-        final String topicName = BrokerTestUtil.newUniqueName("persistent://" + PUBLIC_TENANT + "/my-ns/tp");
+        final String topicName = newTopicName();
 
         Producer<Integer> producer = pulsarClient.newProducer(Schema.AVRO(Integer.class)).topic(topicName).create();
         Consumer<Integer> consumer = pulsarClient.newConsumer(Schema.AVRO(Integer.class)).topic(topicName)
@@ -461,8 +428,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testJSONSchemaDeserialize() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-bytes-schema";
 
         final String topic = TopicName.get(
@@ -470,10 +437,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         admin.topics().createPartitionedTopic(topic, 2);
         admin.schemas().createSchema(topic, Schema.JSON(Schemas.BytesRecord.class).getSchemaInfo());
@@ -508,8 +471,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
         Schema<?> schema = message.getReaderSchema().get();
         Schema<?> schema1 = message1.getReaderSchema().get();
-        log.info("schema {}", schema);
-        log.info("schema1 {}", schema1);
+        log.info().attr("schema", schema).log("schema");
+        log.info().attr("schema1", schema1).log("schema1");
         assertEquals(schema.getSchemaInfo(), schema1.getSchemaInfo());
 
         producer.close();
@@ -519,8 +482,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testStringSchema() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-string-schema";
 
         final String topic = TopicName.get(
@@ -528,10 +491,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         admin.topics().createPartitionedTopic(topic, 2);
 
@@ -581,8 +540,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
     }
 
     private void testUseAutoConsumeWithSchemalessTopic(SchemaType schema) throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-schemaless";
 
         final String topic = TopicName.get(
@@ -590,10 +549,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         admin.topics().createPartitionedTopic(topic, 2);
 
@@ -660,8 +615,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
     }
 
     private void testKeyValueSchema(KeyValueEncodingType keyValueEncodingType) throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-kv-schema-" + randomName(16);
 
         final String topic = TopicName.get(
@@ -669,10 +624,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         admin.topics().createPartitionedTopic(topic, 2);
 
@@ -723,9 +674,10 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         testKeyValueSchemaWithStructs(KeyValueEncodingType.SEPARATED);
     }
 
+    @SuppressWarnings("unchecked")
     private void testKeyValueSchemaWithStructs(KeyValueEncodingType keyValueEncodingType) throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-kv-schema-" + randomName(16);
 
         final String topic = TopicName.get(
@@ -733,10 +685,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         admin.topics().createPartitionedTopic(topic, 2);
 
@@ -765,9 +713,11 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
         Message<KeyValue<Schemas.PersonOne, Schemas.PersonTwo>> message = consumer.receive();
         Message<GenericRecord> message2 = consumer2.receive();
-        log.info("message: {},{}", message.getValue(), message.getValue().getClass());
-        log.info("message2: {},{}", message2.getValue().getNativeObject(),
-                message2.getValue().getNativeObject().getClass());
+        log.info().attr("message", message.getValue()).attr("class", message.getValue().getClass()).log("message");
+        log.info()
+                .attr("message2", message2.getValue().getNativeObject())
+                .attr("class", message2.getValue().getNativeObject().getClass())
+                .log("message2");
         KeyValue<GenericRecord, GenericRecord> keyValue2 =
                 (KeyValue<GenericRecord, GenericRecord>) message2.getValue().getNativeObject();
         assertEquals(message.getValue().getKey().id, keyValue2.getKey().getField("id"));
@@ -807,8 +757,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testNullKeyValueProperty() throws PulsarAdminException, PulsarClientException {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test";
 
         final String topic = TopicName.get(
@@ -816,9 +766,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         final Map<String, String> map = new HashMap<>();
         map.put("key", null);
@@ -832,11 +779,12 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 .subscribe();
         consumer.close();
     }
+    @SuppressWarnings("deprecation")
 
     @Test
     public void testDeleteTopicAndSchema() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-delete-topic-and-schema";
 
         final String topic = TopicName.get(
@@ -844,10 +792,6 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 tenant,
                 namespace,
                 topicName).toString();
-
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
 
         Producer<Schemas.PersonOne> p1 = pulsarClient.newProducer(Schema.JSON(Schemas.PersonOne.class))
                 .topic(topic)
@@ -889,117 +833,19 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 getPulsar().getBookKeeperClient().openLedger(ledger, BookKeeper.DigestType.CRC32,
                         new byte[]{});
                 fail();
-            } catch (BKException.BKNoSuchLedgerExistsException ignore) {
+            } catch (BKException.BKNoSuchLedgerExistsOnMetadataServerException ignore) {
+                // a real BookKeeper's answer for a deleted ledger (the mock one threw BKNoSuchLedgerExistsException)
             }
         }
-    }
-
-    @Test
-    public void testDeleteTopicAndSchemaForV1() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String cluster = CLUSTER_NAME;
-        final String namespace = "test-namespace-" + randomName(16);
-        final String topicOne = "not-partitioned-topic";
-        final String topic2 = "persistent://" + tenant + "/" + cluster + "/" + namespace + "/partitioned-topic";
-
-        // persistent, non-partitioned v1/topic
-        final String topic1 = TopicName.get(
-                TopicDomain.persistent.value(),
-                tenant,
-                cluster,
-                namespace,
-                topicOne).toString();
-
-        // persistent, partitioned v1/topic
-        admin.topics().createPartitionedTopic(topic2, 1);
-
-        Producer<Schemas.PersonOne> p11 = pulsarClient.newProducer(Schema.JSON(Schemas.PersonOne.class))
-                .topic(topic1)
-                .create();
-
-        Producer<Schemas.PersonThree> p12 = pulsarClient.newProducer(Schema.JSON(Schemas.PersonThree.class))
-                .topic(topic1)
-                .create();
-
-        Producer<Schemas.PersonThree> p21 = pulsarClient.newProducer(Schema.JSON(Schemas.PersonThree.class))
-                .topic(topic2)
-                .create();
-
-        List<CompletableFuture<SchemaRegistry.SchemaAndMetadata>> schemaFutures1 =
-                this.getPulsar().getSchemaRegistryService().getAllSchemas(TopicName.get(topic1).getSchemaName()).get();
-        FutureUtil.waitForAll(schemaFutures1).get();
-        List<SchemaRegistry.SchemaAndMetadata> schemas1 = schemaFutures1.stream().map(future -> {
-            try {
-                return future.get();
-            } catch (Exception e) {
-                return null;
-            }
-        }).filter(Objects::nonNull).toList();
-        assertEquals(schemas1.size(), 2);
-        for (SchemaRegistry.SchemaAndMetadata schema : schemas1) {
-            assertNotNull(schema);
-        }
-
-        List<CompletableFuture<SchemaRegistry.SchemaAndMetadata>> schemaFutures2 =
-                this.getPulsar().getSchemaRegistryService().getAllSchemas(TopicName.get(topic2).getSchemaName()).get();
-        FutureUtil.waitForAll(schemaFutures2).get();
-        List<SchemaRegistry.SchemaAndMetadata> schemas2 = schemaFutures2.stream().map(future -> {
-            try {
-                return future.get();
-            } catch (Exception e) {
-                return null;
-            }
-        }).filter(Objects::nonNull).toList();
-        assertEquals(schemas2.size(), 1);
-        for (SchemaRegistry.SchemaAndMetadata schema : schemas2) {
-            assertNotNull(schema);
-        }
-
-        // not-force delete topic
-        try {
-            admin.topics().delete(topic1, false);
-            fail();
-        } catch (Exception e) {
-            assertThat(e.getMessage())
-                    .isNotNull()
-                    .startsWith("Topic has 2 connected producers/consumers");
-        }
-        assertEquals(this.getPulsar().getSchemaRegistryService()
-                .trimDeletedSchemaAndGetList(TopicName.get(topic1).getSchemaName()).get().size(), 2);
-        try {
-            admin.topics().deletePartitionedTopic(topic2, false);
-            fail();
-        } catch (Exception e) {
-            assertThat(e.getMessage())
-                    .isNotNull()
-                    .startsWith("Topic has active producers/subscriptions");
-        }
-        assertEquals(this.getPulsar().getSchemaRegistryService()
-                .trimDeletedSchemaAndGetList(TopicName.get(topic2).getSchemaName()).get().size(), 1);
-
-        // Close producer to avoid reconnect.
-        p11.close();
-        p12.close();
-        p21.close();
-        // force and delete-schema when delete topic
-        admin.topics().delete(topic1, true);
-        assertEquals(this.getPulsar().getSchemaRegistryService()
-                .trimDeletedSchemaAndGetList(TopicName.get(topic1).getSchemaName()).get().size(), 0);
-        admin.topics().deletePartitionedTopic(topic2, true);
-        assertEquals(this.getPulsar().getSchemaRegistryService()
-                .trimDeletedSchemaAndGetList(TopicName.get(topic2).getSchemaName()).get().size(), 0);
     }
 
     @Test
     public void testDeleteTopicAndSchemaForV2() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicOne = "persistent://" + tenant + "/" + namespace + "/non-partitioned-topic";
         final String topicTwo = "persistent://" + tenant + "/" + namespace + "/partitioned-topic";
 
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
         // persistent, non-partitioned v2/topic
         admin.topics().createNonPartitionedTopic(topicOne);
         // persistent, partitioned v2/topic
@@ -1055,7 +901,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
             admin.topics().delete(topicOne, false);
             fail();
         } catch (Exception e) {
-            assertTrue(e.getMessage().startsWith("Topic has 2 connected producers/consumers"));
+            assertTrue(e.getMessage().startsWith("Topic has 2 clients"));
         }
         assertEquals(this.getPulsar().getSchemaRegistryService()
                 .trimDeletedSchemaAndGetList(TopicName.get(topicOne).getSchemaName()).get().size(), 2);
@@ -1063,7 +909,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
             admin.topics().deletePartitionedTopic(topicTwo, false);
             fail();
         } catch (Exception e) {
-            assertTrue(e.getMessage().startsWith("Topic has active producers/subscriptions"));
+            assertTrue(e.getMessage().startsWith("Topic has 1 client"));
         }
         assertEquals(this.getPulsar().getSchemaRegistryService()
                 .trimDeletedSchemaAndGetList(TopicName.get(topicTwo).getSchemaName()).get().size(), 1);
@@ -1083,12 +929,11 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testProducerMultipleSchemaMessages() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "auto_schema_test";
 
         String ns = tenant + "/" + namespace;
-        admin.namespaces().createNamespace(ns, Sets.newHashSet(CLUSTER_NAME));
         admin.namespaces().setSchemaCompatibilityStrategy(ns, SchemaCompatibilityStrategy.ALWAYS_COMPATIBLE);
 
         final String topic = TopicName.get(TopicDomain.persistent.value(), tenant, namespace, topicName).toString();
@@ -1132,8 +977,8 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testNullKey() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicName = "test-schema-" + randomName(16);
 
         final String topic = TopicName.get(
@@ -1142,17 +987,15 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 namespace,
                 topicName).toString();
 
-        admin.namespaces().createNamespace(
-                tenant + "/" + namespace,
-                Sets.newHashSet(CLUSTER_NAME));
-
         admin.topics().createPartitionedTopic(topic, 2);
 
+        @Cleanup
         Producer<String> producer = pulsarClient
                 .newProducer(Schema.STRING)
                 .topic(topic)
                 .create();
 
+        @Cleanup
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
                 .subscriptionName("test-sub")
                 .topic(topic)
@@ -1167,12 +1010,11 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testConsumeMultipleSchemaMessages() throws Exception {
-        final String namespace = "test-namespace-" + randomName(16);
-        String ns = PUBLIC_TENANT + "/" + namespace;
-        admin.namespaces().createNamespace(ns, Sets.newHashSet(CLUSTER_NAME));
+        String ns = getNamespace();
         admin.namespaces().setSchemaCompatibilityStrategy(ns, SchemaCompatibilityStrategy.ALWAYS_COMPATIBLE);
 
         final String autoProducerTopic = getTopicName(ns, "auto_produce_topic");
+        @Cleanup
         Producer<byte[]> autoProducer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES())
                 .topic(autoProducerTopic)
                 .create();
@@ -1208,6 +1050,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 new KeyValue<>(100, new Schemas.PersonThree(40, "kv-separate")),
                 autoProducer, totalMsgCnt);
 
+        @Cleanup
         Consumer<GenericRecord> autoConsumer = pulsarClient.newConsumer(Schema.AUTO_CONSUME())
                 .topic(autoProducerTopic)
                 .subscriptionName("test")
@@ -1220,8 +1063,10 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
             if (message == null) {
                 Assert.fail("Failed to receive multiple schema message.");
             }
-            log.info("auto consumer get native object class: {}, value: {}",
-                    message.getValue().getNativeObject().getClass(), message.getValue().getNativeObject());
+            log.info()
+                    .attr("class", message.getValue().getNativeObject().getClass())
+                    .attr("value", message.getValue().getNativeObject())
+                    .log("auto consumer get native object class: , value");
             checkSchemaForAutoSchema(message);
         }
     }
@@ -1230,6 +1075,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         return ns + "/" + baseTopic;
     }
 
+    @SuppressWarnings("unchecked")
     private void generateDataByDifferentSchema(String ns,
                                                String baseTopic,
                                                Schema schema,
@@ -1271,6 +1117,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         consumer.close();
     }
 
+    @SuppressWarnings("unchecked")
     private void checkSchemaForAutoSchema(Message<GenericRecord> message) {
         if (!message.getReaderSchema().isPresent()) {
             Assert.fail("Failed to get reader schema for auto consume multiple schema topic.");
@@ -1340,29 +1187,25 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testAvroSchemaWithHttpLookup() throws Exception {
-        cleanup();
-        isTcpLookup = false;
-        setup();
-        testIncompatibleSchema();
+        @Cleanup
+        PulsarClient httpLookupClient = PulsarClient.builder().serviceUrl(getWebServiceUrl()).build();
+        testIncompatibleSchema(httpLookupClient);
     }
 
     @Test
     public void testAvroSchemaWithTcpLookup() throws Exception {
-        cleanup();
-        isTcpLookup = true;
-        setup();
-        testIncompatibleSchema();
+        @Cleanup
+        PulsarClient tcpLookupClient = PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build();
+        testIncompatibleSchema(tcpLookupClient);
     }
 
-    private void testIncompatibleSchema() throws Exception {
-        final String namespace = "test-namespace-" + randomName(16);
-        String ns = PUBLIC_TENANT + "/" + namespace;
-        admin.namespaces().createNamespace(ns, Sets.newHashSet(CLUSTER_NAME));
+    private void testIncompatibleSchema(PulsarClient client) throws Exception {
+        String ns = getNamespace();
 
         final String autoProducerTopic = getTopicName(ns, "testEmptySchema");
 
         @Cleanup
-        Consumer<User> consumer = pulsarClient
+        Consumer<User> consumer = client
                 .newConsumer(Schema.AVRO(User.class))
                 .topic(autoProducerTopic)
                 .subscriptionType(SubscriptionType.Shared)
@@ -1370,14 +1213,14 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
                 .subscribe();
 
         @Cleanup
-        Producer<User> userProducer = pulsarClient
+        Producer<User> userProducer = client
                 .newProducer(Schema.AVRO(User.class))
                 .topic(autoProducerTopic)
                 .enableBatching(false)
                 .create();
 
         @Cleanup
-        Producer<byte[]> producer = pulsarClient
+        Producer<byte[]> producer = client
                 .newProducer()
                 .topic(autoProducerTopic)
                 .enableBatching(false)
@@ -1402,8 +1245,7 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
      */
     @Test(dataProvider = "topicDomain")
     public void testAutoProduceAndSpecifiedConsumer(String domain) throws Exception {
-        final String namespace = PUBLIC_TENANT + "/ns_" + randomName(16);
-        admin.namespaces().createNamespace(namespace, Sets.newHashSet(CLUSTER_NAME));
+        final String namespace = getNamespace();
         final String topicName = domain + namespace + "/tp_" + randomName(16);
         admin.topics().createNonPartitionedTopic(topicName);
 
@@ -1422,14 +1264,13 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testCreateSchemaInParallel() throws Exception {
-        final String namespace = "test-namespace-" + randomName(16);
-        String ns = PUBLIC_TENANT + "/" + namespace;
-        admin.namespaces().createNamespace(ns, Sets.newHashSet(CLUSTER_NAME));
+        String ns = getNamespace();
 
         final String topic = getTopicName(ns, "testCreateSchemaInParallel");
         @Cleanup("shutdownNow")
         ExecutorService executor = Executors.newFixedThreadPool(16);
-        List<CompletableFuture<Producer<Schemas.PersonOne>>> producers = new ArrayList<>(16);
+        List<CompletableFuture<Producer<Schemas.PersonOne>>> producers =
+                Collections.synchronizedList(new ArrayList<>(16));
         CountDownLatch latch = new CountDownLatch(16);
         for (int i = 0; i < 16; i++) {
             executor.execute(() -> {
@@ -1441,9 +1282,9 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         latch.await();
         FutureUtil.waitForAll(producers).join();
         assertEquals(admin.schemas().getAllSchemas(topic).size(), 1);
-        producers.clear();
 
-        List<CompletableFuture<Producer<Schemas.PersonThree>>> producers2 = new ArrayList<>(16);
+        List<CompletableFuture<Producer<Schemas.PersonThree>>> producers2 =
+                Collections.synchronizedList(new ArrayList<>(16));
         CountDownLatch latch2 = new CountDownLatch(16);
         for (int i = 0; i < 16; i++) {
             executor.execute(() -> {
@@ -1488,13 +1329,11 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
      */
     @Test
     public void testDeletedSchemaLedgerRecovery() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicOne = "test-multi-version-schema-one";
         final String subName = "test";
         final String topicName = TopicName.get(TopicDomain.persistent.value(), tenant, namespace, topicOne).toString();
-
-        admin.namespaces().createNamespace(tenant + "/" + namespace, Sets.newHashSet(CLUSTER_NAME));
 
         // (1) create schema
         Producer<Schemas.PersonTwo> producer = pulsarClient
@@ -1516,24 +1355,26 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         consumer.close();
 
         // (2) Delete schema ledger
-        MetadataCache<SchemaStorageFormat.SchemaLocator> locatorEntryCache = pulsar.getLocalMetadataStore()
-                .getMetadataCache(new MetadataSerde<SchemaStorageFormat.SchemaLocator>() {
+        MetadataCache<SchemaLocator> locatorEntryCache = getPulsar().getLocalMetadataStore()
+                .getMetadataCache(new MetadataSerde<SchemaLocator>() {
                     @Override
-                    public byte[] serialize(String path, SchemaStorageFormat.SchemaLocator value) {
+                    public byte[] serialize(String path, SchemaLocator value) {
                         return value.toByteArray();
                     }
 
                     @Override
-                    public SchemaStorageFormat.SchemaLocator deserialize(String path, byte[] content, Stat stat)
+                    public SchemaLocator deserialize(String path, byte[] content, Stat stat)
                             throws IOException {
-                        return SchemaStorageFormat.SchemaLocator.parseFrom(content);
+                        SchemaLocator loc = new SchemaLocator();
+                        loc.parseFrom(content);
+                        return loc;
                     }
                 });
-        String path = "/schemas/public/" + namespace + "/test-multi-version-schema-one";
+        String path = "/schemas/" + tenant + "/" + namespace + "/test-multi-version-schema-one";
         SchemaLocator schema = locatorEntryCache.get(path).get().get();
         schema = locatorEntryCache.get(path).get().get();
         long ledgerId = schema.getInfo().getPosition().getLedgerId();
-        pulsar.getBookKeeperClient().deleteLedger(ledgerId);
+        getPulsar().getBookKeeperClient().deleteLedger(ledgerId);
 
         // (3) Topic should recover from deleted schema and should allow to create consumer and producer
         consumer = pulsarClient
@@ -1552,9 +1393,9 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testPendingQueueSizeIfIncompatible() throws Exception {
-        final String namespace = BrokerTestUtil.newUniqueName(PUBLIC_TENANT + "/ns");
-        admin.namespaces().createNamespace(namespace, Sets.newHashSet(CLUSTER_NAME));
+        final String namespace = getNamespace();
         admin.namespaces().setSchemaCompatibilityStrategy(namespace, SchemaCompatibilityStrategy.ALWAYS_INCOMPATIBLE);
         final String topic = BrokerTestUtil.newUniqueName(namespace + "/tp");
         admin.topics().createNonPartitionedTopic(topic);
@@ -1566,10 +1407,10 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
         for (int i = 0; i < 100; i++) {
             final String msg = "msg-with-broken-schema-" + i;
             latestSend.set(producer.newMessage(Schema.BOOL).value(false).sendAsync().thenApply(v -> {
-                log.info("send complete {}", msg);
+                log.info().attr("complete", msg).log("send complete");
                 return null;
             }).exceptionally(ex -> {
-                log.error("failed to send {}", msg, ex);
+                log.error().attr("message", msg).exception((Throwable) ex).log("Failed to send");
                 return null;
             }));
         }
@@ -1589,12 +1430,10 @@ public class SchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testTopicSchemaMetadata() throws Exception {
-        final String tenant = PUBLIC_TENANT;
-        final String namespace = "test-namespace-" + randomName(16);
+        final String tenant = SharedPulsarCluster.TENANT_NAME;
+        final String namespace = NamespaceName.get(getNamespace()).getLocalName();
         final String topicOne = "metadata-topic";
         final String topicName = TopicName.get(TopicDomain.persistent.value(), tenant, namespace, topicOne).toString();
-
-        admin.namespaces().createNamespace(tenant + "/" + namespace, Sets.newHashSet(CLUSTER_NAME));
 
         @Cleanup
         Producer<Schemas.PersonTwo> producer = pulsarClient

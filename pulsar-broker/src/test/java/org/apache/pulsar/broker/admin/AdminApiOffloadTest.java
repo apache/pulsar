@@ -37,8 +37,12 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.apache.pulsar.common.policies.data.OffloadPoliciesImpl.EXTRA_CONFIG_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -50,9 +54,13 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.opentelemetry.api.common.Attributes;
+import jakarta.ws.rs.client.Client;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.core.Response;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -78,6 +86,7 @@ import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -116,6 +125,44 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
     @Override
     public void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test
+    public void testScanOffloadedLedgersUsesMergedNamespaceOffloadPolicies() throws Exception {
+        pulsar.getConfig().getProperties().setProperty("managedLedgerOffloadDriver", "aws-s3");
+        pulsar.getConfig().getProperties().setProperty("managedLedgerOffloadBucket", "broker-bucket");
+        pulsar.getConfig().getProperties().setProperty("managedLedgerOffloadRegion", "us-east-1");
+        pulsar.getConfig().getProperties().setProperty(
+                EXTRA_CONFIG_PREFIX + "tieredStorageBucketPrefix", "broker-prefix");
+
+        admin.namespaces().setOffloadThreshold(myNamespace, 1024L);
+
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        doReturn(Map.of()).when(offloader).getOffloadDriverMetadata();
+        doNothing().when(offloader).scanLedgers(any(), anyMap());
+        ArgumentCaptor<OffloadPoliciesImpl> offloadPoliciesCaptor = ArgumentCaptor.forClass(OffloadPoliciesImpl.class);
+        doReturn(offloader).when(pulsar).getManagedLedgerOffloader(eq(NamespaceName.get(myNamespace)),
+                offloadPoliciesCaptor.capture());
+
+        Client client = ClientBuilder.newClient();
+        try {
+            try (Response response = client.target(pulsar.getWebServiceAddress()
+                    + "/admin/v2/namespaces/" + myNamespace + "/scanOffloadedLedgers").request().get()) {
+                assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
+                response.readEntity(String.class);
+            }
+        } finally {
+            client.close();
+        }
+
+        OffloadPoliciesImpl offloadPolicies = offloadPoliciesCaptor.getValue();
+        assertEquals(offloadPolicies.getManagedLedgerOffloadDriver(), "aws-s3");
+        assertEquals(offloadPolicies.getManagedLedgerOffloadBucket(), "broker-bucket");
+        assertEquals(offloadPolicies.getManagedLedgerOffloadRegion(), "us-east-1");
+        assertEquals(offloadPolicies.getManagedLedgerOffloadThresholdInBytes(), Long.valueOf(1024L));
+        assertEquals(offloadPolicies.getManagedLedgerExtraConfigurations(),
+                Map.of("tieredStorageBucketPrefix", "broker-prefix"));
+        verify(offloader).scanLedgers(any(), anyMap());
     }
 
     private void testOffload(String topicName, String mlName) throws Exception {
@@ -166,9 +213,13 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         // fail first time
         promise.completeExceptionally(new Exception("Some random failure"));
 
-        assertEquals(admin.topics().offloadStatus(topicName).getStatus(),
-                            LongRunningProcessStatus.Status.ERROR);
-        Assert.assertTrue(admin.topics().offloadStatus(topicName).getLastError().contains("Some random failure"));
+        // The failure handler runs asynchronously after the promise completes, so the
+        // offloadStatus may briefly still report RUNNING before transitioning to ERROR.
+        Awaitility.await().untilAsserted(() -> {
+            var status = admin.topics().offloadStatus(topicName);
+            assertEquals(status.getStatus(), LongRunningProcessStatus.Status.ERROR);
+            Assert.assertTrue(status.getLastError().contains("Some random failure"));
+        });
 
         // Try again
         doReturn(CompletableFuture.completedFuture(null))
@@ -204,8 +255,8 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testOffloadV1() throws Exception {
-        String topicName = "persistent://prop-xyz/test/ns1/topic2";
-        String mlName = "prop-xyz/test/ns1/persistent/topic2";
+        String topicName = "persistent://prop-xyz/ns1/topic2";
+        String mlName = "prop-xyz/ns1/persistent/topic2";
         testOffload(topicName, mlName);
     }
 
@@ -233,6 +284,7 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         assertNull(offload3);
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testOffloadPoliciesApi() throws Exception {
         final String topicName = testTopic + UUID.randomUUID().toString();
@@ -256,6 +308,7 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         assertNull(admin.topics().getOffloadPolicies(topicName));
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testOffloadPoliciesAppliedApi() throws Exception {
         final String topicName = testTopic + UUID.randomUUID().toString();
@@ -280,8 +333,10 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().setOffloadPolicies(myNamespace, namespacePolicies);
         Awaitility.await().untilAsserted(() ->
                 assertEquals(admin.namespaces().getOffloadPolicies(myNamespace), namespacePolicies));
+        // The applied policies carry the default read threads when no level sets them.
+        OffloadPoliciesImpl appliedNamespacePolicies = applied(namespacePolicies);
         assertEquals(
-                admin.topics().getOffloadPolicies(topicName, true), namespacePolicies);
+                admin.topics().getOffloadPolicies(topicName, true), appliedNamespacePolicies);
 
         OffloadPoliciesImpl topicPolicies = new OffloadPoliciesImpl();
         topicPolicies.setManagedLedgerOffloadThresholdInBytes(200L);
@@ -291,18 +346,23 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         topicPolicies.setManagedLedgerOffloadBucket("buck2");
 
         admin.topics().setOffloadPolicies(topicName, topicPolicies);
+        OffloadPoliciesImpl appliedTopicPolicies = applied(topicPolicies);
         Awaitility.await().untilAsserted(()
-                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), topicPolicies));
+                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), appliedTopicPolicies));
 
         admin.topics().removeOffloadPolicies(topicName);
         Awaitility.await().untilAsserted(()
-                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), namespacePolicies));
+                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), appliedNamespacePolicies));
 
         admin.namespaces().removeOffloadPolicies(myNamespace);
         Awaitility.await().untilAsserted(()
                 -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), brokerPolicies));
     }
 
+
+    private static OffloadPoliciesImpl applied(OffloadPoliciesImpl policies) {
+        return OffloadPoliciesImpl.mergeConfiguration(policies, null, new Properties());
+    }
 
     @Test
     public void testSetNamespaceOffloadPolicies() throws Exception {
@@ -405,6 +465,7 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         testOffload(false);
     }
 
+    @SuppressWarnings("deprecation")
     private void testOffload(boolean isPartitioned) throws Exception {
         String topicName = testTopic + UUID.randomUUID().toString();
         int partitionNum = 3;

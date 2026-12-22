@@ -18,23 +18,27 @@
  */
 package org.apache.pulsar.broker.stats.prometheus;
 
+import static org.apache.pulsar.broker.service.AbstractTopic.getCustomMetricLabelsMap;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerMBeanImpl;
-import org.apache.commons.lang3.ArrayUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopicMetrics;
 import org.apache.pulsar.broker.service.persistent.PersistentTopicMetrics.BacklogQuotaMetrics;
+import org.apache.pulsar.broker.service.persistent.SystemTopic;
 import org.apache.pulsar.broker.stats.prometheus.metrics.PrometheusLabels;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentSubscriptionStatsImpl;
@@ -46,7 +50,7 @@ import org.apache.pulsar.compaction.CompactedTopicContext;
 import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.compaction.CompactorMXBean;
 
-@Slf4j
+@CustomLog
 public class NamespaceStatsAggregator {
 
     private static final FastThreadLocal<AggregatedBrokerStats> localBrokerStats =
@@ -83,6 +87,8 @@ public class NamespaceStatsAggregator {
         Optional<CompactorMXBean> compactorMXBean = getCompactorMXBean(pulsar);
         LongAdder topicsCount = new LongAdder();
         Map<String, Long> localNamespaceTopicCount = new HashMap<>();
+        boolean exposeSubscriptionBacklogAge =
+                pulsar.getConfiguration().isExposeSubscriptionBacklogAgeInPrometheus();
         pulsar.getBrokerService().getMultiLayerTopicsMap().forEach((namespace, bundlesMap) -> {
             namespaceStats.reset();
             topicsCount.reset();
@@ -97,9 +103,25 @@ public class NamespaceStatsAggregator {
                 brokerStats.updateStats(topicStats);
 
                 if (includeTopicMetrics) {
+                    // Get and convert custom metric labels if feature is enabled
+                    String[] customLabelAndValues = null;
+                    if (pulsar.getConfiguration().isExposeCustomTopicMetricLabelsEnabled()) {
+                        TopicName topicName = TopicName.get(name);
+
+                        Map<String, String> customLabelsMap = getCustomMetricLabelsMap(pulsar, topicName);
+                        if (MapUtils.isNotEmpty(customLabelsMap)) {
+                            customLabelAndValues = new String[customLabelsMap.size() * 2];
+                            int index = 0;
+                            for (Map.Entry<String, String> entry : customLabelsMap.entrySet()) {
+                                customLabelAndValues[index++] = entry.getKey();
+                                customLabelAndValues[index++] = entry.getValue();
+                            }
+                        }
+                    }
+
                     topicsCount.add(1);
                     TopicStats.printTopicStats(stream, topicStats, compactorMXBean, cluster, namespace, name,
-                            splitTopicAndPartitionIndexLabel);
+                        splitTopicAndPartitionIndexLabel, exposeSubscriptionBacklogAge, customLabelAndValues);
                 } else {
                     namespaceStats.updateStats(topicStats);
                 }
@@ -133,11 +155,12 @@ public class NamespaceStatsAggregator {
         subsStats.bytesOutCounter = subscriptionStats.bytesOutCounter;
         subsStats.msgOutCounter = subscriptionStats.msgOutCounter;
         subsStats.msgBacklog = subscriptionStats.msgBacklog;
+        subsStats.backlogAgeSeconds = subscriptionStats.oldestBacklogMessageAgeSeconds;
         subsStats.msgDelayed = subscriptionStats.msgDelayed;
         subsStats.msgInReplay = subscriptionStats.msgInReplay;
         subsStats.msgRateExpired = subscriptionStats.msgRateExpired;
         subsStats.totalMsgExpired = subscriptionStats.totalMsgExpired;
-        subsStats.msgBacklogNoDelayed = subsStats.msgBacklog - subsStats.msgDelayed;
+        subsStats.msgBacklogNoDelayed = subscriptionStats.msgBacklogNoDelayed;
         subsStats.lastExpireTimestamp = subscriptionStats.lastExpireTimestamp;
         subsStats.lastAckedTimestamp = subscriptionStats.lastAckedTimestamp;
         subsStats.lastConsumedFlowTimestamp = subscriptionStats.lastConsumedFlowTimestamp;
@@ -181,6 +204,9 @@ public class NamespaceStatsAggregator {
                                       boolean subscriptionBacklogSize, Optional<CompactorMXBean> compactorMXBean) {
         stats.reset();
 
+        // Custom topic types can override the ledger accessor or the backlog returned by topic stats.
+        Class<?> topicClass = topic.getClass();
+        boolean reuseTopicBacklogSize = topicClass == PersistentTopic.class || topicClass == SystemTopic.class;
         if (topic instanceof PersistentTopic persistentTopic) {
             // Managed Ledger stats
             ManagedLedger ml = persistentTopic.getManagedLedger();
@@ -188,7 +214,9 @@ public class NamespaceStatsAggregator {
 
             stats.managedLedgerStats.storageSize = mlStats.getStoredMessagesSize();
             stats.managedLedgerStats.storageLogicalSize = mlStats.getStoredMessagesLogicalSize();
-            stats.managedLedgerStats.backlogSize = ml.getEstimatedBacklogSize();
+            if (!reuseTopicBacklogSize) {
+                stats.managedLedgerStats.backlogSize = ml.getEstimatedBacklogSize();
+            }
             stats.managedLedgerStats.offloadedStorageUsed = ml.getOffloadedSize();
             stats.backlogQuotaLimit = topic
                     .getBacklogQuota(BacklogQuotaType.destination_storage).getLimitSize();
@@ -220,7 +248,15 @@ public class NamespaceStatsAggregator {
                     backlogQuotaMetrics.getTimeBasedBacklogQuotaExceededEvictionCount();
         }
 
-        TopicStatsImpl tStatus = topic.getStats(getPreciseBacklog, subscriptionBacklogSize, false);
+        TopicStatsImpl tStatus = topic.getStats(GetStatsOptions.builder()
+                .getPreciseBacklog(getPreciseBacklog)
+                .subscriptionBacklogSize(subscriptionBacklogSize)
+                .excludeLastPublishTime(true)
+                .skipKeySharedConsumerDetails(true)
+                .build());
+        if (reuseTopicBacklogSize) {
+            stats.managedLedgerStats.backlogSize = tStatus.backlogSize;
+        }
         stats.msgInCounter = tStatus.msgInCounter;
         stats.bytesInCounter = tStatus.bytesInCounter;
         stats.msgOutCounter = tStatus.msgOutCounter;
@@ -284,7 +320,7 @@ public class NamespaceStatsAggregator {
                 AggregatedSubscriptionStats subsStats = stats.subscriptionStats
                         .computeIfAbsent(name, k -> new AggregatedSubscriptionStats());
                 subscription.getConsumers().forEach(consumer -> {
-                    ConsumerStatsImpl conStats = consumer.getStats();
+                    ConsumerStatsImpl conStats = consumer.getStatsWithoutDrainingHashes();
 
                     AggregatedConsumerStats consumerStats = subsStats.consumerStat
                             .computeIfAbsent(consumer, k -> new AggregatedConsumerStats());
@@ -326,7 +362,7 @@ public class NamespaceStatsAggregator {
 
         compactorMXBean
                 .flatMap(mxBean -> mxBean.getCompactionRecordForTopic(topic.getName()))
-                .map(compactionRecord -> {
+                .ifPresent(compactionRecord -> {
                     stats.compactionRemovedEventCount = compactionRecord.getCompactionRemovedEventCount();
                     stats.compactionSucceedCount = compactionRecord.getCompactionSucceedCount();
                     stats.compactionFailedCount = compactionRecord.getCompactionFailedCount();
@@ -346,12 +382,12 @@ public class NamespaceStatsAggregator {
                         stats.compactionCompactedEntriesCount = entries;
                         stats.compactionCompactedEntriesSize = size;
                     }
-                    return compactionRecord;
                 });
     }
 
     private static void printBrokerStats(PrometheusMetricStreams stream, String cluster,
                                          AggregatedBrokerStats brokerStats) {
+        String[] clusterLabels = {"cluster", cluster};
         // Print metrics values. This is necessary to have the available brokers being
         // reported in the brokers dashboard even if they don't have any topic or traffic
         writeMetric(stream, "pulsar_broker_topics_count", brokerStats.topicsCount, cluster);
@@ -378,15 +414,15 @@ public class NamespaceStatsAggregator {
 
         writeMetric(stream, "pulsar_broker_msg_backlog", brokerStats.msgBacklog, cluster);
         long userOutBytes = brokerStats.bytesOutCounter - brokerStats.bytesOutInternalCounter;
-        writeMetric(stream, "pulsar_broker_out_bytes_total",
-                userOutBytes, cluster, "system_subscription", "false");
-        writeMetric(stream, "pulsar_broker_out_bytes_total",
-                brokerStats.bytesOutInternalCounter, cluster, "system_subscription", "true");
+        stream.writeSample("pulsar_broker_out_bytes_total",
+                userOutBytes, clusterLabels, "system_subscription", "false");
+        stream.writeSample("pulsar_broker_out_bytes_total",
+                brokerStats.bytesOutInternalCounter, clusterLabels, "system_subscription", "true");
         long userTopicInBytes = brokerStats.bytesInCounter - brokerStats.systemTopicBytesInCounter;
-        writeMetric(stream, "pulsar_broker_in_bytes_total",
-                userTopicInBytes, cluster, "system_topic", "false");
-        writeMetric(stream, "pulsar_broker_in_bytes_total",
-                brokerStats.systemTopicBytesInCounter, cluster, "system_topic", "true");
+        stream.writeSample("pulsar_broker_in_bytes_total",
+                userTopicInBytes, clusterLabels, "system_topic", "false");
+        stream.writeSample("pulsar_broker_in_bytes_total",
+                brokerStats.systemTopicBytesInCounter, clusterLabels, "system_topic", "true");
     }
 
     private static void printTopicsCountStats(PrometheusMetricStreams stream, Map<String, Long> namespaceTopicsCount,
@@ -442,10 +478,11 @@ public class NamespaceStatsAggregator {
         writeMetric(stream, "pulsar_delayed_message_index_size_bytes", stats.delayedMessageIndexSizeInBytes, cluster,
                 namespace);
 
-        stats.bucketDelayedIndexStats.forEach((k, metric) -> {
-            String[] labels = ArrayUtils.addAll(new String[]{"namespace", namespace}, metric.labelsAndValues);
-            writeMetric(stream, metric.name, metric.value, cluster, labels);
-        });
+        if (!stats.bucketDelayedIndexStats.isEmpty()) {
+            String[] namespaceLabels = {"cluster", cluster, "namespace", namespace};
+            stats.bucketDelayedIndexStats.forEach((k, metric) ->
+                    stream.writeSample(metric.name, metric.value, namespaceLabels, metric.labelsAndValues));
+        }
 
         writePulsarMsgBacklog(stream, stats.msgBacklog, cluster, namespace);
         writePulsarBacklogQuotaMetricNamespaceLevel(stream,
@@ -568,20 +605,11 @@ public class NamespaceStatsAggregator {
         stream.writeSample(metricName, value, "cluster", cluster);
     }
 
-    private static void writeMetric(PrometheusMetricStreams stream, String metricName, Number value,
-                                    String cluster, String... extraLabelsAndValues) {
-        String[] labels = ArrayUtils.addAll(new String[]{"cluster", cluster}, extraLabelsAndValues);
-        stream.writeSample(metricName, value, labels);
-    }
-
-
     private static void writeMetric(PrometheusMetricStreams stream, String metricName, Number value, String cluster,
                                     String namespace) {
         String[] labels = new String[]{"cluster", cluster, "namespace", namespace};
         stream.writeSample(metricName, value, labels);
     }
-
-
 
     private static void writeReplicationStat(PrometheusMetricStreams stream, String metricName,
                                              AggregatedNamespaceStats namespaceStats,
@@ -596,6 +624,5 @@ public class NamespaceStatsAggregator {
             );
         }
     }
-
 
 }

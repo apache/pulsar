@@ -26,8 +26,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import lombok.CustomLog;
 import lombok.EqualsAndHashCode;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -49,7 +49,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "broker")
 public class TopicGCTest extends ProducerConsumerBase {
 
@@ -72,7 +72,10 @@ public class TopicGCTest extends ProducerConsumerBase {
         conf.setBrokerDeleteInactiveTopicsEnabled(true);
         conf.setBrokerDeleteInactiveTopicsMode(
                 InactiveTopicDeleteMode.delete_when_subscriptions_caught_up);
-        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(10);
+        // The tests run the topic GC themselves, once a topic is in the state they check: the periodic GC doesn't
+        // run during the tests, and the GC deletes an inactive topic at once.
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(0);
     }
 
     private enum SubscribeTopicType {
@@ -88,7 +91,7 @@ public class TopicGCTest extends ProducerConsumerBase {
         };
     }
 
-    private void setSubscribeTopic(ConsumerBuilder consumerBuilder, SubscribeTopicType subscribeTopicType,
+    private void setSubscribeTopic(ConsumerBuilder<?> consumerBuilder, SubscribeTopicType subscribeTopicType,
                                    String topicName, String topicPattern) {
         if (subscribeTopicType.equals(SubscribeTopicType.MULTI_PARTITIONED_TOPIC)) {
             consumerBuilder.topic(topicName);
@@ -124,11 +127,11 @@ public class TopicGCTest extends ProducerConsumerBase {
         producer1.send("2");
         admin.topics().skipAllMessages(partition0, subscription);
 
-        // Wait for topic GC.
-        // Partition 0 will be deleted about 20s later, left 2min to avoid flaky.
+        // Run the topic GC: partition 0 has no backlog and no producers, so it's deleted. Partition 1 has a backlog.
         producer0.close();
         consumer1.close();
-        Awaitility.await().atMost(2, TimeUnit.MINUTES).untilAsserted(() -> {
+        Awaitility.await().untilAsserted(() -> {
+            pulsar.getBrokerService().checkGC();
             CompletableFuture<Optional<Topic>> tp1 = pulsar.getBrokerService().getTopic(partition0, false);
             CompletableFuture<Optional<Topic>> tp2 = pulsar.getBrokerService().getTopic(partition1, false);
             assertTrue(tp1 == null || !tp1.get().isPresent());
@@ -144,7 +147,7 @@ public class TopicGCTest extends ProducerConsumerBase {
         Consumer<String> consumer2 = consumerBuilder2.subscribe();
         Message<String> msg = consumer2.receive(2, TimeUnit.SECONDS);
         String receivedMsgValue = msg.getValue();
-        log.info("received msg: {}", receivedMsgValue);
+        log.info().attr("receivedMsg", receivedMsgValue).log("received msg");
         consumer2.acknowledge(msg);
 
         // cleanup.
@@ -185,11 +188,11 @@ public class TopicGCTest extends ProducerConsumerBase {
         producer1.send("partition-1-4");
         admin.topics().skipAllMessages(partition0, subscription);
 
-        // Wait for topic GC.
-        // Partition 0 will be deleted about 20s later, left 2min to avoid flaky.
+        // Run the topic GC: partition 0 has no backlog and no producers, so it's deleted. Partition 1 has a backlog.
         producer0.close();
         if (!subscribeTopicType.equals(SubscribeTopicType.MULTI_PARTITIONED_TOPIC)) {
-            Awaitility.await().atMost(2, TimeUnit.MINUTES).untilAsserted(() -> {
+            Awaitility.await().untilAsserted(() -> {
+                pulsar.getBrokerService().checkGC();
                 CompletableFuture<Optional<Topic>> tp1 = pulsar.getBrokerService().getTopic(partition0, false);
                 CompletableFuture<Optional<Topic>> tp2 = pulsar.getBrokerService().getTopic(partition1, false);
                 assertTrue(tp1 == null || !tp1.get().isPresent());
@@ -204,7 +207,7 @@ public class TopicGCTest extends ProducerConsumerBase {
         for (int i = 0; i < 2; i++) {
             Message<String> msg = consumer1.receive(2, TimeUnit.SECONDS);
             assertNotNull(msg, "Expected at least received 2 messages.");
-            log.info("received msg[{}]: {}", i, msg.getValue());
+            log.info().attr("i", i).attr("value", msg.getValue()).log("received msg[]");
             TopicMessageId messageId = (TopicMessageId) msg.getMessageId();
             if (messageId.getOwnerTopic().equals(partition1)) {
                 consumer1.acknowledgeAsync(msg);
@@ -223,7 +226,7 @@ public class TopicGCTest extends ProducerConsumerBase {
         Message<String> msg = consumer2.receive(2, TimeUnit.SECONDS);
         assertNotNull(msg);
         String receivedMsgValue = msg.getValue();
-        log.info("received msg: {}", receivedMsgValue);
+        log.info().attr("receivedMsg", receivedMsgValue).log("received msg");
         consumer2.acknowledge(msg);
 
         // cleanup.

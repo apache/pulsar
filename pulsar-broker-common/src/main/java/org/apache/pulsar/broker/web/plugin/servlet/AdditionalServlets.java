@@ -20,9 +20,11 @@ package org.apache.pulsar.broker.web.plugin.servlet;
 
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import lombok.CustomLog;
 import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.common.configuration.PulsarConfiguration;
 import org.apache.pulsar.common.nar.NarClassLoader;
@@ -30,7 +32,7 @@ import org.apache.pulsar.common.nar.NarClassLoader;
 /**
  * A collection of loaded additional servlets.
  */
-@Slf4j
+@CustomLog
 public class AdditionalServlets implements AutoCloseable {
 
     private static final String ADDITIONAL_SERVLET_DIRECTORY = "additionalServletDirectory";
@@ -88,8 +90,13 @@ public class AdditionalServlets implements AutoCloseable {
                 AdditionalServletUtils.searchForServlets(additionalServletDirectory
                         , narExtractionDirectory);
         ImmutableMap.Builder<String, AdditionalServletWithClassLoader> builder = ImmutableMap.builder();
+        Set<String> seenServletNames = new HashSet<>();
 
         for (String servletName : additionalServletsList) {
+            if (!seenServletNames.add(servletName)) {
+                log.warn().attr("servlet", servletName).log("Ignoring the duplicated additional servlet name");
+                continue;
+            }
             AdditionalServletMetadata definition = definitions.servlets().get(servletName);
             if (null == definition) {
                 throw new RuntimeException("No additional servlet is found for name `" + servletName
@@ -102,9 +109,9 @@ public class AdditionalServlets implements AutoCloseable {
                 if (servletWithClassLoader != null) {
                     builder.put(servletName, servletWithClassLoader);
                 }
-                log.info("Successfully loaded additional servlet for name `{}`", servletName);
+                log.info().attr("servlet", servletName).log("Successfully loaded additional servlet");
             } catch (IOException e) {
-                log.error("Failed to load the additional servlet for name `" + servletName + "`", e);
+                log.error().attr("servlet", servletName).exception(e).log("Failed to load the additional servlet");
                 throw new RuntimeException("Failed to load the additional servlet for name `" + servletName + "`");
             }
         }

@@ -34,6 +34,7 @@ import static org.testng.Assert.assertTrue;
 import io.jsonwebtoken.SignatureAlgorithm;
 import io.jsonwebtoken.io.Decoders;
 import io.jsonwebtoken.security.Keys;
+import jakarta.servlet.http.HttpServletRequest;
 import java.security.KeyPair;
 import java.security.PrivateKey;
 import java.util.Date;
@@ -43,7 +44,6 @@ import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import javax.naming.AuthenticationException;
-import javax.servlet.http.HttpServletRequest;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
 import org.apache.pulsar.common.api.AuthData;
@@ -76,6 +76,7 @@ public class AuthenticationProviderListTest {
 
     private AuthenticationProviderList authProvider;
 
+    @SuppressWarnings("deprecation")
     @BeforeMethod
     public void setUp() throws Exception {
         this.keyPairA = Keys.keyPairFor(SignatureAlgorithm.ES256);
@@ -190,6 +191,7 @@ public class AuthenticationProviderListTest {
     }
 
 
+    @SuppressWarnings("deprecation")
     private AuthenticationState newAuthState(String token, String expectedSubject) throws Exception {
         // Must pass the token to the newAuthState for legacy reasons.
         AuthenticationState authState = authProvider.newAuthState(
@@ -204,6 +206,7 @@ public class AuthenticationProviderListTest {
         return authState;
     }
 
+    @SuppressWarnings("deprecation")
     private void verifyAuthStateExpired(AuthenticationState authState, String expectedSubject)
         throws Exception {
         assertEquals(authState.getAuthRole(), expectedSubject);
@@ -232,7 +235,7 @@ public class AuthenticationProviderListTest {
         HttpServletRequest requestAA = mock(HttpServletRequest.class);
         when(requestAA.getRemoteAddr()).thenReturn("127.0.0.1");
         when(requestAA.getRemotePort()).thenReturn(8080);
-        when(requestAA.getHeader("Authorization")).thenReturn("Bearer " + expiringTokenAA);
+        when(requestAA.getHeader("Authorization")).thenReturn("Bearer " + tokenAA);
         boolean doFilterAA = authProvider.authenticateHttpRequest(requestAA, null);
         assertTrue(doFilterAA);
         verify(requestAA).setAttribute(eq(AuthenticatedRoleAttributeName), eq(SUBJECT_A));
@@ -241,7 +244,7 @@ public class AuthenticationProviderListTest {
         HttpServletRequest requestAB = mock(HttpServletRequest.class);
         when(requestAB.getRemoteAddr()).thenReturn("127.0.0.1");
         when(requestAB.getRemotePort()).thenReturn(8080);
-        when(requestAB.getHeader("Authorization")).thenReturn("Bearer " + expiringTokenAB);
+        when(requestAB.getHeader("Authorization")).thenReturn("Bearer " + tokenAB);
         boolean doFilterAB = authProvider.authenticateHttpRequest(requestAB, null);
         assertTrue(doFilterAB);
         verify(requestAB).setAttribute(eq(AuthenticatedRoleAttributeName), eq(SUBJECT_B));
@@ -250,7 +253,7 @@ public class AuthenticationProviderListTest {
         HttpServletRequest requestBA = mock(HttpServletRequest.class);
         when(requestBA.getRemoteAddr()).thenReturn("127.0.0.1");
         when(requestBA.getRemotePort()).thenReturn(8080);
-        when(requestBA.getHeader("Authorization")).thenReturn("Bearer " + expiringTokenBA);
+        when(requestBA.getHeader("Authorization")).thenReturn("Bearer " + tokenBA);
         boolean doFilterBA = authProvider.authenticateHttpRequest(requestBA, null);
         assertTrue(doFilterBA);
         verify(requestBA).setAttribute(eq(AuthenticatedRoleAttributeName), eq(SUBJECT_A));
@@ -259,13 +262,14 @@ public class AuthenticationProviderListTest {
         HttpServletRequest requestBB = mock(HttpServletRequest.class);
         when(requestBB.getRemoteAddr()).thenReturn("127.0.0.1");
         when(requestBB.getRemotePort()).thenReturn(8080);
-        when(requestBB.getHeader("Authorization")).thenReturn("Bearer " + expiringTokenBB);
+        when(requestBB.getHeader("Authorization")).thenReturn("Bearer " + tokenBB);
         boolean doFilterBB = authProvider.authenticateHttpRequest(requestBB, null);
         assertTrue(doFilterBB);
         verify(requestBB).setAttribute(eq(AuthenticatedRoleAttributeName), eq(SUBJECT_B));
         verify(requestBB).setAttribute(eq(AuthenticatedDataAttributeName), isA(AuthenticationDataSource.class));
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testAuthenticateWithMultipleProviders() throws Exception {
         HttpServletRequest httpRequest = mock(HttpServletRequest.class);
@@ -352,6 +356,7 @@ public class AuthenticationProviderListTest {
                     return subject;
                 }
 
+                @SuppressWarnings("deprecation")
                 @Override
                 public AuthData authenticate(AuthData authData) {
                     return null;
@@ -362,6 +367,7 @@ public class AuthenticationProviderListTest {
                     return null;
                 }
 
+                @SuppressWarnings("deprecation")
                 @Override
                 public boolean isComplete() {
                     return false;
@@ -377,6 +383,7 @@ public class AuthenticationProviderListTest {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private void verifyAuthenticationStateSuccess(AuthenticationState authState, boolean isAsync, String expectedRole)
             throws Exception {
         assertThat(authState).isNotNull();

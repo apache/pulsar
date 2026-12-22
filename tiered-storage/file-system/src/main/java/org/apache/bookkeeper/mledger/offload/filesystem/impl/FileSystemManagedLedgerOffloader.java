@@ -26,12 +26,14 @@ import io.netty.util.Recycler;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.ReadHandle;
@@ -43,18 +45,14 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.io.BytesWritable;
-import org.apache.hadoop.io.IOUtils;
 import org.apache.hadoop.io.LongWritable;
 import org.apache.hadoop.io.MapFile;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.OffloadPolicies;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+@CustomLog
 public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
-
-    private static final Logger log = LoggerFactory.getLogger(FileSystemManagedLedgerOffloader.class);
     private static final String STORAGE_BASE_PATH = "storageBasePath";
     private static final String DRIVER_NAMES = "filesystem";
     private static final String MANAGED_LEDGER_NAME = "ManagedLedgerName";
@@ -111,7 +109,8 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         this.scheduler = scheduler;
         this.fileSystem = FileSystem.get(configuration);
         this.assignmentScheduler = OrderedScheduler.newSchedulerBuilder()
-                .numThreads(conf.getManagedLedgerOffloadMaxThreads())
+                .numThreads(Objects.requireNonNullElse(conf.getManagedLedgerOffloadMaxThreads(),
+                        OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                 .name("offload-assignment").build();
         this.offloaderStats = offloaderStats;
     }
@@ -133,7 +132,8 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         this.scheduler = scheduler;
         this.fileSystem = FileSystem.get(configuration);
         this.assignmentScheduler = OrderedScheduler.newSchedulerBuilder()
-                .numThreads(conf.getManagedLedgerOffloadMaxThreads())
+                .numThreads(Objects.requireNonNullElse(conf.getManagedLedgerOffloadMaxThreads(),
+                        OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                 .name("offload-assignment").build();
         this.offloaderStats = offloaderStats;
     }
@@ -154,7 +154,9 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         CompletableFuture<Void> promise = new CompletableFuture<>();
         scheduler.chooseThread(readHandle.getId()).execute(
                 new LedgerReader(readHandle, uuid, extraMetadata, promise, storageBasePath, configuration,
-                        assignmentScheduler, offloadPolicies.getManagedLedgerOffloadPrefetchRounds(),
+                        assignmentScheduler,
+                        Objects.requireNonNullElse(offloadPolicies.getManagedLedgerOffloadPrefetchRounds(),
+                                OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_PREFETCH_ROUNDS),
                         this.offloaderStats));
         return promise;
     }
@@ -167,7 +169,7 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         private final CompletableFuture<Void> promise;
         private final String storageBasePath;
         private final Configuration configuration;
-        volatile Exception fileSystemWriteException = null;
+        volatile Throwable fileSystemWriteException = null;
         private OrderedScheduler assignmentScheduler;
         private int managedLedgerOffloadPrefetchRounds = 1;
         private final LedgerOffloaderStats offloaderStats;
@@ -200,9 +202,9 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 return;
             }
             if (readHandle.getLength() <= 0) {
-                log.warn("Ledger [{}] has zero length, but it contains {} entries. "
-                    + " Attempting to offload ledger since it contains entries.", readHandle.getId(),
-                    readHandle.getLastAddConfirmed() + 1);
+                log.warn().attr("ledgerId", readHandle.getId())
+                        .attr("entries", readHandle.getLastAddConfirmed() + 1)
+                        .log("Ledger has zero length but contains entries, attempting to offload");
             }
             long ledgerId = readHandle.getId();
             final String managedLedgerName = extraMetadata.get(MANAGED_LEDGER_NAME);
@@ -211,11 +213,14 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
             final String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
             LongWritable key = new LongWritable();
             BytesWritable value = new BytesWritable();
-            try {
-                MapFile.Writer dataWriter = new MapFile.Writer(configuration,
-                        new Path(dataFilePath),
-                        MapFile.Writer.keyClass(LongWritable.class),
-                        MapFile.Writer.valueClass(BytesWritable.class));
+            // Set once all entries are written, right before the try-with-resources closes the writer. Used in
+            // the catch below to record a close failure as a write-to-storage error without counting an append
+            // failure twice, since the writer task already records that one.
+            boolean allEntriesWritten = false;
+            try (MapFile.Writer dataWriter = new MapFile.Writer(configuration,
+                    new Path(dataFilePath),
+                    MapFile.Writer.keyClass(LongWritable.class),
+                    MapFile.Writer.valueClass(BytesWritable.class))) {
                 //store the ledgerMetadata in -1 index
                 key.set(METADATA_KEY_INDEX);
                 byte[] ledgerMetadata = buildLedgerMetadataFormat(readHandle.getLedgerMetadata());
@@ -229,7 +234,8 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 do {
                     long end = Math.min(needToOffloadFirstEntryNumber + ENTRIES_PER_READ - 1,
                             readHandle.getLastAddConfirmed());
-                    log.debug("read ledger entries. start: {}, end: {}", needToOffloadFirstEntryNumber, end);
+                    log.debug().attr("start", needToOffloadFirstEntryNumber).attr("end", end)
+                            .log("Reading ledger entries");
                     long startReadTime = System.nanoTime();
                     LedgerEntries ledgerEntriesOnce = readHandle.readAsync(needToOffloadFirstEntryNumber, end).get();
                     long cost = System.nanoTime() - startReadTime;
@@ -243,20 +249,37 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 } while (needToOffloadFirstEntryNumber - 1 != readHandle.getLastAddConfirmed()
                         && fileSystemWriteException == null);
                 countDownLatch.await();
-                if (fileSystemWriteException != null) {
-                    throw fileSystemWriteException;
+                Throwable writeFailure = fileSystemWriteException;
+                if (writeFailure != null) {
+                    if (writeFailure instanceof Exception) {
+                        throw (Exception) writeFailure;
+                    }
+                    throw (Error) writeFailure;
                 }
-                IOUtils.closeStream(dataWriter);
-                promise.complete(null);
-            } catch (Exception e) {
-                log.error("Exception when get CompletableFuture<LedgerEntries> : ManagerLedgerName: {}, "
-                        + "LedgerId: {}, UUID: {} ", managedLedgerName, ledgerId, uuid, e);
+                long expectedEntries = readHandle.getLastAddConfirmed() + 1;
+                if (haveOffloadEntryNumber.get() != expectedEntries) {
+                    throw new IOException("Expected to offload " + expectedEntries + " entries but wrote "
+                            + haveOffloadEntryNumber.get());
+                }
+                allEntriesWritten = true;
+            } catch (Throwable e) {
+                // Closing the writer (try-with-resources) flushes the rest of the data and index files, so a
+                // close failure is a write-to-storage error. Recording it only here avoids counting an append
+                // failure twice, since the writer task already recorded that one.
+                if (allEntriesWritten && e instanceof IOException) {
+                    this.offloaderStats.recordWriteToStorageError(topicName);
+                }
+                log.error().attr("managedLedgerName", managedLedgerName)
+                        .attr("ledgerId", ledgerId).attr("uuid", uuid).exception(e)
+                        .log("Exception when getting LedgerEntries");
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
                 this.offloaderStats.recordOffloadError(topicName);
                 promise.completeExceptionally(e);
+                return;
             }
+            promise.complete(null);
         }
     }
 
@@ -314,34 +337,52 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
 
         @Override
         public void run() {
-            String managedLedgerName = ledgerReader.extraMetadata.get(MANAGED_LEDGER_NAME);
-            String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
-            if (ledgerReader.fileSystemWriteException == null) {
-                Iterator<LedgerEntry> iterator = ledgerEntriesOnce.iterator();
-                while (iterator.hasNext()) {
-                    LedgerEntry entry = iterator.next();
-                    long entryId = entry.getEntryId();
-                    key.set(entryId);
-                    byte[] currentEntryBytes;
-                    int currentEntrySize;
-                    try {
-                        currentEntryBytes = entry.getEntryBytes();
-                        currentEntrySize = currentEntryBytes.length;
-                        value.set(currentEntryBytes, 0, currentEntrySize);
-                        dataWriter.append(key, value);
-                    } catch (IOException e) {
-                        ledgerReader.fileSystemWriteException = e;
-                        ledgerReader.offloaderStats.recordWriteToStorageError(topicName);
-                        break;
+            // Release the entries, the permit and the latch whatever happens: the ledger reader waits for this
+            // latch before closing the writer, and a failure that is not an IOException, such as appending to an
+            // already closed writer, would otherwise skip the count down and hang the offload forever.
+            try {
+                String managedLedgerName = ledgerReader.extraMetadata.get(MANAGED_LEDGER_NAME);
+                String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
+                if (ledgerReader.fileSystemWriteException == null) {
+                    Iterator<LedgerEntry> iterator = ledgerEntriesOnce.iterator();
+                    while (iterator.hasNext()) {
+                        LedgerEntry entry = iterator.next();
+                        long entryId = entry.getEntryId();
+                        key.set(entryId);
+                        byte[] currentEntryBytes;
+                        int currentEntrySize;
+                        try {
+                            currentEntryBytes = entry.getEntryBytes();
+                            currentEntrySize = currentEntryBytes.length;
+                            value.set(currentEntryBytes, 0, currentEntrySize);
+                            dataWriter.append(key, value);
+                        } catch (IOException e) {
+                            ledgerReader.fileSystemWriteException = e;
+                            ledgerReader.offloaderStats.recordWriteToStorageError(topicName);
+                            break;
+                        }
+                        haveOffloadEntryNumber.incrementAndGet();
+                        ledgerReader.offloaderStats.recordOffloadBytes(topicName, currentEntrySize);
                     }
-                    haveOffloadEntryNumber.incrementAndGet();
-                    ledgerReader.offloaderStats.recordOffloadBytes(topicName, currentEntrySize);
                 }
+            } catch (Throwable t) {
+                // Catch failures that are not an IOException, including Error (e.g. an AssertionError from a
+                // storage client or an OutOfMemoryError while copying a large entry). They must still fail the
+                // offload, and are not recorded as a write-to-storage error since they are not storage write
+                // failures. A common Exception case is the NullPointerException Hadoop throws when append() runs
+                // on an already closed writer: LedgerReader.run() failed early (e.g. readAsync().get() throws or
+                // semaphore.acquire() is interrupted) and closed the writer while a write task was queued.
+                // Without this, the failure would be lost in the scheduler thread and the offload could complete
+                // successfully, since the finally below still counts the latch down.
+                if (ledgerReader.fileSystemWriteException == null) {
+                    ledgerReader.fileSystemWriteException = t;
+                }
+            } finally {
+                countDownLatch.countDown();
+                ledgerEntriesOnce.close();
+                semaphore.release();
+                this.recycle();
             }
-            countDownLatch.countDown();
-            ledgerEntriesOnce.close();
-            semaphore.release();
-            this.recycle();
         }
     }
 
@@ -360,8 +401,9 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 promise.complete(FileStoreBackedReadHandleImpl.open(
                         scheduler.chooseThread(ledgerId), reader, ledgerId, this.offloaderStats, ledgerName));
             } catch (Throwable t) {
-                log.error("Failed to open FileStoreBackedReadHandleImpl: ManagerLedgerName: {}, "
-                        + "LegerId: {}, UUID: {}", ledgerName, ledgerId, uuid, t);
+                log.error().attr("managedLedgerName", ledgerName)
+                        .attr("ledgerId", ledgerId).attr("uuid", uuid).exception(t)
+                        .log("Failed to open FileStoreBackedReadHandleImpl");
                 promise.completeExceptionally(t);
             }
         });
@@ -387,7 +429,7 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
             fileSystem.delete(new Path(dataFilePath), true);
             promise.complete(null);
         } catch (IOException e) {
-            log.error("Failed to delete Offloaded: ", e);
+            log.error().exception(e).log("Failed to delete offloaded data");
             promise.completeExceptionally(e);
         }
         return promise.whenComplete((__, t) ->
@@ -405,7 +447,7 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
             try {
                 fileSystem.close();
             } catch (Exception e) {
-                log.error("FileSystemManagedLedgerOffloader close failed!", e);
+                log.error().exception(e).log("FileSystemManagedLedgerOffloader close failed");
             }
         }
         if (assignmentScheduler != null) {

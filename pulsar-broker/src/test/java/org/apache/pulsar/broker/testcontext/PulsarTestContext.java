@@ -29,15 +29,15 @@ import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import lombok.AccessLevel;
-import lombok.Builder;
+import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Singular;
 import lombok.SneakyThrows;
 import lombok.ToString;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
@@ -66,6 +66,7 @@ import org.apache.pulsar.common.util.PortManager;
 import org.apache.pulsar.compaction.CompactionServiceFactory;
 import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.compaction.PulsarCompactionServiceFactory;
+import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
@@ -132,10 +133,11 @@ import org.mockito.internal.util.MockUtil;
  * }
  * }</pre>
  */
-@Slf4j
+@CustomLog
 @ToString
 @Getter
-@Builder(builderClassName = "Builder")
+@lombok.Builder(builderClassName = "Builder")
+@SuppressWarnings("try")
 public class PulsarTestContext implements AutoCloseable {
     private final ServiceConfiguration config;
     private final MetadataStoreExtended localMetadataStore;
@@ -179,6 +181,12 @@ public class PulsarTestContext implements AutoCloseable {
     private final boolean enableOpenTelemetry;
     private final InMemoryMetricReader openTelemetryMetricReader;
 
+    private final WorkerService functionWorkerService;
+
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private final List<ServerCnx> serverCnxSpies = new CopyOnWriteArrayList<>();
+
     public ManagedLedgerStorage getManagedLedgerStorage() {
         return managedLedgerStorage;
     }
@@ -219,6 +227,8 @@ public class PulsarTestContext implements AutoCloseable {
      */
     public void close() throws Exception {
         callCloseables(closeables);
+        serverCnxSpies.forEach(PulsarTestContext::releaseSpyOrMock);
+        serverCnxSpies.clear();
     }
 
     private static void callCloseables(List<AutoCloseable> closeables) {
@@ -226,7 +236,7 @@ public class PulsarTestContext implements AutoCloseable {
             try {
                 closeables.get(i).close();
             } catch (Exception e) {
-                log.error("Failure in calling cleanup function", e);
+                log.error().exception(e).log("Failure in calling cleanup function");
             }
         }
     }
@@ -238,8 +248,10 @@ public class PulsarTestContext implements AutoCloseable {
      * @return a ServerCnx instance
      */
     public ServerCnx createServerCnxSpy() {
-        return BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations(ServerCnx.class,
+        ServerCnx serverCnx = BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations(ServerCnx.class,
                 getPulsarService());
+        serverCnxSpies.add(serverCnx);
+        return serverCnx;
     }
 
     private enum WithMockZooKeeperOrTestZKServer {
@@ -288,6 +300,7 @@ public class PulsarTestContext implements AutoCloseable {
          * This is used to run tests with smaller thread pools and shorter timeouts by default.
          * You can use <pre>{@code .configCustomizer(null)}</pre> to disable this behavior
          */
+        @SuppressWarnings("deprecation")
         protected void defaultOverrideServiceConfiguration(ServiceConfiguration svcConfig) {
             ServiceConfiguration unconfiguredDefaults = new ServiceConfiguration();
 
@@ -343,6 +356,13 @@ public class PulsarTestContext implements AutoCloseable {
 
             if (svcConfig.getTopicLoadTimeoutSeconds() == unconfiguredDefaults.getTopicLoadTimeoutSeconds()) {
                 svcConfig.setTopicLoadTimeoutSeconds(10);
+            }
+
+            // With batching, every metadata store operation waits for the store's next flush, which runs every
+            // metadataStoreBatchingMaxDelayMillis: a chain of operations, like an admin call's, waits for one flush
+            // per operation. A test that needs batching enables it with configOverride(...)
+            if (svcConfig.isMetadataStoreBatchingEnabled() == unconfiguredDefaults.isMetadataStoreBatchingEnabled()) {
+                svcConfig.setMetadataStoreBatchingEnabled(false);
             }
         }
 
@@ -508,7 +528,6 @@ public class PulsarTestContext implements AutoCloseable {
             return this;
         }
 
-
         /**
          * Configure this PulsarTestContext to use a test ZooKeeper instance which is
          * shared for both the local and configuration metadata stores.
@@ -623,7 +642,10 @@ public class PulsarTestContext implements AutoCloseable {
             }
             createWithMockZooKeeperOrTestZKServerInstances();
             if (super.managedLedgerStorage != null && !MockUtil.isMock(super.managedLedgerStorage)) {
-                super.managedLedgerStorage = spyConfig.getManagedLedgerStorage().spy(super.managedLedgerStorage);
+                ManagedLedgerStorage managedLedgerStorageSpy =
+                        spyConfig.getManagedLedgerStorage().spy(super.managedLedgerStorage);
+                registerCloseable(() -> releaseSpyOrMock(managedLedgerStorageSpy));
+                super.managedLedgerStorage = managedLedgerStorageSpy;
             }
             initializeCommonPulsarServices(spyConfig);
             initializePulsarServices(spyConfig, this);
@@ -709,6 +731,7 @@ public class PulsarTestContext implements AutoCloseable {
                     CreateMode.PERSISTENT);
         }
 
+        @SuppressWarnings("try")
         private TestZKServer createTestZookeeper(int sessionTimeout) throws Exception {
             TestZKServer testZKServer = new TestZKServer();
             try (ZooKeeper zkc = new ZooKeeper(testZKServer.getConnectionString(), sessionTimeout, event -> {
@@ -721,6 +744,11 @@ public class PulsarTestContext implements AutoCloseable {
 
         protected void handlePreallocatePorts(ServiceConfiguration config) {
             if (super.preallocatePorts) {
+                // Pre-allocate ports for callers that need the port number BEFORE the broker
+                // starts (e.g. to build advertised-listener URLs). PortManager hands out ports
+                // outside the ephemeral range, so the kernel won't auto-assign them to other
+                // processes. Tests that don't need a pre-known port should leave
+                // preallocatePorts=false and let the broker bind to 0 directly.
                 config.getBrokerServicePort().ifPresent(portNumber -> {
                     if (portNumber == 0) {
                         config.setBrokerServicePort(Optional.of(PortManager.nextLockedFreePort()));
@@ -770,7 +798,12 @@ public class PulsarTestContext implements AutoCloseable {
                 }
                 registerCloseable(() -> {
                     mockBookKeeper.reallyShutdown();
-                    resetSpyOrMock(mockBookKeeper);
+                    // The client factory hands this client to the broker and to tests, which may close it (a no-op)
+                    // after the context, so it stays usable. Its settings only reference the executor: dropping its
+                    // invocations and stubs is enough.
+                    if (MockUtil.isMock(mockBookKeeper)) {
+                        Mockito.reset(mockBookKeeper);
+                    }
                 });
                 bookKeeperClient(mockBookKeeper);
             }
@@ -818,7 +851,7 @@ public class PulsarTestContext implements AutoCloseable {
                                         .metadataStoreName(MetadataStoreConfig.METADATA_STORE).build());
                         registerCloseable(() -> {
                             store.close();
-                            resetSpyOrMock(store);
+                            releaseSpyOrMock(store);
                         });
                         MetadataStoreExtended nonClosingProxy =
                                 NonClosingProxyHandler.createNonClosingProxy(store, MetadataStoreExtended.class
@@ -856,13 +889,13 @@ public class PulsarTestContext implements AutoCloseable {
             mockZooKeeperSession.setSessionTimeout((int) config.getMetadataStoreSessionTimeoutMillis());
             registerCloseable(() -> {
                 mockZooKeeperSession.close();
-                resetSpyOrMock(mockZooKeeperSession);
+                releaseSpyOrMock(mockZooKeeperSession);
             });
             ZKMetadataStore zkMetadataStore =
                     new ZKMetadataStore(mockZooKeeperSession, createMetadataStoreConfig(config, metadataStoreName));
             registerCloseable(() -> {
                 zkMetadataStore.close();
-                resetSpyOrMock(zkMetadataStore);
+                releaseSpyOrMock(zkMetadataStore);
             });
             MetadataStoreExtended nonClosingProxy =
                     NonClosingProxyHandler.createNonClosingProxy(zkMetadataStore, MetadataStoreExtended.class);
@@ -884,9 +917,19 @@ public class PulsarTestContext implements AutoCloseable {
         protected abstract void initializePulsarServices(SpyConfig spyConfig, Builder builder);
     }
 
-    static void resetSpyOrMock(Object object) {
-        if (MockUtil.isMock(object)) {
-            Mockito.reset(object);
+    /**
+     * Removes a Mockito mock or spy that the context created from Mockito's inline mock maker, once the context no
+     * longer uses it. The mock maker keeps every mock in a static map, with the mock as a weak key and its
+     * interceptor as the value. The interceptor holds the mock's settings, with the spied instance or the
+     * constructor arguments, and its invocations. For a broker and its collaborators, these reference the mock
+     * again (the compaction service factory, a constructor argument of the PulsarService spy, references the
+     * PulsarService, for example), so the entry is never removed and the closed broker would stay in the heap until
+     * the test JVM exits. {@link Mockito#reset(Object[])} doesn't help: it keeps the settings. Mockito disables a
+     * released mock: calling it throws.
+     */
+    static void releaseSpyOrMock(Object object) {
+        if (object != null && MockUtil.isMock(object)) {
+            Mockito.framework().clearInlineMock(object);
         }
     }
 
@@ -927,18 +970,19 @@ public class PulsarTestContext implements AutoCloseable {
             } else {
                 openTelemetrySdkBuilderCustomizer = null;
             }
-            PulsarService pulsarService = spyConfig.getPulsarService()
+            StartableTestPulsarService pulsarService = spyConfig.getPulsarService()
                     .spy(StartableTestPulsarService.class, spyConfig, builder.config, builder.localMetadataStore,
                             builder.configurationMetadataStore, compactionServiceFactory,
                             builder.brokerInterceptor,
                             bookKeeperClientFactory, builder.brokerServiceCustomizer,
-                            openTelemetrySdkBuilderCustomizer);
+                            openTelemetrySdkBuilderCustomizer, Optional.ofNullable(builder.functionWorkerService));
             if (compactionServiceFactory != null) {
                 compactionServiceFactory.initialize(pulsarService);
             }
             registerCloseable(() -> {
                 pulsarService.close();
-                resetSpyOrMock(pulsarService);
+                pulsarService.releaseCollaboratorMocks();
+                releaseSpyOrMock(pulsarService);
             });
             pulsarService(pulsarService);
         }
@@ -965,13 +1009,17 @@ public class PulsarTestContext implements AutoCloseable {
         protected void initializePulsarServices(SpyConfig spyConfig, Builder builder) {
             if (builder.managedLedgerStorage == null) {
                 ManagedLedgerFactory mlFactoryMock = Mockito.mock(ManagedLedgerFactory.class);
-                managedLedgerStorage(
-                        spyConfig.getManagedLedgerStorage()
-                                .spy(PulsarTestContext.createManagedLedgerStorage(builder.bookKeeperClient,
-                                        mlFactoryMock)));
+                ManagedLedgerStorage managedLedgerStorageSpy = spyConfig.getManagedLedgerStorage()
+                        .spy(PulsarTestContext.createManagedLedgerStorage(builder.bookKeeperClient, mlFactoryMock));
+                registerCloseable(() -> {
+                    releaseSpyOrMock(managedLedgerStorageSpy);
+                    releaseSpyOrMock(mlFactoryMock);
+                });
+                managedLedgerStorage(managedLedgerStorageSpy);
             }
             if (builder.pulsarResources == null) {
                 SpyConfig.SpyType spyConfigPulsarResources = spyConfig.getPulsarResources();
+                PulsarResources pulsarResources;
                 if (useTestPulsarResources) {
                     MetadataStore metadataStore = pulsarResourcesMetadataStore;
                     if (metadataStore == null) {
@@ -980,16 +1028,20 @@ public class PulsarTestContext implements AutoCloseable {
                     NamespaceResources nsr = spyConfigPulsarResources.spy(NamespaceResources.class,
                             metadataStore, 30);
                     TopicResources tsr = spyConfigPulsarResources.spy(TopicResources.class, metadataStore);
-                    pulsarResources(
-                            spyConfigPulsarResources.spy(
-                                    NonStartableTestPulsarService.TestPulsarResources.class, builder.localMetadataStore,
-                                    builder.configurationMetadataStore,
-                                    tsr, nsr));
+                    registerCloseable(() -> {
+                        releaseSpyOrMock(nsr);
+                        releaseSpyOrMock(tsr);
+                    });
+                    pulsarResources = spyConfigPulsarResources.spy(
+                            NonStartableTestPulsarService.TestPulsarResources.class, builder.localMetadataStore,
+                            builder.configurationMetadataStore,
+                            tsr, nsr);
                 } else {
-                    pulsarResources(
-                            spyConfigPulsarResources.spy(PulsarResources.class, builder.localMetadataStore,
-                                    builder.configurationMetadataStore));
+                    pulsarResources = spyConfigPulsarResources.spy(PulsarResources.class, builder.localMetadataStore,
+                            builder.configurationMetadataStore);
                 }
+                registerCloseable(() -> releaseSpyOrMock(pulsarResources));
+                pulsarResources(pulsarResources);
             }
             BookKeeperClientFactory bookKeeperClientFactory =
                     new MockBookKeeperClientFactory(builder.bookKeeperClient);
@@ -998,7 +1050,7 @@ public class PulsarTestContext implements AutoCloseable {
                     .equals(PulsarCompactionServiceFactory.class.getName())) {
                 compactionServiceFactory = new MockPulsarCompactionServiceFactory(spyConfig, builder.compactor);
             }
-            PulsarService pulsarService = spyConfig.getPulsarService()
+            NonStartableTestPulsarService pulsarService = spyConfig.getPulsarService()
                     .spy(NonStartableTestPulsarService.class, spyConfig, builder.config, builder.localMetadataStore,
                             builder.configurationMetadataStore, compactionServiceFactory,
                             builder.brokerInterceptor,
@@ -1009,7 +1061,8 @@ public class PulsarTestContext implements AutoCloseable {
             }
             registerCloseable(() -> {
                 pulsarService.close();
-                resetSpyOrMock(pulsarService);
+                pulsarService.releaseCollaboratorMocks();
+                releaseSpyOrMock(pulsarService);
             });
             pulsarService(pulsarService);
         }

@@ -377,7 +377,7 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *            MessageCrypto object
      * @return the consumer builder instance
      */
-    ConsumerBuilder<T> messageCrypto(MessageCrypto messageCrypto);
+    ConsumerBuilder<T> messageCrypto(MessageCrypto<?, ?> messageCrypto);
 
     /**
      * Sets the ConsumerCryptoFailureAction to the value specified.
@@ -480,6 +480,14 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *
      * <p>Consumer names are informative, and can be used to identify a particular consumer
      * instance from the topic stats.
+     *
+     * <p>For a partitioned topic with a Failover subscription, the broker uses consumer names to order and assign
+     * consumers to partitions. The Java client sends an internal instance id shared across partitions. Supporting
+     * brokers use it to keep same-name consumers ordered after a partition reconnects in both modulo and
+     * consistent-hashing modes. IDs sort by client creation time, so later-created consumers normally follow
+     * earlier ones; clock differences between clients can affect this order.
+     * When using clients or brokers without this support, use a distinct name for each logical consumer in the
+     * subscription and the same name across its partitions to ensure balanced assignment.
      *
      * @param consumerName
      * @return the consumer builder instance
@@ -637,6 +645,8 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *
      * @param interceptors the list of interceptors to intercept the consumer created by this builder.
      */
+    // @SafeVarargs cannot be applied to an abstract method; implementations declare it on their final override.
+    @SuppressWarnings("unchecked")
     ConsumerBuilder<T> intercept(ConsumerInterceptor<T> ...interceptors);
 
     /**
@@ -661,6 +671,24 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *              .builder()
      *              .maxRedeliverCount(10)
      *              .deadLetterTopic("your-topic-name")
+     *              .build())
+     *          .subscribe();
+     * </pre>
+     *
+     * <p>If you configure a custom retry letter topic or retry letter producer, you must also enable retry
+     * by calling {@link #enableRetry(boolean)} with {@code true}. Without {@code enableRetry(true)},
+     * any {@code retryLetterTopic} or {@code retryLetterProducerBuilderCustomizer} configuration is ignored.
+     * example:
+     * <pre>
+     * client.newConsumer()
+     *          .enableRetry(true)
+     *          .deadLetterPolicy(DeadLetterPolicy
+     *              .builder()
+     *              .maxRedeliverCount(10)
+     *              .retryLetterTopic("your-retry-letter-topic")
+     *              .retryLetterProducerBuilderCustomizer(customizer)
+     *              .deadLetterTopic("your-dead-letter-topic")
+     *              .deadLetterProducerBuilderCustomizer(customizer)
      *              .build())
      *          .subscribe();
      * </pre>
@@ -739,6 +767,10 @@ public interface ConsumerBuilder<T> extends Cloneable {
     /**
      * If enabled, the consumer auto-retries messages.
      * Default: disabled.
+     *
+     * <p>This method must be called with {@code true} if you configure a custom
+     * {@link DeadLetterPolicy#retryLetterTopic} or {@link DeadLetterPolicy#retryLetterProducerBuilderCustomizer}.
+     * Without this, retry letter topic configurations are ignored and no retry topic producer is created.
      *
      * @param retryEnable
      *            whether to auto retry message

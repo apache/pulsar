@@ -23,12 +23,14 @@ import static org.mockito.Mockito.when;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import io.github.merlimat.slog.Logger;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.time.Duration;
 import java.util.Arrays;
@@ -36,6 +38,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -54,7 +58,6 @@ import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.awaitility.core.ThrowingRunnable;
 import org.mockito.Mockito;
-import org.slf4j.Logger;
 /**
  * Holds util methods used in test.
  */
@@ -105,6 +108,7 @@ public class BrokerTestUtil {
      * @return a spy of the real object
      * @param <T> type of object
      */
+    @SuppressWarnings("unchecked")
     public static <T> T spyWithoutRecordingInvocations(T object) {
         return Mockito.mock((Class<T>) object.getClass(), Mockito.withSettings()
                 .spiedInstance(object)
@@ -130,17 +134,21 @@ public class BrokerTestUtil {
 
     /**
      * Logs the topic stats and internal stats for the given topic.
-     * @param logger logger to use
+     *
+     * @param logger      logger to use
      * @param pulsarAdmin PulsarAdmin client to use
-     * @param topic topic name
+     * @param topic       topic name
+     * @param description
      */
-    public static void logTopicStats(Logger logger, PulsarAdmin pulsarAdmin, String topic) {
+    public static void logTopicStats(Logger logger, PulsarAdmin pulsarAdmin, String topic, String description) {
         try {
-            logger.info("[{}] stats: {}", topic, toJson(pulsarAdmin.topics().getStats(topic)));
-            logger.info("[{}] internalStats: {}", topic,
-                    toJson(pulsarAdmin.topics().getInternalStats(topic, true)));
+            logger.info().attr("topic", topic).attr("description", description)
+                    .attr("stats", toJson(pulsarAdmin.topics().getStats(topic))).log("Topic stats");
+            logger.info().attr("topic", topic).attr("description", description)
+                    .attr("internalStats", toJson(pulsarAdmin.topics().getInternalStats(topic, true)))
+                    .log("Topic internalStats");
         } catch (PulsarAdminException e) {
-            logger.warn("Failed to get stats for topic {}", topic, e);
+            logger.warn().attr("topic", topic).exception(e).log("Failed to get stats for topic");
         }
     }
 
@@ -165,10 +173,13 @@ public class BrokerTestUtil {
     public static void logTopicStats(Logger logger, String baseUrl, String tenant, String namespace, String topic) {
         String topicStatsUri =
                 String.format("%s/admin/v2/persistent/%s/%s/%s/stats", baseUrl, tenant, namespace, topic);
-        logger.info("[{}] stats: {}", topic, jsonPrettyPrint(getJsonResourceAsString(topicStatsUri)));
+        logger.info().attr("topic", topic)
+                .attr("stats", jsonPrettyPrint(getJsonResourceAsString(topicStatsUri))).log("Topic stats");
         String topicStatsInternalUri =
                 String.format("%s/admin/v2/persistent/%s/%s/%s/internalStats", baseUrl, tenant, namespace, topic);
-        logger.info("[{}] internalStats: {}", topic, jsonPrettyPrint(getJsonResourceAsString(topicStatsInternalUri)));
+        logger.info().attr("topic", topic)
+                .attr("internalStats", jsonPrettyPrint(getJsonResourceAsString(topicStatsInternalUri)))
+                .log("Topic internalStats");
     }
 
     /**
@@ -192,7 +203,7 @@ public class BrokerTestUtil {
      */
     @SneakyThrows
     public static String getJsonResourceAsString(String uri) {
-        URL url = new URL(uri);
+        URL url = URI.create(uri).toURL();
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("GET");
         connection.setRequestProperty("Accept", "application/json");
@@ -224,6 +235,7 @@ public class BrokerTestUtil {
      * @param consumers the consumers to receive messages from
      * @param <T> the message value type
      */
+    @SafeVarargs
     public static <T> void receiveMessages(BiFunction<Consumer<T>, Message<T>, Boolean> messageHandler,
                                        Duration quietTimeout,
                                        Consumer<T>... consumers) {
@@ -242,11 +254,51 @@ public class BrokerTestUtil {
     public static <T> void receiveMessages(BiFunction<Consumer<T>, Message<T>, Boolean> messageHandler,
                                            Duration quietTimeout,
                                            Stream<Consumer<T>> consumers) {
+        receiveMessagesAsync(messageHandler, quietTimeout, ReceiveClock.SYSTEM, consumers).join();
+    }
+
+    // receiveMessages on the given clock, without waiting for it to finish. BrokerTestUtilTest runs it on a manual
+    // clock.
+    static <T> CompletableFuture<Void> receiveMessagesAsync(BiFunction<Consumer<T>, Message<T>, Boolean>
+                                                                    messageHandler,
+                                                            Duration quietTimeout,
+                                                            ReceiveClock clock,
+                                                            Stream<Consumer<T>> consumers) {
         long quietTimeoutNanos = quietTimeout.toNanos();
-        AtomicLong lastMessageReceivedNanos = new AtomicLong(System.nanoTime());
-        FutureUtil.waitForAll(consumers
+        AtomicLong lastMessageReceivedNanos = new AtomicLong(clock.nanoTime());
+        return FutureUtil.waitForAll(consumers
                 .map(consumer -> receiveMessagesAsync(consumer, quietTimeoutNanos, quietTimeoutNanos, messageHandler,
-                        lastMessageReceivedNanos)).toList()).join();
+                        lastMessageReceivedNanos, clock)).toList());
+    }
+
+    /**
+     * The time source of {@link #receiveMessages}: the clock that measures the quiet time, the receive timeouts, and
+     * the executor that starts each next receive.
+     */
+    interface ReceiveClock {
+        ReceiveClock SYSTEM = new ReceiveClock() {
+            @Override
+            public long nanoTime() {
+                return System.nanoTime();
+            }
+
+            @Override
+            public <T> CompletableFuture<T> orTimeout(CompletableFuture<T> future, long timeoutNanos) {
+                return future.orTimeout(timeoutNanos, TimeUnit.NANOSECONDS);
+            }
+
+            @Override
+            public Executor executor() {
+                // What thenComposeAsync uses without an executor.
+                return ForkJoinPool.commonPool();
+            }
+        };
+
+        long nanoTime();
+
+        <T> CompletableFuture<T> orTimeout(CompletableFuture<T> future, long timeoutNanos);
+
+        Executor executor();
     }
 
     // asynchronously receive messages from a consumer and handle them using the provided message handler
@@ -257,11 +309,11 @@ public class BrokerTestUtil {
                                                                     long receiveTimeoutNanos,
                                                                     BiFunction<Consumer<T>, Message<T>, Boolean>
                                                                             messageHandler,
-                                                                    AtomicLong lastMessageReceivedNanos) {
-        return consumer.receiveAsync()
-                .orTimeout(receiveTimeoutNanos, TimeUnit.NANOSECONDS)
+                                                                    AtomicLong lastMessageReceivedNanos,
+                                                                    ReceiveClock clock) {
+        return clock.orTimeout(consumer.receiveAsync(), receiveTimeoutNanos)
                 .handle((msg, t) -> {
-                    long currentNanos = System.nanoTime();
+                    long currentNanos = clock.nanoTime();
                     if (t != null) {
                         if (t instanceof TimeoutException) {
                             long sinceLastMessageReceivedNanos = currentNanos - lastMessageReceivedNanos.get();
@@ -281,11 +333,11 @@ public class BrokerTestUtil {
                     if (receiveMore) {
                         Long nextReceiveTimeoutNanos = receiveMoreAndNextTimeout.getRight();
                         return receiveMessagesAsync(consumer, quietTimeoutNanos, nextReceiveTimeoutNanos,
-                                messageHandler, lastMessageReceivedNanos);
+                                messageHandler, lastMessageReceivedNanos, clock);
                     } else {
                         return CompletableFuture.completedFuture(null);
                     }
-                });
+                }, clock.executor());
     }
 
     /**
@@ -298,6 +350,7 @@ public class BrokerTestUtil {
      * @param consumers the consumers to receive messages from
      * @param <T> the message value type
      */
+    @SafeVarargs
     public static <T> void receiveMessagesN(BiConsumer<Consumer<T>, Message<T>> messageHandler,
                                             Duration quietTimeout,
                                             int maxMessages,
@@ -319,6 +372,7 @@ public class BrokerTestUtil {
      * @param consumers      the consumers to receive messages from
      * @param <T>            the message value type
      */
+    @SafeVarargs
     public static <T> void receiveMessagesInThreads(BiFunction<Consumer<T>, Message<T>, Boolean> messageHandler,
                                                     final Duration quietTimeout,
                                                     Consumer<T>... consumers) {
@@ -388,7 +442,7 @@ public class BrokerTestUtil {
         try {
             runnable.run();
         } catch (AssertionError e) {
-            log.error("Assertion failed", e);
+            log.error().exception(e).log("Assertion failed");
             throw e;
         }
     }

@@ -34,15 +34,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Collectors;
+import lombok.CustomLog;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
  * Definition of the offload policies.
  */
-@Slf4j
+@CustomLog
 @Data
 @NoArgsConstructor
 public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
@@ -63,8 +63,14 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
         CONFIGURATION_FIELDS = Collections.unmodifiableList(temp);
     }
 
-    public static final List<String> INTERNAL_SUPPORTED_DRIVER = List.of("S3",
-        "aws-s3", "google-cloud-storage", "filesystem", "azureblob", "aliyun-oss");
+    public static final String DRIVER_S3 = "S3";
+    public static final String DRIVER_AWS_S3 = "aws-s3";
+    public static final String DRIVER_GOOGLE_CLOUD_STORAGE = "google-cloud-storage";
+    public static final String DRIVER_FILESYSTEM = "filesystem";
+    public static final String DRIVER_AZUREBLOB = "azureblob";
+    public static final String DRIVER_ALIYUN_OSS = "aliyun-oss";
+    public static final List<String> INTERNAL_SUPPORTED_DRIVER = List.of(DRIVER_S3,
+        DRIVER_AWS_S3, DRIVER_GOOGLE_CLOUD_STORAGE, DRIVER_FILESYSTEM, DRIVER_AZUREBLOB, DRIVER_ALIYUN_OSS);
     public static final List<String> DRIVER_NAMES;
     static {
         String extraDrivers = System.getProperty("pulsar.extra.offload.drivers", "");
@@ -99,19 +105,21 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     // common config
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private String offloadersDirectory = DEFAULT_OFFLOADER_DIRECTORY;
+    private String offloadersDirectory = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
     private String managedLedgerOffloadDriver = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer managedLedgerOffloadMaxThreads = DEFAULT_OFFLOAD_MAX_THREADS;
+    private Integer managedLedgerOffloadMaxThreads = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer managedLedgerOffloadReadThreads = DEFAULT_OFFLOAD_READ_THREADS;
+    // null means "not set at this level", so that the broker level value is used when policies are merged.
+    // DEFAULT_OFFLOAD_READ_THREADS is applied where a concrete value is needed.
+    private Integer managedLedgerOffloadReadThreads = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer managedLedgerOffloadPrefetchRounds = DEFAULT_OFFLOAD_MAX_PREFETCH_ROUNDS;
+    private Integer managedLedgerOffloadPrefetchRounds = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
     private Long managedLedgerOffloadThresholdInSeconds = DEFAULT_OFFLOAD_THRESHOLD_IN_SECONDS;
@@ -139,10 +147,10 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     private String s3ManagedLedgerOffloadServiceEndpoint = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer s3ManagedLedgerOffloadMaxBlockSizeInBytes = DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+    private Integer s3ManagedLedgerOffloadMaxBlockSizeInBytes = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer s3ManagedLedgerOffloadReadBufferSizeInBytes = DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+    private Integer s3ManagedLedgerOffloadReadBufferSizeInBytes = null;
     // s3 config, set by service configuration
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
@@ -155,7 +163,7 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     private String s3ManagedLedgerOffloadRole = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private String s3ManagedLedgerOffloadRoleSessionName = "pulsar-s3-offload";
+    private String s3ManagedLedgerOffloadRoleSessionName = null;
 
     // gcs config, set by service configuration or cli
     @Configuration
@@ -166,10 +174,10 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     private String gcsManagedLedgerOffloadBucket = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer gcsManagedLedgerOffloadMaxBlockSizeInBytes = DEFAULT_GCS_MAX_BLOCK_SIZE_IN_BYTES;
+    private Integer gcsManagedLedgerOffloadMaxBlockSizeInBytes = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer gcsManagedLedgerOffloadReadBufferSizeInBytes = DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+    private Integer gcsManagedLedgerOffloadReadBufferSizeInBytes = null;
     // gcs config, set by service configuration
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
@@ -221,7 +229,8 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
                 .managedLedgerOffloadReadBufferSizeInBytes(readBufferSizeInBytes)
                 .managedLedgerOffloadedReadPriority(readPriority);
 
-        if (driver.equalsIgnoreCase(DRIVER_NAMES.get(0)) || driver.equalsIgnoreCase(DRIVER_NAMES.get(1))) {
+        if (driver.equalsIgnoreCase(DRIVER_S3) || driver.equalsIgnoreCase(DRIVER_AWS_S3)
+                || driver.equalsIgnoreCase(DRIVER_ALIYUN_OSS)) {
             if (role != null) {
                 builder.s3ManagedLedgerOffloadRole(role);
             }
@@ -240,7 +249,7 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
                     .s3ManagedLedgerOffloadServiceEndpoint(endpoint)
                     .s3ManagedLedgerOffloadMaxBlockSizeInBytes(maxBlockSizeInBytes)
                     .s3ManagedLedgerOffloadReadBufferSizeInBytes(readBufferSizeInBytes);
-        } else if (driver.equalsIgnoreCase(DRIVER_NAMES.get(2))) {
+        } else if (driver.equalsIgnoreCase(DRIVER_GOOGLE_CLOUD_STORAGE)) {
             builder.gcsManagedLedgerOffloadRegion(region)
                 .gcsManagedLedgerOffloadBucket(bucket)
                 .gcsManagedLedgerOffloadMaxBlockSizeInBytes(maxBlockSizeInBytes)
@@ -265,13 +274,10 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             }
         }
 
-        Map<String, String> extraConfigurations = properties.entrySet().stream()
-                .filter(entry -> entry.getKey().toString().startsWith(EXTRA_CONFIG_PREFIX))
-                .collect(Collectors.toMap(
-                        entry -> entry.getKey().toString().replaceFirst(EXTRA_CONFIG_PREFIX, ""),
-                        entry -> entry.getValue().toString()));
-
-        data.getManagedLedgerExtraConfigurations().putAll(extraConfigurations);
+        Map<String, String> extraConfigurations = getExtraConfigurations(properties);
+        if (extraConfigurations != null) {
+            data.getManagedLedgerExtraConfigurations().putAll(extraConfigurations);
+        }
 
         data.compatibleWithBrokerConfigFile(properties);
         return data;
@@ -313,22 +319,23 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
         if (managedLedgerOffloadDriver == null) {
             return false;
         }
-        return managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_NAMES.get(0))
-                || managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_NAMES.get(1));
+        return managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_S3)
+                || managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_AWS_S3)
+                || managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_ALIYUN_OSS);
     }
 
     public boolean isGcsDriver() {
         if (managedLedgerOffloadDriver == null) {
             return false;
         }
-        return managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_NAMES.get(2));
+        return managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_GOOGLE_CLOUD_STORAGE);
     }
 
     public boolean isFileSystemDriver() {
         if (managedLedgerOffloadDriver == null) {
             return false;
         }
-        return managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_NAMES.get(3));
+        return managedLedgerOffloadDriver.equalsIgnoreCase(DRIVER_FILESYSTEM);
     }
 
     public boolean bucketValid() {
@@ -354,6 +361,7 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             try {
                 f.setAccessible(true);
                 if ("managedLedgerExtraConfigurations".equals(f.getName())) {
+                    @SuppressWarnings("unchecked") // field type is Map<String, String>
                     Map<String, String> extraConfig = (Map<String, String>) f.get(this);
                     extraConfig.forEach((key, value) -> {
                         setProperty(properties, EXTRA_CONFIG_PREFIX + key, value);
@@ -431,7 +439,10 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             OffloadPoliciesImpl offloadPolicies = new OffloadPoliciesImpl();
             for (Field field : CONFIGURATION_FIELDS) {
                 Object object;
-                if (topicLevelPolicies != null && field.get(topicLevelPolicies) != null) {
+                if (field.getName().equals("managedLedgerExtraConfigurations")) {
+                    object = mergeManagedLedgerExtraConfigurations(topicLevelPolicies, nsLevelPolicies,
+                            brokerProperties);
+                } else if (topicLevelPolicies != null && field.get(topicLevelPolicies) != null) {
                     object = field.get(topicLevelPolicies);
                 } else if (nsLevelPolicies != null && field.get(nsLevelPolicies) != null) {
                     object = field.get(nsLevelPolicies);
@@ -448,11 +459,36 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             if (allConfigValuesAreNull) {
                 return null;
             } else {
+                if (offloadPolicies.managedLedgerOffloadReadThreads == null) {
+                    offloadPolicies.managedLedgerOffloadReadThreads = DEFAULT_OFFLOAD_READ_THREADS;
+                }
                 return offloadPolicies;
             }
         } catch (Exception e) {
-            log.error("Failed to merge configuration.", e);
+            log.error().exception(e).log("Failed to merge configuration.");
             return null;
+        }
+    }
+
+    private static Map<String, String> mergeManagedLedgerExtraConfigurations(OffloadPoliciesImpl topicLevelPolicies,
+                                                                            OffloadPoliciesImpl nsLevelPolicies,
+                                                                            Properties brokerProperties) {
+        Map<String, String> mergedExtraConfigurations = new HashMap<>();
+        putAllExtraConfigurations(mergedExtraConfigurations, getExtraConfigurations(brokerProperties));
+        if (nsLevelPolicies != null) {
+            putAllExtraConfigurations(mergedExtraConfigurations,
+                    nsLevelPolicies.getManagedLedgerExtraConfigurations());
+        }
+        if (topicLevelPolicies != null) {
+            putAllExtraConfigurations(mergedExtraConfigurations,
+                    topicLevelPolicies.getManagedLedgerExtraConfigurations());
+        }
+        return mergedExtraConfigurations.isEmpty() ? null : mergedExtraConfigurations;
+    }
+
+    private static void putAllExtraConfigurations(Map<String, String> target, Map<String, String> extraConfigurations) {
+        if (extraConfigurations != null && !extraConfigurations.isEmpty()) {
+            target.putAll(extraConfigurations);
         }
     }
 
@@ -469,7 +505,9 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
      */
     private static Object getCompatibleValue(Properties properties, Field field) {
         Object object;
-        if (field.getName().equals("managedLedgerOffloadThresholdInBytes")) {
+        if (field.getName().equals("managedLedgerExtraConfigurations")) {
+            return getExtraConfigurations(properties);
+        } else if (field.getName().equals("managedLedgerOffloadThresholdInBytes")) {
             object = properties.getProperty("managedLedgerOffloadThresholdInBytes",
                     properties.getProperty(OFFLOAD_THRESHOLD_NAME_IN_CONF_FILE));
         } else if (field.getName().equals("managedLedgerOffloadDeletionLagInMillis")) {
@@ -482,6 +520,15 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             object = properties.get(field.getName());
         }
         return value((String) object, field);
+    }
+
+    private static Map<String, String> getExtraConfigurations(Properties properties) {
+        Map<String, String> extraConfigurations = properties.entrySet().stream()
+                .filter(entry -> entry.getKey().toString().startsWith(EXTRA_CONFIG_PREFIX))
+                .collect(Collectors.toMap(
+                        entry -> entry.getKey().toString().replaceFirst(EXTRA_CONFIG_PREFIX, ""),
+                        entry -> entry.getValue().toString()));
+        return extraConfigurations.isEmpty() ? null : extraConfigurations;
     }
 
     public static class OffloadPoliciesImplBuilder implements OffloadPolicies.Builder {

@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -64,6 +65,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateChannelImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateData;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -71,6 +73,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
@@ -148,10 +151,10 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
     public void setup() throws Exception {
         super.internalSetup();
 
-        admin.clusters().createCluster("use", ClusterData.builder().serviceUrl(pulsar.getWebServiceAddress()).build());
+        admin.clusters().createCluster("test", ClusterData.builder().serviceUrl(pulsar.getWebServiceAddress()).build());
         admin.tenants().createTenant("my-property",
-                new TenantInfoImpl(Sets.newHashSet("appid1", "appid2"), Sets.newHashSet("use")));
-        admin.namespaces().createNamespace("my-property/use/my-ns");
+                new TenantInfoImpl(Sets.newHashSet("appid1", "appid2"), Sets.newHashSet("test")));
+        admin.namespaces().createNamespace("my-property/my-ns");
 
         compactionScheduler = Executors.newSingleThreadScheduledExecutor(
                 new ThreadFactoryBuilder().setNameFormat("compaction-%d").setDaemon(true).build());
@@ -183,12 +186,12 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     }
     TestData generateTestData() throws PulsarAdminException, PulsarClientException {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
         final int numMessages = 20;
         final int maxKeys = 5;
 
         // Configure retention to ensue data is retained for reader
-        admin.namespaces().setRetention("my-property/use/my-ns", new RetentionPolicies(-1, -1));
+        admin.namespaces().setRetention("my-property/my-ns", new RetentionPolicies(-1, -1));
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
                 .topic(topic)
@@ -323,19 +326,20 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
             Assert.assertTrue(all.isEmpty());
         }
     }
+    @SuppressWarnings("deprecation")
 
 
     @Test
     public void testCompactionWithTableview() throws Exception {
         var tv = pulsar.getClient().newTableViewBuilder(schema)
-                .topic("persistent://my-property/use/my-ns/my-topic1")
+                .topic("persistent://my-property/my-ns/my-topic1")
                 .loadConf(Map.of(
                         "topicCompactionStrategyClassName",
                         ServiceUnitStateDataConflictResolver.class.getName()))
                 .create();
 
         ((ServiceUnitStateDataConflictResolver)
-                FieldUtils.readDeclaredField(tv, "compactionStrategy", true))
+                FieldUtils.readField(tv, "compactionStrategy", true))
                 .checkBrokers(false);
         TestData testData = generateTestData();
         var topic = testData.topic;
@@ -383,7 +387,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     @Test
     public void testReadCompactedBeforeCompaction() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
                 .topic(topic)
@@ -430,7 +434,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     @Test
     public void testReadEntriesAfterCompaction() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
                 .topic(topic)
@@ -472,7 +476,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
     @Test
     public void testSeekEarliestAfterCompaction() throws Exception {
 
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
                 .topic(topic)
@@ -520,10 +524,11 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
             Assert.assertEquals(m.getValue(), testValues.get(2));
         }
     }
+    @SuppressWarnings("deprecation")
 
     @Test
     public void testSlowTableviewAfterCompaction() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
         String strategyClassName = "topicCompactionStrategyClassName";
         strategy.checkBrokers(true);
 
@@ -572,7 +577,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
         });
 
         // Configure retention to ensue data is retained for reader
-        admin.namespaces().setRetention("my-property/use/my-ns",
+        admin.namespaces().setRetention("my-property/my-ns",
                 new RetentionPolicies(-1, -1));
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
@@ -641,10 +646,11 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
         pulsar2.close();
 
     }
+    @SuppressWarnings({"deprecation", "unchecked"})
 
     @Test
     public void testSlowReceiveTableviewAfterCompaction() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
         String strategyClassName = "topicCompactionStrategyClassName";
 
         pulsarClient.newConsumer(schema)
@@ -662,7 +668,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
                 .create();
 
         // Configure retention to ensue data is retained for reader
-        admin.namespaces().setRetention("my-property/use/my-ns",
+        admin.namespaces().setRetention("my-property/my-ns",
                 new RetentionPolicies(-1, -1));
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
@@ -676,7 +682,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
                 new StrategicTwoPhaseCompactor(conf, pulsarClient, bk, compactionScheduler);
 
         var reader = ((CompletableFuture<ReaderImpl<ServiceUnitStateData>>) FieldUtils
-                .readDeclaredField(tv, "reader", true)).get();
+                .readField(tv, "reader", true)).get();
         var consumer = spy(reader.getConsumer());
         FieldUtils.writeDeclaredField(reader, "consumer", consumer, true);
         String bundle = "bundle1";
@@ -718,7 +724,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     @Test
     public void testBrokerRestartAfterCompaction() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
                 .topic(topic)
@@ -746,8 +752,12 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
         }
 
         stopBroker();
+        // The lookups to the stopped broker are retried until the operation timeout, 30 s by default
+        @Cleanup
+        PulsarClient stoppedBrokerClient = PulsarClient.builder().serviceUrl(lookupUrl.toString())
+                .operationTimeout(1, TimeUnit.SECONDS).build();
         try (Consumer<ServiceUnitStateData> consumer =
-                     pulsarClient.newConsumer(schema).topic(topic).subscriptionName("sub1")
+                     stoppedBrokerClient.newConsumer(schema).topic(topic).subscriptionName("sub1")
                 .readCompacted(true).subscribe()) {
             consumer.receive();
             Assert.fail("Shouldn't have been able to receive anything");
@@ -767,7 +777,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     @Test
     public void testCompactEmptyTopic() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema)
                 .topic(topic)
@@ -795,7 +805,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     @Test
     public void testWholeBatchCompactedOut() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         // subscribe before sending anything, so that we get all messages
         pulsarClient.newConsumer(schema).topic(topic).subscriptionName("sub1")
@@ -832,7 +842,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
     }
 
     public void testCompactionWithLastDeletedKey() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema).topic(topic)
                 .compressionType(MSG_COMPRESSION_TYPE)
@@ -863,7 +873,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
 
     @Test(timeOut = 20000)
     public void testEmptyCompactionLedger() throws Exception {
-        String topic = "persistent://my-property/use/my-ns/my-topic1";
+        String topic = "persistent://my-property/my-ns/my-topic1";
 
         Producer<ServiceUnitStateData> producer = pulsarClient.newProducer(schema).topic(topic)
                 .compressionType(MSG_COMPRESSION_TYPE)
@@ -885,15 +895,14 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
         try (Consumer<ServiceUnitStateData> consumer =
                      pulsarClient.newConsumer(schema).topic(topic).subscriptionName("sub1")
                 .readCompacted(true).subscribe()) {
-            Message<ServiceUnitStateData> m = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(m);
+            assertNoMoreMessages(consumer);
         }
     }
 
     @Test(timeOut = 20000)
     public void testAllEmptyCompactionLedger() throws Exception {
         final String topic =
-                "persistent://my-property/use/my-ns/testAllEmptyCompactionLedger" + UUID.randomUUID().toString();
+                "persistent://my-property/my-ns/testAllEmptyCompactionLedger" + UUID.randomUUID().toString();
 
         final int messages = 10;
 
@@ -920,8 +929,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
         try (Consumer<ServiceUnitStateData> consumer =
                      pulsarClient.newConsumer(schema).topic(topic).subscriptionName("sub1")
                 .readCompacted(true).subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
-            Message<ServiceUnitStateData> m = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(m);
+            assertNoMoreMessages(consumer);
         }
     }
 
@@ -929,7 +937,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
     public void testCompactMultipleTimesWithoutEmptyMessage()
             throws PulsarClientException, ExecutionException, InterruptedException {
         final String topic =
-                "persistent://my-property/use/my-ns/testCompactMultipleTimesWithoutEmptyMessage" + UUID.randomUUID()
+                "persistent://my-property/my-ns/testCompactMultipleTimesWithoutEmptyMessage" + UUID.randomUUID()
                         .toString();
 
         final int messages = 10;
@@ -972,15 +980,14 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
             assertNotNull(m1);
             assertEquals(m1.getKey(), key);
             assertEquals(m1.getValue().dstBroker(), "19");
-            Message<ServiceUnitStateData> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertNoMoreMessages(consumer);
         }
     }
 
     @Test(timeOut = 200000)
     public void testReadUnCompacted()
             throws PulsarClientException, ExecutionException, InterruptedException {
-        final String topic = "persistent://my-property/use/my-ns/testReadUnCompacted" + UUID.randomUUID().toString();
+        final String topic = "persistent://my-property/my-ns/testReadUnCompacted" + UUID.randomUUID().toString();
 
         final int messages = 10;
         final String key = "1";
@@ -1023,8 +1030,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
                 assertEquals(received.getValue().dstBroker(), i + 9 + "");
                 consumer.acknowledge(received);
             }
-            Message<ServiceUnitStateData> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertNoMoreMessages(consumer);
         }
 
         // 4.Send empty message to delete the key-value in the compacted topic.
@@ -1039,8 +1045,7 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
                 .readCompacted(true)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .subscribe()) {
-            Message<ServiceUnitStateData> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertNoMoreMessages(consumer);
         }
 
         for (int i = 0; i < messages; i++) {
@@ -1061,9 +1066,18 @@ public class ServiceUnitStateCompactionTest extends MockedPulsarServiceBaseTest 
                 assertEquals(received.getValue().dstBroker(), i + 20 + "");
                 consumer.acknowledge(received);
             }
-            Message<ServiceUnitStateData> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertNoMoreMessages(consumer);
         }
+    }
+
+    // The broker has read the subscription past the end of the topic, and the consumer got no message
+    private void assertNoMoreMessages(Consumer<?> consumer) throws PulsarClientException {
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(consumer.getTopic()).orElseThrow();
+        ManagedCursor cursor = persistentTopic.getSubscription(consumer.getSubscription()).getCursor();
+        Awaitility.await().untilAsserted(() ->
+                assertTrue(cursor.getReadPosition().compareTo(persistentTopic.getLastPosition()) > 0));
+        assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
     }
 
     public static long versionId(ServiceUnitStateData data) {

@@ -19,20 +19,23 @@
 package org.apache.pulsar.broker.intercept;
 
 import io.netty.buffer.ByteBuf;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.servlet.FilterChain;
-import javax.servlet.ServletException;
-import javax.servlet.ServletRequest;
-import javax.servlet.ServletResponse;
-import javax.servlet.http.HttpServletRequest;
 import lombok.AllArgsConstructor;
+import lombok.CustomLog;
 import lombok.Data;
 import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.http.HttpStatus;
 import org.apache.pulsar.broker.PulsarService;
@@ -46,10 +49,9 @@ import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.intercept.InterceptException;
-import org.eclipse.jetty.server.Response;
 
 
-@Slf4j
+@CustomLog
 public class CounterBrokerInterceptor implements BrokerInterceptor {
 
     private final AtomicInteger beforeSendCount = new AtomicInteger();
@@ -57,7 +59,15 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     private final AtomicInteger count = new AtomicInteger();
     private final AtomicInteger connectionCreationCount = new AtomicInteger();
     private final AtomicInteger producerCount = new AtomicInteger();
+    @Getter
+    private final AtomicInteger producerCreatedInvocations = new AtomicInteger();
+    @Getter
+    private final AtomicInteger producerClosedInvocations = new AtomicInteger();
     private final AtomicInteger consumerCount = new AtomicInteger();
+    @Getter
+    private final AtomicInteger consumerCreatedInvocations = new AtomicInteger();
+    @Getter
+    private final AtomicInteger consumerClosedInvocations = new AtomicInteger();
     private final AtomicInteger messagePublishCount = new AtomicInteger();
     private final AtomicInteger messageCount = new AtomicInteger();
     private final AtomicInteger messageDispatchCount = new AtomicInteger();
@@ -68,14 +78,23 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     private final AtomicInteger txnCount = new AtomicInteger();
     private final AtomicInteger committedTxnCount = new AtomicInteger();
     private final AtomicInteger abortedTxnCount = new AtomicInteger();
+    // Keyed by broker object identity: client ids are reused on reconnect, and Consumer overrides equals
+    private final Map<Producer, Integer> producerClosedCounts = Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Consumer, Integer> consumerClosedCounts = Collections.synchronizedMap(new IdentityHashMap<>());
     public static final String NAME = "COUNTER-BROKER-INTERCEPTOR";
 
     public void reset() {
         beforeSendCount.set(0);
+        beforeSendCountAtConsumerLevel.set(0);
         count.set(0);
         connectionCreationCount.set(0);
         producerCount.set(0);
+        producerCreatedInvocations.set(0);
+        producerClosedInvocations.set(0);
         consumerCount.set(0);
+        consumerCreatedInvocations.set(0);
+        consumerClosedInvocations.set(0);
+        messagePublishCount.set(0);
         messageCount.set(0);
         messageDispatchCount.set(0);
         messageAckCount.set(0);
@@ -84,6 +103,16 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
         committedTxnCount.set(0);
         abortedTxnCount.set(0);
         handleNackCount.set(0);
+        producerClosedCounts.clear();
+        consumerClosedCounts.clear();
+    }
+
+    public int getProducerClosedCount(Producer producer) {
+        return producerClosedCounts.getOrDefault(producer, 0);
+    }
+
+    public int getConsumerClosedCount(Consumer consumer) {
+        return consumerClosedCounts.getOrDefault(consumer, 0);
     }
 
     private final List<ResponseEvent> responseList = new CopyOnWriteArrayList<>();
@@ -97,29 +126,26 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
 
     @Override
     public void onConnectionCreated(ServerCnx cnx) {
-        if (log.isDebugEnabled()) {
-            log.debug("Connection created {}", cnx);
-        }
+        log.debug().attr("cnx", cnx).log("Connection created");
         connectionCreationCount.incrementAndGet();
     }
 
     @Override
     public void producerCreated(ServerCnx cnx, Producer producer,
                                 Map<String, String> metadata) {
-        if (log.isDebugEnabled()) {
-            log.debug("Producer created with name={}, id={}",
-                    producer.getProducerName(), producer.getProducerId());
-        }
+        log.debug().attr("name", producer.getProducerName())
+                .attr("id", producer.getProducerId()).log("Producer created");
+        producerCreatedInvocations.incrementAndGet();
         producerCount.incrementAndGet();
     }
 
     @Override
     public void producerClosed(ServerCnx cnx, Producer producer,
                                 Map<String, String> metadata) {
-        if (log.isDebugEnabled()) {
-            log.debug("Producer with name={}, id={} closed",
-                    producer.getProducerName(), producer.getProducerId());
-        }
+        log.debug().attr("name", producer.getProducerName())
+                .attr("id", producer.getProducerId()).log("Producer closed");
+        producerClosedInvocations.incrementAndGet();
+        producerClosedCounts.merge(producer, 1, Integer::sum);
         producerCount.decrementAndGet();
     }
 
@@ -127,10 +153,9 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     public void consumerCreated(ServerCnx cnx,
                                  Consumer consumer,
                                  Map<String, String> metadata) {
-        if (log.isDebugEnabled()) {
-            log.debug("Consumer created with name={}, id={}",
-                    consumer.consumerName(), consumer.consumerId());
-        }
+        log.debug().attr("name", consumer.consumerName())
+                .attr("id", consumer.consumerId()).log("Consumer created");
+        consumerCreatedInvocations.incrementAndGet();
         consumerCount.incrementAndGet();
     }
 
@@ -138,19 +163,17 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     public void consumerClosed(ServerCnx cnx,
                                 Consumer consumer,
                                 Map<String, String> metadata) {
-        if (log.isDebugEnabled()) {
-            log.debug("Consumer with name={}, id={} closed",
-                    consumer.consumerName(), consumer.consumerId());
-        }
+        log.debug().attr("name", consumer.consumerName())
+                .attr("id", consumer.consumerId()).log("Consumer closed");
+        consumerClosedInvocations.incrementAndGet();
+        consumerClosedCounts.merge(consumer, 1, Integer::sum);
         consumerCount.decrementAndGet();
     }
 
     @Override
     public void onMessagePublish(Producer producer, ByteBuf headersAndPayload, Topic.PublishContext publishContext) {
-        if (log.isDebugEnabled()) {
-            log.debug("Message broker received topic={}, producer={}",
-                    producer.getTopic().getName(), producer.getProducerName());
-        }
+        log.debug().attr("topic", producer.getTopic().getName())
+                .attr("producer", producer.getProducerName()).log("Message broker received");
         messagePublishCount.incrementAndGet();
     }
 
@@ -158,38 +181,34 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     public void messageProduced(ServerCnx cnx, Producer producer, long startTimeNs, long ledgerId,
                                  long entryId,
                                  Topic.PublishContext publishContext) {
-        if (log.isDebugEnabled()) {
-            log.debug("Message published topic={}, producer={}",
-                    producer.getTopic().getName(), producer.getProducerName());
-        }
+        log.debug().attr("topic", producer.getTopic().getName())
+                .attr("producer", producer.getProducerName()).log("Message published");
         messageCount.incrementAndGet();
     }
 
     @Override
     public void messageDispatched(ServerCnx cnx, Consumer consumer, long ledgerId,
                                    long entryId, ByteBuf headersAndPayload) {
-        if (log.isDebugEnabled()) {
-            log.debug("Message dispatched topic={}, consumer={}",
-                    consumer.getSubscription().getTopic().getName(), consumer.consumerName());
-        }
+        log.debug().attr("topic", consumer.getSubscription().getTopic().getName())
+                .attr("consumer", consumer.consumerName()).log("Message dispatched");
         messageDispatchCount.incrementAndGet();
     }
 
+    @SuppressWarnings("deprecation")
     @Override
     public void messageAcked(ServerCnx cnx, Consumer consumer,
                               CommandAck ack) {
         messageAckCount.incrementAndGet();
     }
+    @SuppressWarnings("deprecation")
 
     @Override
     public void beforeSendMessage(Subscription subscription,
                                   Entry entry,
                                   long[] ackSet,
                                   MessageMetadata msgMetadata) {
-        if (log.isDebugEnabled()) {
-            log.debug("Send message to topic {}, subscription {}",
-                    subscription.getTopic(), subscription.getName());
-        }
+        log.debug().attr("topic", subscription.getTopic())
+                .attr("subscription", subscription.getName()).log("Send message");
         beforeSendCount.incrementAndGet();
     }
 
@@ -199,18 +218,16 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
                                   long[] ackSet,
                                   MessageMetadata msgMetadata,
                                   Consumer consumer) {
-        if (log.isDebugEnabled()) {
-            log.debug("Send message to topic {}, subscription {}, consumer {}",
-                    subscription.getTopic(), subscription.getName(), consumer.consumerName());
-        }
+        log.debug().attr("topic", subscription.getTopic())
+                .attr("subscription", subscription.getName())
+                .attr("consumer", consumer.consumerName()).log("Send message");
         beforeSendCountAtConsumerLevel.incrementAndGet();
     }
 
     @Override
     public void onPulsarCommand(BaseCommand command, ServerCnx cnx) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] On [{}] Pulsar command", count, command.getType().name());
-        }
+        log.debug().attr("count", count).attr("command", command.getType().name())
+                .log("On Pulsar command");
         if (command.getType().equals(BaseCommand.Type.ACK)) {
             handleAckCount.incrementAndGet();
         }
@@ -229,9 +246,7 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     public void onWebserviceRequest(ServletRequest request) throws IOException, ServletException, InterceptException {
         count.incrementAndGet();
         String url = ((HttpServletRequest) request).getRequestURL().toString();
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] On [{}] Webservice request", count, url);
-        }
+        log.debug().attr("count", count).attr("url", url).log("On Webservice request");
         if (url.contains("/admin/v2/tenants/test-interceptor-failed-tenant")) {
             throw new InterceptException(HttpStatus.SC_PRECONDITION_FAILED, "Create tenant failed");
         }
@@ -246,14 +261,11 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     @Override
     public void onWebserviceResponse(ServletRequest request, ServletResponse response) {
         count.incrementAndGet();
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] On [{}] Webservice response {}",
-                    count, ((HttpServletRequest) request).getRequestURL().toString(), response);
-        }
-        if (response instanceof Response) {
-            Response res = (Response) response;
-            responseList.add(new ResponseEvent(res.getHttpChannel().getRequest().getRequestURI(), res.getStatus()));
-        }
+        log.debug().attr("count", count)
+                .attr("url", ((HttpServletRequest) request).getRequestURL().toString())
+                .attr("response", response).log("On Webservice response");
+        responseList.add(new ResponseEvent(((HttpServletRequest) request).getRequestURI(),
+                ((HttpServletResponse) response).getStatus()));
     }
 
 

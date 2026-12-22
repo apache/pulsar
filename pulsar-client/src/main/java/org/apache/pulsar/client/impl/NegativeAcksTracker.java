@@ -22,31 +22,32 @@ import static org.apache.pulsar.client.impl.UnAckedMessageTracker.addChunkedMess
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.opentelemetry.api.trace.Span;
 import it.unimi.dsi.fastutil.longs.Long2ObjectAVLTreeMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectSortedMap;
 import it.unimi.dsi.fastutil.longs.LongBidirectionalIterator;
 import java.io.Closeable;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import lombok.CustomLog;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.RedeliveryBackoff;
+import org.apache.pulsar.client.api.TraceableMessageId;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+@CustomLog
 class NegativeAcksTracker implements Closeable {
-    private static final Logger log = LoggerFactory.getLogger(NegativeAcksTracker.class);
 
     // timestamp -> ledgerId -> entryId, no need to batch index, if different messages have
     // different timestamp, there will be multiple entries in the map
     // RB Tree -> LongOpenHashMap -> Roaring64Bitmap
     private Long2ObjectSortedMap<Long2ObjectMap<Roaring64Bitmap>> nackedMessages = null;
+    private final Long2ObjectMap<Long2ObjectMap<MessageId>> nackedMessageIds = new Long2ObjectOpenHashMap<>();
 
     private final ConsumerBase<?> consumer;
     private final Timer timer;
@@ -55,6 +56,8 @@ class NegativeAcksTracker implements Closeable {
     private final int negativeAckPrecisionBitCnt;
 
     private Timeout timeout;
+    // Time at which the pending timeout fires. Only meaningful while timeout is not null.
+    private long timeoutDeadlineMs;
 
     // Set a min delay to allow for grouping nacks within a single batch
     private static final long MIN_NACK_DELAY_MS = 100;
@@ -70,8 +73,12 @@ class NegativeAcksTracker implements Closeable {
     }
 
     private void triggerRedelivery(Timeout t) {
-        Set<MessageId> messagesToRedeliver = new HashSet<>();
+        Set<MessageId> messagesToRedeliver = new UnAckedMessageTracker.RedeliverySet();
         synchronized (this) {
+            if (t != this.timeout) {
+                // The timeout was replaced by an earlier one or the tracker was closed
+                return;
+            }
             if (nackedMessages.isEmpty()) {
                 this.timeout = null;
                 return;
@@ -89,7 +96,17 @@ class NegativeAcksTracker implements Closeable {
                     long ledgerId = ledgerEntry.getLongKey();
                     Roaring64Bitmap entrySet = ledgerEntry.getValue();
                     entrySet.forEach(entryId -> {
-                        MessageId msgId = new MessageIdImpl(ledgerId, entryId, DUMMY_PARTITION_INDEX);
+                        MessageId msgId = null;
+                        Long2ObjectMap<MessageId> entryMap = nackedMessageIds.get(ledgerId);
+                        if (entryMap != null) {
+                            msgId = entryMap.remove(entryId);
+                            if (entryMap.isEmpty()) {
+                                nackedMessageIds.remove(ledgerId);
+                            }
+                        }
+                        if (msgId == null) {
+                            msgId = new MessageIdImpl(ledgerId, entryId, DUMMY_PARTITION_INDEX);
+                        }
                         addChunkedMessageIdsAndRemoveFromSequenceMap(msgId, messagesToRedeliver, this.consumer);
                         messagesToRedeliver.add(msgId);
                     });
@@ -112,9 +129,9 @@ class NegativeAcksTracker implements Closeable {
                 long nextTriggerTimestamp = nackedMessages.firstLongKey();
                 long delayMs = Math.max(nextTriggerTimestamp - currentTimestamp, 0);
                 if (delayMs > 0) {
-                    this.timeout = timer.newTimeout(this::triggerRedelivery, delayMs, TimeUnit.MILLISECONDS);
+                    scheduleRedelivery(delayMs);
                 } else {
-                    this.timeout = timer.newTimeout(this::triggerRedelivery, 0, TimeUnit.MILLISECONDS);
+                    scheduleRedelivery(0);
                 }
             } else {
                 this.timeout = null;
@@ -125,7 +142,9 @@ class NegativeAcksTracker implements Closeable {
         // in which we may acquire the lock of consumer, leading to potential deadlock.
         if (!messagesToRedeliver.isEmpty()) {
             consumer.onNegativeAcksSend(messagesToRedeliver);
-            log.info("[{}] {} messages will be re-delivered", consumer, messagesToRedeliver.size());
+            log.info().attr("consumer", consumer)
+                    .attr("count", messagesToRedeliver.size())
+                    .log("messages will be re-delivered");
             consumer.redeliverUnacknowledgedMessages(messagesToRedeliver);
         }
     }
@@ -143,6 +162,15 @@ class NegativeAcksTracker implements Closeable {
     }
 
     private synchronized void add(MessageId messageId, int redeliveryCount) {
+        if (messageId instanceof TraceableMessageId) {
+            Span span = ((TraceableMessageId) messageId).getTracingSpan();
+            if (span != null || ((MessageIdAdv) messageId).getFirstChunkMessageId() != null) {
+                MessageIdAdv msgId = (MessageIdAdv) messageId;
+                nackedMessageIds.computeIfAbsent(msgId.getLedgerId(), k -> new Long2ObjectOpenHashMap<>())
+                        .put(msgId.getEntryId(), bindChunkDelivery(msgId));
+            }
+        }
+
         if (nackedMessages == null) {
             nackedMessages = new Long2ObjectAVLTreeMap<>();
         }
@@ -154,7 +182,8 @@ class NegativeAcksTracker implements Closeable {
             backoffMs = nackDelayMs;
         }
         MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
-        long timestamp = trimLowerBit(System.currentTimeMillis() + backoffMs, negativeAckPrecisionBitCnt);
+        long triggerTimestamp = System.currentTimeMillis() + backoffMs;
+        long timestamp = trimLowerBit(triggerTimestamp, negativeAckPrecisionBitCnt);
         nackedMessages.computeIfAbsent(timestamp, k -> new Long2ObjectOpenHashMap<>())
                 .computeIfAbsent(messageIdAdv.getLedgerId(), k -> new Roaring64Bitmap())
                 .add(messageIdAdv.getEntryId());
@@ -162,22 +191,33 @@ class NegativeAcksTracker implements Closeable {
         if (this.timeout == null) {
             // Schedule a task and group all the redeliveries for same period. Leave a small buffer to allow for
             // nack immediately following the current one will be batched into the same redeliver request.
-            this.timeout = timer.newTimeout(this::triggerRedelivery, backoffMs, TimeUnit.MILLISECONDS);
+            scheduleRedelivery(backoffMs);
+        } else if (triggerTimestamp < timeoutDeadlineMs) {
+            // With a redelivery backoff, this message can be due earlier than the pending timeout. Replace the
+            // timeout, otherwise the message would wait for the later one. triggerRedelivery schedules the
+            // timeout for the remaining messages once it has run.
+            this.timeout.cancel();
+            scheduleRedelivery(backoffMs);
         }
     }
 
-    /**
-     * Discard the batch index and partition index from the message id.
-     *
-     * @param messageId
-     * @return
-     */
-    public static MessageIdAdv discardBatchAndPartitionIndex(MessageId messageId) {
-        if (messageId instanceof ChunkMessageIdImpl) {
-            return (MessageIdAdv) messageId;
+    private MessageIdAdv bindChunkDelivery(MessageIdAdv id) {
+        if (id instanceof ChunkMessageIdImpl chunk && consumer instanceof ConsumerImpl<?> single
+                && single.chunkRedeliveryTracker() != null) {
+            // A deserialized ID lacks the first chunk reference that identifies this delivery at timeout.
+            MessageIdImpl[] chunks = consumer.unAckedChunkedMessageIdSequenceMap.get(id);
+            if (chunks != null && chunks[0] != chunk.getFirstChunkMessageId()) {
+                var bound = new ChunkMessageIdImpl(chunks[0], chunk);
+                bound.setTracingSpan(chunk.getTracingSpan());
+                return bound;
+            }
         }
-        MessageIdAdv msgId = (MessageIdAdv) messageId;
-        return new MessageIdImpl(msgId.getLedgerId(), msgId.getEntryId(), DUMMY_PARTITION_INDEX);
+        return id;
+    }
+
+    private void scheduleRedelivery(long delayMs) {
+        this.timeoutDeadlineMs = System.currentTimeMillis() + delayMs;
+        this.timeout = timer.newTimeout(this::triggerRedelivery, delayMs, TimeUnit.MILLISECONDS);
     }
 
     @VisibleForTesting
@@ -200,6 +240,9 @@ class NegativeAcksTracker implements Closeable {
         if (nackedMessages != null) {
             nackedMessages.clear();
             nackedMessages = null;
+        }
+        if (nackedMessageIds != null) {
+            nackedMessageIds.clear();
         }
     }
 }

@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import lombok.Data;
+import lombok.SneakyThrows;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
 import org.apache.pulsar.common.policies.data.DrainingHash;
 import org.apache.pulsar.common.util.DateFormatter;
@@ -30,7 +31,8 @@ import org.apache.pulsar.common.util.DateFormatter;
  * Consumer statistics.
  */
 @Data
-public class ConsumerStatsImpl implements ConsumerStats {
+@SuppressWarnings("deprecation") // Implements deprecated ConsumerStats fields for backward compatibility
+public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
     /** the app id. */
     public String appId;
 
@@ -78,9 +80,6 @@ public class ConsumerStatsImpl implements ConsumerStats {
     /** Flag to verify if consumer is blocked due to reaching threshold of unacked messages. */
     public boolean blockedConsumerOnUnackedMsgs;
 
-    /** The read position of the cursor when the consumer joining. */
-    public String readPositionWhenJoining;
-
     /**
      * For Key_Shared AUTO_SPLIT ordered subscriptions: The current number of hashes in the draining state.
      */
@@ -126,21 +125,18 @@ public class ConsumerStatsImpl implements ConsumerStats {
     public long firstConsumedFlowTimestamp;
 
 
-    /**
-     * Hash ranges assigned to this consumer if in Key_Shared subscription mode.
-     * This format and field is used when `subscriptionKeySharedUseClassicPersistentImplementation` is set to `false`
-     * (default).
-     */
+    /** Hash ranges assigned to this consumer if in Key_Shared subscription mode. */
     public List<int[]> keyHashRangeArrays;
-
-    /**
-     * Hash ranges assigned to this consumer if in Key_Shared subscription mode.
-     * This format and field is used when `subscriptionKeySharedUseClassicPersistentImplementation` is set to `true`.
-     */
-    public List<String> keyHashRanges;
 
     /** Metadata (key/value strings) associated with this consumer. */
     public Map<String, String> metadata;
+
+    /** Return a shallow copy of the stats. Collection fields are shared until replaced. */
+    @Override
+    @SneakyThrows(CloneNotSupportedException.class)
+    public ConsumerStatsImpl clone() {
+        return (ConsumerStatsImpl) super.clone();
+    }
 
     public ConsumerStatsImpl add(ConsumerStatsImpl stats) {
         Objects.requireNonNull(stats);
@@ -153,12 +149,10 @@ public class ConsumerStatsImpl implements ConsumerStats {
         this.availablePermits += stats.availablePermits;
         this.unackedMessages += stats.unackedMessages;
         this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs;
-        this.readPositionWhenJoining = stats.readPositionWhenJoining;
         this.drainingHashesCount = stats.drainingHashesCount;
         this.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
         this.drainingHashesUnackedMessages = stats.drainingHashesUnackedMessages;
         this.drainingHashes = stats.drainingHashes;
-        this.keyHashRanges = stats.keyHashRanges;
         this.keyHashRangeArrays = stats.keyHashRangeArrays;
         this.consumerName = stats.consumerName;
         this.firstMessagesSentTimestamp = stats.firstMessagesSentTimestamp;
@@ -188,10 +182,6 @@ public class ConsumerStatsImpl implements ConsumerStats {
 
     public void setClientVersion(String clientVersion) {
         this.clientVersion = clientVersion;
-    }
-
-    public String getReadPositionWhenJoining() {
-        return readPositionWhenJoining;
     }
 
     public String getLastAckedTime() {

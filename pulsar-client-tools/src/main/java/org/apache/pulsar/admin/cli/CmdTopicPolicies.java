@@ -26,13 +26,13 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.TopicPolicies;
@@ -64,6 +64,9 @@ public class CmdTopicPolicies extends CmdBase {
         addCommand("get-message-ttl", new GetMessageTTL());
         addCommand("set-message-ttl", new SetMessageTTL());
         addCommand("remove-message-ttl", new RemoveMessageTTL());
+        addCommand("get-subscription-expiration-time", new GetSubscriptionExpirationTime());
+        addCommand("set-subscription-expiration-time", new SetSubscriptionExpirationTime());
+        addCommand("remove-subscription-expiration-time", new RemoveSubscriptionExpirationTime());
 
         addCommand("get-max-unacked-messages-per-consumer", new GetMaxUnackedMessagesPerConsumer());
         addCommand("set-max-unacked-messages-per-consumer", new SetMaxUnackedMessagesPerConsumer());
@@ -339,6 +342,64 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Get the message TTL for a topic")
     private class GetMessageTTL extends CliCommand {
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
+        private String topicName;
+
+        @Option(names = { "-ap", "--applied" }, description = "Get the applied policy of the topic")
+        private boolean applied = false;
+
+        @Option(names = { "--global", "-g" }, description = "Whether to get this policy globally. "
+                + "If set to true, broker returned global topic policies")
+        private boolean isGlobal = false;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
+            print(getTopicPolicies(isGlobal).getMessageTTL(persistentTopic, applied));
+        }
+    }
+
+    @Command(description = "Set message TTL for a topic")
+    private class SetMessageTTL extends CliCommand {
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
+        private String topicName;
+
+        @Option(names = { "-t", "--ttl" },
+                description = "Message TTL for topic in seconds (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
+                        + "allowed range from 1 to Integer.MAX_VALUE", required = true,
+                    converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer messageTTLInSecond;
+
+        @Option(names = { "--global", "-g" }, description = "Whether to set this policy globally. "
+                + "If set to true, broker returned global topic policies")
+        private boolean isGlobal = false;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
+            getTopicPolicies(isGlobal).setMessageTTL(persistentTopic, messageTTLInSecond);
+        }
+    }
+
+    @Command(description = "Remove message TTL for a topic")
+    private class RemoveMessageTTL extends CliCommand {
+
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
+        private String topicName;
+
+        @Option(names = { "--global", "-g" }, description = "Whether to remove this policy globally. "
+                + "If set to true, broker returned global topic policies")
+        private boolean isGlobal = false;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
+            getTopicPolicies(isGlobal).removeMessageTTL(persistentTopic);
+        }
+    }
+
+    @Command(description = "Get subscription expiration time in minutes for a topic")
+    private class GetSubscriptionExpirationTime extends CliCommand {
         @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
         private String topicName;
 
@@ -352,20 +413,17 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            print(getTopicPolicies(isGlobal).getMessageTTL(persistentTopic, applied));
+            print(getTopicPolicies(isGlobal).getSubscriptionExpirationTime(persistentTopic, applied));
         }
     }
 
-    @Command(description = "Set message TTL for a topic")
-    private class SetMessageTTL extends CliCommand {
+    @Command(description = "Set subscription expiration time in minutes for a topic")
+    private class SetSubscriptionExpirationTime extends CliCommand {
         @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
         private String topicName;
 
-        @Option(names = { "-t", "--ttl" },
-                description = "Message TTL for topic in seconds (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
-                        + "allowed range from 1 to Integer.MAX_VALUE", required = true,
-                    converter = TimeUnitToSecondsConverter.class)
-        private Long messageTTLInSecond;
+        @Option(names = { "-t", "--time" }, description = "Subscription expiration time in minutes", required = true)
+        private int subscriptionExpirationTimeInMinutes;
 
         @Option(names = { "--global", "-g" }, description = "Whether to set this policy globally. "
                 + "If set to true, broker returned global topic policies")
@@ -374,13 +432,13 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            getTopicPolicies(isGlobal).setMessageTTL(persistentTopic, messageTTLInSecond.intValue());
+            getTopicPolicies(isGlobal)
+                    .setSubscriptionExpirationTime(persistentTopic, subscriptionExpirationTimeInMinutes);
         }
     }
 
-    @Command(description = "Remove message TTL for a topic")
-    private class RemoveMessageTTL extends CliCommand {
-
+    @Command(description = "Remove subscription expiration time for a topic")
+    private class RemoveSubscriptionExpirationTime extends CliCommand {
         @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
         private String topicName;
 
@@ -391,7 +449,7 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            getTopicPolicies(isGlobal).removeMessageTTL(persistentTopic);
+            getTopicPolicies(isGlobal).removeSubscriptionExpirationTime(persistentTopic);
         }
     }
 
@@ -514,7 +572,7 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Get the retention policy for a topic")
     private class GetRetention extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "-ap", "--applied" }, description = "Get the applied policy of the topic")
@@ -527,14 +585,14 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             print(getTopicPolicies(isGlobal).getRetention(persistentTopic, applied));
         }
     }
 
     @Command(description = "Set the retention policy for a topic")
     private class SetRetention extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "--time",
@@ -560,9 +618,9 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             final int retentionTimeInMin = retentionTimeInSec != -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
@@ -574,7 +632,7 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Remove the retention policy for a topic")
     private class RemoveRetention extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "--global", "-g" }, description = "Whether to remove this policy globally. "
@@ -584,7 +642,7 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             getTopicPolicies(isGlobal).removeRetention(persistentTopic);
         }
     }
@@ -776,7 +834,7 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Get max message size for a topic")
     private class GetMaxMessageSize extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = {"--global", "-g"}, description = "Whether to get this policy globally. "
@@ -785,14 +843,14 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             print(getTopicPolicies(isGlobal).getMaxMessageSize(persistentTopic));
         }
     }
 
     @Command(description = "Set max message size for a topic")
     private class SetMaxMessageSize extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = {"--max-message-size", "-m"}, description = "Max message size for a topic", required = true)
@@ -803,14 +861,14 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             getTopicPolicies(isGlobal).setMaxMessageSize(persistentTopic, maxMessageSize);
         }
     }
 
     @Command(description = "Remove max message size for a topic")
     private class RemoveMaxMessageSize extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = {"--global", "-g"}, description = "Whether to remove this policy globally. ")
@@ -818,7 +876,7 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             getTopicPolicies(isGlobal).removeMaxMessageSize(persistentTopic);
         }
     }
@@ -967,8 +1025,8 @@ public class CmdTopicPolicies extends CmdBase {
         @Option(names = { "-lt", "--limitTime" },
                 description = "Time limit in second (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "non-positive number for disabling time limit.",
-                converter = TimeUnitToSecondsConverter.class)
-        private Long limitTimeInSec;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer limitTimeInSec;
 
         @Option(names = { "-p", "--policy" }, description = "Retention policy to enforce when the limit is reached. "
                 + "Valid options are: [producer_request_hold, producer_exception, consumer_backlog_eviction]",
@@ -1017,7 +1075,7 @@ public class CmdTopicPolicies extends CmdBase {
                 if (limitTimeInSec == null) {
                     throw new ParameterException("Quota type of 'message_age' needs a time limit");
                 }
-                builder.limitTime(limitTimeInSec.intValue());
+                builder.limitTime(limitTimeInSec);
             }
             getTopicPolicies(isGlobal).setBacklogQuota(persistentTopic,
                     builder.build(),
@@ -1162,7 +1220,7 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Get the persistence policies for a topic")
     private class GetPersistence extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "--global", "-g" }, description = "Whether to get this policy globally. "
@@ -1171,14 +1229,14 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             print(getTopicPolicies(isGlobal).getPersistence(persistentTopic));
         }
     }
 
     @Command(description = "Set the persistence policies for a topic")
     private class SetPersistence extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "-e",
@@ -1211,7 +1269,7 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             if (bookkeeperEnsemble <= 0 || bookkeeperWriteQuorum <= 0 || bookkeeperAckQuorum <= 0) {
                 throw new ParameterException("[--bookkeeper-ensemble], [--bookkeeper-write-quorum] "
                         + "and [--bookkeeper-ack-quorum] must greater than 0.");
@@ -1224,7 +1282,7 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Remove the persistence policy for a topic")
     private class RemovePersistence extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "--global", "-g" }, description = "Whether to remove this policy globally. "
@@ -1234,7 +1292,7 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             getTopicPolicies(isGlobal).removePersistence(persistentTopic);
         }
     }
@@ -1404,8 +1462,8 @@ public class CmdTopicPolicies extends CmdBase {
         @Option(names = {"--max-inactive-duration", "-t"},
                 description = "Max duration of topic inactivity in seconds, topics that are inactive for longer than "
                         + "this value will be deleted (eg: 1s, 10s, 1m, 5h, 3d)", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long maxInactiveDurationInSeconds;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer maxInactiveDurationInSeconds;
 
         @Option(names = { "--delete-mode", "-m" }, description = "Mode of delete inactive topic, Valid options are: "
                 + "[delete_when_no_subscriptions, delete_when_subscriptions_caught_up]", required = true)
@@ -1430,7 +1488,7 @@ public class CmdTopicPolicies extends CmdBase {
                         + "delete_when_subscriptions_caught_up");
             }
             getTopicPolicies(isGlobal).setInactiveTopicPolicies(persistentTopic, new InactiveTopicPolicies(deleteMode,
-                    maxInactiveDurationInSeconds.intValue(), enableDeleteWhileInactive));
+                    maxInactiveDurationInSeconds, enableDeleteWhileInactive));
         }
     }
 
@@ -1680,7 +1738,7 @@ public class CmdTopicPolicies extends CmdBase {
 
     @Command(description = "Get the offload policies for a topic")
     private class GetOffloadPolicies extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "-ap", "--applied" }, description = "Get the applied policy of the topic")
@@ -1692,14 +1750,14 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             print(getTopicPolicies(isGlobal).getOffloadPolicies(persistentTopic, applied));
         }
     }
 
     @Command(description = "Remove the offload policies for a topic")
     private class RemoveOffloadPolicies extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = { "--global", "-g" }, description = "Whether to remove this policy globally. "
@@ -1708,14 +1766,14 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
             getTopicPolicies(isGlobal).removeOffloadPolicies(persistentTopic);
         }
     }
 
     @Command(description = "Set the offload policies for a topic")
     private class SetOffloadPolicies extends CliCommand {
-        @Parameters(description = "persistent://tenant/namespace/topic", arity = "1")
+        @Parameters(description = "persistent://tenant/namespace/topic or topic://tenant/namespace/topic", arity = "1")
         private String topicName;
 
         @Option(names = {"-d", "--driver"}, description = "ManagedLedger offload driver", required = true)
@@ -1750,14 +1808,14 @@ public class CmdTopicPolicies extends CmdBase {
         private String s3RoleSessionName;
 
         @Option(names = {"-m", "--maxBlockSizeInBytes"},
-                description = "ManagedLedger offload max block Size in bytes,"
-                        + "s3 and google-cloud-storage requires this parameter")
-        private int maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+                description = "ManagedLedger offload max block Size in bytes, "
+                        + "if not set, the broker's default for the driver is used")
+        private Integer maxBlockSizeInBytes;
 
         @Option(names = {"-rb", "--readBufferSizeInBytes"},
-                description = "ManagedLedger offload read buffer size in bytes,"
-                        + "s3 and google-cloud-storage requires this parameter")
-        private int readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+                description = "ManagedLedger offload read buffer size in bytes, "
+                        + "if not set, the broker's default for the driver is used")
+        private Integer readBufferSizeInBytes;
 
         @Option(names = {"-t", "--offloadThresholdInBytes"}
                 , description = "ManagedLedger offload threshold in bytes")
@@ -1801,7 +1859,7 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Override
         void run() throws PulsarAdminException {
-            String persistentTopic = validatePersistentTopic(topicName);
+            String persistentTopic = validatePersistentOrScalableTopic(topicName);
 
             if (!driverSupported(driver)) {
                 throw new ParameterException("The driver " + driver + " is not supported, "
@@ -1813,10 +1871,14 @@ public class CmdTopicPolicies extends CmdBase {
                         "Either s3ManagedLedgerOffloadRegion or s3ManagedLedgerOffloadServiceEndpoint must be set"
                                 + " if s3 offload enabled");
             }
-            positiveCheck("maxBlockSizeInBytes", maxBlockSizeInBytes);
-            maxValueCheck("maxBlockSizeInBytes", maxBlockSizeInBytes, Integer.MAX_VALUE);
-            positiveCheck("readBufferSizeInBytes", readBufferSizeInBytes);
-            maxValueCheck("readBufferSizeInBytes", readBufferSizeInBytes, Integer.MAX_VALUE);
+            if (maxBlockSizeInBytes != null) {
+                positiveCheck("maxBlockSizeInBytes", maxBlockSizeInBytes);
+                maxValueCheck("maxBlockSizeInBytes", maxBlockSizeInBytes, Integer.MAX_VALUE);
+            }
+            if (readBufferSizeInBytes != null) {
+                positiveCheck("readBufferSizeInBytes", readBufferSizeInBytes);
+                maxValueCheck("readBufferSizeInBytes", readBufferSizeInBytes, Integer.MAX_VALUE);
+            }
 
             OffloadedReadPriority offloadedReadPriority = OffloadPoliciesImpl.DEFAULT_OFFLOADED_READ_PRIORITY;
 
@@ -1959,7 +2021,7 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            getTopicPolicies(isGlobal).setDispatcherPauseOnAckStatePersistent(persistentTopic);
+            sync(() -> getTopicPolicies(isGlobal).setDispatcherPauseOnAckStatePersistent(persistentTopic));
         }
     }
 
@@ -1978,7 +2040,8 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            print(getTopicPolicies(isGlobal).getDispatcherPauseOnAckStatePersistent(persistentTopic, applied));
+            print(sync(() ->
+                    (getTopicPolicies(isGlobal).getDispatcherPauseOnAckStatePersistent(persistentTopic, applied))));
         }
     }
 
@@ -1994,7 +2057,7 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            getTopicPolicies(isGlobal).removeDispatcherPauseOnAckStatePersistent(persistentTopic);
+            sync(() -> getTopicPolicies(isGlobal).removeDispatcherPauseOnAckStatePersistent(persistentTopic));
         }
     }
 
@@ -2019,7 +2082,7 @@ public class CmdTopicPolicies extends CmdBase {
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
             List<String> clusters = Lists.newArrayList(clusterIds.split(","));
-            getTopicPolicies(isGlobal).setReplicationClusters(persistentTopic, clusters);
+            sync(() -> getTopicPolicies(isGlobal).setReplicationClusters(persistentTopic, clusters));
         }
     }
 

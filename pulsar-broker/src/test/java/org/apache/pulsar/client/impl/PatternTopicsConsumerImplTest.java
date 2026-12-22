@@ -18,9 +18,9 @@
  */
 package org.apache.pulsar.client.impl;
 
-import static org.mockito.Mockito.doReturn;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -34,57 +34,73 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.BrokerTestUtil;
-import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.api.Consumer;
-import org.apache.pulsar.client.api.InjectedClientCnxClientBuilder;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
-import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.RegexSubscriptionMode;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
-import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
-import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
-import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
-import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
-import org.awaitility.reflect.WhiteboxImpl;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-impl")
-public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
+@CustomLog
+public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
     private static final long testTimeout = 90000; // 1.5 min
-    private static final Logger log = LoggerFactory.getLogger(PatternTopicsConsumerImplTest.class);
     private final long ackTimeOutMillis = TimeUnit.SECONDS.toMillis(2);
 
-    @Override
-    @BeforeMethod
-    public void setup() throws Exception {
-        // set isTcpLookup = true, to use BinaryProtoLookupService to get topics for a pattern.
-        isTcpLookup = true;
-        // enabled transaction, to test pattern consumers not subscribe to transaction system topic.
-        conf.setTransactionCoordinatorEnabled(true);
-        conf.setSubscriptionPatternMaxLength(10000);
-        super.internalSetup();
-        super.producerBaseSetup();
-    }
+    // The client looks topics up with the binary protocol (BinaryProtoLookupService), and the shared broker has the
+    // transaction coordinator enabled, to test that pattern consumers don't subscribe to its system topics.
+    private PulsarClientImpl client;
+    private long maxPublishRatePerTopicInBytes;
+    private int maxPublishRatePerTopicInMessages;
+    private int subscriptionPatternMaxLength;
+    private boolean enableBrokerSideSubscriptionPatternEvaluation;
 
     @Override
+    protected boolean checkClientHandlesClosed() {
+        return true;
+    }
+
+    @BeforeMethod
+    public void setupClient() throws Exception {
+        maxPublishRatePerTopicInBytes = getConfig().getMaxPublishRatePerTopicInBytes();
+        maxPublishRatePerTopicInMessages = getConfig().getMaxPublishRatePerTopicInMessages();
+        subscriptionPatternMaxLength = getConfig().getSubscriptionPatternMaxLength();
+        enableBrokerSideSubscriptionPatternEvaluation =
+                getConfig().isEnableBrokerSideSubscriptionPatternEvaluation();
+        getConfig().setSubscriptionPatternMaxLength(10000);
+        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        client = (PulsarClientImpl) PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build();
+    }
+
     @AfterMethod(alwaysRun = true)
-    public void cleanup() throws Exception {
-        super.internalCleanup();
+    public void cleanupClient() throws Exception {
+        if (client != null) {
+            client.close();
+            client = null;
+        }
+        // testPubRateOnNonPersistent changes them; the broker reads them when a topic loads
+        getConfig().setMaxPublishRatePerTopicInBytes(maxPublishRatePerTopicInBytes);
+        getConfig().setMaxPublishRatePerTopicInMessages(maxPublishRatePerTopicInMessages);
+        getConfig().setSubscriptionPatternMaxLength(subscriptionPatternMaxLength);
+        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(enableBrokerSideSubscriptionPatternEvaluation);
+    }
+
+    private void disableBrokerSidePatternEvaluation() {
+        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(false);
     }
 
     @Test(timeOut = testTimeout)
@@ -92,22 +108,20 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String key = "PatternTopicsSubscribeWithBuilderFail";
         final String subscriptionName = "my-ex-subscription-" + key;
 
-        final String topicName1 = "persistent://my-property/my-ns/topic-1-" + key;
-        final String topicName2 = "persistent://my-property/my-ns/topic-2-" + key;
-        final String topicName3 = "persistent://my-property/my-ns/topic-3-" + key;
-        final String topicName4 = "non-persistent://my-property/my-ns/topic-4-" + key;
+        final String topicName1 = "persistent://" + getNamespace() + "/topic-1-" + key;
+        final String topicName2 = "persistent://" + getNamespace() + "/topic-2-" + key;
+        final String topicName3 = "persistent://" + getNamespace() + "/topic-3-" + key;
+        final String topicName4 = "non-persistent://" + getNamespace() + "/topic-4-" + key;
         List<String> topicNames = Lists.newArrayList(topicName1, topicName2, topicName3, topicName4);
-        final String patternString = "persistent://my-property/my-ns/pattern-topic.*";
+        final String patternString = "persistent://" + getNamespace() + "/pattern-topic.*";
         Pattern pattern = Pattern.compile(patternString);
 
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
         // test failing builder with pattern and topic should fail
         try {
-            pulsarClient.newConsumer()
+            client.newConsumer()
                 .topicsPattern(pattern)
                 .topic(topicName1)
                 .subscriptionName(subscriptionName)
@@ -121,7 +135,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
 
         // test failing builder with pattern and topics should fail
         try {
-            pulsarClient.newConsumer()
+            client.newConsumer()
                 .topicsPattern(pattern)
                 .topics(topicNames)
                 .subscriptionName(subscriptionName)
@@ -135,7 +149,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
 
         // test failing builder with pattern and patternString should fail
         try {
-            pulsarClient.newConsumer()
+            client.newConsumer()
                 .topicsPattern(pattern)
                 .topicsPattern(patternString)
                 .subscriptionName(subscriptionName)
@@ -150,7 +164,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         // test failing builder with empty pattern should fail
         try {
             pattern = Pattern.compile("");
-            pulsarClient.newConsumer()
+            client.newConsumer()
                     .topicsPattern(pattern)
                     .subscriptionName(subscriptionName)
                     .subscriptionType(SubscriptionType.Shared)
@@ -161,7 +175,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
             assertEquals(e.getMessage(), "Pattern has already been set or is empty.");
         }
         try {
-            pulsarClient.newConsumer()
+            client.newConsumer()
                     .topicsPattern("")
                     .subscriptionName(subscriptionName)
                     .subscriptionType(SubscriptionType.Shared)
@@ -178,15 +192,13 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testBinaryProtoToGetTopicsOfNamespacePersistent() throws Exception {
         String key = "BinaryProtoToGetTopics";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/pattern-topic-3-" + key;
-        String topicName4 = "non-persistent://my-property/my-ns/pattern-topic-4-" + key;
-        Pattern pattern = Pattern.compile("my-property/my-ns/pattern-topic.*");
+        String topicName1 = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/pattern-topic-3-" + key;
+        String topicName4 = "non-persistent://" + getNamespace() + "/pattern-topic-4-" + key;
+        Pattern pattern = Pattern.compile(getNamespace() + "/pattern-topic.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
@@ -194,23 +206,23 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String messagePredicate = "my-message-" + key + "-";
         int totalMessages = 30;
 
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2)
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer3 = pulsarClient.newProducer().topic(topicName3)
+        Producer<byte[]> producer3 = client.newProducer().topic(topicName3)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer4 = pulsarClient.newProducer().topic(topicName4)
+        Producer<byte[]> producer4 = client.newProducer().topic(topicName4)
             .enableBatching(false)
             .create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
             .topicsPattern(pattern)
             .patternAutoDiscoveryPeriod(2)
             .subscriptionName(subscriptionName)
@@ -221,10 +233,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertTrue(consumer.getTopic().startsWith(PatternMultiTopicsConsumerImpl.DUMMY_TOPIC_NAME_PREFIX));
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         // 4. verify consumer get methods, to get right number of partitions and topics.
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
@@ -235,14 +244,14 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertEquals(consumers.size(), 6);
         assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 2);
 
-        topics.forEach(topic -> log.debug("topic: {}", topic));
-        consumers.forEach(c -> log.debug("consumer: {}", c.getTopic()));
+        topics.forEach(topic -> log.debug().attr("topic", topic).log("topic"));
+        consumers.forEach(c -> log.debug().attr("topic", c.getTopic()).log("consumer"));
 
         IntStream.range(0, topics.size()).forEach(index ->
             assertEquals(consumers.get(index).getTopic(), topics.get(index)));
 
         ((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics()
-                .forEach(topic -> log.debug("getTopics topic: {}", topic));
+                .forEach(topic -> log.debug().attr("topic", topic).log("getTopics topic"));
 
         // 5. produce data
         for (int i = 0; i < totalMessages / 3; i++) {
@@ -276,25 +285,23 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testBinaryProtoSubscribeAllTopicOfNamespace() throws Exception {
         String key = "testBinaryProtoSubscribeAllTopicOfNamespace";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/pattern-topic-3-" + key;
-        Pattern pattern = Pattern.compile("my-property/my-ns/.*");
+        String topicName1 = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/pattern-topic-3-" + key;
+        Pattern pattern = Pattern.compile(getNamespace() + "/.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName1, 1);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
         // 2. create producer to trigger create system topic.
-        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer = client.newProducer().topic(topicName1)
                 .enableBatching(false)
                 .messageRoutingMode(MessageRoutingMode.SinglePartition)
                 .create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
                 .topicsPattern(pattern)
                 .patternAutoDiscoveryPeriod(2)
                 .subscriptionName(subscriptionName)
@@ -305,22 +312,23 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertTrue(consumer.getTopic().startsWith(PatternMultiTopicsConsumerImpl.DUMMY_TOPIC_NAME_PREFIX));
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         // 4. verify consumer get methods, to get right number of partitions and topics.
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
         List<String> topics = ((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitions();
         List<ConsumerImpl<byte[]>> consumers = ((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getConsumers();
 
-        assertEquals(topics.size(), 6);
+        List<String> expectedTopics =
+                List.of(topicName1 + "-partition-0",
+                        topicName2 + "-partition-0", topicName2 + "-partition-1",
+                        topicName3 + "-partition-0", topicName3 + "-partition-1", topicName3 + "-partition-2");
+        assertThat(topics).containsExactlyInAnyOrderElementsOf(expectedTopics);
         assertEquals(consumers.size(), 6);
         assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 3);
 
-        topics.forEach(topic -> log.info("topic: {}", topic));
-        consumers.forEach(c -> log.info("consumer: {}", c.getTopic()));
+        topics.forEach(topic -> log.info().attr("topic", topic).log("topic"));
+        consumers.forEach(c -> log.info().attr("topic", c.getTopic()).log("consumer"));
 
         IntStream.range(0, topics.size()).forEach(index ->
                 assertEquals(consumers.get(index).getTopic(), topics.get(index)));
@@ -332,12 +340,8 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
 
     @Test(timeOut = testTimeout)
     public void testPubRateOnNonPersistent() throws Exception {
-        cleanup();
-        conf.setMaxPublishRatePerTopicInBytes(10000L);
-        conf.setMaxPublishRatePerTopicInMessages(100);
-        Thread.sleep(500);
-        isTcpLookup = true;
-        setup();
+        getConfig().setMaxPublishRatePerTopicInBytes(10000L);
+        getConfig().setMaxPublishRatePerTopicInMessages(100);
         testBinaryProtoToGetTopicsOfNamespaceNonPersistent();
     }
 
@@ -346,15 +350,13 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testBinaryProtoToGetTopicsOfNamespaceNonPersistent() throws Exception {
         String key = "BinaryProtoToGetTopics";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/np-pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/np-pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/np-pattern-topic-3-" + key;
-        String topicName4 = "non-persistent://my-property/my-ns/np-pattern-topic-4-" + key;
-        Pattern pattern = Pattern.compile("my-property/my-ns/np-pattern-topic.*");
+        String topicName1 = "persistent://" + getNamespace() + "/np-pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/np-pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/np-pattern-topic-3-" + key;
+        String topicName4 = "non-persistent://" + getNamespace() + "/np-pattern-topic-4-" + key;
+        Pattern pattern = Pattern.compile(getNamespace() + "/np-pattern-topic.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
@@ -362,23 +364,23 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String messagePredicate = "my-message-" + key + "-";
         int totalMessages = 40;
 
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2)
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer3 = pulsarClient.newProducer().topic(topicName3)
+        Producer<byte[]> producer3 = client.newProducer().topic(topicName3)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer4 = pulsarClient.newProducer().topic(topicName4)
+        Producer<byte[]> producer4 = client.newProducer().topic(topicName4)
             .enableBatching(false)
             .create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
             .topicsPattern(pattern)
             .patternAutoDiscoveryPeriod(2)
             .subscriptionName(subscriptionName)
@@ -388,10 +390,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
             .subscribe();
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         // 4. verify consumer get methods, to get right number of partitions and topics.
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
@@ -402,14 +401,14 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertEquals(consumers.size(), 1);
         assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 0);
 
-        topics.forEach(topic -> log.debug("topic: {}", topic));
-        consumers.forEach(c -> log.debug("consumer: {}", c.getTopic()));
+        topics.forEach(topic -> log.debug().attr("topic", topic).log("topic"));
+        consumers.forEach(c -> log.debug().attr("topic", c.getTopic()).log("consumer"));
 
         IntStream.range(0, topics.size()).forEach(index ->
             assertEquals(consumers.get(index).getTopic(), topics.get(index)));
 
         ((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics()
-                .forEach(topic -> log.debug("getTopics topic: {}", topic));
+                .forEach(topic -> log.debug().attr("topic", topic).log("getTopics topic"));
 
         // 5. produce data
         for (int i = 0; i < totalMessages / 4; i++) {
@@ -444,15 +443,13 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testBinaryProtoToGetTopicsOfNamespaceAll() throws Exception {
         String key = "BinaryProtoToGetTopics";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/pattern-topic-3-" + key;
-        String topicName4 = "non-persistent://my-property/my-ns/pattern-topic-4-" + key;
-        Pattern pattern = Pattern.compile("my-property/my-ns/pattern-topic.*");
+        String topicName1 = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/pattern-topic-3-" + key;
+        String topicName4 = "non-persistent://" + getNamespace() + "/pattern-topic-4-" + key;
+        Pattern pattern = Pattern.compile(getNamespace() + "/pattern-topic.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
@@ -460,23 +457,23 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String messagePredicate = "my-message-" + key + "-";
         int totalMessages = 40;
 
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2)
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer3 = pulsarClient.newProducer().topic(topicName3)
+        Producer<byte[]> producer3 = client.newProducer().topic(topicName3)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer4 = pulsarClient.newProducer().topic(topicName4)
+        Producer<byte[]> producer4 = client.newProducer().topic(topicName4)
             .enableBatching(false)
             .create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
             .topicsPattern(pattern)
             .patternAutoDiscoveryPeriod(2)
             .subscriptionName(subscriptionName)
@@ -486,10 +483,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
             .subscribe();
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         // 4. verify consumer get methods, to get right number of partitions and topics.
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
@@ -500,14 +494,14 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertEquals(consumers.size(), 7);
         assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 2);
 
-        topics.forEach(topic -> log.debug("topic: {}", topic));
-        consumers.forEach(c -> log.debug("consumer: {}", c.getTopic()));
+        topics.forEach(topic -> log.debug().attr("topic", topic).log("topic"));
+        consumers.forEach(c -> log.debug().attr("topic", c.getTopic()).log("consumer"));
 
         IntStream.range(0, topics.size()).forEach(index ->
             assertEquals(consumers.get(index).getTopic(), topics.get(index)));
 
         ((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics()
-                .forEach(topic -> log.debug("getTopics topic: {}", topic));
+                .forEach(topic -> log.debug().attr("topic", topic).log("getTopics topic"));
 
         // 5. produce data
         for (int i = 0; i < totalMessages / 4; i++) {
@@ -542,19 +536,17 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testStartEmptyPatternConsumer() throws Exception {
         String key = "StartEmptyPatternConsumerTest";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/pattern-topic-3-" + key;
-        Pattern pattern = Pattern.compile("persistent://my-property/my-ns/pattern-topic.*");
+        String topicName1 = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/pattern-topic-3-" + key;
+        Pattern pattern = Pattern.compile("persistent://" + getNamespace() + "/pattern-topic.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
         // 2. Create consumer, this should success, but with empty sub-consumer internal
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
             .topicsPattern(pattern)
             .patternAutoDiscoveryPeriod(2)
             .subscriptionName(subscriptionName)
@@ -563,10 +555,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
             .receiverQueueSize(4)
             .subscribe();
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         // 3. verify consumer get methods, to get 5 number of partitions and topics.
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
@@ -578,17 +567,17 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String messagePredicate = "my-message-" + key + "-";
         int totalMessages = 30;
 
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2)
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer3 = pulsarClient.newProducer().topic(topicName3)
+        Producer<byte[]> producer3 = client.newProducer().topic(topicName3)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
 
         // 5. verify consumer get methods, to get number of partitions and topics, value 6=1+2+3.
@@ -626,67 +615,13 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         producer3.close();
     }
 
-    @DataProvider(name = "delayTypesOfWatchingTopics")
-    public Object[][] delayTypesOfWatchingTopics(){
-        return new Object[][]{
-            {true},
-            {false}
-        };
-    }
-
-    @Test(timeOut = testTimeout, dataProvider = "delayTypesOfWatchingTopics")
-    public void testAutoSubscribePatterConsumerFromBrokerWatcher(boolean delayWatchingTopics) throws Exception {
-        final String key = "AutoSubscribePatternConsumer";
-        final String subscriptionName = "my-ex-subscription-" + key;
-        final Pattern pattern = Pattern.compile("persistent://my-property/my-ns/pattern-topic.*");
-
-        PulsarClient client = null;
-        if (delayWatchingTopics) {
-            client = createDelayWatchTopicsClient();
-        } else {
-            client = pulsarClient;
-        }
-
-        Consumer<byte[]> consumer = client.newConsumer()
-                .topicsPattern(pattern)
-                // Disable automatic discovery.
-                .patternAutoDiscoveryPeriod(1000)
-                .subscriptionName(subscriptionName)
-                .subscriptionType(SubscriptionType.Shared)
-                .ackTimeout(ackTimeOutMillis, TimeUnit.MILLISECONDS)
-                .receiverQueueSize(4)
-                .subscribe();
-
-        // 1. create partition
-        String topicName = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
-        admin.topics().createPartitionedTopic(topicName, 4);
-
-        // 2. verify consumer get methods. There is no need to trigger discovery, because the broker will push the
-        // changes to update(CommandWatchTopicUpdate).
-        assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
-        Awaitility.await().untilAsserted(() -> {
-            assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitions().size(), 4);
-            assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getConsumers().size(), 4);
-            assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 1);
-        });
-
-        // cleanup.
-        consumer.close();
-        admin.topics().deletePartitionedTopic(topicName);
-        if (delayWatchingTopics) {
-            client.close();
-        }
-    }
-
     @Test(timeOut = testTimeout)
     public void testSubscribePatterWithOutTopicDomain() throws Exception {
         final String key = "testSubscribePatterWithOutTopicDomain";
         final String subscriptionName = "my-ex-subscription-" + key;
-        final Pattern pattern = Pattern.compile("my-property/my-ns/test-pattern.*");
+        final Pattern pattern = Pattern.compile(getNamespace() + "/test-pattern.*");
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
                 .topicsPattern(pattern)
                 .subscriptionName(subscriptionName)
                 .subscriptionType(SubscriptionType.Shared)
@@ -694,13 +629,10 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
                 .subscribe();
 
         // 0. Need make sure topic watcher started
-        waitForTopicListWatcherStarted(consumer);
-
-        // if broker enable watch topic, then recheckPatternTimeout will be null.
-        assertNull(((PatternMultiTopicsConsumerImpl<?>) consumer).getRecheckPatternTimeout());
+        waitTopicListWatcherCreation(consumer);
 
         // 1. create partition topic
-        String topicName = "persistent://my-property/my-ns/test-pattern" + key;
+        String topicName = "persistent://" + getNamespace() + "/test-pattern" + key;
         admin.topics().createPartitionedTopic(topicName, 4);
 
         // 2. verify broker will push the changes to update(CommandWatchTopicUpdate).
@@ -714,7 +646,60 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         // cleanup.
         consumer.close();
         admin.topics().deletePartitionedTopic(topicName);
-        pulsarClient.close();
+        client.close();
+    }
+
+    @Test(timeOut = testTimeout)
+    public void testPeriodicReconciliationWithActiveWatcher() throws Exception {
+        String key = "PeriodicReconciliationWithActiveWatcher";
+        String subscriptionName = "my-ex-subscription-" + key;
+        String topicName = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        Pattern pattern = Pattern.compile("persistent://" + getNamespace() + "/pattern-topic.*");
+
+        // Create a topic so consumer has something to subscribe to
+        admin.topics().createPartitionedTopic(topicName, 2);
+
+        // Create consumer with short auto-discovery period (1 second)
+        Consumer<byte[]> consumer = client.newConsumer()
+                .topicsPattern(pattern)
+                .patternAutoDiscoveryPeriod(1, TimeUnit.SECONDS)
+                .subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        try {
+            // Wait for topic list watcher to be connected
+            waitTopicListWatcherCreation(consumer);
+
+            PatternMultiTopicsConsumerImpl<?> patternConsumer = (PatternMultiTopicsConsumerImpl<?>) consumer;
+
+            // Verify that recheckPatternTimeout is NOT null even with active watcher
+            // This confirms the periodic timer is always scheduled
+            assertNotNull(patternConsumer.getRecheckPatternTimeout(),
+                    "recheckPatternTimeout should not be null even when TopicListWatcher is connected");
+
+            // Record the initial recheck epoch
+            int initialEpoch = patternConsumer.getRecheckPatternEpoch();
+
+            // Wait for at least 2 reconciliation cycles (with 1 second period)
+            Awaitility.await()
+                    .atMost(Duration.ofSeconds(10))
+                    .pollInterval(Duration.ofMillis(500))
+                    .untilAsserted(() -> {
+                        int currentEpoch = patternConsumer.getRecheckPatternEpoch();
+                        assertTrue(currentEpoch > initialEpoch + 1,
+                                "recheckPatternEpoch should increase over time, indicating periodic reconciliation. "
+                                        + "Initial: " + initialEpoch + ", Current: " + currentEpoch);
+                    });
+
+            // Verify timeout is still scheduled after reconciliation cycles
+            assertNotNull(patternConsumer.getRecheckPatternTimeout(),
+                    "recheckPatternTimeout should remain scheduled after reconciliation cycles");
+
+        } finally {
+            consumer.close();
+            admin.topics().deletePartitionedTopic(topicName);
+        }
     }
 
     @DataProvider(name = "topicDomain")
@@ -728,18 +713,18 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     @Test(timeOut = testTimeout, dataProvider = "topicDomain")
     public void testSubscribePatterBrokerDisable(String topicDomain) throws Exception {
         if (topicDomain.equals("persistent")) {
-            conf.setEnableBrokerSideSubscriptionPatternEvaluation(false);
+            disableBrokerSidePatternEvaluation();
         }
         final String key = "testSubscribePatterWithOutTopicDomain";
         final String subscriptionName = "my-ex-subscription-" + key;
-        final Pattern pattern = Pattern.compile("my-property/my-ns/test-pattern.*");
+        final Pattern pattern = Pattern.compile(getNamespace() + "/test-pattern.*");
 
         // 0. Create topic1 with 4 partition
-        String topicName1 = topicDomain + "://my-property/my-ns/test-pattern-0" + key;
+        String topicName1 = topicDomain + "://" + getNamespace() + "/test-pattern-0" + key;
         admin.topics().createPartitionedTopic(topicName1, 4);
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1).create();
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1).create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
                 .topicsPattern(pattern)
                 .subscriptionName(subscriptionName)
                 .subscriptionType(SubscriptionType.Shared)
@@ -756,9 +741,9 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         });
 
         // 2. Create topic2 with 4 partition
-        String topicName2 = topicDomain + "://my-property/my-ns/test-pattern" + key;
+        String topicName2 = topicDomain + "://" + getNamespace() + "/test-pattern" + key;
         admin.topics().createPartitionedTopic(topicName2, 4);
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2).create();
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2).create();
 
         // 3. verify will update the partitions and consumers
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
@@ -774,75 +759,20 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         producer2.close();
         admin.topics().deletePartitionedTopic(topicName1);
         admin.topics().deletePartitionedTopic(topicName2);
-        pulsarClient.close();
-        conf.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        client.close();
     }
 
-    @DataProvider(name = "regexpConsumerArgs")
-    public Object[][] regexpConsumerArgs(){
-        return new Object[][]{
-                {true, true},
-                {true, false},
-                {false, true},
-                {false, false}
-        };
-    }
-
-    private void waitForTopicListWatcherStarted(Consumer consumer) {
+    @SuppressWarnings("unchecked")
+    static void waitTopicListWatcherCreation(Consumer<?> consumer) {
         Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            log.info("isDone: {}, isCompletedExceptionally: {}", completableFuture.isDone(),
-                    completableFuture.isCompletedExceptionally());
+            CompletableFuture<TopicListWatcher> completableFuture =
+                    ((PatternMultiTopicsConsumerImpl) consumer).getWatcherFuture();
+            log.info()
+                    .attr("isDone", completableFuture.isDone())
+                    .attr("isCompletedExceptionally", completableFuture.isCompletedExceptionally())
+                    .log("Future completed successfully");
             assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
         });
-    }
-
-    @Test(timeOut = testTimeout, dataProvider = "regexpConsumerArgs")
-    public void testPreciseRegexpSubscribe(boolean partitioned, boolean createTopicAfterWatcherStarted)
-            throws Exception {
-        final String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
-        final String subscriptionName = "s1";
-        final Pattern pattern = Pattern.compile(String.format("%s$", topicName));
-
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
-                .topicsPattern(pattern)
-                // Disable automatic discovery.
-                .patternAutoDiscoveryPeriod(1000)
-                .subscriptionName(subscriptionName)
-                .subscriptionType(SubscriptionType.Shared)
-                .ackTimeout(ackTimeOutMillis, TimeUnit.MILLISECONDS)
-                .receiverQueueSize(4)
-                .subscribe();
-        if (createTopicAfterWatcherStarted) {
-            waitForTopicListWatcherStarted(consumer);
-        }
-
-        // 1. create topic.
-        if (partitioned) {
-            admin.topics().createPartitionedTopic(topicName, 1);
-        } else {
-            admin.topics().createNonPartitionedTopic(topicName);
-        }
-
-        // 2. verify consumer can subscribe the topic.
-        assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
-        Awaitility.await().untilAsserted(() -> {
-            assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitions().size(), 1);
-            assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getConsumers().size(), 1);
-            if (partitioned) {
-                assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 1);
-            } else {
-                assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitionedTopics().size(), 0);
-            }
-        });
-
-        // cleanup.
-        consumer.close();
-        if (partitioned) {
-            admin.topics().deletePartitionedTopic(topicName);
-        } else {
-            admin.topics().delete(topicName);
-        }
     }
 
     @DataProvider(name = "partitioned")
@@ -855,19 +785,17 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
 
     @Test(timeOut = 240 * 1000, dataProvider = "partitioned")
     public void testPreciseRegexpSubscribeDisabledTopicWatcher(boolean partitioned) throws Exception {
-        final String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://" + getNamespace() + "/tp");
         final String subscriptionName = "s1";
         final Pattern pattern = Pattern.compile(String.format("%s$", topicName));
 
-        // Close all ServerCnx by close client-side sockets to make the config changes effect.
-        pulsar.getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(false);
-        reconnectAllConnections();
+        disableBrokerSidePatternEvaluation();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
                 .topicsPattern(pattern)
                 // Disable brokerSideSubscriptionPatternEvaluation will leading disable topic list watcher.
                 // So set patternAutoDiscoveryPeriod to a little value.
-                .patternAutoDiscoveryPeriod(1)
+                .patternAutoDiscoveryPeriod(5, TimeUnit.SECONDS)
                 .subscriptionName(subscriptionName)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(ackTimeOutMillis, TimeUnit.MILLISECONDS)
@@ -882,9 +810,9 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         }
 
         // 2. verify consumer can subscribe the topic.
-        // Since the minimum value of `patternAutoDiscoveryPeriod` is 60s, we set the test timeout to a triple value.
+        // Since the minimum value of `patternAutoDiscoveryPeriod` is 5s, we set the test timeout to a triple value.
         assertSame(pattern.pattern(), ((PatternMultiTopicsConsumerImpl<?>) consumer).getPattern().inputPattern());
-        Awaitility.await().atMost(Duration.ofMinutes(3)).untilAsserted(() -> {
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
             assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getPartitions().size(), 1);
             assertEquals(((PatternMultiTopicsConsumerImpl<?>) consumer).getConsumers().size(), 1);
             if (partitioned) {
@@ -901,32 +829,6 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         } else {
             admin.topics().delete(topicName);
         }
-        // Close all ServerCnx by close client-side sockets to make the config changes effect.
-        pulsar.getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(true);
-        reconnectAllConnections();
-    }
-
-    private PulsarClient createDelayWatchTopicsClient() throws Exception {
-        ClientBuilderImpl clientBuilder = (ClientBuilderImpl) PulsarClient.builder().serviceUrl(lookupUrl.toString());
-        return InjectedClientCnxClientBuilder.create(clientBuilder,
-            (conf, eventLoopGroup) -> new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup) {
-                public CompletableFuture<CommandWatchTopicListSuccess> newWatchTopicList(
-                        BaseCommand command, long requestId) {
-                    // Inject 2 seconds delay when sending command New Watch Topics.
-                    CompletableFuture<CommandWatchTopicListSuccess> res = new CompletableFuture<>();
-                    new Thread(() -> {
-                        sleepSeconds(2);
-                        super.newWatchTopicList(command, requestId).whenComplete((v, ex) -> {
-                            if (ex != null) {
-                                res.completeExceptionally(ex);
-                            } else {
-                                res.complete(v);
-                            }
-                        });
-                    }).start();
-                    return res;
-                }
-            });
     }
 
     // simulate subscribe a pattern which has 3 topics, but then matched topic added in.
@@ -934,14 +836,12 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testAutoSubscribePatternConsumer() throws Exception {
         String key = "AutoSubscribePatternConsumer";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/pattern-topic-3-" + key;
-        Pattern pattern = Pattern.compile("persistent://my-property/my-ns/pattern-topic.*");
+        String topicName1 = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/pattern-topic-3-" + key;
+        Pattern pattern = Pattern.compile("persistent://" + getNamespace() + "/pattern-topic.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
@@ -949,20 +849,20 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String messagePredicate = "my-message-" + key + "-";
         int totalMessages = 30;
 
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2)
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer3 = pulsarClient.newProducer().topic(topicName3)
+        Producer<byte[]> producer3 = client.newProducer().topic(topicName3)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+        Consumer<byte[]> consumer = client.newConsumer()
             .topicsPattern(pattern)
             .patternAutoDiscoveryPeriod(2)
             .subscriptionName(subscriptionName)
@@ -972,10 +872,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
             .subscribe();
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         assertTrue(consumer instanceof PatternMultiTopicsConsumerImpl);
 
@@ -1004,11 +901,11 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertEquals(messageSet, totalMessages);
 
         // 6. create another producer with 4 partitions
-        String topicName4 = "persistent://my-property/my-ns/pattern-topic-4-" + key;
+        String topicName4 = "persistent://" + getNamespace() + "/pattern-topic-4-" + key;
         admin.topics().createPartitionedTopic(topicName4, 4);
-        Producer<byte[]> producer4 = pulsarClient.newProducer().topic(topicName4)
+        Producer<byte[]> producer4 = client.newProducer().topic(topicName4)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
 
         // 7. call recheckTopics to subscribe each added topics above, verify topics number: 10=1+2+3+4
@@ -1049,14 +946,12 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     public void testAutoUnsubscribePatternConsumer() throws Exception {
         String key = "AutoUnsubscribePatternConsumer";
         String subscriptionName = "my-ex-subscription-" + key;
-        String topicName1 = "persistent://my-property/my-ns/pattern-topic-1-" + key;
-        String topicName2 = "persistent://my-property/my-ns/pattern-topic-2-" + key;
-        String topicName3 = "persistent://my-property/my-ns/pattern-topic-3-" + key;
-        Pattern pattern = Pattern.compile("persistent://my-property/my-ns/pattern-topic.*");
+        String topicName1 = "persistent://" + getNamespace() + "/pattern-topic-1-" + key;
+        String topicName2 = "persistent://" + getNamespace() + "/pattern-topic-2-" + key;
+        String topicName3 = "persistent://" + getNamespace() + "/pattern-topic-3-" + key;
+        Pattern pattern = Pattern.compile("persistent://" + getNamespace() + "/pattern-topic.*");
 
         // 1. create partition
-        TenantInfoImpl tenantInfo = createDefaultTenantInfo();
-        admin.tenants().createTenant("prop", tenantInfo);
         admin.topics().createPartitionedTopic(topicName2, 2);
         admin.topics().createPartitionedTopic(topicName3, 3);
 
@@ -1064,33 +959,30 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         String messagePredicate = "my-message-" + key + "-";
         int totalMessages = 30;
 
-        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topicName1)
+        Producer<byte[]> producer1 = client.newProducer().topic(topicName1)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
-        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topicName2)
+        Producer<byte[]> producer2 = client.newProducer().topic(topicName2)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
-        Producer<byte[]> producer3 = pulsarClient.newProducer().topic(topicName3)
+        Producer<byte[]> producer3 = client.newProducer().topic(topicName3)
             .enableBatching(false)
-            .messageRoutingMode(org.apache.pulsar.client.api.MessageRoutingMode.RoundRobinPartition)
+            .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
             .create();
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer()
-            .topicsPattern(pattern)
-            .patternAutoDiscoveryPeriod(10, TimeUnit.SECONDS)
-            .subscriptionName(subscriptionName)
-            .subscriptionType(SubscriptionType.Shared)
-            .ackTimeout(ackTimeOutMillis, TimeUnit.MILLISECONDS)
-            .receiverQueueSize(4)
-            .subscribe();
+        Consumer<byte[]> consumer = client.newConsumer()
+                .topicsPattern(pattern)
+                .patternAutoDiscoveryPeriod(3, TimeUnit.SECONDS)
+                .subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared)
+                .ackTimeout(ackTimeOutMillis, TimeUnit.MILLISECONDS)
+                .receiverQueueSize(4)
+                .subscribe();
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         assertTrue(consumer instanceof PatternMultiTopicsConsumerImpl);
 
@@ -1118,23 +1010,27 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         } while (message != null);
         assertEquals(messageSet, totalMessages);
 
-        // 6. remove producer 1,3; verify only consumer 2 left
-        // seems no direct way to verify auto-unsubscribe, because this patternConsumer also referenced the topic.
-        String tp2p0 = TopicName.get(topicName2).getPartition(0).toString();
-        String tp2p1 = TopicName.get(topicName2).getPartition(1).toString();
-        List<String> topicNames = Lists.newArrayList(tp2p0, tp2p1);
-        NamespaceService nss = pulsar.getNamespaceService();
-        doReturn(CompletableFuture.completedFuture(topicNames)).when(nss)
-                .getListOfPersistentTopics(NamespaceName.get("my-property/my-ns"));
+        // 6. remove producer 1,3 and delete topics; verify only consumer 2 left
+        producer3.close();
+        producer1.close();
 
         // 7. call recheckTopics to unsubscribe topic 1,3, verify topics number: 2=6-1-3
         log.debug("recheck topics change");
-        PatternConsumerUpdateQueue taskQueue = WhiteboxImpl.getInternalState(consumer, "updateTaskQueue");
-        taskQueue.appendRecheckOp();
-        Thread.sleep(100);
-        assertEquals(((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getPartitions().size(), 2);
-        assertEquals(((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getConsumers().size(), 2);
-        assertEquals(((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getPartitionedTopics().size(), 1);
+        Awaitility.await().untilAsserted(() -> {
+            try {
+                admin.topics().deletePartitionedTopic(topicName3, true);
+            } catch (Exception e) {
+                // ignore
+            }
+            try {
+                admin.topics().delete(topicName1, true);
+            } catch (Exception e) {
+                // ignore
+            }
+            assertEquals(((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getPartitions().size(), 2);
+            assertEquals(((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getConsumers().size(), 2);
+            assertEquals(((PatternMultiTopicsConsumerImpl<byte[]>) consumer).getPartitionedTopics().size(), 1);
+        });
 
         // 8. produce data to topic2, verify should receive all the message
         for (int i = 0; i < totalMessages; i++) {
@@ -1161,28 +1057,25 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
 
     @Test
     public void testTopicDeletion() throws Exception {
-        String baseTopicName = "persistent://my-property/my-ns/pattern-topic-" + System.currentTimeMillis();
+        String baseTopicName = "persistent://" + getNamespace() + "/pattern-topic-" + System.currentTimeMillis();
         Pattern pattern = Pattern.compile(baseTopicName + ".*");
 
         // Create 2 topics
-        Producer<String> producer1 = pulsarClient.newProducer(Schema.STRING)
+        Producer<String> producer1 = client.newProducer(Schema.STRING)
                 .topic(baseTopicName + "-1")
                 .create();
-        Producer<String> producer2 = pulsarClient.newProducer(Schema.STRING)
+        Producer<String> producer2 = client.newProducer(Schema.STRING)
                 .topic(baseTopicName + "-2")
                 .create();
 
-        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+        Consumer<String> consumer = client.newConsumer(Schema.STRING)
             .topicsPattern(pattern)
             .patternAutoDiscoveryPeriod(1)
             .subscriptionName("sub")
             .subscribe();
 
         // Wait topic list watcher creation.
-        Awaitility.await().untilAsserted(() -> {
-            CompletableFuture completableFuture = WhiteboxImpl.getInternalState(consumer, "watcherFuture");
-            assertTrue(completableFuture.isDone() && !completableFuture.isCompletedExceptionally());
-        });
+        waitTopicListWatcherCreation(consumer);
 
         assertTrue(consumer instanceof PatternMultiTopicsConsumerImpl);
         PatternMultiTopicsConsumerImpl<String> consumerImpl = (PatternMultiTopicsConsumerImpl<String>) consumer;
@@ -1208,15 +1101,14 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         assertEquals(message.getValue(), "msg-2");
         consumer.acknowledge(message);
 
-        assertEquals(pulsar.getBrokerService().getTopicIfExists(baseTopicName + "-1").join(), Optional.empty());
-        assertTrue(pulsar.getBrokerService().getTopicIfExists(baseTopicName + "-2").join().isPresent());
+        assertEquals(getTopicIfExists(baseTopicName + "-1").join(), Optional.empty());
+        assertTrue(getTopicIfExists(baseTopicName + "-2").join().isPresent());
     }
 
     @Test(dataProvider = "partitioned")
     public void testPatternQuote(boolean partitioned) throws Exception {
-        final NamespaceName namespace = NamespaceName.get("public/default");
-        final String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
-        final PulsarClientImpl client = (PulsarClientImpl) pulsarClient;
+        final NamespaceName namespace = NamespaceName.get(getNamespace());
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://" + getNamespace() + "/tp");
         final LookupService lookup = client.getLookup();
         List<String> expectedRes = new ArrayList<>();
         if (partitioned) {

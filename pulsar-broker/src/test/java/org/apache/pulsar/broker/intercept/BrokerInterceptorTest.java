@@ -18,12 +18,15 @@
  */
 package org.apache.pulsar.broker.intercept;
 
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -37,19 +40,27 @@ import okhttp3.Callback;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.nar.NarClassLoader;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionTimeoutException;
 import org.testng.Assert;
+import org.testng.ITestResult;
+import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -66,11 +77,21 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
     private Map<String, BrokerInterceptorWithClassLoader> listenerMap;
     private BrokerInterceptors listeners;
 
-    @BeforeMethod
+    // The test methods share the broker. After a failed method, the next one gets a new broker (TestRetrySupport).
+    @BeforeClass(alwaysRun = true)
+    @Override
     public void setup() throws Exception {
         conf.setSystemTopicEnabled(false);
         conf.setTopicLevelPoliciesEnabled(false);
+        this.enableBrokerInterceptor = true;
+        super.internalSetup();
+        super.producerBaseSetup();
+    }
 
+    // Each test method starts with the broker's counters at 0, and with a client of its own: its connection,
+    // producers and consumers are new.
+    @BeforeMethod(alwaysRun = true)
+    public void setupMethod() throws Exception {
         this.listener1 = mock(BrokerInterceptor.class);
         this.ncl1 = mock(NarClassLoader.class);
         this.listener2 = mock(BrokerInterceptor.class);
@@ -84,15 +105,18 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
                 listenerName2,
                 new BrokerInterceptorWithClassLoader(listener2, ncl2));
         this.listeners = new BrokerInterceptors(this.listenerMap);
-        this.enableBrokerInterceptor = true;
-        super.internalSetup();
-        super.producerBaseSetup();
+        if (pulsarClient == null) {
+            pulsarClient = newPulsarClient(lookupUrl.toString(), 0);
+        }
+        getCounterBrokerInterceptor().reset();
     }
 
     @Override
     protected void customizeMainPulsarTestContextBuilder(PulsarTestContext.Builder pulsarTestContextBuilder) {
         HashMap<String, BrokerInterceptorWithClassLoader> brokerInterceptorWithClassLoaderHashMap = new HashMap<>();
-        NarClassLoader narClassLoader = mock(NarClassLoader.class);
+        // The filter chain uses this context class loader for resource and service-provider lookup.
+        NarClassLoader narClassLoader = mock(NarClassLoader.class,
+                delegatesTo(new URLClassLoader(new URL[0], getClass().getClassLoader())));
         BrokerInterceptorWithClassLoader counterBrokerInterceptor =
                 new BrokerInterceptorWithClassLoader(new CounterBrokerInterceptor(), narClassLoader);
         brokerInterceptorWithClassLoaderHashMap.put(CounterBrokerInterceptor.NAME, counterBrokerInterceptor);
@@ -103,24 +127,38 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
     private CounterBrokerInterceptor getCounterBrokerInterceptor() {
         BrokerInterceptor brokerInterceptor = pulsar.getBrokerInterceptor();
         BrokerInterceptorWithClassLoader brokerInterceptorWithClassLoader =
-                ((BrokerInterceptors) brokerInterceptor).getInterceptors().get(CounterBrokerInterceptor.NAME);
+                ((BrokerInterceptors) brokerInterceptor).getInterceptors().get(0);
         return (CounterBrokerInterceptor) brokerInterceptorWithClassLoader.getInterceptor();
     }
 
+    @AfterClass(alwaysRun = true)
     @Override
     protected void cleanup() throws Exception {
-        teardown();
+        super.internalCleanup();
     }
 
     @AfterMethod(alwaysRun = true)
-    public void teardown() throws Exception {
+    public void teardown(ITestResult testResult) throws Exception {
         this.listeners.close();
-
-        verify(listener1, times(1)).close();
-        verify(listener2, times(1)).close();
-        verify(ncl1, times(1)).close();
-        verify(ncl2, times(1)).close();
-        super.internalCleanup();
+        if (testResult.getStatus() == ITestResult.SUCCESS) {
+            verify(listener1, times(1)).close();
+            verify(listener2, times(1)).close();
+            verify(ncl1, times(1)).close();
+            verify(ncl2, times(1)).close();
+            // close the method's producers and consumers before the next method resets the counters
+            pulsarClient.close();
+            pulsarClient = null;
+            CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+            try {
+                Awaitility.await().pollInterval(10, TimeUnit.MILLISECONDS)
+                        .until(() -> counterBrokerInterceptor.getProducerCount() == 0
+                                && counterBrokerInterceptor.getConsumerCount() == 0);
+            } catch (ConditionTimeoutException e) {
+                // the interceptor missed a close, which the close tests report: the next method gets a new broker
+                cleanup();
+                setup();
+            }
+        }
     }
 
     @Test
@@ -160,13 +198,52 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
     }
 
     @Test
+    public void testWaitForExclusiveProducerOneCreateOneCloseAcrossPromotion() throws Exception {
+        String topic = "persistent://public/default/wait-exclusive-interceptor-" + UUID.randomUUID();
+        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+        @Cleanup
+        Producer<String> active = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.Exclusive)
+                .create();
+        Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
+        assertEquals(counterBrokerInterceptor.getProducerCreatedInvocations().get(), 1);
+        CompletableFuture<Producer<String>> waitingFuture = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.WaitForExclusive)
+                .createAsync();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(counterBrokerInterceptor.getProducerCount(), 1);
+            assertEquals(counterBrokerInterceptor.getProducerCreatedInvocations().get(), 1);
+        });
+        active.close();
+        @Cleanup
+        Producer<String> waiting = waitingFuture.get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(counterBrokerInterceptor.getProducerCount(), 1);
+            assertEquals(counterBrokerInterceptor.getProducerCreatedInvocations().get(), 2);
+        });
+        waiting.close();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(counterBrokerInterceptor.getProducerCount(), 0);
+            assertEquals(counterBrokerInterceptor.getProducerCreatedInvocations().get(), 2);
+            assertEquals(counterBrokerInterceptor.getProducerClosedInvocations().get(), 2);
+        });
+    }
+
+    @Test
     public void testProducerClose() throws PulsarClientException {
+        String topicName = "persistent://public/default/broker-interceptor-producer-client-close";
         CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
         assertEquals(counterBrokerInterceptor.getProducerCount(), 0);
-        Producer<Boolean> producer = pulsarClient.newProducer(Schema.BOOL).topic("test").create();
+        Producer<Boolean> producer = pulsarClient.newProducer(Schema.BOOL).topic(topicName).create();
         Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
+        org.apache.pulsar.broker.service.Producer brokerProducer =
+                pulsar.getBrokerService().getTopic(topicName, false).join().orElseThrow().getProducers().values()
+                        .iterator().next();
         producer.close();
-        Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 0);
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
     }
 
     @Test
@@ -179,13 +256,108 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
 
     @Test
     public void testConsumerClose() throws PulsarClientException {
+        String topicName = "persistent://public/default/broker-interceptor-consumer-client-close";
+        String subName = "broker-interceptor-client-close-sub";
         CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
         assertEquals(counterBrokerInterceptor.getConsumerCount(), 0);
-        Consumer<String> consumer = pulsarClient
-                .newConsumer(Schema.STRING).topic("test1").subscriptionName("test-sub").subscribe();
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topicName).subscriptionName(subName).subscribe();
         Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
+        org.apache.pulsar.broker.service.Consumer brokerConsumer =
+                ((PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join().orElseThrow())
+                        .getSubscription(subName).getConsumers().get(0);
         consumer.close();
-        Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 0);
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
+    }
+
+    @Test
+    public void testProducerClosedOnBrokerDisconnect() throws Exception {
+        String topicName = "persistent://public/default/broker-interceptor-producer-disconnect-" + UUID.randomUUID();
+        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+        try (Producer<Boolean> clientProducer = pulsarClient.newProducer(Schema.BOOL).topic(topicName).create()) {
+            Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
+            PersistentTopic brokerTopic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get().orElseThrow();
+            org.apache.pulsar.broker.service.Producer brokerProducer =
+                    brokerTopic.getProducers().values().iterator().next();
+            brokerProducer.disconnect().get(10, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
+        }
+    }
+
+    @Test
+    public void testProducerClosedOnTopicUnload() throws Exception {
+        String topicName = "persistent://public/default/broker-interceptor-producer-unload-" + UUID.randomUUID();
+        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+        try (Producer<Boolean> clientProducer = pulsarClient.newProducer(Schema.BOOL).topic(topicName).create()) {
+            Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
+            PersistentTopic brokerTopic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get().orElseThrow();
+            org.apache.pulsar.broker.service.Producer brokerProducer =
+                    brokerTopic.getProducers().values().iterator().next();
+            admin.topics().unload(topicName);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
+        }
+    }
+
+    @Test
+    public void testConsumerClosedOnTopicUnload() throws Exception {
+        String topicName = "persistent://public/default/broker-interceptor-consumer-unload-" + UUID.randomUUID();
+        String subName = "broker-interceptor-unload-sub";
+        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+        try (Consumer<String> clientConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topicName).subscriptionName(subName).subscribe()) {
+            Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
+            PersistentTopic brokerTopic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get().orElseThrow();
+            org.apache.pulsar.broker.service.Consumer brokerConsumer =
+                    ((PersistentSubscription) brokerTopic.getSubscription(subName)).getConsumers().get(0);
+            admin.topics().unload(topicName);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
+        }
+    }
+
+    @Test
+    public void testConsumerClosedOnUnsubscribe() throws Exception {
+        String topicName = "persistent://public/default/broker-interceptor-unsubscribe-" + UUID.randomUUID();
+        String subName = "broker-interceptor-exclusive-sub";
+        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topicName)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .subscribe();
+        Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
+        org.apache.pulsar.broker.service.Consumer brokerConsumer =
+                ((PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join().orElseThrow())
+                        .getSubscription(subName).getConsumers().get(0);
+        consumer.unsubscribe();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
+    }
+
+    @Test
+    public void testConsumerClosedOnBrokerDisconnect() throws Exception {
+        String topicName = "persistent://public/default/broker-interceptor-consumer-disconnect-" + UUID.randomUUID();
+        String subName = "broker-interceptor-sub";
+        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
+        try (Consumer<String> clientConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topicName).subscriptionName(subName).subscribe()) {
+            Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
+            PersistentTopic brokerTopic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get().orElseThrow();
+            PersistentSubscription subscription =
+                    (PersistentSubscription) brokerTopic.getSubscription(subName);
+            org.apache.pulsar.broker.service.Consumer brokerConsumer = subscription.getConsumers().get(0);
+            brokerConsumer.disconnect();
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
+        }
     }
 
     @Test
@@ -212,13 +384,13 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
 
         @Cleanup
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-            .topic("test-before-send-message")
-            .create();
+                .topic("test-before-send-message")
+                .create();
 
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
-            .topic("test-before-send-message")
-            .subscriptionName("test")
-            .subscribe();
+                .topic("test-before-send-message")
+                .subscriptionName("test")
+                .subscribe();
 
         assertEquals(counterBrokerInterceptor.getMessageProducedCount(), 0);
         assertEquals(counterBrokerInterceptor.getMessageDispatchCount(), 0);
@@ -276,7 +448,7 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
         Assert.assertEquals(responseEvent.getRequestUri(), "/admin/v3/test/asyncGet/my-topic/1000");
 
         Assert.assertEquals(responseEvent.getResponseStatus(),
-                javax.ws.rs.core.Response.noContent().build().getStatus());
+                jakarta.ws.rs.core.Response.noContent().build().getStatus());
     }
 
     public void requestInterceptorFailedTest() {

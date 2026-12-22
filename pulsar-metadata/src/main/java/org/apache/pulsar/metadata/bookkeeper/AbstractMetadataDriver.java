@@ -32,7 +32,6 @@ import org.apache.bookkeeper.meta.LegacyHierarchicalLedgerManagerFactory;
 import org.apache.bookkeeper.meta.exceptions.Code;
 import org.apache.bookkeeper.meta.exceptions.MetadataException;
 import org.apache.bookkeeper.util.BookKeeperConstants;
-import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 
@@ -50,9 +49,11 @@ public abstract class AbstractMetadataDriver implements Closeable {
     protected RegistrationManager registrationManager;
     protected LedgerManagerFactory ledgerManagerFactory;
     protected LayoutManager layoutManager;
+    @SuppressWarnings("rawtypes")
     protected AbstractConfiguration conf;
     protected String ledgersRootPath;
 
+    @SuppressWarnings("rawtypes")
     protected void initialize(AbstractConfiguration conf) throws MetadataException {
         this.conf = conf;
         this.ledgersRootPath = resolveLedgersRootPath();
@@ -105,25 +106,55 @@ public abstract class AbstractMetadataDriver implements Closeable {
             this.storeInstanceIsOwned = false;
         } else {
 
-            String url;
+            String metadataServiceUri;
             try {
-                url = conf.getMetadataServiceUri()
-                        .replaceFirst(METADATA_STORE_SCHEME + ":", "")
-                        .replace(";", ",");
+                metadataServiceUri = conf.getMetadataServiceUri();
             } catch (Exception e) {
-                throw new MetadataException(Code.METADATA_SERVICE_ERROR, e);
+                throw metadataStoreCreationException(null, null, e);
             }
-            try {
-                this.store = MetadataStoreExtended.create(url,
-                        MetadataStoreConfig.builder()
-                                .sessionTimeoutMillis(conf.getZkTimeout())
-                                .metadataStoreName(MetadataStoreConfig.METADATA_STORE)
-                                .build());
-                this.storeInstanceIsOwned = true;
-            } catch (MetadataStoreException e) {
-                throw new MetadataException(Code.METADATA_SERVICE_ERROR, e);
-            }
+            this.store = createMetadataStore(metadataServiceUri, conf.getZkTimeout());
+            this.storeInstanceIsOwned = true;
         }
+    }
+
+    /**
+     * Creates a metadata store for a BookKeeper metadata service URI the way these drivers do: the
+     * {@value #METADATA_STORE_SCHEME} scheme is removed, and the MetadataStoreConfig parameters in the query string,
+     * such as {@code configFilePath}, configure the store rather than becoming part of its URL. The caller owns the
+     * returned store and must close it.
+     *
+     * @throws MetadataException if the URI can't be parsed, a MetadataStoreConfig query parameter is invalid, or the
+     *         store can't be created; the message names the URI and the resolved metadata store URL
+     */
+    public static MetadataStoreExtended createMetadataStore(String metadataServiceUri, int sessionTimeoutMillis)
+            throws MetadataException {
+        MetadataStoreUrl metadataStoreUrl;
+        try {
+            metadataStoreUrl = MetadataStoreUrl.parse(metadataServiceUri);
+        } catch (Exception e) {
+            throw metadataStoreCreationException(metadataServiceUri, null, e);
+        }
+        try {
+            return MetadataStoreExtended.create(metadataStoreUrl.url(),
+                    MetadataStoreConfigQueryParams.createConfig(sessionTimeoutMillis, metadataStoreUrl.configParams()));
+        } catch (IllegalArgumentException | MetadataStoreException e) {
+            throw metadataStoreCreationException(metadataServiceUri, metadataStoreUrl.url(), e);
+        }
+    }
+
+    private static MetadataException metadataStoreCreationException(
+            String metadataServiceUri, String metadataStoreUrl, Exception cause) {
+        String message = "Failed to create BookKeeper metadata store";
+        if (metadataServiceUri != null) {
+            message += " from metadataServiceUri '" + metadataServiceUri + "'";
+        }
+        if (metadataStoreUrl != null) {
+            message += " (metadata store URL '" + metadataStoreUrl + "')";
+        }
+        if (cause.getMessage() != null) {
+            message += ": " + cause.getMessage();
+        }
+        return new MetadataException(Code.METADATA_SERVICE_ERROR, message, cause);
     }
 
     public String getScheme() {

@@ -20,7 +20,6 @@ package org.apache.pulsar.admin.cli;
 
 import java.util.function.Supplier;
 import org.apache.pulsar.client.admin.PulsarAdmin;
-import org.apache.pulsar.common.naming.TopicVersion;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
@@ -126,12 +125,9 @@ public class CmdBrokers extends CmdBase {
     @Command(description = "Run a health check against the broker")
     private class HealthcheckCmd extends CliCommand {
 
-        @Option(names = {"-tv", "--topic-version"}, description = "topic version V1 is default")
-        private TopicVersion topicVersion;
-
         @Override
         void run() throws Exception {
-            getAdmin().brokers().healthcheck(topicVersion);
+            getAdmin().brokers().healthcheck();
             System.out.println("ok");
         }
 
@@ -178,6 +174,7 @@ public class CmdBrokers extends CmdBase {
 
     public CmdBrokers(Supplier<PulsarAdmin> admin) {
         super("brokers", admin);
+        addCommand("start-publish-trace", new StartPublishTrace());
         addCommand("list", new List());
         addCommand("leader-broker", new LeaderBroker());
         addCommand("namespaces", new Namespaces());
@@ -191,5 +188,20 @@ public class CmdBrokers extends CmdBase {
         addCommand("backlog-quota-check", new BacklogQuotaCheckCmd());
         addCommand("version", new PulsarVersion());
         addCommand("shutdown", new ShutDownBrokerGracefully());
+    }
+
+    @Command(description = "Temporarily trace successful publish receipts")
+    private class StartPublishTrace extends PublishTraceCommand {
+        @Option(names = "--broker", required = true, description = "Advertised broker ID")
+        String target;
+
+        @Override
+        void run() throws Exception {
+            if (target.isBlank()) {
+                throw new ParameterException("--broker must specify a broker ID");
+            }
+            var request = buildRequest(target);
+            display(sync(() -> getAdmin().brokers().startPublishTraceAsync(request)), request, "brokers");
+        }
     }
 }

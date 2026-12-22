@@ -18,7 +18,6 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
-import com.google.protobuf.InvalidProtocolBufferException;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
@@ -27,21 +26,24 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.MetadataCompressionConfig;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.CompressionType;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedCursorInfo;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedLedgerInfo;
+import org.apache.bookkeeper.mledger.proto.CompressionType;
+import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedCursorInfoMetadata;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfoMetadata;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.compression.CompressionCodec;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
@@ -50,9 +52,10 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.apache.pulsar.metadata.api.Option.VerifyPublication;
 import org.apache.pulsar.metadata.api.Stat;
 
-@Slf4j
+@CustomLog
 public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     private static final String BASE_NODE = "/managed-ledgers";
@@ -60,6 +63,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     private final MetadataStore store;
     private final OrderedExecutor executor;
+    private final Runnable cancelListener;
 
     private static final int MAGIC_MANAGED_INFO_METADATA = 0x4778; // 0100 0111 0111 1000
     private final MetadataCompressionConfig ledgerInfoCompressionConfig;
@@ -67,15 +71,21 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     private final Map<String, UpdateCallback<ManagedLedgerInfo>> managedLedgerInfoUpdateCallbackMap;
 
+    // Reusable LightProto objects for compression metadata serialization/deserialization.
+    // These are used from MetaStore callbacks which are dispatched on the ordered executor,
+    // so each thread gets its own instance via ThreadLocal.
+    private static final ThreadLocal<ManagedLedgerInfoMetadata> tlMlInfoMetadata =
+            ThreadLocal.withInitial(ManagedLedgerInfoMetadata::new);
+    private static final ThreadLocal<ManagedCursorInfoMetadata> tlCursorInfoMetadata =
+            ThreadLocal.withInitial(ManagedCursorInfoMetadata::new);
+
     public MetaStoreImpl(MetadataStore store, OrderedExecutor executor) {
         this.store = store;
         this.executor = executor;
         this.ledgerInfoCompressionConfig = MetadataCompressionConfig.noCompression;
         this.cursorInfoCompressionConfig = MetadataCompressionConfig.noCompression;
         managedLedgerInfoUpdateCallbackMap = new ConcurrentHashMap<>();
-        if (store != null) {
-            store.registerListener(this);
-        }
+        cancelListener = store != null ? store.registerCancellableListener(this) : () -> { };
     }
 
     public MetaStoreImpl(MetadataStore store, OrderedExecutor executor,
@@ -86,9 +96,12 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         this.ledgerInfoCompressionConfig = ledgerInfoCompressionConfig;
         this.cursorInfoCompressionConfig = cursorInfoCompressionConfig;
         managedLedgerInfoUpdateCallbackMap = new ConcurrentHashMap<>();
-        if (store != null) {
-            store.registerListener(this);
-        }
+        cancelListener = store != null ? store.registerCancellableListener(this) : () -> { };
+    }
+
+    @Override
+    public void close() {
+        cancelListener.run();
     }
 
     @Override
@@ -104,28 +117,38 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                             info = parseManagedLedgerInfo(optResult.get().getValue());
                             info = updateMLInfoTimestamp(info);
                             callback.operationComplete(info, optResult.get().getStat());
-                        } catch (InvalidProtocolBufferException e) {
+                        } catch (Exception e) {
                             callback.operationFailed(getException(e));
                         }
                     } else {
                         // Z-node doesn't exist
                         if (createIfMissing) {
-                            log.info("Creating '{}'", path);
+                            log.info().attr("path", path).log("Creating managed ledger path");
 
                             store.put(path, new byte[0], Optional.of(-1L))
                                     .thenAccept(stat -> {
-                                        ManagedLedgerInfo.Builder ledgerBuilder = ManagedLedgerInfo.newBuilder();
+                                        ManagedLedgerInfo ledgerBuilder = new ManagedLedgerInfo();
                                         if (properties != null) {
                                             properties.forEach((k, v) -> {
-                                                ledgerBuilder.addProperties(
-                                                        MLDataFormats.KeyValue.newBuilder()
-                                                                .setKey(k)
-                                                                .setValue(v)
-                                                                .build());
+                                                ledgerBuilder.addProperty()
+                                                        .setKey(k)
+                                                        .setValue(v);
                                             });
                                         }
-                                        callback.operationComplete(ledgerBuilder.build(), stat);
+                                        callback.operationComplete(ledgerBuilder, stat);
                                     }).exceptionally(ex -> {
+                                        if (FutureUtil.unwrapCompletionException(ex)
+                                                instanceof MetadataStoreException.BadVersionException) {
+                                            // The z-node was created concurrently after the read above returned
+                                            // "not found". This happens for example when the broker creates the
+                                            // partitions of a topic while the same topic is being loaded. Read the
+                                            // z-node back instead of failing the managed ledger initialization.
+                                            log.info().attr("path", path)
+                                                    .log("Managed ledger path was concurrently created, reading it "
+                                                            + "back");
+                                            getManagedLedgerInfo(ledgerName, false, null, callback);
+                                            return null;
+                                        }
                                         callback.operationFailed(getException(ex));
                                         return null;
                                     });
@@ -137,27 +160,34 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    try {
-                        executor.executeOrdered(ledgerName,
-                                () -> callback.operationFailed(getException(ex)));
-                    } catch (RejectedExecutionException e) {
-                        //executor maybe shutdown, use common pool to run callback.
-                        CompletableFuture.runAsync(() -> callback.operationFailed(getException(ex)));
-                    }
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
+    }
+
+    /**
+     * Run the task on the ordered executor thread of the ledger. If the executor was already shut down and rejects
+     * the task, run it on the common pool instead, so that the callback it carries is never dropped.
+     */
+    private void executeOrderedOrAsync(String ledgerName, Runnable task) {
+        try {
+            executor.executeOrdered(ledgerName, task);
+        } catch (RejectedExecutionException e) {
+            // The executor may have been shut down, use the common pool to run the callback.
+            CompletableFuture.runAsync(task);
+        }
     }
 
     public CompletableFuture<Map<String, String>> getManagedLedgerPropertiesAsync(String name) {
         CompletableFuture<Map<String, String>> result = new CompletableFuture<>();
         getManagedLedgerInfo(name, false, new MetaStoreCallback<>() {
             @Override
-            public void operationComplete(MLDataFormats.ManagedLedgerInfo mlInfo, Stat stat) {
+            public void operationComplete(ManagedLedgerInfo mlInfo, Stat stat) {
                 HashMap<String, String> propertiesMap = new HashMap<>(mlInfo.getPropertiesCount());
                 if (mlInfo.getPropertiesCount() > 0) {
                     for (int i = 0; i < mlInfo.getPropertiesCount(); i++) {
-                        MLDataFormats.KeyValue property = mlInfo.getProperties(i);
-                        propertiesMap.put(property.getKey(), property.getValue());
+                        propertiesMap.put(mlInfo.getPropertyAt(i).getKey(),
+                                mlInfo.getPropertyAt(i).getValue());
                     }
                 }
                 result.complete(propertiesMap);
@@ -178,34 +208,31 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     @Override
     public void asyncUpdateLedgerIds(String ledgerName, ManagedLedgerInfo mlInfo, Stat stat,
             MetaStoreCallback<Void> callback) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] Updating metadata version={} with content={}", ledgerName, stat, mlInfo);
-        }
+        log.debug().attr("ledgerName", ledgerName)
+                .attr("version", stat)
+                .attr("content", mlInfo)
+                .log("Updating metadata");
 
         String path = PREFIX + ledgerName;
         store.put(path, compressLedgerInfo(mlInfo), Optional.of(stat.getVersion()))
                 .thenAcceptAsync(newVersion -> callback.operationComplete(null, newVersion),
                         executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
 
     @Override
     public void getCursors(String ledgerName, MetaStoreCallback<List<String>> callback) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] Get cursors list", ledgerName);
-        }
+        log.debug().attr("ledgerName", ledgerName).log("Get cursors list");
 
         String path = PREFIX + ledgerName;
         store.getChildren(path)
                 .thenAcceptAsync(cursors -> callback.operationComplete(cursors, null), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -214,9 +241,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     public void asyncGetCursorInfo(String ledgerName, String cursorName,
             MetaStoreCallback<ManagedCursorInfo> callback) {
         String path = PREFIX + ledgerName + "/" + cursorName;
-        if (log.isDebugEnabled()) {
-            log.debug("Reading from {}", path);
-        }
+        log.debug().attr("path", path).log("Reading cursor info");
 
         store.get(path)
                 .thenAcceptAsync(optRes -> {
@@ -224,7 +249,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                         try {
                             ManagedCursorInfo info = parseManagedCursorInfo(optRes.get().getValue());
                             callback.operationComplete(info, optRes.get().getStat());
-                        } catch (InvalidProtocolBufferException e) {
+                        } catch (Exception e) {
                             callback.operationFailed(getException(e));
                         }
                     } else {
@@ -232,8 +257,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -241,34 +265,43 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     @Override
     public void asyncUpdateCursorInfo(String ledgerName, String cursorName, ManagedCursorInfo info, Stat stat,
             MetaStoreCallback<Void> callback) {
-        if (log.isDebugEnabled()) {
-            log.debug("[{}] [{}] Updating cursor info ledgerId={} mark-delete={}:{} lastActive={}",
-                    ledgerName, cursorName, info.getCursorsLedgerId(), info.getMarkDeleteLedgerId(),
-                    info.getMarkDeleteEntryId(), info.getLastActive());
-        }
+        log.debug().attr("ledgerName", ledgerName)
+                .attr("cursorName", cursorName)
+                .attr("cursorsLedgerId", info.getCursorsLedgerId())
+                .attr("markDeleteLedgerId", info.getMarkDeleteLedgerId())
+                .attr("markDeleteEntryId", info.getMarkDeleteEntryId())
+                .attr("lastActive", info.getLastActive())
+                .log("Updating cursor info");
 
         String path = PREFIX + ledgerName + "/" + cursorName;
-        byte[] content = compressCursorInfo(info);
+        // The metadata store retries with the original bytes. Callers retrying this write after an error must
+        // likewise reuse its publication ID, payload and expected version. If the first attempt committed,
+        // the version check prevents a second update, and matching bytes at the expected next version confirm success.
+        if (info.getPublication().isEmpty()) {
+            info.setPublication(UUID.randomUUID().toString());
+        }
 
         long expectedVersion;
 
         if (stat != null) {
             expectedVersion = stat.getVersion();
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Creating consumer {} on meta-data store with {}", ledgerName, cursorName, info);
-            }
+            log.debug().attr("ledgerName", ledgerName)
+                    .attr("cursorName", cursorName)
+                    .attr("info", info)
+                    .log("Creating consumer on meta-data store");
         } else {
             expectedVersion = -1;
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Updating consumer {} on meta-data store with {}", ledgerName, cursorName, info);
-            }
+            log.debug().attr("ledgerName", ledgerName)
+                    .attr("cursorName", cursorName)
+                    .attr("info", info)
+                    .log("Updating consumer on meta-data store");
         }
-        store.put(path, content, Optional.of(expectedVersion))
+        FutureUtil.supplySafely(() -> store.put(path, compressCursorInfo(info), Optional.of(expectedVersion),
+                        Set.of(VerifyPublication.INSTANCE)))
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -276,20 +309,20 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     @Override
     public void asyncRemoveCursor(String ledgerName, String cursorName, MetaStoreCallback<Void> callback) {
         String path = PREFIX + ledgerName + "/" + cursorName;
-        log.info("[{}] Remove cursor={}", ledgerName, cursorName);
+        log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Remove cursor");
 
         store.delete(path, Optional.empty())
                 .thenAcceptAsync(v -> {
-                    if (log.isDebugEnabled()) {
-                        log.debug("[{}] [{}] cursor delete done", ledgerName, cursorName);
-                    }
+                    log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Cursor delete done");
                     callback.operationComplete(null, null);
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName, () -> {
+                    executeOrderedOrAsync(ledgerName, () -> {
                         Throwable actEx = FutureUtil.unwrapCompletionException(ex);
                         if (actEx instanceof MetadataStoreException.NotFoundException){
-                            log.info("[{}] [{}] cursor delete done because it did not exist.", ledgerName, cursorName);
+                            log.info().attr("ledgerName", ledgerName)
+                                    .attr("cursorName", cursorName)
+                                    .log("Cursor delete done because it did not exist");
                             callback.operationComplete(null, null);
                             return;
                         }
@@ -301,19 +334,16 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     @Override
     public void removeManagedLedger(String ledgerName, MetaStoreCallback<Void> callback) {
-        log.info("[{}] Remove ManagedLedger", ledgerName);
+        log.info().attr("ledgerName", ledgerName).log("Remove ManagedLedger");
 
         String path = PREFIX + ledgerName;
         store.delete(path, Optional.empty())
                 .thenAcceptAsync(v -> {
-                    if (log.isDebugEnabled()) {
-                        log.debug("[{}] managed ledger delete done", ledgerName);
-                    }
+                    log.debug().attr("ledgerName", ledgerName).log("Managed ledger delete done");
                     callback.operationComplete(null, null);
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -338,8 +368,8 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     }
 
     @Override
-    public void unwatchManagedLedgerInfo(String ledgerName) {
-        managedLedgerInfoUpdateCallbackMap.remove(PREFIX + ledgerName);
+    public void unwatchManagedLedgerInfo(String ledgerName, UpdateCallback<ManagedLedgerInfo> callback) {
+        managedLedgerInfoUpdateCallbackMap.remove(PREFIX + ledgerName, callback);
     }
 
     @Override
@@ -359,12 +389,12 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     info = parseManagedLedgerInfo(optResult.get().getValue());
                     info = updateMLInfoTimestamp(info);
                     callback.onUpdate(info, optResult.get().getStat());
-                } catch (InvalidProtocolBufferException e) {
-                    log.error("[{}] Error when parseManagedLedgerInfo", ledgerName, e);
+                } catch (Exception e) {
+                    log.error().attr("ledgerName", ledgerName).exception(e).log("Error when parseManagedLedgerInfo");
                 }
             }
         }, executor.chooseThread(ledgerName)).exceptionally(ex -> {
-            log.error("[{}] Error when read ManagedLedgerInfo", ledgerName, ex);
+            log.error().attr("ledgerName", ledgerName).exception(ex).log("Error when read ManagedLedgerInfo");
             return null;
         });
     }
@@ -376,25 +406,29 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     // - ledger has timestamp which is the normal case now
 
     private static ManagedLedgerInfo updateMLInfoTimestamp(ManagedLedgerInfo info) {
-        List<ManagedLedgerInfo.LedgerInfo> infoList = new ArrayList<>(info.getLedgerInfoCount());
+        List<ManagedLedgerInfo.LedgerInfo> infoList = new ArrayList<>(info.getLedgerInfosCount());
         long currentTime = System.currentTimeMillis();
 
-        for (ManagedLedgerInfo.LedgerInfo ledgerInfo : info.getLedgerInfoList()) {
+        for (int i = 0; i < info.getLedgerInfosCount(); i++) {
+            ManagedLedgerInfo.LedgerInfo ledgerInfo = info.getLedgerInfoAt(i);
             if (!ledgerInfo.hasTimestamp() || ledgerInfo.getTimestamp() == 0) {
-                ManagedLedgerInfo.LedgerInfo.Builder singleInfoBuilder = ledgerInfo.toBuilder();
-                singleInfoBuilder.setTimestamp(currentTime);
-                infoList.add(singleInfoBuilder.build());
+                ManagedLedgerInfo.LedgerInfo updatedInfo = new ManagedLedgerInfo.LedgerInfo();
+                updatedInfo.copyFrom(ledgerInfo);
+                updatedInfo.setTimestamp(currentTime);
+                infoList.add(updatedInfo);
             } else {
                 infoList.add(ledgerInfo);
             }
         }
-        ManagedLedgerInfo.Builder mlInfo = ManagedLedgerInfo.newBuilder();
-        mlInfo.addAllLedgerInfo(infoList);
+        ManagedLedgerInfo mlInfo = new ManagedLedgerInfo();
+        mlInfo.addAllLedgerInfos(infoList);
         if (info.hasTerminatedPosition()) {
-            mlInfo.setTerminatedPosition(info.getTerminatedPosition());
+            mlInfo.setTerminatedPosition().copyFrom(info.getTerminatedPosition());
         }
-        mlInfo.addAllProperties(info.getPropertiesList());
-        return mlInfo.build();
+        for (int i = 0; i < info.getPropertiesCount(); i++) {
+            mlInfo.addProperty().copyFrom(info.getPropertyAt(i));
+        }
+        return mlInfo;
     }
 
     private static MetaStoreException getException(Throwable t) {
@@ -416,11 +450,10 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
         int uncompressedSize = managedLedgerInfo.getSerializedSize();
         if (uncompressedSize > ledgerInfoCompressionConfig.getCompressSizeThresholdInBytes()) {
-            MLDataFormats.ManagedLedgerInfoMetadata mlInfoMetadata = MLDataFormats.ManagedLedgerInfoMetadata
-                    .newBuilder()
-                    .setCompressionType(compressionType)
-                    .setUncompressedSize(uncompressedSize)
-                    .build();
+            ManagedLedgerInfoMetadata mlInfoMetadata = tlMlInfoMetadata.get();
+            mlInfoMetadata.clear();
+            mlInfoMetadata.setCompressionType(compressionType)
+                    .setUncompressedSize(uncompressedSize);
             return compressManagedInfo(managedLedgerInfo.toByteArray(), mlInfoMetadata.toByteArray(),
                     mlInfoMetadata.getSerializedSize(), compressionType);
         }
@@ -436,11 +469,10 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
         int uncompressedSize = managedCursorInfo.getSerializedSize();
         if (uncompressedSize > cursorInfoCompressionConfig.getCompressSizeThresholdInBytes()) {
-            MLDataFormats.ManagedCursorInfoMetadata metadata = MLDataFormats.ManagedCursorInfoMetadata
-                    .newBuilder()
-                    .setCompressionType(compressionType)
-                    .setUncompressedSize(uncompressedSize)
-                    .build();
+            ManagedCursorInfoMetadata metadata = tlCursorInfoMetadata.get();
+            metadata.clear();
+            metadata.setCompressionType(compressionType)
+                    .setUncompressedSize(uncompressedSize);
             return compressManagedInfo(managedCursorInfo.toByteArray(), metadata.toByteArray(),
                     metadata.getSerializedSize(), compressionType);
         }
@@ -448,57 +480,73 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         return managedCursorInfo.toByteArray();
     }
 
-    public ManagedLedgerInfo parseManagedLedgerInfo(byte[] data) throws InvalidProtocolBufferException {
+    public ManagedLedgerInfo parseManagedLedgerInfo(byte[] data) throws Exception {
         ByteBuf byteBuf = Unpooled.wrappedBuffer(data);
 
         byte[] metadataBytes = extractCompressMetadataBytes(byteBuf);
         if (metadataBytes != null) {
             try {
-                MLDataFormats.ManagedLedgerInfoMetadata metadata =
-                        MLDataFormats.ManagedLedgerInfoMetadata.parseFrom(metadataBytes);
+                ManagedLedgerInfoMetadata metadata = tlMlInfoMetadata.get();
+                metadata.clear();
+                metadata.parseFrom(metadataBytes);
                 ByteBuf uncompressed = getCompressionCodec(metadata.getCompressionType())
                         .decode(byteBuf, metadata.getUncompressedSize());
                 try {
-                    return ManagedLedgerInfo.parseFrom(uncompressed.nioBuffer());
+                    ManagedLedgerInfo info = new ManagedLedgerInfo();
+                    info.parseFrom(uncompressed, uncompressed.readableBytes());
+                    info.materialize();
+                    return info;
                 } finally {
                     uncompressed.release();
                 }
             } catch (Exception e) {
-                log.error("Failed to parse managedLedgerInfo metadata, "
-                        + "fall back to parse managedLedgerInfo directly.", e);
-                return ManagedLedgerInfo.parseFrom(data);
+                log.error().exception(e).log("Failed to parse managedLedgerInfo metadata,"
+                        + " fall back to parse managedLedgerInfo directly");
+                ManagedLedgerInfo info = new ManagedLedgerInfo();
+                info.parseFrom(data);
+                return info;
             } finally {
                 byteBuf.release();
             }
         } else {
-            return ManagedLedgerInfo.parseFrom(data);
+            ManagedLedgerInfo info = new ManagedLedgerInfo();
+            info.parseFrom(data);
+            return info;
         }
     }
 
-    public ManagedCursorInfo parseManagedCursorInfo(byte[] data) throws InvalidProtocolBufferException {
+    public ManagedCursorInfo parseManagedCursorInfo(byte[] data) throws Exception {
         ByteBuf byteBuf = Unpooled.wrappedBuffer(data);
 
         byte[] metadataBytes = extractCompressMetadataBytes(byteBuf);
         if (metadataBytes != null) {
             try {
-                MLDataFormats.ManagedCursorInfoMetadata metadata =
-                        MLDataFormats.ManagedCursorInfoMetadata.parseFrom(metadataBytes);
+                ManagedCursorInfoMetadata metadata = tlCursorInfoMetadata.get();
+                metadata.clear();
+                metadata.parseFrom(metadataBytes);
                 ByteBuf uncompressed = getCompressionCodec(metadata.getCompressionType())
                         .decode(byteBuf, metadata.getUncompressedSize());
                 try {
-                    return ManagedCursorInfo.parseFrom(uncompressed.nioBuffer());
+                    ManagedCursorInfo info = new ManagedCursorInfo();
+                    info.parseFrom(uncompressed, uncompressed.readableBytes());
+                    info.materialize();
+                    return info;
                 } finally {
                     uncompressed.release();
                 }
             } catch (Exception e) {
-                log.error("Failed to parse ManagedCursorInfo metadata, "
-                        + "fall back to parse ManagedCursorInfo directly", e);
-                return ManagedCursorInfo.parseFrom(data);
+                log.error().exception(e).log("Failed to parse ManagedCursorInfo metadata,"
+                        + " fall back to parse ManagedCursorInfo directly");
+                ManagedCursorInfo info = new ManagedCursorInfo();
+                info.parseFrom(data);
+                return info;
             } finally {
                 byteBuf.release();
             }
         } else {
-            return ManagedCursorInfo.parseFrom(data);
+            ManagedCursorInfo info = new ManagedCursorInfo();
+            info.parseFrom(data);
+            return info;
         }
     }
 
@@ -509,7 +557,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
      * [MAGIC_NUMBER](2) + [METADATA_SIZE](4) + [METADATA_PAYLOAD] + [MANAGED_LEDGER_INFO_PAYLOAD]
      */
     private byte[] compressManagedInfo(byte[] info, byte[] metadata, int metadataSerializedSize,
-                                       MLDataFormats.CompressionType compressionType) {
+                                       CompressionType compressionType) {
         if (compressionType == null || compressionType.equals(CompressionType.NONE)) {
             return info;
         }

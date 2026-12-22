@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.common.compression;
 
+import com.google.common.annotations.VisibleForTesting;
+import io.airlift.compress.MalformedInputException;
 import io.airlift.compress.snappy.SnappyCompressor;
 import io.airlift.compress.snappy.SnappyDecompressor;
 import io.airlift.compress.snappy.SnappyRawCompressor;
 import io.airlift.compress.snappy.SnappyRawDecompressor;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -32,6 +35,25 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
  * Snappy Compression.
  */
 public class CompressionCodecSnappy implements CompressionCodec {
+
+    private static final String CODEC_NAME = "Snappy";
+
+    // The uncompressed length is recorded at the start of the input as a varint of at most 5 bytes
+    private static final int MAX_LENGTH_VARINT_BYTES = 5;
+
+    // A copy element of 3 bytes produces at most 64 bytes, so the input expands less than MAX_EXPANSION_RATIO times
+    private static final long MAX_EXPANSION_RATIO = 22;
+
+    private final ByteBufAllocator allocator;
+
+    public CompressionCodecSnappy() {
+        this(PulsarByteBufAllocator.DEFAULT);
+    }
+
+    @VisibleForTesting
+    CompressionCodecSnappy(ByteBufAllocator allocator) {
+        this.allocator = allocator;
+    }
 
     private static final FastThreadLocal<short[]> SNAPPY_TABLE = //
             new FastThreadLocal<short[]>() {
@@ -62,50 +84,96 @@ public class CompressionCodecSnappy implements CompressionCodec {
         int uncompressedLength = source.readableBytes();
         int maxLength = SnappyRawCompressor.maxCompressedLength(uncompressedLength);
 
-        ByteBuf target = PulsarByteBufAllocator.DEFAULT.buffer(maxLength, maxLength);
-        int compressedLength;
-
-        if (source.hasMemoryAddress() && target.hasMemoryAddress()) {
-            compressedLength = SnappyRawCompressor.compress(
-                    null,
-                    source.memoryAddress() + source.readerIndex(),
-                    source.memoryAddress() + source.writerIndex(),
-                    null,
-                    target.memoryAddress(),
-                    target.memoryAddress() + maxLength,
-                    SNAPPY_TABLE.get());
-        } else {
-            ByteBuffer sourceNio = source.nioBuffer(source.readerIndex(), source.readableBytes());
-            ByteBuffer targetNio = target.nioBuffer(0, maxLength);
-
-            SNAPPY_COMPRESSOR.get().compress(sourceNio, targetNio);
-            compressedLength = targetNio.position();
-        }
-
+        ByteBuf target = allocator.buffer(maxLength, maxLength);
+        int compressedLength = compress(source, target, uncompressedLength, maxLength);
         target.writerIndex(compressedLength);
         return target;
     }
 
-    @Override
-    public ByteBuf decode(ByteBuf encoded, int uncompressedLength) throws IOException {
-        ByteBuf uncompressed = PulsarByteBufAllocator.DEFAULT.buffer(uncompressedLength, uncompressedLength);
-
-        if (encoded.hasMemoryAddress() && uncompressed.hasMemoryAddress()) {
-            SnappyRawDecompressor.decompress(
-                    null,
-                    encoded.memoryAddress() + encoded.readerIndex(),
-                    encoded.memoryAddress() + encoded.writerIndex(),
-                    null, uncompressed.memoryAddress(),
-                    uncompressed.memoryAddress() + uncompressedLength);
-        } else {
-            ByteBuffer uncompressedNio = uncompressed.nioBuffer(0, uncompressedLength);
-            ByteBuffer encodedNio = encoded.nioBuffer(encoded.readerIndex(), encoded.readableBytes());
-
-            encodedNio = AirliftUtils.ensureAirliftSupported(encodedNio);
-            SNAPPY_DECOMPRESSOR.get().decompress(encodedNio, uncompressedNio);
+    private static int compress(ByteBuf source, ByteBuf target, int uncompressedLength, int maxLength) {
+        if (source.hasMemoryAddress() && target.hasMemoryAddress()) {
+            return compressRaw(null, source.memoryAddress() + source.readerIndex(), uncompressedLength,
+                    target, maxLength);
         }
 
-        uncompressed.writerIndex(uncompressedLength);
-        return uncompressed;
+        long arrayBaseOffset = AirliftUtils.heapArrayBaseOffset();
+        if (arrayBaseOffset >= 0 && source.hasArray() && target.hasMemoryAddress()) {
+            long inputOffset = arrayBaseOffset + source.arrayOffset() + source.readerIndex();
+            return compressRaw(source.array(), inputOffset, uncompressedLength, target, maxLength);
+        }
+
+        ByteBuffer sourceNio = source.nioBuffer(source.readerIndex(), uncompressedLength);
+        ByteBuffer targetNio = target.nioBuffer(0, maxLength);
+        SNAPPY_COMPRESSOR.get().compress(sourceNio, targetNio);
+        return targetNio.position();
+    }
+
+    private static int compressRaw(Object inputBase, long inputOffset, int inputLength, ByteBuf target,
+                                   int maxLength) {
+        long outputAddress = target.memoryAddress();
+        return SnappyRawCompressor.compress(inputBase, inputOffset, inputOffset + inputLength, null,
+                outputAddress, outputAddress + maxLength, SNAPPY_TABLE.get());
+    }
+
+    @Override
+    public ByteBuf decode(ByteBuf encoded, int uncompressedLength) throws IOException {
+        UncompressedSizeChecks.checkNotNegative(CODEC_NAME, uncompressedLength);
+        checkRecordedLength(encoded, uncompressedLength);
+        UncompressedSizeChecks.checkInputCanProduce(CODEC_NAME, encoded, uncompressedLength,
+                MAX_EXPANSION_RATIO * encoded.readableBytes());
+        ByteBuf uncompressed = allocator.buffer(uncompressedLength, uncompressedLength);
+        try {
+            int decompressedLength;
+            if (encoded.hasMemoryAddress() && uncompressed.hasMemoryAddress()) {
+                decompressedLength = SnappyRawDecompressor.decompress(
+                        null,
+                        encoded.memoryAddress() + encoded.readerIndex(),
+                        encoded.memoryAddress() + encoded.writerIndex(),
+                        null, uncompressed.memoryAddress(),
+                        uncompressed.memoryAddress() + uncompressedLength);
+            } else {
+                ByteBuffer uncompressedNio = uncompressed.nioBuffer(0, uncompressedLength);
+                ByteBuffer encodedNio = encoded.nioBuffer(encoded.readerIndex(), encoded.readableBytes());
+
+                encodedNio = AirliftUtils.ensureAirliftSupported(encodedNio);
+                SNAPPY_DECOMPRESSOR.get().decompress(encodedNio, uncompressedNio);
+                decompressedLength = uncompressedNio.position();
+            }
+            UncompressedSizeChecks.checkDecompressedSize(CODEC_NAME, decompressedLength, uncompressedLength);
+
+            uncompressed.writerIndex(uncompressedLength);
+            return uncompressed;
+        } catch (MalformedInputException e) {
+            uncompressed.release();
+            throw new IOException("Invalid " + CODEC_NAME + " input", e);
+        } catch (Throwable t) {
+            // The output buffer is only ever handed to the caller on success: release it when the decompressor
+            // rejects the input, whether as malformed or as not fitting the advertised uncompressed size.
+            uncompressed.release();
+            throw t;
+        }
+    }
+
+    /**
+     * Checks that the length recorded at the start of the Snappy input equals the given uncompressed length.
+     */
+    private static void checkRecordedLength(ByteBuf encoded, int uncompressedLength) throws IOException {
+        long recordedLength = 0;
+        int index = encoded.readerIndex();
+        for (int i = 0; i < MAX_LENGTH_VARINT_BYTES; i++) {
+            if (index >= encoded.writerIndex()) {
+                break;
+            }
+            int b = encoded.getUnsignedByte(index++);
+            recordedLength |= (long) (b & 0x7f) << (7 * i);
+            if ((b & 0x80) == 0) {
+                if (recordedLength != uncompressedLength) {
+                    throw new IOException(CODEC_NAME + " input records an uncompressed length of " + recordedLength
+                            + " bytes instead of " + uncompressedLength + " bytes");
+                }
+                return;
+            }
+        }
+        throw new IOException("Invalid " + CODEC_NAME + " input: the uncompressed length could not be read");
     }
 }

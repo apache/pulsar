@@ -25,7 +25,6 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -37,8 +36,8 @@ import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.BrokerEntryMetadata;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 
-@Slf4j
 public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
 
     private final Lock zeroQueueLock = new ReentrantLock();
@@ -51,9 +50,18 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
              CompletableFuture<Consumer<T>> subscribeFuture, MessageId startMessageId, Schema<T> schema,
              ConsumerInterceptors<T> interceptors,
              boolean createTopicIfDoesNotExist) {
+        this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, subscribeFuture,
+                startMessageId, schema, interceptors, createTopicIfDoesNotExist, null);
+    }
+
+    public ZeroQueueConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+             ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
+             CompletableFuture<Consumer<T>> subscribeFuture, MessageId startMessageId, Schema<T> schema,
+             ConsumerInterceptors<T> interceptors,
+             boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
         super(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, false, subscribeFuture,
                 startMessageId, 0 /* startMessageRollbackDurationInSec */, schema, interceptors,
-                createTopicIfDoesNotExist);
+                createTopicIfDoesNotExist, parentConsumerInstanceId);
     }
 
     @Override
@@ -84,34 +92,57 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
 
     @Override
     protected CompletableFuture<Message<T>> internalReceiveAsync() {
-        CompletableFuture<Message<T>> future = super.internalReceiveAsync();
-        if (!future.isDone()) {
-            // We expect the message to be not in the queue yet
-            increaseAvailablePermits(cnx());
-        }
-
-        return future;
+        CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
+        CompletableFuture<Message<T>> result = cancellationHandler.createFuture();
+        internalPinnedExecutor.execute(() -> {
+            Message<T> message = incomingMessages.poll();
+            if (message != null) {
+                messageProcessed(message);
+                result.complete(beforeConsume(message));
+                return;
+            }
+            // Hold the same lock as consumerIsReconnectedToBroker() so exactly one permit is sent:
+            // either reconnect counts this future, or this task sends it after reconnection.
+            synchronized (ZeroQueueConsumerImpl.this) {
+                pendingReceives.add(result);
+                cancellationHandler.setCancelAction(() -> pendingReceives.remove(result));
+                // Cancellation or timeout may have completed the future before registration.
+                if (!result.isDone() && isConnected()) {
+                    increaseAvailablePermits(cnx());
+                }
+            }
+        });
+        return result;
     }
 
     private Message<T> fetchSingleMessageFromBroker() throws PulsarClientException {
         // Just being cautious
         if (incomingMessages.size() > 0) {
             log.error("The incoming message queue should never be greater than 0 when Queue size is 0");
-            incomingMessages.forEach(Message::release);
-            incomingMessages.clear();
+            clearIncomingMessages();
         }
 
         Message<T> message;
         try {
             // if cnx is null or if the connection breaks the connectionOpened function will send the flow again
-            waitingOnReceiveForZeroQueueSize = true;
             synchronized (this) {
+                waitingOnReceiveForZeroQueueSize = true;
                 if (isConnected()) {
                     increaseAvailablePermits(cnx());
                 }
             }
             do {
-                message = incomingMessages.take();
+                message = incomingMessages.takeWithTerminationSignal();
+                if (message == null) {
+                    // Queue was terminated during close(). Preserve the existing exception type
+                    // (generic PulsarClientException wrapping the synthetic signal). Do NOT touch
+                    // the interrupt flag — close() is the signal, not a thread interrupt. Count
+                    // the failed receive on the public stats counter so termination matches the
+                    // other failure paths that go through the InterruptedException catch.
+                    stats.incrementNumReceiveFailed();
+                    throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+                }
+                decreaseIncomingMessageSize(message);
                 lastDequeuedMessageId = message.getMessageId();
                 ClientCnx msgCnx = ((MessageImpl<?>) message).getCnx();
                 // synchronized need to prevent race between connectionOpened and the check "msgCnx == cnx()"
@@ -123,18 +154,22 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                         break;
                     }
                 }
+                message.release();
             } while (true);
 
             stats.updateNumMsgsReceived(message);
             return message;
         } catch (InterruptedException e) {
+            // A real interrupt cleared the thread's flag when the wait aborted. Restore it so
+            // callers can detect the interrupt after they receive PulsarClientException.
+            Thread.currentThread().interrupt();
             stats.incrementNumReceiveFailed();
             throw PulsarClientException.unwrap(e);
         } finally {
             // Finally blocked is invoked in case the block on incomingMessages is interrupted
             waitingOnReceiveForZeroQueueSize = false;
             // Clearing the queue in case there was a race with messageReceived
-            incomingMessages.clear();
+            clearIncomingMessages();
         }
     }
 
@@ -142,12 +177,20 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     protected void consumerIsReconnectedToBroker(ClientCnx cnx, int currentQueueSize) {
         super.consumerIsReconnectedToBroker(cnx, currentQueueSize);
 
-        // For zerosize queue : If the connection is reset and someone is waiting for the messages
-        // or queue was not empty: send a flow command
-        if (waitingOnReceiveForZeroQueueSize
+        // Send one permit per pending receiveAsync(), plus one for a blocking receive(),
+        // idle listener, or non-empty queue.
+        int pendingAsyncReceives = 0;
+        for (CompletableFuture<Message<T>> pendingReceive : pendingReceives) {
+            if (!pendingReceive.isDone()) {
+                pendingAsyncReceives++;
+            }
+        }
+        boolean shouldSendPermit = waitingOnReceiveForZeroQueueSize
                 || currentQueueSize > 0
-                || (listener != null && !waitingOnListenerForZeroQueueSize)) {
-            increaseAvailablePermits(cnx);
+                || (listener != null && !waitingOnListenerForZeroQueueSize);
+        int permits = pendingAsyncReceives + (shouldSendPermit ? 1 : 0);
+        if (permits > 0) {
+            increaseAvailablePermits(cnx, permits);
         }
     }
 
@@ -165,17 +208,17 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         Objects.requireNonNull(listener, "listener can't be null");
         Objects.requireNonNull(message, "unqueued message can't be null");
 
-        externalPinnedExecutor.execute(() -> {
+        externalPinnedExecutor.get().execute(() -> {
             stats.updateNumMsgsReceived(message);
             try {
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}][{}] Calling message listener for unqueued message {}", topic, subscription,
-                            message.getMessageId());
-                }
+                    log.debug().attr("messageId", message.getMessageId())
+                            .log("Calling message listener for unqueued message");
                 waitingOnListenerForZeroQueueSize = true;
                 trackMessage(message);
-                unAckedMessageTracker.add(
-                        MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount());
+                if (isAckTimeoutTrackingEnabled()) {
+                    unAckedMessageTracker.add(
+                            MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount());
+                }
                 if (decryptFailListener != null
                         && message.getEncryptionCtx().isPresent()
                         && message.getEncryptionCtx().get().isEncrypted()
@@ -185,11 +228,20 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                     listener.received(ZeroQueueConsumerImpl.this, beforeConsume(message));
                 }
             } catch (Throwable t) {
-                log.error("[{}][{}] Message listener error in processing unqueued message: {}", topic, subscription,
-                        message.getMessageId(), t);
+                log.error().attr("messageId", message.getMessageId())
+                        .exception(t)
+                        .log("Message listener error in processing unqueued message");
             }
-            increaseAvailablePermits(cnx());
-            waitingOnListenerForZeroQueueSize = false;
+            synchronized (ZeroQueueConsumerImpl.this) {
+                waitingOnListenerForZeroQueueSize = false;
+                // A reconnect replaces old credits with its initial grant after flushing pending ACKs.
+                // A failed unsubscribe keeps the subscription and must return any deferred credit instead.
+                if (isConnected()) {
+                    increaseAvailablePermits(cnx());
+                } else {
+                    addAvailablePermits(1);
+                }
+            }
         });
     }
 
@@ -200,7 +252,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
 
     @Override
     void receiveIndividualMessagesFromBatch(BrokerEntryMetadata brokerEntryMetadata, MessageMetadata msgMetadata,
-                                            int redeliveryCount, List<Long> ackSet, ByteBuf uncompressedPayload,
+                                            int redeliveryCount, long[] ackSet, ByteBuf uncompressedPayload,
                                             MessageIdData messageId, ClientCnx cnx, long consumerEpoch,
                                             boolean isEncrypted) {
 
@@ -221,6 +273,8 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                                              MessageIdImpl messageId, Schema<T> schema,
                                              int redeliveryCount, List<Long> ackSet, long consumerEpoch) {
         if (this.isBatch(messageMetadata)) {
+            // The caller expects this method to release byteBuf even when it rejects the batch.
+            byteBuf.release();
             rejectBatchMessageByClosingConsumer(messageId);
         } else {
             super.processPayloadByProcessor(brokerEntryMetadata, messageMetadata, byteBuf, messageId, schema,
@@ -229,17 +283,17 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     }
 
     private void rejectBatchMessageByClosingConsumer(MessageIdImpl messageId) {
-        log.warn(
-            "Closing consumer [{}]-[{}] due to unsupported received batch-message: {} with zero receiver queue size",
-            subscription, consumerName, messageId);
-        // close connection
-        closeAsync().handle((ok, e) -> {
-            // notify callback with failure result
+        log.warn().attr("messageId", messageId)
+                .log("Closing consumer - due to unsupported received batch-message with zero receiver queue size");
+        internalPinnedExecutor.execute(() -> {
+            // notify callback with failure result before closing, since closing fails the pending receives
+            // with a generic AlreadyClosedException
             notifyPendingReceivedCallback(null,
                     new PulsarClientException.InvalidMessageException(
                             format("Unsupported Batch message with 0 size receiver queue for [%s]-[%s] ",
                                     subscription, consumerName)));
-            return null;
+            // close connection
+            closeAsync();
         });
     }
 }

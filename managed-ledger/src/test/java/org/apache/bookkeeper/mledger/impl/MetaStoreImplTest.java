@@ -18,27 +18,54 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedCursorInfo;
-import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedLedgerInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.bookkeeper.test.ZooKeeperUtil;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.zookeeper.AsyncCallback.DataCallback;
+import org.apache.zookeeper.AsyncCallback.MultiCallback;
+import org.apache.zookeeper.KeeperException.Code;
+import org.apache.zookeeper.MockZooKeeper;
+import org.apache.zookeeper.Op;
+import org.apache.zookeeper.ZooDefs.OpCode;
+import org.apache.zookeeper.ZooKeeper;
 import org.testng.annotations.Test;
 
 public class MetaStoreImplTest extends MockedBookKeeperTestCase {
@@ -100,7 +127,7 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
 
         final CountDownLatch latch = new CountDownLatch(1);
 
-        store.getManagedLedgerInfo("my_test", false, new MetaStoreCallback<MLDataFormats.ManagedLedgerInfo>() {
+        store.getManagedLedgerInfo("my_test", false, new MetaStoreCallback<ManagedLedgerInfo>() {
             public void operationFailed(MetaStoreException e) {
                 // Ok
                 latch.countDown();
@@ -122,7 +149,7 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
         metadataStore.put("/managed-ledgers/my_test/c1", "non-valid".getBytes(), Optional.empty()).join();
 
         final CountDownLatch latch = new CountDownLatch(1);
-        store.asyncGetCursorInfo("my_test", "c1", new MetaStoreCallback<MLDataFormats.ManagedCursorInfo>() {
+        store.asyncGetCursorInfo("my_test", "c1", new MetaStoreCallback<ManagedCursorInfo>() {
 
             public void operationFailed(MetaStoreException e) {
                 // Ok
@@ -147,7 +174,7 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
                 op == FaultInjectionMetadataStore.OperationType.PUT
         );
 
-        store.getManagedLedgerInfo("my_test", false, new MetaStoreCallback<MLDataFormats.ManagedLedgerInfo>() {
+        store.getManagedLedgerInfo("my_test", false, new MetaStoreCallback<ManagedLedgerInfo>() {
             public void operationFailed(MetaStoreException e) {
                 promise.complete(null);
             }
@@ -159,6 +186,228 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
         promise.get();
     }
 
+    /**
+     * The z-node backing a managed ledger can be created by another party (for example
+     * {@code AdminResource#tryCreatePartitionAsync}) in between the read and the write that
+     * {@code getManagedLedgerInfo(createIfMissing = true)} performs. The metadata store reports that as a
+     * {@link MetadataStoreException.BadVersionException}, which must not fail the managed ledger initialization.
+     */
+    @Test(timeOut = 20000)
+    void createMLNodeConcurrently() throws Exception {
+        String ledgerName = "my_test";
+        String path = "/managed-ledgers/" + ledgerName;
+
+        AtomicBoolean raceInjected = new AtomicBoolean();
+        MetadataStoreExtended racyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (path.equals(invocation.getArgument(0)) && raceInjected.compareAndSet(false, true)) {
+                // Create the z-node behind the caller's back and report it as still missing, so that the
+                // subsequent create hits an already existing z-node.
+                metadataStore.put(path, new byte[0], Optional.of(-1L)).get();
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+            return invocation.callRealMethod();
+        }).when(racyStore).get(anyString(), any());
+
+        MetaStore store = new MetaStoreImpl(racyStore, executor);
+
+        final CompletableFuture<ManagedLedgerInfo> promise = new CompletableFuture<>();
+        store.getManagedLedgerInfo(ledgerName, true, new MetaStoreCallback<ManagedLedgerInfo>() {
+            public void operationFailed(MetaStoreException e) {
+                promise.completeExceptionally(e);
+            }
+
+            public void operationComplete(ManagedLedgerInfo result, Stat version) {
+                promise.complete(result);
+            }
+        });
+
+        ManagedLedgerInfo info = promise.get();
+        assertNotNull(info);
+        assertEquals(info.getLedgerInfosCount(), 0);
+        assertTrue(raceInjected.get());
+    }
+
+    @Test(timeOut = 20000)
+    void cursorPropertyUpdateGetsANewPublication() throws Exception {
+        var ledger = factory.open("publication-test");
+        var cursor = ledger.openCursor("c1");
+        String path = "/managed-ledgers/publication-test/c1";
+        var persisted = new ManagedCursorInfo();
+        persisted.parseFrom(metadataStore.get(path).join().orElseThrow().getValue());
+        String first = persisted.getPublication();
+        assertThat(first).isNotBlank();
+
+        cursor.putCursorProperty("key", "value").join();
+        var updated = new ManagedCursorInfo();
+        updated.parseFrom(metadataStore.get(path).join().orElseThrow().getValue());
+        assertThat(updated.getPublication()).isNotBlank().isNotEqualTo(first);
+        ledger.close();
+    }
+
+    @Test(timeOut = 20000)
+    void callerCanRetryCursorWriteWithTheSamePublication() throws Exception {
+        try (var zk = MockZooKeeper.newInstance(); var zkStore = new ZKMetadataStore(zk)) {
+            MetaStore store = new MetaStoreImpl(zkStore, executor);
+            var create = new ManagedCursorInfo().setCursorsLedgerId(1).setPublication("");
+            Stat created = writeCursorInfo(store, create, null);
+            String generatedId = create.getPublication();
+            assertThat(generatedId).isNotEmpty();
+            assertThat(writeCursorInfo(store, create, null).getVersion()).isZero();
+            assertThat(create.getPublication()).isEqualTo(generatedId);
+
+            String suppliedId = UUID.randomUUID().toString();
+            var update = new ManagedCursorInfo().setCursorsLedgerId(2).setPublication(suppliedId);
+            assertThat(writeCursorInfo(store, update, created).getVersion()).isOne();
+            assertThat(update.getPublication()).isEqualTo(suppliedId);
+            assertThat(writeCursorInfo(store, update, created).getVersion()).isOne();
+        }
+    }
+
+    @Test(timeOut = 45_000)
+    void openCursorRecoversAfterVerificationTimeouts() throws Exception {
+        var cluster = new ZooKeeperUtil("/ledgers");
+        try {
+            cluster.startCluster();
+            ZooKeeper zk = cluster.getZooKeeperClient();
+            ZooKeeper client = mock(ZooKeeper.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client)) {
+                var zkFactory = new ManagedLedgerFactoryImpl(store, bkc);
+                try {
+                    var ledger = zkFactory.open("ledger");
+                    String path = "/managed-ledgers/ledger/cursor";
+                    var lostCreate = new AtomicBoolean();
+                    doAnswer(inv -> {
+                        Iterable<Op> ops = inv.getArgument(0);
+                        MultiCallback callback = inv.getArgument(1);
+                        for (Op op : ops) {
+                            if (op.getType() == OpCode.create && op.getPath().equals(path)) {
+                                zk.multi(ops, (rc, p, ctx, results) -> {
+                                    if (rc == Code.OK.intValue() && lostCreate.compareAndSet(false, true)) {
+                                        callback.processResult(Code.CONNECTIONLOSS.intValue(), p, ctx, null);
+                                    } else {
+                                        callback.processResult(rc, p, ctx, results);
+                                    }
+                                }, inv.getArgument(2));
+                                return null;
+                            }
+                        }
+                        zk.multi(ops, callback, inv.getArgument(2));
+                        return null;
+                    }).when(client).multi(any(), any(MultiCallback.class), any());
+                    var reads = new AtomicInteger();
+                    doAnswer(inv -> {
+                        DataCallback callback = inv.getArgument(2);
+                        if (reads.incrementAndGet() <= 2) {
+                            callback.processResult(Code.OPERATIONTIMEOUT.intValue(), path, null, null, null);
+                        } else {
+                            zk.getData(path, false, callback, inv.getArgument(3));
+                        }
+                        return null;
+                    }).when(client).getData(eq(path), eq(false), any(DataCallback.class), any());
+
+                    var cursor = ledger.openCursor("cursor");
+                    assertThat(ledger.openCursor("cursor")).isSameAs(cursor);
+                    assertThat(lostCreate.get()).isTrue();
+                    assertThat(reads.get()).isEqualTo(3);
+                    assertThat(zk.exists(path, false).getVersion()).isZero();
+                } finally {
+                    zkFactory.shutdown();
+                }
+            }
+        } finally {
+            cluster.killCluster();
+        }
+    }
+
+    private static Stat writeCursorInfo(MetaStore store, ManagedCursorInfo info, Stat expected) throws Exception {
+        var written = new CompletableFuture<Stat>();
+        store.asyncUpdateCursorInfo("ledger", "cursor", info, expected, new MetaStoreCallback<>() {
+            @Override
+            public void operationComplete(Void ignored, Stat stat) {
+                written.complete(stat);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException error) {
+                written.completeExceptionally(error);
+            }
+        });
+        return written.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test(timeOut = 20000)
+    void cursorEncodingFailureReachesCallback() throws Exception {
+        MetaStoreImpl store = spy(new MetaStoreImpl(metadataStore, executor));
+        var info = new ManagedCursorInfo().setCursorsLedgerId(1);
+        var failure = new IllegalStateException("Failed to encode cursor");
+        doThrow(failure).when(store).compressCursorInfo(info);
+        var result = new CompletableFuture<MetaStoreException>();
+        store.asyncUpdateCursorInfo("my_test", "c1", info, null, new MetaStoreCallback<>() {
+            @Override
+            public void operationFailed(MetaStoreException error) {
+                result.complete(error);
+            }
+
+            @Override
+            public void operationComplete(Void ignored, Stat stat) {
+                result.completeExceptionally(new AssertionError("Expected cursor encoding to fail"));
+            }
+        });
+        assertThat(result.get().getCause()).isSameAs(failure);
+    }
+
+    @Test(timeOut = 60000)
+    void testCallbackInvokedAfterSchedulerShutdown() throws Exception {
+        OrderedScheduler scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("shutdown-test").build();
+        MetaStore store = new MetaStoreImpl(metadataStore, scheduler);
+        scheduler.shutdownNow();
+
+        String ledgerName = "ml-after-shutdown";
+        Stat stat = new Stat("/managed-ledgers/" + ledgerName, 0, 0, 0, false, true);
+        ManagedLedgerInfo mlInfo = new ManagedLedgerInfo();
+        ManagedCursorInfo cursorInfo = new ManagedCursorInfo();
+        cursorInfo.setCursorsLedgerId(-1);
+
+        // The store operations complete on the metadata store thread, but the callback can't be dispatched to the
+        // shut down scheduler. The callback must still be invoked, either with a result or with a failure.
+        MetaStoreImplTest.<ManagedLedgerInfo>assertCallbackInvoked("getManagedLedgerInfo",
+                callback -> store.getManagedLedgerInfo(ledgerName, false, null, callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("asyncUpdateLedgerIds",
+                callback -> store.asyncUpdateLedgerIds(ledgerName, mlInfo, stat, callback));
+        MetaStoreImplTest.<List<String>>assertCallbackInvoked("getCursors",
+                callback -> store.getCursors(ledgerName, callback));
+        MetaStoreImplTest.<ManagedCursorInfo>assertCallbackInvoked("asyncGetCursorInfo",
+                callback -> store.asyncGetCursorInfo(ledgerName, "cursor", callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("asyncUpdateCursorInfo",
+                callback -> store.asyncUpdateCursorInfo(ledgerName, "cursor", cursorInfo, null, callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("asyncRemoveCursor",
+                callback -> store.asyncRemoveCursor(ledgerName, "non-existing-cursor", callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("removeManagedLedger",
+                callback -> store.removeManagedLedger(ledgerName, callback));
+    }
+
+    private static <T> void assertCallbackInvoked(String operation, Consumer<MetaStoreCallback<T>> call)
+            throws Exception {
+        CompletableFuture<Void> invoked = new CompletableFuture<>();
+        call.accept(new MetaStoreCallback<T>() {
+            @Override
+            public void operationComplete(T result, Stat version) {
+                invoked.complete(null);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                invoked.complete(null);
+            }
+        });
+        try {
+            invoked.get(5, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            fail("The callback of " + operation + " was never invoked after the ordered scheduler was shut down");
+        }
+    }
+
     @Test(timeOut = 20000)
     void updatingCursorNode() throws Exception {
         MetaStore store = new MetaStoreImpl(metadataStore, executor);
@@ -167,7 +416,7 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
 
         final CompletableFuture<Void> promise = new CompletableFuture<>();
 
-        ManagedCursorInfo info = ManagedCursorInfo.newBuilder().setCursorsLedgerId(1).build();
+        ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(1);
         store.asyncUpdateCursorInfo("my_test", "c1", info, null, new MetaStoreCallback<Void>() {
             public void operationFailed(MetaStoreException e) {
                 promise.completeExceptionally(e);
@@ -180,7 +429,7 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
                                 && path.contains("my_test") && path.contains("c1")
                 );
 
-                ManagedCursorInfo info = ManagedCursorInfo.newBuilder().setCursorsLedgerId(2).build();
+                ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(2);
                 store.asyncUpdateCursorInfo("my_test", "c1", info, version, new MetaStoreCallback<Void>() {
                     public void operationFailed(MetaStoreException e) {
                         // ok
@@ -232,6 +481,22 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
         });
 
         promise.get();
+    }
+
+    @Test(timeOut = 20000)
+    void unwatchKeepsWatchOfAnotherCallback() throws Exception {
+        MetaStore store = new MetaStoreImpl(metadataStore, executor);
+        metadataStore.put("/managed-ledgers/my_test", "".getBytes(), Optional.empty()).join();
+        CompletableFuture<ManagedLedgerInfo> notified = new CompletableFuture<>();
+        MetaStore.UpdateCallback<ManagedLedgerInfo> replacedCallback = (mlInfo, stat) -> { };
+        store.watchManagedLedgerInfo("my_test", replacedCallback);
+        store.watchManagedLedgerInfo("my_test", (mlInfo, stat) -> notified.complete(mlInfo));
+
+        // Unwatching with the replaced callback, as an instance closed after another one started watching would
+        store.unwatchManagedLedgerInfo("my_test", replacedCallback);
+        metadataStore.put("/managed-ledgers/my_test", "".getBytes(), Optional.empty()).join();
+
+        assertNotNull(notified.get(10, TimeUnit.SECONDS));
     }
 
     @Test

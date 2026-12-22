@@ -22,6 +22,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
@@ -44,6 +45,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SchemaSerializationException;
+import org.apache.pulsar.client.api.TraceableMessage;
 import org.apache.pulsar.client.impl.schema.AbstractSchema;
 import org.apache.pulsar.client.impl.schema.AutoConsumeSchema;
 import org.apache.pulsar.client.impl.schema.KeyValueSchemaImpl;
@@ -60,7 +62,7 @@ import org.apache.pulsar.common.schema.SchemaIdUtil;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 
-public class MessageImpl<T> implements Message<T> {
+public class MessageImpl<T> implements TraceableMessage, Message<T> {
 
     protected MessageId messageId;
     private final MessageMetadata msgMetadata;
@@ -84,13 +86,26 @@ public class MessageImpl<T> implements Message<T> {
     private boolean poolMessage;
     @Getter
     private long consumerEpoch;
+    // The number of seeks that the consumer which received the message had completed when the message arrived
+    private long consumerSeekCount;
+
+    /**
+     * OpenTelemetry tracing span associated with this message.
+     * Used for distributed tracing support via the TraceableMessage interface.
+     */
+    private transient io.opentelemetry.api.trace.Span tracingSpan;
+
     // Constructor for out-going message
     public static <T> MessageImpl<T> create(MessageMetadata msgMetadata, ByteBuffer payload, Schema<T> schema,
             String topic) {
         @SuppressWarnings("unchecked")
         MessageImpl<T> msg = (MessageImpl<T>) RECYCLER.get();
+        // copyFrom copies present fields and appends repeated fields without clearing the destination.
         msg.msgMetadata.clear();
-        msg.msgMetadata.copyFrom(msgMetadata);
+        // A plain typed builder has no metadata until a metadata field is set or accessed.
+        if (msgMetadata != null) {
+            msg.msgMetadata.copyFrom(msgMetadata);
+        }
         msg.messageId = null;
         msg.topic = topic;
         msg.cnx = null;
@@ -269,6 +284,31 @@ public class MessageImpl<T> implements Message<T> {
         this.msgMetadata = new MessageMetadata().copyFrom(msgMetadata);
     }
 
+    private MessageImpl(MessageImpl<T> other) {
+        this.msgMetadata = new MessageMetadata().copyFrom(other.msgMetadata);
+        this.messageId = other.messageId;
+        this.topic = other.topic;
+        this.cnx = other.cnx;
+        this.payload = Unpooled.copiedBuffer(other.payload);
+        this.properties = other.properties;
+        this.schema = other.schema;
+        this.encryptionCtx = other.encryptionCtx;
+        this.redeliveryCount = other.redeliveryCount;
+        this.consumerEpoch = other.consumerEpoch;
+        this.consumerSeekCount = other.consumerSeekCount;
+        if (other.brokerEntryMetadata != null) {
+            this.brokerEntryMetadata = new BrokerEntryMetadata().copyFrom(other.brokerEntryMetadata);
+        }
+    }
+
+    /**
+     * Returns a copy of this incoming message that stays readable after {@link #release()}: a pooled message
+     * is recycled and its payload released when the application releases it.
+     */
+    MessageImpl<T> unpooledCopy() {
+        return poolMessage ? new MessageImpl<>(this) : this;
+    }
+
     public static MessageImpl<byte[]> deserialize(ByteBuf headersAndPayload) throws IOException {
         @SuppressWarnings("unchecked")
         MessageImpl<byte[]> msg = (MessageImpl<byte[]>) RECYCLER.get();
@@ -277,7 +317,7 @@ public class MessageImpl<T> implements Message<T> {
         msg.messageId = null;
         msg.topic = null;
         msg.cnx = null;
-        msg.properties = Collections.emptyMap();
+        msg.properties = null;
         msg.brokerEntryMetadata = null;
         return msg;
     }
@@ -365,19 +405,7 @@ public class MessageImpl<T> implements Message<T> {
         if (msgMetadata.isNullValue()) {
             return null;
         }
-        if (payload.isDirect()) {
-            byte[] data = new byte[payload.readableBytes()];
-            payload.getBytes(payload.readerIndex(), data);
-            return data;
-        }
-        if (payload.arrayOffset() == 0 && payload.capacity() == payload.array().length) {
-            return payload.array();
-        } else {
-            // Need to copy into a smaller byte array
-            byte[] data = new byte[payload.readableBytes()];
-            payload.readBytes(data);
-            return data;
-        }
+        return ByteBufUtil.getBytes(payload, payload.readerIndex(), payload.readableBytes(), false);
     }
 
     @Override
@@ -499,11 +527,11 @@ public class MessageImpl<T> implements Message<T> {
     }
 
 
-    private KeyValueSchemaImpl getKeyValueSchema() {
+    private KeyValueSchemaImpl<?, ?> getKeyValueSchema() {
         if (schema instanceof AutoConsumeSchema) {
-            return (KeyValueSchemaImpl) ((AutoConsumeSchema) schema).getInternalSchema(getSchemaVersion());
+            return (KeyValueSchemaImpl<?, ?>) ((AutoConsumeSchema) schema).getInternalSchema(getSchemaVersion());
         } else {
-            return (KeyValueSchemaImpl) schema;
+            return (KeyValueSchemaImpl<?, ?>) schema;
         }
     }
 
@@ -548,12 +576,13 @@ public class MessageImpl<T> implements Message<T> {
         return this.payload.nioBuffer();
     }
 
+    @SuppressWarnings("unchecked")
     private T getKeyValueBySchemaVersion() {
-        KeyValueSchemaImpl kvSchema = getKeyValueSchema();
+        KeyValueSchemaImpl<?, ?> kvSchema = getKeyValueSchema();
         byte[] schemaVersion = getSchemaVersion();
         if (kvSchema.getKeyValueEncodingType() == KeyValueEncodingType.SEPARATED) {
-            org.apache.pulsar.common.schema.KeyValue keyValue =
-                    (org.apache.pulsar.common.schema.KeyValue) kvSchema.decode(getKeyBytes(), getData(), schemaVersion);
+            org.apache.pulsar.common.schema.KeyValue<?, ?> keyValue =
+                    kvSchema.decode(getKeyBytes(), getData(), schemaVersion);
             if (schema instanceof AutoConsumeSchema) {
                 return (T) AutoConsumeSchema.wrapPrimitiveObject(keyValue,
                         ((AutoConsumeSchema) schema).getSchemaInfo(schemaVersion).getType(), schemaVersion);
@@ -565,6 +594,7 @@ public class MessageImpl<T> implements Message<T> {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private T getKeyValueBySchemaId(byte[] schemaId) {
         if (schema instanceof AutoConsumeSchema) {
             throw new UnsupportedOperationException("AutoConsumeSchema is not supported with schemaId");
@@ -579,11 +609,12 @@ public class MessageImpl<T> implements Message<T> {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private T getKeyValue() {
-        KeyValueSchemaImpl kvSchema = getKeyValueSchema();
+        KeyValueSchemaImpl<?, ?> kvSchema = getKeyValueSchema();
         if (kvSchema.getKeyValueEncodingType() == KeyValueEncodingType.SEPARATED) {
-            org.apache.pulsar.common.schema.KeyValue keyValue =
-                    (org.apache.pulsar.common.schema.KeyValue) kvSchema.decode(getKeyBytes(), getData(), null);
+            org.apache.pulsar.common.schema.KeyValue<?, ?> keyValue =
+                    kvSchema.decode(getKeyBytes(), getData(), null);
             if (schema instanceof AutoConsumeSchema) {
                 return (T) AutoConsumeSchema.wrapPrimitiveObject(keyValue,
                         ((AutoConsumeSchema) schema).getSchemaInfo(getSchemaVersion()).getType(), null);
@@ -710,13 +741,21 @@ public class MessageImpl<T> implements Message<T> {
         return cnx;
     }
 
+    long getConsumerSeekCount() {
+        return consumerSeekCount;
+    }
+
+    void setConsumerSeekCount(long consumerSeekCount) {
+        this.consumerSeekCount = consumerSeekCount;
+    }
+
     public void recycle() {
         if (msgMetadata != null) {
             msgMetadata.clear();
         }
-        if (brokerEntryMetadata != null) {
-            brokerEntryMetadata.clear();
-        }
+        // The broker entry metadata can be shared with the other messages of the same batch, so only drop the
+        // reference instead of clearing the shared instance.
+        brokerEntryMetadata = null;
         cnx = null;
         messageId = null;
         topic = null;
@@ -729,6 +768,7 @@ public class MessageImpl<T> implements Message<T> {
         schemaState = SchemaState.None;
         poolMessage = false;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
+        consumerSeekCount = 0;
 
         if (recyclerHandle != null) {
             recyclerHandle.recycle(this);
@@ -779,7 +819,6 @@ public class MessageImpl<T> implements Message<T> {
         this.recyclerHandle = recyclerHandle;
         this.redeliveryCount = 0;
         this.msgMetadata = new MessageMetadata();
-        this.brokerEntryMetadata = new BrokerEntryMetadata();
         this.consumerEpoch = DEFAULT_CONSUMER_EPOCH;
     }
 
@@ -842,6 +881,18 @@ public class MessageImpl<T> implements Message<T> {
     @VisibleForTesting
     ByteBuf getPayload() {
         return payload;
+    }
+
+    // TraceableMessage implementation for OpenTelemetry support
+
+    @Override
+    public void setTracingSpan(io.opentelemetry.api.trace.Span span) {
+        this.tracingSpan = span;
+    }
+
+    @Override
+    public io.opentelemetry.api.trace.Span getTracingSpan() {
+        return this.tracingSpan;
     }
 
     enum SchemaState {

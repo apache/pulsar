@@ -18,37 +18,30 @@
  */
 package org.apache.pulsar.broker.admin;
 
-import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.US_ASCII;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.doReturn;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
+import jakarta.ws.rs.client.Client;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.NavigableMap;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import lombok.extern.slf4j.Slf4j;
-import org.apache.bookkeeper.client.api.DigestType;
-import org.apache.bookkeeper.client.api.LedgerMetadata;
-import org.apache.bookkeeper.net.BookieId;
-import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import lombok.CustomLog;
+import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.admin.PulsarAdminException;
-import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
 import org.apache.pulsar.client.impl.schema.SchemaInfoImpl;
 import org.apache.pulsar.client.impl.schema.StringSchema;
-import org.apache.pulsar.common.policies.data.ClusterData;
-import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.SchemaAutoUpdateCompatibilityStrategy;
 import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
-import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.protocol.schema.IsCompatibilityResponse;
 import org.apache.pulsar.common.protocol.schema.PostSchemaPayload;
 import org.apache.pulsar.common.schema.SchemaInfo;
@@ -56,46 +49,22 @@ import org.apache.pulsar.common.schema.SchemaInfoWithVersion;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
  * Unit tests for schema admin api.
+ *
+ * <p>The tests run on the shared broker, each in a namespace of its own; {@link AdminApiSchemaOwnBrokerTest} has the
+ * one that stubs the broker's BookKeeper client.
  */
-@Slf4j
+@CustomLog
 @Test(groups = "broker-admin")
-public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
-
-    final String cluster = "test";
-    private final String schemaCompatibilityNamespace = "schematest/test-schema-compatibility-ns";
-
-    @BeforeMethod
-    @Override
-    public void setup() throws Exception {
-        conf.setSystemTopicEnabled(false);
-        conf.setTopicLevelPoliciesEnabled(false);
-        super.internalSetup();
-
-        // Setup namespaces
-        admin.clusters().createCluster(cluster, ClusterData.builder()
-                .serviceUrl(pulsar.getWebServiceAddress()).build());
-        TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test"));
-        admin.tenants().createTenant("schematest", tenantInfo);
-        admin.namespaces().createNamespace("schematest/test", Set.of("test"));
-        admin.namespaces().createNamespace("schematest/" + cluster + "/test", Set.of("test"));
-        admin.namespaces().createNamespace(schemaCompatibilityNamespace, Set.of("test"));
-    }
-
-    @AfterMethod(alwaysRun = true)
-    @Override
-    public void cleanup() throws Exception {
-        super.internalCleanup();
-    }
+public class AdminApiSchemaTest extends SharedPulsarBaseTest {
 
     enum ApiVersion{
-        V1, V2;
+        V2;
     }
 
     public static class Foo {
@@ -113,6 +82,11 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
     static {
         PROPS = new HashMap<>();
         PROPS.put("key1", "value1");
+    }
+
+    @Override
+    protected boolean checkClientHandlesClosed() {
+        return true;
     }
 
     @DataProvider(name = "schemas")
@@ -155,43 +129,58 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
 
     @DataProvider(name = "version")
     public Object[][] versions() {
-        return new Object[][] { { ApiVersion.V1 }, { ApiVersion.V2 } };
+        return new Object[][] { { ApiVersion.V2 } };
     }
 
     @Test(dataProvider = "schemas")
     public void testSchemaInfoApi(Schema<?> schema) throws Exception {
-        testSchemaInfoApi(schema, "schematest/test/test-" + schema.getSchemaInfo().getType());
+        testSchemaInfoApi(schema, getNamespace() + "/test-" + schema.getSchemaInfo().getType());
     }
 
     @Test(dataProvider = "schemas")
     public void testSchemaInfoWithVersionApi(Schema<?> schema) throws Exception {
-        testSchemaInfoWithVersionApi(schema, "schematest/test/test-" + schema.getSchemaInfo().getType());
+        testSchemaInfoWithVersionApi(schema, getNamespace() + "/test-" + schema.getSchemaInfo().getType());
+    }
+
+    @Test
+    public void testGetSchemaWithNonNumericVersion() throws Exception {
+        String localTopicName = "test-get-schema-non-numeric-version";
+        admin.schemas().createSchema(getNamespace() + "/" + localTopicName,
+                new PostSchemaPayload("STRING", "", PROPS));
+        // The admin client takes the version as a long, so send the request directly
+        String url = getWebServiceUrl() + "/admin/v2/schemas/" + getNamespace() + "/" + localTopicName
+                + "/schema/abc";
+        try (Client client = ClientBuilder.newClient();
+             Response response = client.target(url).request(MediaType.APPLICATION_JSON).get()) {
+            assertEquals(response.getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+            assertTrue(response.readEntity(String.class).contains("Invalid schema version: abc"));
+        }
     }
 
     private <T> void testSchemaInfoApi(Schema<T> schema,
                                        String topicName) throws Exception {
         SchemaInfo si = schema.getSchemaInfo();
         admin.schemas().createSchema(topicName, si);
-        log.info("Upload schema to topic {} : {}", topicName, si);
+        log.info().attr("topic", topicName).attr("schema", si).log("Upload schema to topic");
 
         SchemaInfo readSi = admin.schemas().getSchemaInfo(topicName);
-        log.info("Read schema of topic {} : {}", topicName, readSi);
+        log.info().attr("topic", topicName).attr("schema", readSi).log("Read schema of topic");
 
         ((SchemaInfoImpl) readSi).setTimestamp(0);
         assertEquals(readSi, si);
 
         readSi = admin.schemas().getSchemaInfo(topicName + "-partition-0");
-        log.info("Read schema of topic {} : {}", topicName, readSi);
+        log.info().attr("topic", topicName).attr("schema", readSi).log("Read schema of topic");
 
         ((SchemaInfoImpl) readSi).setTimestamp(0);
         assertEquals(readSi, si);
 
     }
 
+    @SuppressWarnings("deprecation")
     @Test(dataProvider = "version")
     public void testPostSchemaCompatibilityStrategy(ApiVersion version) throws PulsarAdminException {
-        String namespace = format("%s%s%s", "schematest", (ApiVersion.V1.equals(version) ? "/" + cluster + "/" : "/"),
-                "test");
+        String namespace = getNamespace();
         String topicName = "persistent://" + namespace + "/testStrategyChange";
         SchemaInfo fooSchemaInfo = Schema.AVRO(SchemaDefinition.builder()
                 .withAlwaysAllowNull(false)
@@ -210,10 +199,11 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
             admin.schemas().createSchema(topicName, foo1SchemaInfo);
             fail("Should have failed");
         } catch (PulsarAdminException.ConflictException e) {
-            assertTrue(e.getMessage().contains("HTTP 409"));
+            assertEquals(e.getStatusCode(), 409);
+            assertTrue(e.getMessage().contains("Error during schema compatibility check"), e.getMessage());
         }
 
-        namespace = "schematest/testnotfound";
+        namespace = SharedPulsarCluster.TENANT_NAME + "/testnotfound";
         topicName = namespace + "/testStrategyChange";
 
         try {
@@ -228,17 +218,17 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
                                        String topicName) throws Exception {
         SchemaInfo si = schema.getSchemaInfo();
         admin.schemas().createSchema(topicName, si);
-        log.info("Upload schema to topic {} : {}", topicName, si);
+        log.info().attr("topic", topicName).attr("schema", si).log("Upload schema to topic");
 
         SchemaInfoWithVersion readSi = admin.schemas().getSchemaInfoWithVersion(topicName);
-        log.info("Read schema of topic {} : {}", topicName, readSi);
+        log.info().attr("topic", topicName).attr("schema", readSi).log("Read schema of topic");
 
         ((SchemaInfoImpl) readSi.getSchemaInfo()).setTimestamp(0);
         assertEquals(readSi.getSchemaInfo(), si);
         assertEquals(readSi.getVersion(), 0);
 
         readSi = admin.schemas().getSchemaInfoWithVersion(topicName + "-partition-0");
-        log.info("Read schema of topic {} : {}", topicName, readSi);
+        log.info().attr("topic", topicName).attr("schema", readSi).log("Read schema of topic");
 
         ((SchemaInfoImpl) readSi.getSchemaInfo()).setTimestamp(0);
         assertEquals(readSi.getSchemaInfo(), si);
@@ -248,10 +238,9 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test(dataProvider = "version")
     public void createKeyValueSchema(ApiVersion version) throws Exception {
-        String namespace = format("%s%s%s", "schematest", (ApiVersion.V1.equals(version) ? "/" + cluster + "/" : "/"),
-                "test");
+        String namespace = getNamespace();
         String topicName = "persistent://" + namespace + "/test-key-value-schema";
-        Schema keyValueSchema = Schema.KeyValue(Schema.AVRO(Foo.class), Schema.AVRO(Foo.class));
+        Schema<?> keyValueSchema = Schema.KeyValue(Schema.AVRO(Foo.class), Schema.AVRO(Foo.class));
         admin.schemas().createSchema(topicName, keyValueSchema.getSchemaInfo());
         SchemaInfo schemaInfo = admin.schemas().getSchemaInfo(topicName);
 
@@ -270,8 +259,7 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
 
     @Test(dataProvider = "version")
     public void testInvalidSchemaDataException(ApiVersion version) {
-        String namespace = format("%s%s%s", "schematest", (ApiVersion.V1.equals(version) ? "/" + cluster + "/" : "/"),
-                "test");
+        String namespace = getNamespace();
         String topicName = "persistent://" + namespace + "/test-invalid-schema-data-exception";
         SchemaInfo schemaInfo = SchemaInfo.builder()
                 .schema(new byte[0])
@@ -287,165 +275,97 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
-    void getTopicIntervalStateIncludeSchemaStoreLedger() throws PulsarAdminException {
-        String topicName = "persistent://schematest/test/get-schema-ledger-info";
-        admin.topics().createNonPartitionedTopic(topicName);
-        admin.topics().createSubscription(topicName, "test", MessageId.earliest);
-        Schema<Foo> schema = Schema.AVRO(Foo.class);
-        admin.schemas().createSchema(topicName, schema.getSchemaInfo());
-        long ledgerId = 1;
-        long entryId = 10;
-        long length = 10;
-        doReturn(CompletableFuture.completedFuture(new LedgerMetadata() {
-            @Override
-            public long getLedgerId() {
-                return ledgerId;
-            }
+    public void testUnknownOrMissingSchemaTypeReturns400() {
+        String topicName = "persistent://" + getNamespace() + "/test-unknown-schema-type";
+        assertSchemaTypeRejected(topicName, "FOO", "Invalid schema type: FOO");
+        assertSchemaTypeRejected(topicName, null, "Schema type is required");
+    }
 
-            @Override
-            public int getEnsembleSize() {
-                return 0;
-            }
+    private void assertSchemaTypeRejected(String topicName, String type, String expectedMessage) {
+        PostSchemaPayload payload = new PostSchemaPayload(type, "some-schema", new HashMap<>());
+        assertBadRequest(() -> admin.schemas().createSchema(topicName, payload), expectedMessage);
+        assertBadRequest(() -> admin.schemas().testCompatibility(topicName, payload), expectedMessage);
+        assertBadRequest(() -> admin.schemas().getVersionBySchema(topicName, payload), expectedMessage);
+    }
 
-            @Override
-            public int getWriteQuorumSize() {
-                return 0;
-            }
+    private static void assertBadRequest(ThrowingRunnable call, String expectedMessage) {
+        PulsarAdminException e = expectThrows(PulsarAdminException.class, call);
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
+    }
 
-            @Override
-            public int getAckQuorumSize() {
-                return 0;
-            }
-
-            @Override
-            public long getLastEntryId() {
-                return entryId;
-            }
-
-            @Override
-            public long getLength() {
-                return length;
-            }
-
-            @Override
-            public boolean hasPassword() {
-                return false;
-            }
-
-            @Override
-            public byte[] getPassword() {
-                return new byte[0];
-            }
-
-            @Override
-            public DigestType getDigestType() {
-                return null;
-            }
-
-            @Override
-            public long getCtime() {
-                return 0;
-            }
-
-            @Override
-            public boolean isClosed() {
-                return false;
-            }
-
-            @Override
-            public Map<String, byte[]> getCustomMetadata() {
-                return null;
-            }
-
-            @Override
-            public List<BookieId> getEnsembleAt(long entryId) {
-                return null;
-            }
-
-            @Override
-            public NavigableMap<Long, ? extends List<BookieId>> getAllEnsembles() {
-                return null;
-            }
-
-            @Override
-            public State getState() {
-                return null;
-            }
-
-            @Override
-            public String toSafeString() {
-                return "test";
-            }
-
-            @Override
-            public int getMetadataFormatVersion() {
-                return 0;
-            }
-
-            @Override
-            public long getCToken() {
-                return 0;
-            }
-        })).when(pulsarTestContext.getBookKeeperClient()).getLedgerMetadata(anyLong());
-        PersistentTopicInternalStats persistentTopicInternalStats = admin.topics().getInternalStats(topicName);
-        List<PersistentTopicInternalStats.LedgerInfo> list = persistentTopicInternalStats.schemaLedgers;
-        assertEquals(list.size(), 1);
-        PersistentTopicInternalStats.LedgerInfo ledgerInfo = list.get(0);
-        assertEquals(ledgerInfo.ledgerId, ledgerId);
-        assertEquals(ledgerInfo.entries, entryId + 1);
-        assertEquals(ledgerInfo.size, length);
+    @Test
+    public void testCompatibilityReturns422ForInvalidSchemaData() {
+        String namespace = getNamespace();
+        String topicName = "persistent://" + namespace + "/test-compatibility-invalid-schema-data";
+        PostSchemaPayload postSchemaPayload = new PostSchemaPayload("AVRO", "{not valid avro", new HashMap<>());
+        try {
+            admin.schemas().testCompatibility(topicName, postSchemaPayload);
+            fail("Should have failed");
+        } catch (PulsarAdminException e) {
+            Assert.assertEquals(e.getStatusCode(), 422);
+            Assert.assertTrue(e.getMessage().contains("Invalid schema definition data for AVRO schema"));
+        }
     }
 
     @Test
     public void testGetSchemaCompatibilityStrategy() throws PulsarAdminException {
-        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(schemaCompatibilityNamespace),
+        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(getNamespace()),
                 SchemaCompatibilityStrategy.UNDEFINED);
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testGetSchemaAutoUpdateCompatibilityStrategy() throws PulsarAdminException {
-        assertNull(admin.namespaces().getSchemaAutoUpdateCompatibilityStrategy(schemaCompatibilityNamespace));
+        assertNull(admin.namespaces().getSchemaAutoUpdateCompatibilityStrategy(getNamespace()));
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testGetSchemaCompatibilityStrategyWhenSetSchemaAutoUpdateCompatibilityStrategy()
             throws PulsarAdminException {
-        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(schemaCompatibilityNamespace),
+        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(getNamespace()),
                 SchemaCompatibilityStrategy.UNDEFINED);
 
-        admin.namespaces().setSchemaAutoUpdateCompatibilityStrategy(schemaCompatibilityNamespace,
+        admin.namespaces().setSchemaAutoUpdateCompatibilityStrategy(getNamespace(),
                 SchemaAutoUpdateCompatibilityStrategy.Forward);
         Awaitility.await().untilAsserted(() -> assertEquals(SchemaAutoUpdateCompatibilityStrategy.Forward,
-                admin.namespaces().getSchemaAutoUpdateCompatibilityStrategy(schemaCompatibilityNamespace)
+                admin.namespaces().getSchemaAutoUpdateCompatibilityStrategy(getNamespace())
         ));
 
-        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(schemaCompatibilityNamespace),
+        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(getNamespace()),
                 SchemaCompatibilityStrategy.UNDEFINED);
 
-        admin.namespaces().setSchemaCompatibilityStrategy(schemaCompatibilityNamespace,
+        admin.namespaces().setSchemaCompatibilityStrategy(getNamespace(),
                 SchemaCompatibilityStrategy.BACKWARD);
         Awaitility.await().untilAsserted(() -> assertEquals(SchemaCompatibilityStrategy.BACKWARD,
-                admin.namespaces().getSchemaCompatibilityStrategy(schemaCompatibilityNamespace)));
+                admin.namespaces().getSchemaCompatibilityStrategy(getNamespace())));
     }
 
+    @SuppressWarnings("deprecation")
     @Test
     public void testGetSchemaCompatibilityStrategyWhenSetBrokerLevelAndSchemaAutoUpdateCompatibilityStrategy()
             throws PulsarAdminException {
-        pulsar.getConfiguration().setSchemaCompatibilityStrategy(SchemaCompatibilityStrategy.FORWARD);
+        // the shared broker reads this setting when a topic loads, and this test loads none
+        SchemaCompatibilityStrategy brokerStrategy = getConfig().getSchemaCompatibilityStrategy();
+        getConfig().setSchemaCompatibilityStrategy(SchemaCompatibilityStrategy.FORWARD);
+        try {
+            assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(getNamespace()),
+                    SchemaCompatibilityStrategy.UNDEFINED);
 
-        assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(schemaCompatibilityNamespace),
-                SchemaCompatibilityStrategy.UNDEFINED);
-
-        admin.namespaces().setSchemaAutoUpdateCompatibilityStrategy(schemaCompatibilityNamespace,
-                SchemaAutoUpdateCompatibilityStrategy.AlwaysCompatible);
-        Awaitility.await().untilAsserted(() -> assertEquals(
-                admin.namespaces().getSchemaCompatibilityStrategy(schemaCompatibilityNamespace),
-                SchemaCompatibilityStrategy.UNDEFINED));
+            admin.namespaces().setSchemaAutoUpdateCompatibilityStrategy(getNamespace(),
+                    SchemaAutoUpdateCompatibilityStrategy.AlwaysCompatible);
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    admin.namespaces().getSchemaCompatibilityStrategy(getNamespace()),
+                    SchemaCompatibilityStrategy.UNDEFINED));
+        } finally {
+            getConfig().setSchemaCompatibilityStrategy(brokerStrategy);
+        }
     }
 
     @Test
     public void testCompatibility() throws Exception {
-        String topicName = schemaCompatibilityNamespace + "/testCompatibility";
+        String topicName = getNamespace() + "/testCompatibility";
         try {
             admin.schemas().getSchemaInfo(topicName);
             fail();
@@ -480,7 +400,7 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
         );
         for (Schema<?> schema : checkSchemas) {
             SchemaInfo schemaInfo = schema.getSchemaInfo();
-            String topicName = schemaCompatibilityNamespace + "/testCompatibilityWithEmpty";
+            String topicName = getNamespace() + "/testCompatibilityWithEmpty";
             PostSchemaPayload postSchemaPayload = new PostSchemaPayload(schemaInfo.getType().toString(),
                     schemaInfo.getSchemaDefinition(), new HashMap<>());
 
@@ -492,15 +412,67 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
                     SchemaCompatibilityStrategy.FULL.name());
 
             // set schema compatibility strategy is FULL_TRANSITIVE to cover checkCompatibilityWithAll
-            admin.namespaces().setSchemaCompatibilityStrategy(schemaCompatibilityNamespace,
+            admin.namespaces().setSchemaCompatibilityStrategy(getNamespace(),
                     SchemaCompatibilityStrategy.FULL_TRANSITIVE);
             isCompatibilityResponse = admin.schemas().testCompatibility(topicName, postSchemaPayload);
             assertTrue(isCompatibilityResponse.isCompatibility());
             assertEquals(isCompatibilityResponse.getSchemaCompatibilityStrategy(),
                     SchemaCompatibilityStrategy.FULL_TRANSITIVE.name());
             // set back to FULL
-            admin.namespaces().setSchemaCompatibilityStrategy(schemaCompatibilityNamespace,
+            admin.namespaces().setSchemaCompatibilityStrategy(getNamespace(),
                     SchemaCompatibilityStrategy.FULL);
         }
+    }
+
+    @Test
+    public void testMalformedKeyValueSchemaDataReturns400() {
+        String topicName = "persistent://" + getNamespace() + "/test-malformed-key-value-schema";
+        // malformed JSON, a JSON value that is not an object, and an object without "key" and "value"
+        for (String schema : List.of("{not valid json", "\"just a string\"", "{\"foo\":\"bar\"}")) {
+            PostSchemaPayload payload = new PostSchemaPayload("KEY_VALUE", schema, new HashMap<>());
+            try {
+                admin.schemas().createSchema(topicName, payload);
+                fail("createSchema should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+            try {
+                admin.schemas().testCompatibility(topicName, payload);
+                fail("testCompatibility should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+            try {
+                admin.schemas().getVersionBySchema(topicName, payload);
+                fail("getVersionBySchema should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+        }
+    }
+
+    private static void assertInvalidKeyValueSchemaData(PulsarAdminException e) {
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains("Invalid KEY_VALUE schema data"), e.getMessage());
+    }
+
+    @Test
+    public void testMissingSchemaReturns400() throws Exception {
+        String topicName = "persistent://" + getNamespace() + "/test-missing-schema";
+        // an empty schema stays valid, types without a definition such as STRING send it
+        admin.schemas().createSchema(topicName, new PostSchemaPayload("STRING", "", new HashMap<>()));
+
+        for (String type : List.of("STRING", "KEY_VALUE")) {
+            PostSchemaPayload payload = new PostSchemaPayload(type, null, new HashMap<>());
+            assertMissingSchemaRejected(() -> admin.schemas().createSchema(topicName, payload));
+            assertMissingSchemaRejected(() -> admin.schemas().testCompatibility(topicName, payload));
+            assertMissingSchemaRejected(() -> admin.schemas().getVersionBySchema(topicName, payload));
+        }
+    }
+
+    private static void assertMissingSchemaRejected(Assert.ThrowingRunnable call) {
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class, call);
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains("Schema is required"), e.getMessage());
     }
 }

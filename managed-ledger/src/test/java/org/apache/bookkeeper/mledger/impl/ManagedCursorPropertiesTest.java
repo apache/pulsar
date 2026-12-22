@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.apache.bookkeeper.mledger.util.Futures.executeWithRetry;
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -30,10 +31,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ClearBacklogCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
-import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
@@ -47,7 +49,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testPropertiesClose() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
         ManagedCursor c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getProperties(), Collections.emptyMap());
@@ -76,7 +78,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         ledger.close();
 
         // Reopen the managed ledger
-        ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getMarkDeletedPosition(), p3);
@@ -84,8 +86,76 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testClearBacklogKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("testClearBacklogKeepsCursorProperties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        ledger.addEntry("entry-1".getBytes());
+        Position p2 = ledger.addEntry("entry-2".getBytes());
+        ledger.addEntry("entry-3".getBytes());
+        ledger.addEntry("entry-4".getBytes());
+        ledger.addEntry("entry-5".getBytes());
+
+        Map<String, Long> properties = new TreeMap<>();
+        properties.put("a", 1L);
+        properties.put("rs", 1L);
+        c1.markDelete(p2, properties);
+        assertEquals(c1.getProperties(), properties);
+
+        CountDownLatch counter = new CountDownLatch(1);
+        c1.asyncClearBacklog(new ClearBacklogCallback() {
+            @Override
+            public void clearBacklogComplete(Object ctx) {
+                counter.countDown();
+            }
+
+            @Override
+            public void clearBacklogFailed(ManagedLedgerException exception, Object ctx) {
+                counter.countDown();
+            }
+        }, null);
+        assertTrue(counter.await(10, TimeUnit.SECONDS));
+
+        assertEquals(c1.getProperties(), properties);
+
+        ledger.close();
+        ledger = factory.open("testClearBacklogKeepsCursorProperties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+
+        assertEquals(c1.getProperties(), properties);
+    }
+
+    @Test(timeOut = 20000)
+    public void testSkipEntriesKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("testSkipEntriesKeepsCursorProperties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        ledger.addEntry("entry-1".getBytes());
+        Position p2 = ledger.addEntry("entry-2".getBytes());
+        ledger.addEntry("entry-3".getBytes());
+        ledger.addEntry("entry-4".getBytes());
+        ledger.addEntry("entry-5".getBytes());
+
+        Map<String, Long> properties = new TreeMap<>();
+        properties.put("a", 1L);
+        properties.put("rs", 1L);
+        c1.markDelete(p2, properties);
+        assertEquals(c1.getProperties(), properties);
+
+        c1.skipEntries(1, ManagedCursor.IndividualDeletedEntries.Include);
+
+        assertEquals(c1.getProperties(), properties);
+
+        ledger.close();
+        ledger = factory.open("testSkipEntriesKeepsCursorProperties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+
+        assertEquals(c1.getProperties(), properties);
+    }
+
+    @Test(timeOut = 20000)
     void testPropertiesRecoveryAfterCrash() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
 
         Map<String, String> cursorProperties = new TreeMap<>();
         cursorProperties.put("custom1", "one");
@@ -111,7 +181,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
 
         // Reopen the managed ledger
-        ledger = factory2.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory2.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getMarkDeletedPosition(), p3);
@@ -123,7 +193,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testPropertiesOnDelete() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
         ManagedCursor c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getProperties(), Collections.emptyMap());
@@ -149,7 +219,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         ledger.close();
 
         // Reopen the managed ledger
-        ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ledger = factory.open("my_test_ledger", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getMarkDeletedPosition(), p3);
@@ -158,7 +228,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
 
     @Test
     void testPropertiesAtCreation() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger_at_creation", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger_at_creation", defaultConfig());
 
 
         Map<String, Long> properties = new TreeMap<>();
@@ -179,7 +249,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         ledger.close();
 
         // Reopen the managed ledger
-        ledger = factory.open("my_test_ledger_at_creation", new ManagedLedgerConfig());
+        ledger = factory.open("my_test_ledger_at_creation", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getProperties(), properties);
@@ -188,7 +258,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
 
     @Test
     void testUpdateCursorProperties() throws Exception {
-        ManagedLedger ledger = factory.open("testUpdateCursorProperties", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("testUpdateCursorProperties", defaultConfig());
 
         Map<String, Long> properties = new TreeMap<>();
         properties.put("a", 1L);
@@ -212,7 +282,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         ledger.close();
 
         // Reopen the managed ledger
-        ledger = factory.open("testUpdateCursorProperties", new ManagedLedgerConfig());
+        ledger = factory.open("testUpdateCursorProperties", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getProperties(), properties);
@@ -227,7 +297,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         // Create a new factory to force a managed ledger close and recovery
         ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         // Reopen the managed ledger
-        ledger = factory2.open("testUpdateCursorProperties", new ManagedLedgerConfig());
+        ledger = factory2.open("testUpdateCursorProperties", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         assertEquals(c1.getProperties(), properties);
@@ -240,7 +310,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
         // Create a new factory to force a managed ledger close and recovery
         ManagedLedgerFactory factory3 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         // Reopen the managed ledger
-        ledger = factory3.open("testUpdateCursorProperties", new ManagedLedgerConfig());
+        ledger = factory3.open("testUpdateCursorProperties", defaultConfig());
         c1 = ledger.openCursor("c1");
 
         c1.putCursorProperty(CURSOR_INTERNAL_PROPERTY_PREFIX + "test", "test").get(10, TimeUnit.SECONDS);
@@ -266,7 +336,7 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testUpdateCursorPropertiesConcurrent() throws Exception {
-        ManagedLedger ledger = factory.open("my_test_ledger", new ManagedLedgerConfig());
+        ManagedLedger ledger = factory.open("my_test_ledger", defaultConfig());
         ManagedCursor c1 = ledger.openCursor("c1");
 
         List<CompletableFuture<Void>> futures = new ArrayList<>();

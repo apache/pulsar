@@ -18,7 +18,7 @@
  */
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
-import static org.apache.pulsar.functions.proto.Function.ProcessingGuarantees.ATLEAST_ONCE;
+import static org.apache.pulsar.functions.proto.ProcessingGuarantees.ATLEAST_ONCE;
 import static org.apache.pulsar.functions.source.TopicSchema.DEFAULT_SERDE;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
@@ -32,6 +32,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Lists;
+import jakarta.ws.rs.core.Response;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -42,12 +43,12 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import javax.ws.rs.core.Response;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SinkConfig;
@@ -55,14 +56,16 @@ import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.examples.RecordFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.instance.InstanceUtils;
-import org.apache.pulsar.functions.proto.Function;
-import org.apache.pulsar.functions.proto.Function.FunctionDetails;
-import org.apache.pulsar.functions.proto.Function.FunctionMetaData;
+import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.functions.proto.FunctionMetaData;
+import org.apache.pulsar.functions.proto.SourceSpec;
+import org.apache.pulsar.functions.proto.SubscriptionType;
 import org.apache.pulsar.functions.utils.SinkConfigUtils;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SinksImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -89,13 +92,13 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         }
     }
     @Override
-    protected Function.FunctionDetails.ComponentType getComponentType() {
-        return Function.FunctionDetails.ComponentType.SINK;
+    protected FunctionDetails.ComponentType getComponentType() {
+        return FunctionDetails.ComponentType.SINK;
     }
 
     @Override
     protected File getDefaultNarFile() {
-        return getPulsarIOCassandraNar();
+        return getPulsarIODataGenNar();
     }
 
     @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Tenant is not provided")
@@ -108,7 +111,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     mockedInputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     null
             );
@@ -128,7 +131,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     mockedInputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     null
             );
@@ -148,7 +151,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     mockedInputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     null);
         } catch (RestException re) {
@@ -226,7 +229,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testRegisterSinkInvalidJarNoSink() throws IOException {
         mockInstanceUtils();
         try {
-            try (FileInputStream inputStream = new FileInputStream(getPulsarIOTwitterNar())) {
+            try (FileInputStream inputStream = new FileInputStream(getPulsarApiExamplesNar())) {
                 testRegisterSinkMissingArguments(
                         TENANT,
                         NAMESPACE,
@@ -250,7 +253,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testRegisterSinkNoInput() throws IOException {
         mockInstanceUtils();
         try {
-            try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
                 testRegisterSinkMissingArguments(
                         TENANT,
                         NAMESPACE,
@@ -258,7 +261,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                         inputStream,
                         mockedFormData,
                         null,
-                        CASSANDRA_STRING_SINK,
+                        DATA_GENERATOR_PRINT_SINK,
                         PARALLELISM,
                         null
                 );
@@ -274,7 +277,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testRegisterSinkNegativeParallelism() throws IOException {
         mockInstanceUtils();
         try {
-            try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
                 testRegisterSinkMissingArguments(
                         TENANT,
                         NAMESPACE,
@@ -282,7 +285,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                         inputStream,
                         mockedFormData,
                         TOPICS_TO_SER_DE_CLASS_NAME,
-                        CASSANDRA_STRING_SINK,
+                        DATA_GENERATOR_PRINT_SINK,
                         -2,
                         null
                 );
@@ -298,7 +301,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testRegisterSinkZeroParallelism() throws IOException {
         mockInstanceUtils();
         try {
-            try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
                 testRegisterSinkMissingArguments(
                         TENANT,
                         NAMESPACE,
@@ -306,7 +309,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                         inputStream,
                         mockedFormData,
                         TOPICS_TO_SER_DE_CLASS_NAME,
-                        CASSANDRA_STRING_SINK,
+                        DATA_GENERATOR_PRINT_SINK,
                         0,
                         null
                 );
@@ -328,7 +331,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     null,
                     null,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     "http://localhost:1234/test"
             );
@@ -413,7 +416,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
     private void registerDefaultSinkWithPackageUrl(String packageUrl) throws IOException {
         SinkConfig sinkConfig = createDefaultSinkConfig();
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             resource.registerSink(
                     TENANT,
                     NAMESPACE,
@@ -424,6 +427,25 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     sinkConfig,
                     null);
         }
+    }
+
+    @Test
+    public void testRegisterSinkRequiresConsumePermissionOnInputs() throws Exception {
+        mockInstanceUtils();
+        mockWorkerUtils();
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(false);
+        ComponentRegistration registration = (inputTopics, topicsPattern, subscriptionName, authParams) -> {
+            SinkConfig sinkConfig = createDefaultSinkConfig();
+            sinkConfig.setTopicToSerdeClassName(null);
+            sinkConfig.setInputs(inputTopics);
+            sinkConfig.setTopicsPattern(topicsPattern);
+            sinkConfig.setSourceSubscriptionName(subscriptionName);
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
+                resource.registerSink(TENANT, NAMESPACE, sink, inputStream, mockedFormData, null, sinkConfig,
+                        authParams);
+            }
+        };
+        verifyRegistrationRequiresConsumePermissionOnInputs(sink, registration);
     }
 
     @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Sink test-sink already exists")
@@ -485,7 +507,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(actualTenant), eq(actualNamespace), eq(actualName))).thenReturn(false);
 
         SinkConfig sinkConfig = createDefaultSinkConfig();
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             resource.registerSink(
                     actualTenant,
                     actualNamespace,
@@ -568,7 +590,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         sinkConfig.setTransformFunction("builtin://transform");
         sinkConfig.setTransformFunctionConfig("{\"dummy\": \"dummy\"}");
 
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             resource.registerSink(
                     TENANT,
                     NAMESPACE,
@@ -596,7 +618,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         sinkConfig.setTransformFunctionConfig("{\"dummy\": \"dummy\"}");
 
         try {
-            try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
                 resource.registerSink(
                         TENANT,
                         NAMESPACE,
@@ -628,7 +650,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     mockedInputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     "Tenant is not provided");
         } catch (RestException re) {
@@ -647,7 +669,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     mockedInputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     "Namespace is not provided");
         } catch (RestException re) {
@@ -666,7 +688,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     mockedInputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     "Sink name is not provided");
         } catch (RestException re) {
@@ -731,7 +753,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     null,
                     mockedFormData,
                     inputTopics,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM,
                     "Input Topics cannot be altered");
         } catch (RestException re) {
@@ -744,7 +766,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testUpdateSinkDifferentParallelism() throws Exception {
         mockWorkerUtils();
 
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             testUpdateSinkMissingArguments(
                     TENANT,
                     NAMESPACE,
@@ -752,7 +774,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     inputStream,
                     mockedFormData,
                     TOPICS_TO_SER_DE_CLASS_NAME,
-                    CASSANDRA_STRING_SINK,
+                    DATA_GENERATOR_PRINT_SINK,
                     PARALLELISM + 1,
                     null);
         }
@@ -815,10 +837,10 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         SinkConfig sinkConfig = createDefaultSinkConfig();
 
         this.mockedFunctionMetaData =
-                FunctionMetaData.newBuilder().setFunctionDetails(createDefaultFunctionDetails()).build();
+                createFunctionMetaDataFromDetails();
         when(mockedManager.getFunctionMetaData(any(), any(), any())).thenReturn(mockedFunctionMetaData);
 
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             resource.updateSink(
                     TENANT,
                     NAMESPACE,
@@ -872,17 +894,35 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     }
 
     @Test
+    public void testUpdateSinkSetsReceiverQueueSizeToZero() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs("test_src")
+                .setReceiverQueueSize().setValue(10);
+
+        SinkConfig update = new SinkConfig();
+        update.setInputSpecs(Map.of("test_src", ConsumerConfig.builder().receiverQueueSize(0).build()));
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var input = metadata.getValue().getFunctionDetails().getSource().getInputSpecs("test_src");
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 0);
+    }
+
+    @Test
     public void testUpdateSinkWithUrl() throws Exception {
         Configurator.setRootLevel(Level.DEBUG);
 
-        String filePackageUrl = getPulsarIOCassandraNar().toURI().toString();
+        String filePackageUrl = getPulsarIODataGenNar().toURI().toString();
 
         SinkConfig sinkConfig = createDefaultSinkConfig();
 
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
         this.mockedFunctionMetaData =
-                FunctionMetaData.newBuilder().setFunctionDetails(createDefaultFunctionDetails()).build();
+                createFunctionMetaDataFromDetails();
         when(mockedManager.getFunctionMetaData(any(), any(), any())).thenReturn(mockedFunctionMetaData);
 
         resource.updateSink(
@@ -962,11 +1002,11 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
         this.mockedFunctionMetaData =
-                FunctionMetaData.newBuilder().setFunctionDetails(createDefaultFunctionDetails()).build();
+                createFunctionMetaDataFromDetails();
         when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(mockedFunctionMetaData);
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             resource.updateSink(
                     TENANT,
                     NAMESPACE,
@@ -1069,7 +1109,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
             when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
             when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink)))
-                    .thenReturn(FunctionMetaData.newBuilder().build());
+                    .thenReturn(new FunctionMetaData());
 
             doThrow(new IllegalArgumentException("sink failed to deregister"))
                     .when(mockedManager).updateFunctionOnLeader(any(FunctionMetaData.class), Mockito.anyBoolean());
@@ -1089,7 +1129,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
             when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
             when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink)))
-                    .thenReturn(FunctionMetaData.newBuilder().build());
+                    .thenReturn(new FunctionMetaData());
 
             doThrow(new IllegalStateException("Function deregistration interrupted"))
                     .when(mockedManager).updateFunctionOnLeader(any(FunctionMetaData.class), Mockito.anyBoolean());
@@ -1112,11 +1152,9 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     "public/default/test/591541f0-c7c5-40c0-983b-610c722f90b0-pulsar-io-batch-data-generator-2.7.0.nar";
             String transformFunctionPackagePath =
                     "public/default/test/591541f0-c7c5-40c0-983b-610c722f90b0-test-function.nar";
-            FunctionMetaData functionMetaData = FunctionMetaData.newBuilder()
-                    .setPackageLocation(Function.PackageLocationMetaData.newBuilder().setPackagePath(packagePath))
-                    .setTransformFunctionPackageLocation(Function.PackageLocationMetaData.newBuilder()
-                            .setPackagePath(transformFunctionPackagePath))
-                    .build();
+            FunctionMetaData functionMetaData = new FunctionMetaData();
+            functionMetaData.setPackageLocation().setPackagePath(packagePath);
+            functionMetaData.setTransformFunctionPackageLocation().setPackagePath(transformFunctionPackagePath);
             when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink)))
                     .thenReturn(functionMetaData);
 
@@ -1136,11 +1174,9 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
             String packagePath = String.format("%s://data-generator", Utils.BUILTIN);
             String transformFunctionPackagePath = String.format("%s://exclamation", Utils.BUILTIN);
-            FunctionMetaData functionMetaData = FunctionMetaData.newBuilder()
-                    .setPackageLocation(Function.PackageLocationMetaData.newBuilder().setPackagePath(packagePath))
-                    .setTransformFunctionPackageLocation(Function.PackageLocationMetaData.newBuilder()
-                            .setPackagePath(transformFunctionPackagePath))
-                    .build();
+            FunctionMetaData functionMetaData = new FunctionMetaData();
+            functionMetaData.setPackageLocation().setPackagePath(packagePath);
+            functionMetaData.setTransformFunctionPackageLocation().setPackagePath(transformFunctionPackagePath);
             when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink)))
                     .thenReturn(functionMetaData);
 
@@ -1161,11 +1197,9 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
             String packagePath = "http://foo.com/connector.jar";
             String transformFunctionPackagePath = "http://foo.com/function.jar";
-            FunctionMetaData functionMetaData = FunctionMetaData.newBuilder()
-                    .setPackageLocation(Function.PackageLocationMetaData.newBuilder().setPackagePath(packagePath))
-                    .setTransformFunctionPackageLocation(Function.PackageLocationMetaData.newBuilder()
-                            .setPackagePath(transformFunctionPackagePath))
-                    .build();
+            FunctionMetaData functionMetaData = new FunctionMetaData();
+            functionMetaData.setPackageLocation().setPackagePath(packagePath);
+            functionMetaData.setTransformFunctionPackageLocation().setPackagePath(transformFunctionPackagePath);
 
             when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink)))
                     .thenReturn(functionMetaData);
@@ -1187,11 +1221,9 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
             String packagePath = "file://foo/connector.jar";
             String transformFunctionPackagePath = "file://foo/function.jar";
-            FunctionMetaData functionMetaData = FunctionMetaData.newBuilder()
-                    .setPackageLocation(Function.PackageLocationMetaData.newBuilder().setPackagePath(packagePath))
-                    .setTransformFunctionPackageLocation(Function.PackageLocationMetaData.newBuilder()
-                            .setPackagePath(transformFunctionPackagePath))
-                    .build();
+            FunctionMetaData functionMetaData = new FunctionMetaData();
+            functionMetaData.setPackageLocation().setPackagePath(packagePath);
+            functionMetaData.setTransformFunctionPackageLocation().setPackagePath(transformFunctionPackagePath);
 
             when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink)))
                     .thenReturn(functionMetaData);
@@ -1288,32 +1320,26 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testGetSinkSuccess() {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
-        Function.SourceSpec sourceSpec = Function.SourceSpec.newBuilder()
-                .setSubscriptionType(Function.SubscriptionType.SHARED)
-                .setSubscriptionName(SUBSCRIPTION_NAME)
-                .putInputSpecs("input", Function.ConsumerSpec.newBuilder()
-                        .setSerdeClassName(DEFAULT_SERDE)
-                        .setIsRegexPattern(false)
-                        .build()).build();
-        Function.SinkSpec sinkSpec = Function.SinkSpec.newBuilder()
-                .setBuiltin("jdbc")
-                .build();
-        FunctionDetails functionDetails = FunctionDetails.newBuilder()
-                .setClassName(IdentityFunction.class.getName())
-                .setSink(sinkSpec)
-                .setName(sink)
-                .setNamespace(NAMESPACE)
-                .setProcessingGuarantees(ATLEAST_ONCE)
-                .setTenant(TENANT)
-                .setParallelism(PARALLELISM)
-                .setRuntime(FunctionDetails.Runtime.JAVA)
-                .setSource(sourceSpec).build();
-        FunctionMetaData metaData = FunctionMetaData.newBuilder()
-                .setCreateTime(System.currentTimeMillis())
-                .setFunctionDetails(functionDetails)
-                .setPackageLocation(Function.PackageLocationMetaData.newBuilder().setPackagePath("/path/to/package"))
-                .setVersion(1234)
-                .build();
+        FunctionDetails functionDetails = new FunctionDetails();
+        functionDetails.setClassName(IdentityFunction.class.getName());
+        functionDetails.setSink().setBuiltin("jdbc");
+        functionDetails.setName(sink);
+        functionDetails.setNamespace(NAMESPACE);
+        functionDetails.setProcessingGuarantees(ATLEAST_ONCE);
+        functionDetails.setTenant(TENANT);
+        functionDetails.setParallelism(PARALLELISM);
+        functionDetails.setRuntime(FunctionDetails.Runtime.JAVA);
+        SourceSpec sourceSpec = functionDetails.setSource();
+        sourceSpec.setSubscriptionType(SubscriptionType.SHARED);
+        sourceSpec.setSubscriptionName(SUBSCRIPTION_NAME);
+        sourceSpec.putInputSpecs("input")
+                .setSerdeClassName(DEFAULT_SERDE)
+                .setIsRegexPattern(false);
+        FunctionMetaData metaData = new FunctionMetaData();
+        metaData.setCreateTime(System.currentTimeMillis());
+        metaData.setFunctionDetails().copyFrom(functionDetails);
+        metaData.setPackageLocation().setPackagePath("/path/to/package");
+        metaData.setVersion(1234);
         when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(metaData);
 
         getDefaultSinkInfo();
@@ -1381,12 +1407,12 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         mockInstanceUtils();
         final List<String> functions = Lists.newArrayList("test-1", "test-2");
         final List<FunctionMetaData> functionMetaDataList = new LinkedList<>();
-        functionMetaDataList.add(FunctionMetaData.newBuilder().setFunctionDetails(
-                FunctionDetails.newBuilder().setName("test-1").build()
-        ).build());
-        functionMetaDataList.add(FunctionMetaData.newBuilder().setFunctionDetails(
-                FunctionDetails.newBuilder().setName("test-2").build()
-        ).build());
+        FunctionMetaData fmd1 = new FunctionMetaData();
+        fmd1.setFunctionDetails().setName("test-1");
+        functionMetaDataList.add(fmd1);
+        FunctionMetaData fmd2 = new FunctionMetaData();
+        fmd2.setFunctionDetails().setName("test-2");
+        functionMetaDataList.add(fmd2);
         when(mockedManager.listFunctions(eq(TENANT), eq(NAMESPACE))).thenReturn(functionMetaDataList);
 
         List<String> sinkList = listDefaultSinks();
@@ -1397,14 +1423,14 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testOnlyGetSinks() {
         final List<String> functions = Lists.newArrayList("test-3");
         final List<FunctionMetaData> functionMetaDataList = new LinkedList<>();
-        FunctionMetaData f1 = FunctionMetaData.newBuilder().setFunctionDetails(
-                FunctionDetails.newBuilder().setName("test-1").build()).build();
+        FunctionMetaData f1 = new FunctionMetaData();
+        f1.setFunctionDetails().setName("test-1");
         functionMetaDataList.add(f1);
-        FunctionMetaData f2 = FunctionMetaData.newBuilder().setFunctionDetails(
-                FunctionDetails.newBuilder().setName("test-2").build()).build();
+        FunctionMetaData f2 = new FunctionMetaData();
+        f2.setFunctionDetails().setName("test-2");
         functionMetaDataList.add(f2);
-        FunctionMetaData f3 = FunctionMetaData.newBuilder().setFunctionDetails(
-                FunctionDetails.newBuilder().setName("test-3").build()).build();
+        FunctionMetaData f3 = new FunctionMetaData();
+        f3.setFunctionDetails().setName("test-3");
         functionMetaDataList.add(f3);
         when(mockedManager.listFunctions(eq(TENANT), eq(NAMESPACE))).thenReturn(functionMetaDataList);
 
@@ -1449,7 +1475,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         sinkConfig.setTenant(TENANT);
         sinkConfig.setNamespace(NAMESPACE);
         sinkConfig.setName(sink);
-        sinkConfig.setClassName(CASSANDRA_STRING_SINK);
+        sinkConfig.setClassName(DATA_GENERATOR_PRINT_SINK);
         sinkConfig.setParallelism(PARALLELISM);
         sinkConfig.setTopicToSerdeClassName(TOPICS_TO_SER_DE_CLASS_NAME);
         return sinkConfig;
@@ -1457,7 +1483,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
     private void mockFunctionCommon(String tenant, String namespace, String sink) throws IOException {
         this.mockedFunctionMetaData =
-                Function.FunctionMetaData.newBuilder().setFunctionDetails(createDefaultFunctionDetails()).build();
+                createFunctionMetaDataFromDetails();
         when(mockedManager.getFunctionMetaData(eq(tenant), eq(namespace), eq(sink))).thenReturn(mockedFunctionMetaData);
 
         when(mockedManager.containsFunction(eq(tenant), eq(namespace), eq(sink))).thenReturn(true);
@@ -1466,6 +1492,12 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     private FunctionDetails createDefaultFunctionDetails() throws IOException {
         return SinkConfigUtils.convert(createDefaultSinkConfig(),
                 new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+    }
+
+    private FunctionMetaData createFunctionMetaDataFromDetails() throws IOException {
+        FunctionMetaData fmd = new FunctionMetaData();
+        fmd.setFunctionDetails().copyFrom(createDefaultFunctionDetails());
+        return fmd;
     }
 
     /*
@@ -1486,13 +1518,13 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
         });
 
-        registerBuiltinConnector("cassandra", getPulsarIOCassandraNar());
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
 
         when(mockedRuntimeFactory.externallyManaged()).thenReturn(true);
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(false);
 
         SinkConfig sinkConfig = createDefaultSinkConfig();
-        sinkConfig.setArchive("builtin://cassandra");
+        sinkConfig.setArchive("builtin://data-generator");
 
         resource.registerSink(
                 TENANT,
@@ -1524,13 +1556,13 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
         });
 
-        registerBuiltinConnector("cassandra", getPulsarIOCassandraNar());
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
 
         when(mockedRuntimeFactory.externallyManaged()).thenReturn(true);
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(false);
 
         SinkConfig sinkConfig = createDefaultSinkConfig();
-        sinkConfig.setArchive("builtin://cassandra");
+        sinkConfig.setArchive("builtin://data-generator");
 
         try {
             resource.registerSink(
@@ -1599,7 +1631,7 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         // no changes but set the auth-update flag to true, should not fail
         UpdateOptionsImpl updateOptions = new UpdateOptionsImpl();
         updateOptions.setUpdateAuthData(true);
-        try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+        try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
             resource.updateSink(
                     sinkConfig.getTenant(),
                     sinkConfig.getNamespace(),

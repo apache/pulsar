@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -42,7 +43,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import lombok.Cleanup;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
@@ -81,7 +82,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "broker-impl")
 public class ReaderTest extends MockedPulsarServiceBaseTest {
 
@@ -464,7 +465,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                     .create();
             fail("should failed with unexpected key hash range");
         } catch (IllegalArgumentException e) {
-            log.error("Create key hash range failed", e);
+            log.error().exception(e).log("Create key hash range failed");
         }
 
         try {
@@ -475,7 +476,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                     .create();
             fail("should failed with unexpected key hash range");
         } catch (IllegalArgumentException e) {
-            log.error("Create key hash range failed", e);
+            log.error().exception(e).log("Create key hash range failed");
         }
 
         try {
@@ -486,7 +487,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                     .create();
             fail("should failed with unexpected key hash range");
         } catch (IllegalArgumentException e) {
-            log.error("Create key hash range failed", e);
+            log.error().exception(e).log("Create key hash range failed");
         }
 
         @Cleanup
@@ -513,7 +514,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                     .key(key)
                     .value(key)
                     .send();
-            log.info("Publish message to slot {}", slot);
+            log.info().attr("slot", slot).log("Publish message to slot");
         }
 
         List<String> receivedMessages = new ArrayList<>();
@@ -529,7 +530,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         assertTrue(expectedMessages > 0);
         assertEquals(receivedMessages.size(), expectedMessages);
         for (String receivedMessage : receivedMessages) {
-            log.info("Receive message {}", receivedMessage);
+            log.info().attr("message", receivedMessage).log("Receive message");
             assertTrue(Integer.parseInt(receivedMessage) <= StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
         }
 
@@ -656,7 +657,6 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                 .create();
 
         Awaitility.await()
-                .pollDelay(3, TimeUnit.SECONDS)
                 .until(() -> {
                     TopicStats topicStats = admin.topics().getStats(topic);
                     System.out.println("subscriptions size: " + topicStats.getSubscriptions().size());
@@ -679,7 +679,6 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         consumer.close();
 
         Awaitility.await()
-                .pollDelay(3, TimeUnit.SECONDS)
                 .until(() -> {
             TopicStats topicStats = admin.topics().getStats(topic);
             System.out.println("subscriptions size: " + topicStats.getSubscriptions().size());
@@ -937,8 +936,12 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
 
             reader.seek(System.currentTimeMillis());
             assertFalse(reader.hasMessageAvailable());
+            // A reader gets the messages of a topic in order: if the seek let it read anything before the marker
+            // published now, that would come first.
+            producer.send("marker");
             Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
-            assertNull(message);
+            assertNotNull(message);
+            assertEquals(message.getValue(), "marker");
         }
 
         for (MessageId messageId : messageIds) {
@@ -968,7 +971,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                 TimeUnit.SECONDS);
         for (int i = 0; i < 3; i++) {
             try {
-                readerBuilder.createAsync().get(1, TimeUnit.SECONDS);
+                readerBuilder.createAsync().get(100, TimeUnit.MILLISECONDS);
             } catch (TimeoutException e) {
                 log.info("It should time out due to invalid url");
             } catch (IllegalArgumentException e) {
@@ -1098,7 +1101,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                         keyInfo.setKey(Files.readAllBytes(Paths.get(certFilePath)));
                         return keyInfo;
                     } catch (IOException e) {
-                        log.error("Failed to read certificate from {}", certFilePath);
+                        log.error().attr("certificate", certFilePath).log("Failed to read certificate from");
                     }
                 }
                 return null;
@@ -1112,7 +1115,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                         keyInfo.setKey(Files.readAllBytes(Paths.get(certFilePath)));
                         return keyInfo;
                     } catch (IOException e) {
-                        log.error("Failed to read certificate from {}", certFilePath);
+                        log.error().attr("certificate", certFilePath).log("Failed to read certificate from");
                     }
                 }
                 return null;

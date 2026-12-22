@@ -28,8 +28,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import lombok.CustomLog;
 import lombok.SneakyThrows;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -45,7 +45,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-@Slf4j
+@CustomLog
 @Test(groups = "broker")
 public class TransactionPersistentTopicTest extends ProducerConsumerBase {
 
@@ -69,7 +69,7 @@ public class TransactionPersistentTopicTest extends ProducerConsumerBase {
     }
 
     @Test
-    public void testNoOrphanClosedTopicIfTxnInternalFailed() {
+    public void testNoOrphanClosedTopicIfTxnInternalFailed() throws Exception {
         String tpName = BrokerTestUtil.newUniqueName("persistent://public/default/tp2");
 
         BrokerService brokerService = pulsar.getBrokerService();
@@ -89,6 +89,7 @@ public class TransactionPersistentTopicTest extends ProducerConsumerBase {
         pulsar.setTransactionBufferProvider(mockTransactionBufferProvider);
 
         // 2. Trigger create topic and assert topic load success.
+        admin.lookups().lookupTopic(tpName);
         CompletableFuture<Optional<Topic>> firstLoad = brokerService.getTopic(tpName, true);
         Awaitility.await().ignoreExceptions().atMost(10, TimeUnit.SECONDS)
                 .pollInterval(200, TimeUnit.MILLISECONDS)
@@ -110,6 +111,7 @@ public class TransactionPersistentTopicTest extends ProducerConsumerBase {
 
     public static class MyTopicFactory implements TopicFactory {
         @Override
+        @SuppressWarnings("unchecked")
         public <T extends Topic> T create(String topic, ManagedLedger ledger, BrokerService brokerService,
                                           Class<T> topicClazz) {
             try {

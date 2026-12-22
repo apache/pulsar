@@ -36,12 +36,12 @@ import org.apache.pulsar.cli.converters.picocli.ByteUnitToIntegerConverter;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.apache.pulsar.client.admin.ListNamespaceTopicsOptions;
 import org.apache.pulsar.client.admin.Mode;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.SubscriptionType;
-import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.AutoSubscriptionCreationOverride;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
@@ -82,17 +82,6 @@ public class CmdNamespaces extends CmdBase {
         }
     }
 
-    @Command(description = "Get the namespaces for a tenant in a cluster", hidden = true)
-    private class GetNamespacesPerCluster extends CliCommand {
-        @Parameters(description = "tenant/cluster", arity = "1")
-        private String params;
-
-        @Override
-        void run() throws PulsarAdminException {
-            String[] parts = validatePropertyCluster(params);
-            print(getAdmin().namespaces().getNamespaces(parts[0], parts[1]));
-        }
-    }
 
     @Command(description = "Get the list of topics for a namespace")
     private class GetTopics extends CliCommand {
@@ -176,28 +165,15 @@ public class CmdNamespaces extends CmdBase {
                         "Invalid number of bundles. Number of bundles has to be in the range of (0, 2^32].");
             }
 
-            NamespaceName namespaceName = NamespaceName.get(namespace);
-            if (namespaceName.isV2()) {
-                Policies policies = new Policies();
-                policies.bundles = numBundles > 0 ? BundlesData.builder()
-                        .numBundles(numBundles).build() : null;
+            Policies policies = new Policies();
+            policies.bundles = numBundles > 0 ? BundlesData.builder()
+                    .numBundles(numBundles).build() : null;
 
-                if (clusters != null) {
-                    policies.replication_clusters = new HashSet<>(clusters);
-                }
-
-                getAdmin().namespaces().createNamespace(namespace, policies);
-            } else {
-                if (numBundles == 0) {
-                    getAdmin().namespaces().createNamespace(namespace);
-                } else {
-                    getAdmin().namespaces().createNamespace(namespace, numBundles);
-                }
-
-                if (clusters != null && !clusters.isEmpty()) {
-                    getAdmin().namespaces().setNamespaceReplicationClusters(namespace, new HashSet<>(clusters));
-                }
+            if (clusters != null) {
+                policies.replication_clusters = new HashSet<>(clusters);
             }
+
+            getAdmin().namespaces().createNamespace(namespace, policies);
         }
     }
 
@@ -328,11 +304,20 @@ public class CmdNamespaces extends CmdBase {
                 "-c" }, description = "Replication Cluster Ids list (comma separated values)", required = true)
         private String clusterIds;
 
+        @Option(names = { "--skipCompareTopicPartitions" }, defaultValue = "false",
+                description = "Whether skip to check topic partitions compatibility before enabling replication)")
+        private Boolean skipCompareTopicPartitions;
+
         @Override
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             List<String> clusters = Lists.newArrayList(clusterIds.split(","));
-            getAdmin().namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet(clusters));
+            boolean skipCompareTopicPartitions = false;
+            if (this.skipCompareTopicPartitions != null) {
+                skipCompareTopicPartitions = this.skipCompareTopicPartitions;
+            }
+            getAdmin().namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet(clusters),
+                    !skipCompareTopicPartitions);
         }
     }
 
@@ -399,6 +384,46 @@ public class CmdNamespaces extends CmdBase {
         }
     }
 
+    @Command(description = "Set allowed topic property keys for metrics for a namespace")
+    private class SetAllowedTopicPropertyKeysForMetrics extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = {"--keys", "-k"}, description = "Allowed topic property keys list (comma separated values).",
+                required = true, split = ",")
+        private List<String> keys;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().setAllowedTopicPropertyKeysForMetrics(namespace, new HashSet<>(keys));
+        }
+    }
+
+    @Command(description = "Get allowed topic property keys for metrics for a namespace")
+    private class GetAllowedTopicPropertyKeysForMetrics extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getAllowedTopicPropertyKeysForMetrics(namespace));
+        }
+    }
+
+    @Command(description = "Remove allowed topic property keys for metrics for a namespace")
+    private class RemoveAllowedTopicPropertyKeysForMetrics extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeAllowedTopicPropertyKeysForMetrics(namespace);
+        }
+    }
+
     @Command(description = "Set Message TTL for a namespace")
     private class SetMessageTTL extends CliCommand {
         @Parameters(description = "tenant/namespace", arity = "1")
@@ -407,13 +432,13 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = {"--messageTTL", "-ttl"},
                 description = "Message TTL in seconds (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w). "
                         + "When the value is set to `0`, TTL is disabled.", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long messageTTLInSecond;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer messageTTLInSecond;
 
         @Override
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
-            getAdmin().namespaces().setNamespaceMessageTTL(namespace, messageTTLInSecond.intValue());
+            getAdmin().namespaces().setNamespaceMessageTTL(namespace, messageTTLInSecond);
         }
     }
 
@@ -753,7 +778,7 @@ public class CmdNamespaces extends CmdBase {
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             final int retentionTimeInMin = retentionTimeInSec !=  -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
@@ -1258,8 +1283,8 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = { "-lt", "--limitTime" },
                 description = "Time limit in second (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "non-positive number for disabling time limit.",
-                converter = TimeUnitToSecondsConverter.class)
-        private Long limitTimeInSec;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer limitTimeInSec;
 
         @Option(names = { "-p", "--policy" }, description = "Retention policy to enforce when the limit is reached. "
                 + "Valid options are: [producer_request_hold, producer_exception, consumer_backlog_eviction]",
@@ -1306,7 +1331,7 @@ public class CmdNamespaces extends CmdBase {
                 if (limitTimeInSec == null) {
                     throw new ParameterException("Quota type of 'message_age' needs a time limit");
                 }
-                builder.limitTime(limitTimeInSec.intValue());
+                builder.limitTime(limitTimeInSec);
             }
             getAdmin().namespaces().setBacklogQuota(namespace, builder.build(), backlogQuotaType);
         }
@@ -1556,8 +1581,8 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = {"--max-inactive-duration", "-t"}, description = "Max duration of topic inactivity in "
                 + "seconds, topics that are inactive for longer than this value will be deleted "
                 + "(eg: 1s, 10s, 1m, 5h, 3d)", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long maxInactiveDurationInSeconds;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer maxInactiveDurationInSeconds;
 
         @Option(names = { "--delete-mode", "-m" }, description = "Mode of delete inactive topic, Valid options are: "
                 + "[delete_when_no_subscriptions, delete_when_subscriptions_caught_up]", required = true)
@@ -1578,7 +1603,7 @@ public class CmdNamespaces extends CmdBase {
                         + "delete_when_subscriptions_caught_up");
             }
             getAdmin().namespaces().setInactiveTopicPolicies(namespace, new InactiveTopicPolicies(deleteMode,
-                    maxInactiveDurationInSeconds.intValue(), enableDeleteWhileInactive));
+                    maxInactiveDurationInSeconds, enableDeleteWhileInactive));
         }
     }
 
@@ -2027,6 +2052,7 @@ public class CmdNamespaces extends CmdBase {
         private String namespaceName;
 
         @Override
+        @SuppressWarnings("deprecation")
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             System.out.println(getAdmin().namespaces().getSchemaAutoUpdateCompatibilityStrategy(namespace)
@@ -2048,6 +2074,7 @@ public class CmdNamespaces extends CmdBase {
         private boolean disabled = false;
 
         @Override
+        @SuppressWarnings("deprecation")
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
 
@@ -2137,6 +2164,12 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = { "--disable", "-d" }, description = "Disable schema validation enforced")
         private boolean disable = false;
 
+        @Option(names = { "--enable-for-replicator" },
+                description = "By default, brokers always allow replicator to register new compatible schemas even"
+                + " when auto updates are disabled, if you want to disable replicators to register compatible schemas,"
+                + " please set it to false")
+        private Boolean enableForReplicator;
+
         @Override
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
@@ -2144,7 +2177,10 @@ public class CmdNamespaces extends CmdBase {
             if (enable == disable) {
                 throw new ParameterException("Need to specify either --enable or --disable");
             }
-            getAdmin().namespaces().setIsAllowAutoUpdateSchema(namespace, enable);
+            if (enable && enableForReplicator != null && !enableForReplicator) {
+                throw new ParameterException("Can not enable for all producers but denies for replicators");
+            }
+            getAdmin().namespaces().setIsAllowAutoUpdateSchema(namespace, enable, enableForReplicator);
         }
     }
 
@@ -2244,18 +2280,19 @@ public class CmdNamespaces extends CmdBase {
 
         @Option(
                 names = {"--maxBlockSize", "-mbs"},
-                description = "Max block size (eg: 32M, 64M), default is 64MB"
-                  + "s3 and google-cloud-storage requires this parameter",
+                description = "Max block size (eg: 32M, 64M), "
+                        + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+        private Integer maxBlockSizeInBytes;
 
         @Option(
                 names = {"--readBufferSize", "-rbs"},
-                description = "Read buffer size (eg: 1M, 5M), default is 1MB",
+                description = "Read buffer size (eg: 1M, 5M), "
+                        + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+        private Integer readBufferSizeInBytes;
 
         @Option(
                 names = {"--offloadAfterElapsed", "-oae"},
@@ -2637,6 +2674,91 @@ public class CmdNamespaces extends CmdBase {
         }
     }
 
+    @Command(description = "Get broker-side subscription pattern evaluation setting for a namespace")
+    private class GetBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getBrokerSideSubscriptionPatternEvaluation(namespace));
+        }
+    }
+
+    @Command(description = "Enable or disable broker-side subscription pattern evaluation for a namespace")
+    private class SetBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = { "--enable", "-e" }, description = "Enable broker-side subscription pattern evaluation")
+        private boolean enable = false;
+
+        @Option(names = { "--disable", "-d" }, description = "Disable broker-side subscription pattern evaluation")
+        private boolean disable = false;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            if (enable == disable) {
+                throw new ParameterException("Need to specify either --enable or --disable");
+            }
+            getAdmin().namespaces().setBrokerSideSubscriptionPatternEvaluation(namespace, enable);
+        }
+    }
+
+    @Command(description = "Remove broker-side subscription pattern evaluation override for a namespace")
+    private class RemoveBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeBrokerSideSubscriptionPatternEvaluation(namespace);
+        }
+    }
+
+    @Command(description = "Get max subscription pattern length for a namespace")
+    private class GetSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getSubscriptionPatternMaxLength(namespace));
+        }
+    }
+
+    @Command(description = "Set max subscription pattern length for a namespace")
+    private class SetSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = { "--max-length", "-l" },
+                description = "Max length of subscription pattern", required = true)
+        private int maxLength;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().setSubscriptionPatternMaxLength(namespace, maxLength);
+        }
+    }
+
+    @Command(description = "Remove max subscription pattern length override for a namespace")
+    private class RemoveSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeSubscriptionPatternMaxLength(namespace);
+        }
+    }
+
     @Command(description = "Set allowed clusters for a namespace")
     private class SetAllowedClusters extends CliCommand {
         @Parameters(description = "tenant/namespace", arity = "1")
@@ -2669,7 +2791,6 @@ public class CmdNamespaces extends CmdBase {
     public CmdNamespaces(Supplier<PulsarAdmin> admin) {
         super("namespaces", admin);
         addCommand("list", new GetNamespacesPerProperty());
-        addCommand("list-cluster", new GetNamespacesPerCluster());
 
         addCommand("topics", new GetTopics());
         addCommand("bundles", new GetBundles());
@@ -2692,6 +2813,10 @@ public class CmdNamespaces extends CmdBase {
         addCommand("set-subscription-types-enabled", new SetSubscriptionTypesEnabled());
         addCommand("get-subscription-types-enabled", new GetSubscriptionTypesEnabled());
         addCommand("remove-subscription-types-enabled", new RemoveSubscriptionTypesEnabled());
+
+        addCommand("set-allowed-topic-property-keys-for-metrics", new SetAllowedTopicPropertyKeysForMetrics());
+        addCommand("get-allowed-topic-property-keys-for-metrics", new GetAllowedTopicPropertyKeysForMetrics());
+        addCommand("remove-allowed-topic-property-keys-for-metrics", new RemoveAllowedTopicPropertyKeysForMetrics());
 
         addCommand("set-allowed-clusters", new SetAllowedClusters());
         addCommand("get-allowed-clusters", new GetAllowedClusters());
@@ -2862,5 +2987,19 @@ public class CmdNamespaces extends CmdBase {
                 new GetDispatcherPauseOnAckStatePersistent());
         addCommand("remove-dispatcher-pause-on-ack-state-persistent",
                 new RemoveDispatcherPauseOnAckStatePersistent());
+
+        addCommand("get-broker-side-subscription-pattern-evaluation",
+                new GetBrokerSideSubscriptionPatternEvaluation());
+        addCommand("set-broker-side-subscription-pattern-evaluation",
+                new SetBrokerSideSubscriptionPatternEvaluation());
+        addCommand("remove-broker-side-subscription-pattern-evaluation",
+                new RemoveBrokerSideSubscriptionPatternEvaluation());
+
+        addCommand("get-subscription-pattern-max-length",
+                new GetSubscriptionPatternMaxLength());
+        addCommand("set-subscription-pattern-max-length",
+                new SetSubscriptionPatternMaxLength());
+        addCommand("remove-subscription-pattern-max-length",
+                new RemoveSubscriptionPatternMaxLength());
     }
 }

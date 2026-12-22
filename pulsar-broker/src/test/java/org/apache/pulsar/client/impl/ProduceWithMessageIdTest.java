@@ -18,18 +18,19 @@
  */
 package org.apache.pulsar.client.impl;
 
-import static org.apache.pulsar.client.impl.AbstractBatchMessageContainer.INITIAL_BATCH_BUFFER_SIZE;
+import io.netty.buffer.ByteBuf;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
+import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MockBrokerService;
-import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -41,26 +42,22 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-impl")
-@Slf4j
-public class ProduceWithMessageIdTest extends ProducerConsumerBase {
+@CustomLog
+public class ProduceWithMessageIdTest extends SharedPulsarBaseTest {
     MockBrokerService mockBrokerService;
 
     @BeforeClass(alwaysRun = true)
-    public void setup() throws Exception {
+    public void setupMockBroker() throws Exception {
         mockBrokerService = new MockBrokerService();
         mockBrokerService.start();
-        super.internalSetup();
-        super.producerBaseSetup();
     }
 
-    @Override
     @AfterClass(alwaysRun = true)
-    public void cleanup() throws Exception {
+    public void cleanupMockBroker() throws Exception {
         if (mockBrokerService != null) {
             mockBrokerService.stop();
             mockBrokerService = null;
         }
-        super.internalCleanup();
     }
 
     @Test
@@ -69,7 +66,7 @@ public class ProduceWithMessageIdTest extends ProducerConsumerBase {
         long entryId = 456;
         mockBrokerService.setHandleSend((ctx, send, headersAndPayload) -> {
             Assert.assertTrue(send.hasMessageId());
-            log.info("receive messageId in ServerCnx, id={}", send.getMessageId());
+            log.info().attr("id", send.getMessageId()).log("receive messageId in ServerCnx, id");
             Assert.assertEquals(send.getMessageId().getLedgerId(), ledgerId);
             Assert.assertEquals(send.getMessageId().getEntryId(), entryId);
             ctx.writeAndFlush(
@@ -81,7 +78,7 @@ public class ProduceWithMessageIdTest extends ProducerConsumerBase {
                 .serviceUrl(mockBrokerService.getBrokerAddress())
                 .build();
 
-        String topic = "persistent://public/default/t1";
+        String topic = newTopicName();
         ProducerImpl<byte[]> producer =
                 (ProducerImpl<byte[]>) client.newProducer().topic(topic).enableBatching(false).create();
 
@@ -95,7 +92,7 @@ public class ProduceWithMessageIdTest extends ProducerConsumerBase {
         producer.sendAsync(msg, new SendCallback() {
             @Override
             public void sendComplete(Throwable e, OpSendMsgStats opSendMsgStats) {
-                log.info("sendComplete", e);
+                log.info().exception(e).log("sendComplete");
                 result.set(e == null);
             }
 
@@ -124,71 +121,75 @@ public class ProduceWithMessageIdTest extends ProducerConsumerBase {
         Awaitility.await().untilTrue(result);
     }
 
-    @Test
+    @Test(timeOut = 30000)
     public void sendWithCallBack() throws Exception {
-
         int batchSize = 10;
-
-        String topic = "persistent://public/default/testSendWithCallBack";
-        ProducerImpl<byte[]> producer =
-                (ProducerImpl<byte[]>) pulsarClient.newProducer().topic(topic)
-                        .enableBatching(true)
-                        .batchingMaxMessages(batchSize)
-                        .create();
-
-        CountDownLatch cdl = new CountDownLatch(1);
-        AtomicReference<OpSendMsgStats> sendMsgStats = new AtomicReference<>();
-        SendCallback sendComplete = new SendCallback() {
-            @Override
-            public void sendComplete(Throwable e, OpSendMsgStats opSendMsgStats) {
-                log.info("sendComplete", e);
-                if (e == null){
-                    cdl.countDown();
-                    sendMsgStats.set(opSendMsgStats);
+        String topic = newTopicName();
+        List<ByteBuf> payloads = new ArrayList<>(batchSize);
+        try (ProducerImpl<byte[]> producer =
+                     (ProducerImpl<byte[]>) pulsarClient.newProducer().topic(topic)
+                             .enableBatching(true)
+                             // Flush on the message count, so the timer cannot split the expected batch.
+                             .batchingMaxPublishDelay(1, TimeUnit.DAYS)
+                             .batchingMaxMessages(batchSize)
+                             .create()) {
+            CompletableFuture<OpSendMsgStats> sendMsgStats = new CompletableFuture<>();
+            SendCallback sendComplete = new SendCallback() {
+                @Override
+                public void sendComplete(Throwable e, OpSendMsgStats opSendMsgStats) {
+                    if (e == null) {
+                        sendMsgStats.complete(opSendMsgStats);
+                    } else {
+                        sendMsgStats.completeExceptionally(e);
+                    }
                 }
+
+                @Override
+                public void addCallback(MessageImpl<?> msg, SendCallback scb) {
+
+                }
+
+                @Override
+                public SendCallback getNextSendCallback() {
+                    return null;
+                }
+
+                @Override
+                public MessageImpl<?> getNextMessage() {
+                    return null;
+                }
+
+                @Override
+                public CompletableFuture<MessageId> getFuture() {
+                    return null;
+                }
+            };
+            int totalReadabled = 0;
+            int totalUncompressedSize = 0;
+            for (int i = 0; i < batchSize; i++) {
+                MessageMetadata metadata = new MessageMetadata();
+                ByteBuffer buffer = ByteBuffer.wrap("data".getBytes(StandardCharsets.UTF_8));
+                MessageImpl<byte[]> msg = MessageImpl.create(metadata, buffer, Schema.BYTES, topic);
+                payloads.add(msg.getDataBuffer().retain());
+                totalReadabled += msg.getDataBuffer().readableBytes();
+                totalUncompressedSize += msg.getUncompressedSize();
+                producer.sendAsync(msg, sendComplete);
             }
 
-            @Override
-            public void addCallback(MessageImpl<?> msg, SendCallback scb) {
-
-            }
-
-            @Override
-            public SendCallback getNextSendCallback() {
-                return null;
-            }
-
-            @Override
-            public MessageImpl<?> getNextMessage() {
-                return null;
-            }
-
-            @Override
-            public CompletableFuture<MessageId> getFuture() {
-                return null;
-            }
-        };
-        int totalReadabled = 0;
-        int totalUncompressedSize = 0;
-        for (int i = 0; i < batchSize; i++) {
-            MessageMetadata metadata = new MessageMetadata();
-            ByteBuffer buffer = ByteBuffer.wrap("data".getBytes(StandardCharsets.UTF_8));
-            MessageImpl<byte[]> msg = MessageImpl.create(metadata, buffer, Schema.BYTES, topic);
-            msg.getDataBuffer().retain();
-            totalReadabled += msg.getDataBuffer().readableBytes();
-            totalUncompressedSize += msg.getUncompressedSize();
-            producer.sendAsync(msg, sendComplete);
+            OpSendMsgStats opSendMsgStats = sendMsgStats.get(10, TimeUnit.SECONDS);
+            // uncompressedSize includes both message payloads and the batch buffer allocation,
+            // whose actual capacity depends on the allocator and may differ from the requested size
+            Assert.assertTrue(opSendMsgStats.getUncompressedSize() >= totalUncompressedSize);
+            Assert.assertEquals(opSendMsgStats.getSequenceId(), 0);
+            Assert.assertEquals(opSendMsgStats.getRetryCount(), 1);
+            Assert.assertEquals(opSendMsgStats.getBatchSizeByte(), totalReadabled);
+            Assert.assertEquals(opSendMsgStats.getNumMessagesInBatch(), batchSize);
+            Assert.assertEquals(opSendMsgStats.getHighestSequenceId(), batchSize - 1);
+            Assert.assertEquals(opSendMsgStats.getTotalChunks(), 0);
+            Assert.assertEquals(opSendMsgStats.getChunkId(), -1);
+        } finally {
+            // Custom callbacks do not release the payload reference retained for batch serialization.
+            payloads.forEach(ByteBuf::release);
         }
-
-        cdl.await();
-        OpSendMsgStats opSendMsgStats = sendMsgStats.get();
-        Assert.assertEquals(opSendMsgStats.getUncompressedSize(), totalUncompressedSize + INITIAL_BATCH_BUFFER_SIZE);
-        Assert.assertEquals(opSendMsgStats.getSequenceId(), 0);
-        Assert.assertEquals(opSendMsgStats.getRetryCount(), 1);
-        Assert.assertEquals(opSendMsgStats.getBatchSizeByte(), totalReadabled);
-        Assert.assertEquals(opSendMsgStats.getNumMessagesInBatch(), batchSize);
-        Assert.assertEquals(opSendMsgStats.getHighestSequenceId(), batchSize - 1);
-        Assert.assertEquals(opSendMsgStats.getTotalChunks(), 0);
-        Assert.assertEquals(opSendMsgStats.getChunkId(), -1);
     }
 }

@@ -28,13 +28,16 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import lombok.extern.slf4j.Slf4j;
+import java.util.Set;
+import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.common.nar.NarClassLoader;
@@ -42,7 +45,7 @@ import org.apache.pulsar.common.nar.NarClassLoaderBuilder;
 import org.apache.pulsar.common.policies.data.EntryFilters;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 
-@Slf4j
+@CustomLog
 public class EntryFilterProvider implements AutoCloseable {
 
     @VisibleForTesting
@@ -54,7 +57,7 @@ public class EntryFilterProvider implements AutoCloseable {
     @VisibleForTesting
     protected Map<String, NarClassLoader> cachedClassLoaders;
     @VisibleForTesting
-    protected List<EntryFilter> brokerEntryFilters;
+    protected volatile List<EntryFilter> brokerEntryFilters;
 
     public EntryFilterProvider(ServiceConfiguration conf) throws IOException {
         this.serviceConfiguration = conf;
@@ -68,6 +71,35 @@ public class EntryFilterProvider implements AutoCloseable {
         } else {
             brokerEntryFilters = Collections.emptyList();
         }
+    }
+
+    /**
+     * Reload the broker entry filters from the current {@code entryFilterNames} of the configuration, which is
+     * dynamic. The previous broker entry filters stay in place when the new ones cannot be loaded.
+     *
+     * <p>Reloads are serialized and each one reads the configuration when it runs, so the last reload to run always
+     * leaves the filters of the latest configuration, whatever the order in which the updates arrived.
+     *
+     * @return the replaced broker entry filters. They are not closed here because dispatchers that are filtering
+     *         entries can still be using them; the caller closes them with {@link #closeEntryFilters(List)} later.
+     */
+    public synchronized List<EntryFilter> reloadBrokerEntryFilters() throws IOException {
+        final List<EntryFilter> replaced = brokerEntryFilters;
+        initializeBrokerEntryFilters();
+        return replaced;
+    }
+
+    /**
+     * Close entry filters that are no longer used, logging the failure of any of them.
+     */
+    public static void closeEntryFilters(List<EntryFilter> filters) {
+        filters.forEach(filter -> {
+            try {
+                filter.close();
+            } catch (Throwable e) {
+                log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
+            }
+        });
     }
 
     public void validateEntryFilters(String entryFilterNames) throws InvalidEntryFilterException {
@@ -102,18 +134,31 @@ public class EntryFilterProvider implements AutoCloseable {
 
     private List<EntryFilter> loadEntryFilters(Collection<String> entryFilterNames)
             throws IOException {
-        ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
-        for (String filterName : entryFilterNames) {
-            EntryFilterMetaData metaData = definitions.get(filterName);
-            if (null == metaData) {
-                throw new RuntimeException("No entry filter is found for name `" + filterName
-                        + "`. Available entry filters are : " + definitions.keySet());
+        final List<EntryFilter> loadedFilters = new ArrayList<>();
+        try {
+            ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
+            Set<String> loadedFilterNames = new HashSet<>();
+            for (String filterName : entryFilterNames) {
+                if (!loadedFilterNames.add(filterName)) {
+                    log.warn().attr("filterName", filterName).log("Ignoring duplicate entry filter name");
+                    continue;
+                }
+                EntryFilterMetaData metaData = definitions.get(filterName);
+                if (null == metaData) {
+                    throw new RuntimeException("No entry filter is found for name `" + filterName
+                            + "`. Available entry filters are : " + definitions.keySet());
+                }
+                final EntryFilter entryFilter = load(metaData);
+                loadedFilters.add(entryFilter);
+                builder.put(filterName, entryFilter);
+                log.info().attr("filterName", filterName).log("Successfully loaded entry filter");
             }
-            final EntryFilter entryFilter = load(metaData);
-            builder.put(filterName, entryFilter);
-            log.info("Successfully loaded entry filter `{}`", filterName);
+            return builder.build().values().asList();
+        } catch (Throwable t) {
+            // The filters loaded so far are not returned to the caller, so nobody else can close them.
+            closeEntryFilters(loadedFilters);
+            throw t;
         }
-        return builder.build().values().asList();
     }
 
     public List<EntryFilter> getBrokerEntryFilters() {
@@ -123,7 +168,7 @@ public class EntryFilterProvider implements AutoCloseable {
     private void initialize() throws IOException {
         final String entryFiltersDirectory = serviceConfiguration.getEntryFiltersDirectory();
         Path path = Paths.get(entryFiltersDirectory).toAbsolutePath().normalize();
-        log.info("Searching for entry filters in {}", path);
+        log.info().attr("path", path).log("Searching for entry filters");
 
 
         if (!path.toFile().exists()) {
@@ -140,7 +185,10 @@ public class EntryFilterProvider implements AutoCloseable {
                 try {
                     final NarClassLoader narClassLoader = loadNarClassLoader(archive);
                     EntryFilterDefinition def = getEntryFilterDefinition(narClassLoader);
-                    log.info("Found entry filter from {} : {}", archive, def);
+                    log.info()
+                            .attr("archive", archive)
+                            .attr("filterDefinition", def)
+                            .log("Found entry filter");
 
                     checkArgument(StringUtils.isNotBlank(def.getName()));
                     checkArgument(StringUtils.isNotBlank(def.getEntryFilterClass()));
@@ -151,10 +199,13 @@ public class EntryFilterProvider implements AutoCloseable {
 
                     entryFilterDefinitions.put(def.getName(), metadata);
                 } catch (Throwable t) {
-                    log.warn("Failed to load entry filters from {}."
-                            + " It is OK however if you want to use this entry filters,"
-                            + " please make sure you put the correct entry filter NAR"
-                            + " package in the entry filter directory.", archive, t);
+                    log.warn()
+                            .attr("archive", archive)
+                            .exception(t)
+                            .log("Failed to load entry filters from."
+                                    + "It is OK however if you want to use this entry filters,"
+                                    + "please make sure you put the correct entry filter NAR"
+                                            + "package in the entry filter directory.");
                 }
             }
         }
@@ -177,6 +228,7 @@ public class EntryFilterProvider implements AutoCloseable {
         );
     }
 
+    @SuppressWarnings("unchecked")
     protected EntryFilter load(EntryFilterMetaData metadata)
             throws IOException {
         final EntryFilterDefinition def = metadata.getDefinition();
@@ -203,7 +255,10 @@ public class EntryFilterProvider implements AutoCloseable {
             if (e instanceof IOException) {
                 throw (IOException) e;
             }
-            log.error("Failed to load class {}", metadata.getDefinition().getEntryFilterClass(), e);
+            log.error()
+                    .attr("entryFilterClass", metadata.getDefinition().getEntryFilterClass())
+                    .exception(e)
+                    .log("Failed to load class");
             throw new IOException(e);
         }
     }
@@ -235,18 +290,12 @@ public class EntryFilterProvider implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        brokerEntryFilters.forEach((filter) -> {
-            try {
-                filter.close();
-            } catch (Throwable e) {
-                log.warn("Error shutting down entry filter {}", filter, e);
-            }
-        });
+        closeEntryFilters(brokerEntryFilters);
         cachedClassLoaders.forEach((name, ncl) -> {
             try {
                 ncl.close();
             } catch (Throwable e) {
-                log.warn("Error closing entry filter class loader {}", name, e);
+                log.warn().attr("name", name).exception(e).log("Error closing entry filter class loader");
             }
         });
     }

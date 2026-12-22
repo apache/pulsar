@@ -19,13 +19,19 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.fasterxml.jackson.annotation.JsonIgnoreType;
@@ -46,6 +52,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.ConsumerEventListener;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.KeySharedPolicy;
@@ -62,6 +69,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.TopicConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
@@ -74,17 +82,35 @@ import org.testng.annotations.Test;
 public class ConsumerBuilderImplTest {
 
     private static final String TOPIC_NAME = "testTopicName";
-    private ConsumerBuilderImpl consumerBuilderImpl;
+    private ConsumerBuilderImpl<byte[]> consumerBuilderImpl;
 
+    @SuppressWarnings("unchecked")
     @BeforeMethod(alwaysRun = true)
     public void setup() {
         PulsarClientImpl client = mock(PulsarClientImpl.class);
         ConnectionPool connectionPool = mock(ConnectionPool.class);
         when(client.getCnxPool()).thenReturn(connectionPool);
-        ConsumerConfigurationData consumerConfigurationData = mock(ConsumerConfigurationData.class);
+        ConsumerConfigurationData<byte[]> consumerConfigurationData = mock(ConsumerConfigurationData.class);
         when(consumerConfigurationData.getTopicsPattern()).thenReturn(Pattern.compile("\\w+"));
         when(consumerConfigurationData.getSubscriptionName()).thenReturn("testSubscriptionName");
-        consumerBuilderImpl = new ConsumerBuilderImpl(client, consumerConfigurationData, Schema.BYTES);
+        consumerBuilderImpl = new ConsumerBuilderImpl<>(client, consumerConfigurationData, Schema.BYTES);
+    }
+
+    @Test
+    public void testPositiveSubMillisecondChunkExpirationStaysEnabled() {
+        ConsumerBuilderImpl<byte[]> consumer = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        ReaderBuilderImpl<byte[]> reader = new ReaderBuilderImpl<>(null, Schema.BYTES);
+        consumer.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        assertEquals(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+        assertEquals(reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+
+        consumer.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        assertThat(List.of(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(),
+                reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis()))
+                .as("consumer and reader chunk expiration in milliseconds")
+                .containsExactly(1L, 1L);
     }
 
     @Test
@@ -101,23 +127,24 @@ public class ConsumerBuilderImplTest {
     @Test
     public void testConsumerBuilderImpl() throws PulsarClientException {
         Consumer consumer = mock(Consumer.class);
-        when(consumerBuilderImpl.subscribeAsync())
-                .thenReturn(CompletableFuture.completedFuture(consumer));
-        assertNotNull(consumerBuilderImpl.topic(TOPIC_NAME).subscribe());
+        ConsumerBuilderImpl<byte[]> spyBuilder = spy(consumerBuilderImpl);
+        doReturn(CompletableFuture.completedFuture(consumer)).when(spyBuilder).subscribeAsync();
+        assertNotNull(spyBuilder.topic(TOPIC_NAME).subscribe());
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenSchemaIsNull() {
         PulsarClientImpl client = mock(PulsarClientImpl.class);
         ConnectionPool connectionPool = mock(ConnectionPool.class);
         when(client.getCnxPool()).thenReturn(connectionPool);
         ConsumerConfigurationData consumerConfigurationData = mock(ConsumerConfigurationData.class);
-        new ConsumerBuilderImpl(client, consumerConfigurationData, null);
+        new ConsumerBuilderImpl<>(client, consumerConfigurationData, null);
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testConsumerBuilderImplWhenTopicNamesVarargsIsNull() {
-        consumerBuilderImpl.topic(null);
+        consumerBuilderImpl.topic((String[]) null);
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
@@ -131,22 +158,26 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenTopicNamesIsNull() {
         consumerBuilderImpl.topics(null);
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenTopicNamesIsEmpty() {
         consumerBuilderImpl.topics(Arrays.asList());
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenTopicNamesHasBlankTopic() {
         List<String> topicNames = Arrays.asList("my-topic", " ");
         consumerBuilderImpl.topics(topicNames);
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenTopicNamesHasNullTopic() {
         List<String> topicNames = Arrays.asList("my-topic", null);
         consumerBuilderImpl.topics(topicNames);
@@ -188,12 +219,14 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = NullPointerException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenDefaultCryptoKeyReaderIsNullMap() {
         consumerBuilderImpl.topic(TOPIC_NAME).subscriptionName("subscriptionName")
                 .defaultCryptoKeyReader((Map<String, String>) null);
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenDefaultCryptoKeyReaderIsEmptyMap() {
         consumerBuilderImpl.topic(TOPIC_NAME).subscriptionName("subscriptionName")
                 .defaultCryptoKeyReader(new HashMap<String, String>());
@@ -237,6 +270,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesAreCorrect() {
         Map<String, String> properties = new HashMap<>();
         properties.put("Test-Key", "Test-Value");
@@ -246,6 +280,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesKeyIsNull() {
         Map<String, String> properties = new HashMap<>();
         properties.put(null, "Test-Value");
@@ -254,6 +289,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesKeyIsBlank() {
         Map<String, String> properties = new HashMap<>();
         properties.put("  ", "Test-Value");
@@ -262,6 +298,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesValueIsNull() {
         Map<String, String> properties = new HashMap<>();
         properties.put("Test-Key", null);
@@ -270,6 +307,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesValueIsBlank() {
         Map<String, String> properties = new HashMap<>();
         properties.put("Test-Key", "   ");
@@ -278,6 +316,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesIsEmpty() {
         Map<String, String> properties = new HashMap<>();
 
@@ -285,6 +324,7 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test(expectedExceptions = NullPointerException.class)
+    @SuppressWarnings("unchecked")
     public void testConsumerBuilderImplWhenPropertiesIsNull() {
         consumerBuilderImpl.topic(TOPIC_NAME).properties(null);
     }
@@ -470,6 +510,7 @@ public class ConsumerBuilderImplTest {
         MessagePayloadProcessor payloadProcessor = createMockMessagePayloadProcessor();
         conf.put("payloadProcessor", payloadProcessor);
 
+        ConsumerConfigurationData<byte[]> original = consumerBuilder.getConf().clone();
         consumerBuilder.loadConf(conf);
 
         ConsumerConfigurationData<byte[]> configurationData = consumerBuilder.getConf();
@@ -514,22 +555,89 @@ public class ConsumerBuilderImplTest {
         assertTrue(configurationData.isStartPaused());
         assertTrue(configurationData.isAutoScaledReceiverQueueSizeEnabled());
 
-        assertNull(configurationData.getMessageListener());
-        assertNull(configurationData.getConsumerEventListener());
-        assertNull(configurationData.getNegativeAckRedeliveryBackoff());
-        assertNull(configurationData.getAckTimeoutRedeliveryBackoff());
-        assertNull(configurationData.getMessageListener());
-        assertNull(configurationData.getMessageCrypto());
-        assertNull(configurationData.getCryptoKeyReader());
-        assertNull(configurationData.getBatchReceivePolicy());
-        assertNull(configurationData.getKeySharedPolicy());
-        assertNull(configurationData.getPayloadProcessor());
+        // Properties that are not serialized can't be set from the map, and keep the values set on the builder
+        assertSame(configurationData.getMessageListener(), original.getMessageListener());
+        assertSame(configurationData.getConsumerEventListener(), original.getConsumerEventListener());
+        assertSame(configurationData.getNegativeAckRedeliveryBackoff(), original.getNegativeAckRedeliveryBackoff());
+        assertSame(configurationData.getAckTimeoutRedeliveryBackoff(), original.getAckTimeoutRedeliveryBackoff());
+        assertSame(configurationData.getMessageCrypto(), original.getMessageCrypto());
+        assertSame(configurationData.getCryptoKeyReader(), original.getCryptoKeyReader());
+        assertSame(configurationData.getBatchReceivePolicy(), original.getBatchReceivePolicy());
+        assertSame(configurationData.getKeySharedPolicy(), original.getKeySharedPolicy());
+        assertSame(configurationData.getPayloadProcessor(), original.getPayloadProcessor());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testLoadConfKeepsDeadLetterPolicyOfClonesIndependent() throws Exception {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.getCnxPool()).thenReturn(mock(ConnectionPool.class));
+        when(client.getConfiguration()).thenReturn(new ClientConfigurationData());
+        when(client.getPartitionedTopicMetadata(anyString(), anyBoolean(), anyBoolean())).thenReturn(
+                CompletableFuture.failedFuture(new PulsarClientException.NotFoundException("not found")));
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        when(client.subscribeAsync(any(ConsumerConfigurationData.class), any(), any())).thenAnswer(invocation -> {
+            subscribed.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(mock(Consumer.class));
+        });
+
+        ConsumerBuilder<byte[]> template = new ConsumerBuilderImpl<>(client, Schema.BYTES)
+                .enableRetry(true)
+                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(3).build());
+        template.clone()
+                .loadConf(Map.of("topicNames", List.of("persistent://public/default/topic-a"),
+                        "subscriptionName", "sub-a"))
+                .subscribeAsync().get();
+        template.clone()
+                .loadConf(Map.of("topicNames", List.of("persistent://public/default/topic-b"),
+                        "subscriptionName", "sub-b"))
+                .subscribeAsync().get();
+
+        assertEquals(subscribed.size(), 2);
+        assertEquals(subscribed.get(0).getDeadLetterPolicy().getDeadLetterTopic(),
+                "persistent://public/default/topic-a-sub-a-DLQ");
+        assertEquals(subscribed.get(1).getDeadLetterPolicy().getDeadLetterTopic(),
+                "persistent://public/default/topic-b-sub-b-DLQ");
+        assertEquals(subscribed.get(1).getDeadLetterPolicy().getRetryLetterTopic(),
+                "persistent://public/default/topic-b-sub-b-RETRY");
+        assertNull(((ConsumerBuilderImpl<byte[]>) template).getConf().getDeadLetterPolicy().getDeadLetterTopic());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testClonePreservesInterceptorsIndependently() {
+        ConsumerBuilderImpl<byte[]> template = createConsumerBuilder();
+        ConsumerInterceptor<byte[]> shared = mock(ConsumerInterceptor.class);
+        ConsumerInterceptor<byte[]> additional = mock(ConsumerInterceptor.class);
+        template.intercept(shared);
+
+        ConsumerBuilderImpl<byte[]> copy = (ConsumerBuilderImpl<byte[]>) template.clone();
+        copy.intercept(additional);
+
+        assertThat(copy.getInterceptorList()).containsExactly(shared, additional);
+        assertThat(template.getInterceptorList()).containsExactly(shared);
+    }
+
+    @Test
+    public void testLoadConfKeepsTopicConfigurationsOfClonesIndependent() {
+        ConsumerBuilderImpl<byte[]> template = createConsumerBuilder();
+        ConsumerBuilderImpl<byte[]> first = (ConsumerBuilderImpl<byte[]>) template.clone()
+                .loadConf(Map.of("consumerName", "first"))
+                .topicConfiguration("topic-a").priorityLevel(1).build();
+        ConsumerBuilderImpl<byte[]> second = (ConsumerBuilderImpl<byte[]>) template.clone()
+                .loadConf(Map.of("consumerName", "second"))
+                .topicConfiguration("topic-a").priorityLevel(9).build();
+
+        assertEquals(first.getConf().getMatchingTopicConfiguration("topic-a").getPriorityLevel(), 1);
+        assertEquals(second.getConf().getMatchingTopicConfiguration("topic-a").getPriorityLevel(), 9);
+        assertTrue(template.getConf().getTopicConfigurations().isEmpty());
     }
 
     @Test
     public void testLoadConfNotModified() {
         ConsumerBuilderImpl<byte[]> consumerBuilder = createConsumerBuilder();
 
+        ConsumerConfigurationData<byte[]> original = consumerBuilder.getConf().clone();
         consumerBuilder.loadConf(new HashMap<>());
 
         ConsumerConfigurationData<byte[]> configurationData = consumerBuilder.getConf();
@@ -574,16 +682,16 @@ public class ConsumerBuilderImplTest {
         assertFalse(configurationData.isStartPaused());
         assertFalse(configurationData.isAutoScaledReceiverQueueSizeEnabled());
 
-        assertNull(configurationData.getMessageListener());
-        assertNull(configurationData.getConsumerEventListener());
-        assertNull(configurationData.getNegativeAckRedeliveryBackoff());
-        assertNull(configurationData.getAckTimeoutRedeliveryBackoff());
-        assertNull(configurationData.getMessageListener());
-        assertNull(configurationData.getMessageCrypto());
-        assertNull(configurationData.getCryptoKeyReader());
-        assertNull(configurationData.getBatchReceivePolicy());
-        assertNull(configurationData.getKeySharedPolicy());
-        assertNull(configurationData.getPayloadProcessor());
+        // Properties that are not serialized can't be set from the map, and keep the values set on the builder
+        assertSame(configurationData.getMessageListener(), original.getMessageListener());
+        assertSame(configurationData.getConsumerEventListener(), original.getConsumerEventListener());
+        assertSame(configurationData.getNegativeAckRedeliveryBackoff(), original.getNegativeAckRedeliveryBackoff());
+        assertSame(configurationData.getAckTimeoutRedeliveryBackoff(), original.getAckTimeoutRedeliveryBackoff());
+        assertSame(configurationData.getMessageCrypto(), original.getMessageCrypto());
+        assertSame(configurationData.getCryptoKeyReader(), original.getCryptoKeyReader());
+        assertSame(configurationData.getBatchReceivePolicy(), original.getBatchReceivePolicy());
+        assertSame(configurationData.getKeySharedPolicy(), original.getKeySharedPolicy());
+        assertSame(configurationData.getPayloadProcessor(), original.getPayloadProcessor());
     }
 
     @Test

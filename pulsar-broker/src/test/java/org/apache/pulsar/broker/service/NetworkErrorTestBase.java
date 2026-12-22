@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.net.URI;
 import java.net.URL;
 import java.util.Arrays;
 import java.util.Collection;
@@ -31,7 +32,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -52,7 +53,7 @@ import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.apache.pulsar.zookeeper.ZookeeperServerTest;
 import org.awaitility.reflect.WhiteboxImpl;
 
-@Slf4j
+@CustomLog
 public abstract class NetworkErrorTestBase extends TestRetrySupport {
 
     protected static final String CA_CERT_FILE_PATH =
@@ -86,7 +87,7 @@ public abstract class NetworkErrorTestBase extends TestRetrySupport {
 
     protected void startZKAndBK() throws Exception {
         // Start ZK & BK.
-        bkEnsemble1 = new LocalBookkeeperEnsemble(3, 0, () -> 0);
+        bkEnsemble1 = new LocalBookkeeperEnsemble(3, 0);
         bkEnsemble1.start();
 
         metadataZKProxy = new Ipv4Proxy(getOneFreePort(), "127.0.0.1", bkEnsemble1.getZookeeperPort());
@@ -99,17 +100,18 @@ public abstract class NetworkErrorTestBase extends TestRetrySupport {
         pulsar1 = new PulsarService(config1);
         pulsar1.start();
         broker1 = pulsar1.getBrokerService();
-        url1 = new URL(pulsar1.getWebServiceAddress());
-        urlTls1 = new URL(pulsar1.getWebServiceAddressTls());
+        url1 = URI.create(pulsar1.getWebServiceAddress()).toURL();
+        urlTls1 = URI.create(pulsar1.getWebServiceAddressTls()).toURL();
 
         setConfigDefaults(config2, cluster1, bkEnsemble1.getZookeeperPort());
         pulsar2 = new PulsarService(config2);
         pulsar2.start();
         broker2 = pulsar2.getBrokerService();
-        url2 = new URL(pulsar2.getWebServiceAddress());
-        urlTls2 = new URL(pulsar2.getWebServiceAddressTls());
+        url2 = URI.create(pulsar2.getWebServiceAddress()).toURL();
+        urlTls2 = URI.create(pulsar2.getWebServiceAddressTls()).toURL();
 
-        log.info("broker-1: {}, broker-2: {}", broker1.getListenPort(), broker2.getListenPort());
+        log.info().attr("broker1", broker1.getListenPort()).attr("broker2", broker2.getListenPort())
+                .log("broker-1, broker-2");
     }
 
     public static int getOneFreePort() throws IOException {

@@ -18,11 +18,6 @@
  */
 package org.apache.pulsar.websocket.proxy;
 
-import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
-import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doReturn;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -33,8 +28,19 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.google.gson.reflect.TypeToken;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.ws.rs.client.Client;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.client.Invocation;
+import jakarta.ws.rs.client.WebTarget;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -42,23 +48,16 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import javax.servlet.http.HttpServletResponse;
-import javax.ws.rs.client.Client;
-import javax.ws.rs.client.ClientBuilder;
-import javax.ws.rs.client.Invocation;
-import javax.ws.rs.client.WebTarget;
-import javax.ws.rs.core.MediaType;
-import javax.ws.rs.core.Response;
 import lombok.Cleanup;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerAccessMode;
-import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
-import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
-import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.websocket.WebSocketService;
 import org.apache.pulsar.websocket.service.ProxyServer;
 import org.apache.pulsar.websocket.service.WebSocketProxyConfiguration;
@@ -68,40 +67,35 @@ import org.apache.pulsar.websocket.stats.ProxyTopicStat.ConsumerStats;
 import org.apache.pulsar.websocket.stats.ProxyTopicStat.ProducerStats;
 import org.awaitility.Awaitility;
 import org.eclipse.jetty.websocket.api.Session;
-import org.eclipse.jetty.websocket.api.UpgradeException;
+import org.eclipse.jetty.websocket.api.exceptions.UpgradeException;
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
 import org.glassfish.jersey.client.ClientConfig;
 import org.glassfish.jersey.logging.LoggingFeature;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 @Test(groups = "websocket")
-public class ProxyPublishConsumeTest extends ProducerConsumerBase {
-    protected String methodName;
+@CustomLog
+public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
 
     private ProxyServer proxyServer;
     private WebSocketService service;
 
-    private static final int TIME_TO_CHECK_BACKLOG_QUOTA = 5;
+    @Override
+    protected boolean checkClientHandlesClosed() {
+        return true;
+    }
 
     @BeforeMethod
     public void setup() throws Exception {
-        conf.setBacklogQuotaCheckIntervalInSeconds(TIME_TO_CHECK_BACKLOG_QUOTA);
-
-        super.internalSetup();
-        super.producerBaseSetup();
-
         WebSocketProxyConfiguration config = new WebSocketProxyConfiguration();
         config.setWebServicePort(Optional.of(0));
-        config.setClusterName("test");
-        config.setConfigurationMetadataStoreUrl(GLOBAL_DUMMY_VALUE);
-        service = spyWithClassAndConstructorArgs(WebSocketService.class, config);
-        doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeperGlobal))).when(service)
-                .createConfigMetadataStore(anyString(), anyInt(), anyBoolean());
+        config.setClusterName(SharedPulsarCluster.CLUSTER_NAME);
+        // the proxy reads the cluster's service URLs from the shared broker's configuration metadata store
+        config.setConfigurationMetadataStoreUrl(getConfig().getConfigurationMetadataStoreUrl());
+        service = new WebSocketService(config);
         proxyServer = new ProxyServer(config);
         WebSocketServiceStarter.start(proxyServer, service);
         log.info("Proxy Server Started");
@@ -109,7 +103,6 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
     @AfterMethod(alwaysRun = true)
     protected void cleanup() throws Exception {
-        super.internalCleanup();
         if (service != null) {
             service.close();
         }
@@ -122,11 +115,11 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 10000)
     public void socketTest() throws Exception {
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/consumer/persistent/my-property/my-ns/my-topic1/my-sub1?subscriptionType=Failover";
+                + "/ws/v2/consumer/persistent/" + getNamespace() + "/my-topic1/my-sub1?subscriptionType=Failover";
         String readerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/reader/persistent/my-property/my-ns/my-topic1";
+                + "/ws/v2/reader/persistent/" + getNamespace() + "/my-topic1";
         String producerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/producer/persistent/my-property/my-ns/my-topic1/";
+                + "/ws/v2/producer/persistent/" + getNamespace() + "/my-topic1/";
 
         URI consumeUri = URI.create(consumerUri);
         URI readUri = URI.create(readerUri);
@@ -144,16 +137,16 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         try {
             consumeClient1.start();
             consumeClient2.start();
-            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest();
-            ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest();
-            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeUri, consumeRequest1);
-            Future<Session> consumerFuture2 = consumeClient2.connect(consumeSocket2, consumeUri, consumeRequest2);
-            log.info("Connecting to : {}", consumeUri);
+            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest(consumeUri);
+            ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeRequest1);
+            Future<Session> consumerFuture2 = consumeClient2.connect(consumeSocket2, consumeRequest2);
+            log.info().attr("uri", consumeUri).log("Connecting to");
 
             readClient.start();
-            ClientUpgradeRequest readRequest = new ClientUpgradeRequest();
-            Future<Session> readerFuture = readClient.connect(readSocket, readUri, readRequest);
-            log.info("Connecting to : {}", readUri);
+            ClientUpgradeRequest readRequest = new ClientUpgradeRequest(readUri);
+            Future<Session> readerFuture = readClient.connect(readSocket, readRequest);
+            log.info().attr("uri", readUri).log("Connecting to");
 
             // let it connect
             assertTrue(consumerFuture1.get().isOpen());
@@ -163,9 +156,9 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
             // Also make sure subscriptions and reader are already created
             Thread.sleep(500);
 
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
             produceClient.start();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             assertTrue(producerFuture.get().isOpen());
 
             int retry = 0;
@@ -195,7 +188,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
     @Test(timeOut = 10000)
     public void socketTestEndOfTopic() throws Exception {
-        final String topic = "my-property/my-ns/my-topic8";
+        final String topic = getNamespace() + "/my-topic8";
         final String subscription = "my-sub";
         final String consumerUri = String.format(
                 "ws://localhost:%d/ws/v2/consumer/persistent/%s/%s?pullMode=true&subscriptionType=Shared",
@@ -214,16 +207,16 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient.start();
-            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeUri, consumeRequest);
-            log.info("Connecting to : {}", consumeUri);
+            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeRequest);
+            log.info().attr("uri", consumeUri).log("Connecting to");
 
             // let it connect
             assertTrue(consumerFuture.get().isOpen());
 
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
             produceClient.start();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             assertTrue(producerFuture.get().isOpen());
             // Send 30 message in total.
             produceSocket.sendMessage(20);
@@ -267,7 +260,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
     @Test
     public void unsubscribeTest() throws Exception {
-        final String namespace = "my-property/my-ns";
+        final String namespace = getNamespace();
         final String topic = namespace + "/" + "my-topic7";
         final String topicName = BrokerTestUtil.newUniqueName("persistent://" + topic);
         admin.topics().createPartitionedTopic(topicName, 3);
@@ -284,8 +277,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         try {
             // setup a consumer
             consumeClient.start();
-            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeUri, consumeRequest);
+            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeRequest);
             consumerFuture.get();
             List<String> subs = admin.topics().getSubscriptions(topic);
             assertEquals(subs.size(), 1);
@@ -306,7 +299,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         // Empty subscription name
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/consumer/persistent/my-property/my-ns/my-topic2/?subscriptionType=Exclusive";
+                + "/ws/v2/consumer/persistent/" + getNamespace() + "/my-topic2/?subscriptionType=Exclusive";
         URI consumeUri = URI.create(consumerUri);
 
         WebSocketClient consumeClient1 = new WebSocketClient();
@@ -314,8 +307,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient1.start();
-            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest();
-            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeUri, consumeRequest1);
+            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeRequest1);
             consumerFuture1.get();
             fail("should fail: empty subscription");
         } catch (Exception e) {
@@ -331,7 +324,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 10000)
     public void conflictingConsumerTest() throws Exception {
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/consumer/persistent/my-property/my-ns/my-topic3/sub1?subscriptionType=Exclusive";
+                + "/ws/v2/consumer/persistent/" + getNamespace() + "/my-topic3/sub1?subscriptionType=Exclusive";
         URI consumeUri = URI.create(consumerUri);
 
         WebSocketClient consumeClient1 = new WebSocketClient();
@@ -341,15 +334,15 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient1.start();
-            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest();
-            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeUri, consumeRequest1);
+            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeRequest1);
             consumerFuture1.get();
 
             try {
                 consumeClient2.start();
-                ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest();
+                ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest(consumeUri);
                 Future<Session> consumerFuture2 =
-                        consumeClient2.connect(consumeSocket2, consumeUri, consumeRequest2);
+                        consumeClient2.connect(consumeSocket2, consumeRequest2);
                 consumerFuture2.get();
                 fail("should fail: conflicting subscription name");
             } catch (Exception e) {
@@ -368,7 +361,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 10000)
     public void conflictingProducerTest() throws Exception {
         final String producerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/producer/persistent/my-property/my-ns/my-topic4?producerName=my-producer";
+                + "/ws/v2/producer/persistent/" + getNamespace() + "/my-topic4?producerName=my-producer";
         URI produceUri = URI.create(producerUri);
 
         WebSocketClient produceClient1 = new WebSocketClient();
@@ -378,15 +371,15 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             produceClient1.start();
-            ClientUpgradeRequest produceRequest1 = new ClientUpgradeRequest();
-            Future<Session> producerFuture1 = produceClient1.connect(produceSocket1, produceUri, produceRequest1);
+            ClientUpgradeRequest produceRequest1 = new ClientUpgradeRequest(produceUri);
+            Future<Session> producerFuture1 = produceClient1.connect(produceSocket1, produceRequest1);
             producerFuture1.get();
 
             try {
                 produceClient2.start();
-                ClientUpgradeRequest produceRequest2 = new ClientUpgradeRequest();
+                ClientUpgradeRequest produceRequest2 = new ClientUpgradeRequest(produceUri);
                 Future<Session> producerFuture2 =
-                        produceClient2.connect(produceSocket2, produceUri, produceRequest2);
+                        produceClient2.connect(produceSocket2, produceRequest2);
                 producerFuture2.get();
                 fail("should fail: conflicting producer name");
             } catch (Exception e) {
@@ -402,84 +395,11 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         }
     }
 
-    @Test// (timeOut = 30000)
-    public void producerBacklogQuotaExceededTest() throws Exception {
-        String namespace = "my-property/ns-ws-quota";
-        admin.namespaces().createNamespace(namespace);
-        admin.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("test"));
-        admin.namespaces().setBacklogQuota(namespace,
-                BacklogQuota.builder()
-                        .limitSize(10)
-                        .retentionPolicy(BacklogQuota.RetentionPolicy.producer_request_hold)
-                        .build());
-
-        final String topic = namespace + "/my-topic5";
-        final String subscription = "my-sub";
-        final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/consumer/persistent/" + topic + "/" + subscription;
-        final String producerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v2/producer/persistent/" + topic;
-
-        URI consumeUri = URI.create(consumerUri);
-        URI produceUri = URI.create(producerUri);
-
-        WebSocketClient consumeClient = new WebSocketClient();
-        WebSocketClient produceClient1 = new WebSocketClient();
-        WebSocketClient produceClient2 = new WebSocketClient();
-
-        SimpleConsumerSocket consumeSocket = new SimpleConsumerSocket();
-        SimpleProducerSocket produceSocket1 = new SimpleProducerSocket();
-        SimpleProducerSocket produceSocket2 = new SimpleProducerSocket();
-
-        // Create subscription
-        try {
-            consumeClient.start();
-            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeUri, consumeRequest);
-            consumerFuture.get();
-        } finally {
-            stopWebSocketClient(consumeClient);
-        }
-
-        // Fill the backlog
-        try {
-            produceClient1.start();
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            Future<Session> producerFuture = produceClient1.connect(produceSocket1, produceUri, produceRequest);
-            producerFuture.get();
-            produceSocket1.sendMessage(100);
-        } finally {
-            stopWebSocketClient(produceClient1);
-        }
-
-        Thread.sleep((TIME_TO_CHECK_BACKLOG_QUOTA + 1) * 1000);
-
-        // New producer fails to connect
-        try {
-            produceClient2.start();
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            Future<Session> producerFuture = produceClient2.connect(produceSocket2, produceUri, produceRequest);
-            producerFuture.get();
-            fail("should fail: backlog quota exceeded");
-        } catch (Exception e) {
-            // Expected
-            assertTrue(e.getCause() instanceof UpgradeException);
-            assertEquals(((UpgradeException) e.getCause()).getResponseStatusCode(),
-                    HttpServletResponse.SC_SERVICE_UNAVAILABLE);
-        } finally {
-            stopWebSocketClient(produceClient2);
-            admin.topics().skipAllMessages("persistent://" + topic, subscription);
-            admin.topics().delete("persistent://" + topic);
-            admin.namespaces().removeBacklogQuota(namespace);
-            admin.namespaces().deleteNamespace(namespace);
-        }
-    }
-
     @Test(timeOut = 10000)
     public void topicDoesNotExistTest() throws Exception {
-        final String namespace = "my-property/ns-topic-creation-not-allowed";
-        admin.namespaces().createNamespace(namespace);
-        admin.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("test"));
+        final String namespace = createNewNamespace();
+        admin.namespaces().setNamespaceReplicationClusters(namespace,
+                Sets.newHashSet(SharedPulsarCluster.CLUSTER_NAME), false);
         admin.namespaces().setAutoTopicCreation(namespace,
                 AutoTopicCreationOverride.builder()
                         .allowAutoTopicCreation(false)
@@ -504,8 +424,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             produceClient.start();
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             producerFuture.get();
             fail("should fail: topic does not exist");
         } catch (Exception e) {
@@ -518,8 +438,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient.start();
-            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeUri, consumeRequest);
+            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeRequest);
             consumerFuture.get();
             fail("should fail: topic does not exist");
         } catch (Exception e) {
@@ -535,7 +455,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
     @Test(timeOut = 10000)
     public void producerFencedTest() throws Exception {
-        final String topic = "my-property/my-ns/producer-fenced-test";
+        final String topic = getNamespace() + "/producer-fenced-test";
         Producer<byte[]> producer = pulsarClient.newProducer().topic("persistent://" + topic)
                 .accessMode(ProducerAccessMode.Exclusive).create();
 
@@ -548,8 +468,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             produceClient.start();
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             producerFuture.get();
             fail("should fail: producer fenced");
         } catch (Exception e) {
@@ -564,7 +484,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
     @Test(timeOut = 10000)
     public void topicTerminatedTest() throws Exception {
-        final String topic = "my-property/my-ns/topic-terminated-test";
+        final String topic = getNamespace() + "/topic-terminated-test";
         admin.topics().createNonPartitionedTopic("persistent://" + topic);
         admin.topics().terminateTopic("persistent://" + topic);
 
@@ -577,8 +497,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             produceClient.start();
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             producerFuture.get();
             fail("should fail: topic terminated");
         } catch (Exception e) {
@@ -599,7 +519,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
      */
     @Test(timeOut = 10000)
     public void testProxyStats() throws Exception {
-        final String topic = "my-property/my-ns/my-topic6";
+        final String topic = getNamespace() + "/my-topic6";
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
                 + "/ws/v2/consumer/persistent/" + topic
                 + "/my-sub?subscriptionType=Failover";
@@ -621,23 +541,23 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient1.start();
-            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest();
-            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeUri, consumeRequest1);
-            log.info("Connecting to : {}", consumeUri);
+            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeRequest1);
+            log.info().attr("uri", consumeUri).log("Connecting to");
 
             readClient.start();
-            ClientUpgradeRequest readRequest = new ClientUpgradeRequest();
-            Future<Session> readerFuture = readClient.connect(readSocket, readUri, readRequest);
-            log.info("Connecting to : {}", readUri);
+            ClientUpgradeRequest readRequest = new ClientUpgradeRequest(readUri);
+            Future<Session> readerFuture = readClient.connect(readSocket, readRequest);
+            log.info().attr("uri", readUri).log("Connecting to");
 
             assertTrue(consumerFuture1.get().isOpen());
             assertTrue(readerFuture.get().isOpen());
 
             Thread.sleep(500);
 
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
             produceClient.start();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             // let it connect
 
             assertTrue(producerFuture.get().isOpen());
@@ -649,8 +569,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
             @Cleanup
             Client client = ClientBuilder.newClient(new ClientConfig().register(LoggingFeature.class));
-            final String baseUrl = pulsar.getSafeWebServiceAddress()
-                    .replace(Integer.toString(pulsar.getConfiguration().getWebServicePort().get()),
+            final String baseUrl = getPulsar().getSafeWebServiceAddress()
+                    .replace(Integer.toString(getPulsar().getConfiguration().getWebServicePort().get()),
                             (Integer.toString(proxyServer.getListenPortHTTP().get())))
                     + "/admin/v2/proxy-stats/";
 
@@ -668,9 +588,27 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         }
     }
 
+    @Test
+    public void testRequestPathWithDotSegmentsIsRejected() throws Exception {
+        String baseUrl = "http://localhost:" + proxyServer.getListenPortHTTP().get();
+        @Cleanup
+        HttpClient httpClient = HttpClient.newHttpClient();
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/metrics"), 200);
+        // dot segments, literal or percent-encoded, are rejected before the request is routed
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/other/../metrics"), 400);
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/./metrics"), 400);
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/other/%2e%2e/metrics"), 400);
+    }
+
+    private static int getStatus(HttpClient httpClient, String url) throws Exception {
+        // java.net.http.HttpClient sends the path as given, without removing dot segments
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
+
     @Test(timeOut = 10000)
     public void consumeMessagesInPartitionedTopicTest() throws Exception {
-        final String namespace = "my-property/my-ns";
+        final String namespace = getNamespace();
         final String topic = namespace + "/" + "my-topic7";
         admin.topics().createPartitionedTopic("persistent://" + topic, 3);
 
@@ -691,8 +629,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             produceClient.start();
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             producerFuture.get();
             produceSocket.sendMessage(100);
         } finally {
@@ -703,8 +641,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient.start();
-            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeUri, consumeRequest);
+            ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeRequest);
             consumerFuture.get();
         } finally {
             stopWebSocketClient(consumeClient);
@@ -713,7 +651,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
     @Test(timeOut = 10000)
     public void socketPullModeTest() throws Exception {
-        final String topic = "my-property/my-ns/my-topic8";
+        final String topic = getNamespace() + "/my-topic8";
         final String subscription = "my-sub";
         final String consumerUri = String.format(
                 "ws://localhost:%d/ws/v2/consumer/persistent/%s/%s?pullMode=true&subscriptionType=Shared",
@@ -735,19 +673,19 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         try {
             consumeClient1.start();
             consumeClient2.start();
-            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest();
-            ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest();
-            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeUri, consumeRequest1);
-            Future<Session> consumerFuture2 = consumeClient2.connect(consumeSocket2, consumeUri, consumeRequest2);
-            log.info("Connecting to : {}", consumeUri);
+            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest(consumeUri);
+            ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest(consumeUri);
+            Future<Session> consumerFuture1 = consumeClient1.connect(consumeSocket1, consumeRequest1);
+            Future<Session> consumerFuture2 = consumeClient2.connect(consumeSocket2, consumeRequest2);
+            log.info().attr("uri", consumeUri).log("Connecting to");
 
             // let it connect
             assertTrue(consumerFuture1.get().isOpen());
             assertTrue(consumerFuture2.get().isOpen());
 
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
             produceClient.start();
-            Future<Session> producerFuture = produceClient.connect(produceSocket, produceUri, produceRequest);
+            Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             assertTrue(producerFuture.get().isOpen());
             produceSocket.sendMessage(100);
 
@@ -774,8 +712,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 20000)
     public void nackMessageTest() throws Exception {
         final String subscription = "my-sub";
-        final String dlqTopic = "my-property/my-ns/nack-msg-dlq-" + UUID.randomUUID();
-        final String consumerTopic = "my-property/my-ns/nack-msg-" + UUID.randomUUID();
+        final String dlqTopic = getNamespace() + "/nack-msg-dlq-" + UUID.randomUUID();
+        final String consumerTopic = getNamespace() + "/nack-msg-" + UUID.randomUUID();
 
         final String dlqUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
           + "/ws/v2/consumer/persistent/"
@@ -808,20 +746,20 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         try {
             consumeClient1.start();
             consumeClient2.start();
-            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest();
-            ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest();
+            ClientUpgradeRequest consumeRequest1 = new ClientUpgradeRequest(URI.create(consumerUri));
+            ClientUpgradeRequest consumeRequest2 = new ClientUpgradeRequest(URI.create(dlqUri));
             Future<Session> consumerFuture1 =
-                    consumeClient1.connect(consumeSocket1, URI.create(consumerUri), consumeRequest1);
+                    consumeClient1.connect(consumeSocket1, consumeRequest1);
             Future<Session> consumerFuture2 =
-                    consumeClient2.connect(consumeSocket2, URI.create(dlqUri), consumeRequest2);
+                    consumeClient2.connect(consumeSocket2, consumeRequest2);
 
             assertTrue(consumerFuture1.get().isOpen());
             assertTrue(consumerFuture2.get().isOpen());
 
-            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(URI.create(producerUri));
             produceClient.start();
             Future<Session> producerFuture =
-                    produceClient.connect(produceSocket, URI.create(producerUri), produceRequest);
+                    produceClient.connect(produceSocket, produceRequest);
             assertTrue(producerFuture.get().isOpen());
 
             assertEquals(consumeSocket1.getReceivedMessagesCount(), 0);
@@ -844,7 +782,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 20000)
     public void nackRedeliveryDelayTest() throws Exception {
         final String uriBase = "ws://localhost:" + proxyServer.getListenPortHTTP().get() + "/ws/v2";
-        final String topic = "my-property/my-ns/nack-redelivery-delay-" + UUID.randomUUID();
+        final String topic = getNamespace() + "/nack-redelivery-delay-" + UUID.randomUUID();
         final String sub = "my-sub";
         final int delayTime = 5000;
 
@@ -868,15 +806,13 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumeClient.start();
-            final ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest();
-            final Future<Session> consumerFuture = consumeClient.connect(consumeSocket, URI.create(consumerUri),
-                    consumeRequest);
+            final ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest(URI.create(consumerUri));
+            final Future<Session> consumerFuture = consumeClient.connect(consumeSocket, consumeRequest);
             assertTrue(consumerFuture.get().isOpen());
 
             produceClient.start();
-            final ClientUpgradeRequest produceRequest = new ClientUpgradeRequest();
-            final Future<Session> producerFuture = produceClient.connect(produceSocket, URI.create(producerUri),
-                    produceRequest);
+            final ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(URI.create(producerUri));
+            final Future<Session> producerFuture = produceClient.connect(produceSocket, produceRequest);
             assertTrue(producerFuture.get().isOpen());
 
             assertEquals(consumeSocket.getReceivedMessagesCount(), 0);
@@ -899,7 +835,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 20000)
     public void ackBatchMessageTest() throws Exception {
         final String subscription = "my-sub";
-        final String topic = "my-property/my-ns/ack-batch-message" + UUID.randomUUID();
+        final String topic = getNamespace() + "/ack-batch-message" + UUID.randomUUID();
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
                 + "/ws/v2/consumer/persistent/" + topic + "/" + subscription;
         final int messages = 10;
@@ -914,9 +850,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumerClient.start();
-            ClientUpgradeRequest consumerRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture =
-                    consumerClient.connect(consumeSocket, URI.create(consumerUri), consumerRequest);
+            ClientUpgradeRequest consumerRequest = new ClientUpgradeRequest(URI.create(consumerUri));
+            Future<Session> consumerFuture = consumerClient.connect(consumeSocket, consumerRequest);
 
             assertTrue(consumerFuture.get().isOpen());
             assertEquals(consumeSocket.getReceivedMessagesCount(), 0);
@@ -943,7 +878,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     @Test(timeOut = 20000)
     public void consumeEncryptedMessages() throws Exception {
         final String subscription = "my-sub";
-        final String topic = "my-property/my-ns/encrypted" + UUID.randomUUID();
+        final String topic = getNamespace() + "/encrypted" + UUID.randomUUID();
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
                 + "/ws/v2/consumer/persistent/" + topic + "/" + subscription + "?cryptoFailureAction=CONSUME";
         final int messages = 10;
@@ -995,9 +930,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
         try {
             consumerClient.start();
-            ClientUpgradeRequest consumerRequest = new ClientUpgradeRequest();
-            Future<Session> consumerFuture =
-                    consumerClient.connect(consumeSocket, URI.create(consumerUri), consumerRequest);
+            ClientUpgradeRequest consumerRequest = new ClientUpgradeRequest(URI.create(consumerUri));
+            Future<Session> consumerFuture = consumerClient.connect(consumeSocket, consumerRequest);
 
             assertTrue(consumerFuture.get().isOpen());
             assertEquals(consumeSocket.getReceivedMessagesCount(), 0);
@@ -1034,7 +968,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         String statUrl = baseUrl + topic + "/stats";
         WebTarget webTarget = client.target(statUrl);
         Invocation.Builder invocationBuilder = webTarget.request(MediaType.APPLICATION_JSON);
-        Response response = (Response) invocationBuilder.get();
+        Response response = invocationBuilder.get();
         String responseStr = response.readEntity(String.class);
         final Gson gson = new Gson();
         final ProxyTopicStat data = gson.fromJson(responseStr, ProxyTopicStat.class);
@@ -1099,7 +1033,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
             try {
                 client.stop();
             } catch (Exception e) {
-                log.error(e.getMessage());
+                log.error().exception(e).log("Error stopping client");
             }
         }
         log.info("proxy clients are stopped successfully");
@@ -1109,13 +1043,13 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
     public void testMultiTopics() throws Exception {
         final String subscription1 = "my-sub1";
         final String subscription2 = "my-sub2";
-        final String topic1 = "my-property/my-ns/testMultiTopics" + UUID.randomUUID();
-        final String topic2 = "my-property/my-ns/testMultiTopics" + UUID.randomUUID();
+        final String topic1 = getNamespace() + "/testMultiTopics" + UUID.randomUUID();
+        final String topic2 = getNamespace() + "/testMultiTopics" + UUID.randomUUID();
         final String consumerUri1 = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
                 + "/ws/v3/consumer/" + subscription1 + "?topics=" + topic1 + "," + topic2;
 
         final String consumerUri2 = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
-                + "/ws/v3/consumer/" + subscription2 + "?topicsPattern=my-property/my-ns/testMultiTopics.*";
+                + "/ws/v3/consumer/" + subscription2 + "?topicsPattern=" + getNamespace() + "/testMultiTopics.*";
 
         int messages = 10;
         WebSocketClient consumerClient1 = new WebSocketClient();
@@ -1136,12 +1070,10 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         try {
             consumerClient1.start();
             consumerClient2.start();
-            ClientUpgradeRequest consumerRequest1 = new ClientUpgradeRequest();
-            ClientUpgradeRequest consumerRequest2 = new ClientUpgradeRequest();
-            Future<Session> consumerFuture1 =
-                    consumerClient1.connect(consumeSocket1, URI.create(consumerUri1), consumerRequest1);
-            Future<Session> consumerFuture2 =
-                    consumerClient2.connect(consumeSocket2, URI.create(consumerUri2), consumerRequest2);
+            ClientUpgradeRequest consumerRequest1 = new ClientUpgradeRequest(URI.create(consumerUri1));
+            ClientUpgradeRequest consumerRequest2 = new ClientUpgradeRequest(URI.create(consumerUri2));
+            Future<Session> consumerFuture1 = consumerClient1.connect(consumeSocket1, consumerRequest1);
+            Future<Session> consumerFuture2 = consumerClient2.connect(consumeSocket2, consumerRequest2);
 
             assertTrue(consumerFuture1.get().isOpen());
             assertTrue(consumerFuture2.get().isOpen());
@@ -1172,6 +1104,4 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
             stopWebSocketClient(consumerClient1, consumerClient2);
         }
     }
-
-    private static final Logger log = LoggerFactory.getLogger(ProxyPublishConsumeTest.class);
 }

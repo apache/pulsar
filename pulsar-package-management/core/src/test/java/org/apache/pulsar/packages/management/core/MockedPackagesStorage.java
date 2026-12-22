@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.packages.management.core;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -43,10 +44,15 @@ public class MockedPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Void> writeAsync(String path, InputStream inputStream) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        CompletableFuture.runAsync(() -> {
+        runOnIoThread(() -> {
             try {
-                byte[] bytes = new byte[inputStream.available()];
-                inputStream.read(bytes);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = inputStream.read(buffer)) != -1) {
+                    baos.write(buffer, 0, read);
+                }
+                byte[] bytes = baos.toByteArray();
                 storage.put(path, bytes);
                 future.complete(null);
             } catch (IOException e) {
@@ -59,7 +65,7 @@ public class MockedPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Void> readAsync(String path, OutputStream outputStream) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        CompletableFuture.runAsync(() -> {
+        runOnIoThread(() -> {
             byte[] bytes = storage.get(path);
             if (bytes == null) {
                 future.completeExceptionally(
@@ -75,6 +81,16 @@ public class MockedPackagesStorage implements PackagesStorage {
             }
         });
         return future;
+    }
+
+    /**
+     * Runs a task that does blocking stream I/O on a thread of its own, and not on the common pool, where it could
+     * hold the only worker.
+     */
+    private static void runOnIoThread(Runnable task) {
+        Thread thread = new Thread(task, "mocked-packages-storage-io");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Override

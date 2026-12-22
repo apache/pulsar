@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -47,11 +48,9 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
- * Resource Usage Transport Manager
+ * Resource Usage Transport Manager.
  *
  * <P>Module to exchange usage information with other brokers. Implements a task to periodically.
  * <P>publish the usage as well as handlers to process the usage info from other brokers.
@@ -59,11 +58,13 @@ import org.slf4j.LoggerFactory;
  * @see <a href="https://github.com/apache/pulsar/wiki/PIP-82%3A-Tenant-and-namespace-level-rate-limiting">Global-quotas</a>
  *
  */
+@CustomLog
 public class ResourceUsageTopicTransportManager implements ResourceUsageTransportManager {
 
     private class ResourceUsageWriterTask implements Runnable, AutoCloseable {
         private final Producer<ByteBuffer> producer;
-        private final ScheduledFuture<?> resourceUsagePublishTask;
+        private ScheduledFuture<?> resourceUsagePublishTask;
+        private long publishIntervalInSecs;
 
         private Producer<ByteBuffer> createProducer() throws PulsarClientException {
             final int publishDelayMilliSecs = 10;
@@ -80,10 +81,11 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
 
         public ResourceUsageWriterTask() throws PulsarClientException {
             producer = createProducer();
+            publishIntervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
             resourceUsagePublishTask = pulsarService.getExecutor().scheduleAtFixedRate(
                     catchingAndLoggingThrowables(this),
-                    pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs(),
-                    pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs(),
+                    publishIntervalInSecs,
+                    publishIntervalInSecs,
                     TimeUnit.SECONDS);
         }
 
@@ -92,6 +94,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             if (resourceUsagePublishTask.isCancelled()) {
                 return;
             }
+            reschedulePublishIfIntervalChanged();
             if (!publisherMap.isEmpty()) {
                 ResourceUsageInfo rUsageInfo = new ResourceUsageInfo();
                 rUsageInfo.setBroker(pulsarService.getBrokerServiceUrl());
@@ -103,11 +106,34 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
 
                 producer.sendAsync(buf.nioBuffer()).whenComplete((id, ex) -> {
                     if (null != ex) {
-                        LOG.error("Resource usage publisher: error sending message ID {}", id, ex);
+                        log.error()
+                                .attr("messageId", id)
+                                .exception(ex)
+                                .log("Resource usage publisher: error sending message");
                     }
                     buf.release();
                 });
             }
+        }
+
+        // resourceUsageTransportPublishIntervalInSecs is a dynamic config: cancel and re-schedule the publish task
+        // if the interval has changed, in the same way as ResourceGroupService does for its periodic tasks.
+        private void reschedulePublishIfIntervalChanged() {
+            long newIntervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
+            // An invalid (non-positive) interval cannot be scheduled: keep publishing at the current one.
+            if (newIntervalInSecs == publishIntervalInSecs || newIntervalInSecs <= 0) {
+                return;
+            }
+            ScheduledFuture<?> newTask = pulsarService.getExecutor().scheduleAtFixedRate(
+                    catchingAndLoggingThrowables(this), newIntervalInSecs, newIntervalInSecs, TimeUnit.SECONDS);
+            // This method runs inside the task being replaced, so do not interrupt it.
+            resourceUsagePublishTask.cancel(false);
+            log.info()
+                    .attr("from", publishIntervalInSecs)
+                    .attr("to", newIntervalInSecs)
+                    .log("Resource usage publish interval changed, re-scheduled the publisher");
+            resourceUsagePublishTask = newTask;
+            publishIntervalInSecs = newIntervalInSecs;
         }
 
         @Override
@@ -144,8 +170,11 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             recdUsageInfo.parseFrom(Unpooled.wrappedBuffer(msg.getData()), msg.getData().length);
             if (timeDelta > TimeUnit.SECONDS.toMillis(
             2 * pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs())) {
-                LOG.error("Stale resource usage msg from broker {} publish time {} current time{}",
-                recdUsageInfo.getBroker(), publishTime, currentTime);
+                log.error()
+                        .attr("broker", recdUsageInfo.getBroker())
+                        .attr("publishTime", publishTime)
+                        .attr("currentTime", currentTime)
+                        .log("Stale resource usage msg from broker");
                 return;
             }
             try {
@@ -157,15 +186,13 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
                 });
 
             } catch (IllegalStateException exception) {
-                LOG.error("Resource usage reader: Error parsing incoming message", exception);
+                log.error().exception(exception).log("Resource usage reader: Error parsing incoming message");
             } catch (Exception exception) {
-                LOG.error("Resource usage reader: Unknown exception while parsing message", exception);
+                log.error().exception(exception).log("Resource usage reader: Unknown exception while parsing message");
             }
         }
 
     }
-
-    private static final Logger LOG = LoggerFactory.getLogger(ResourceUsageTopicTransportManager.class);
     private final PulsarService pulsarService;
     private final PulsarClient pulsarClient;
     private final ResourceUsageWriterTask pTask;
@@ -193,7 +220,10 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
                   new TenantInfoImpl(Sets.newHashSet(config.getSuperUserRoles()), Sets.newHashSet(cluster)));
             } catch (PulsarAdminException ex1) {
                 if (!(ex1 instanceof PulsarAdminException.ConflictException)) {
-                    LOG.error("Unexpected exception {} when creating tenant {}", ex1, tenant);
+                    log.error()
+                            .exceptionMessage(ex1)
+                            .attr("tenant", tenant)
+                            .log("Unexpected exception when creating tenant");
                     throw ex1;
                 }
             }
@@ -204,7 +234,10 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
                 admin.namespaces().createNamespace(namespace);
             } catch (PulsarAdminException ex1) {
                 if (!(ex1 instanceof PulsarAdminException.ConflictException)) {
-                    LOG.error("Unexpected exception {} when creating namespace {}", ex1, namespace);
+                    log.error()
+                            .exceptionMessage(ex1)
+                            .attr("namespace", namespace)
+                            .log("Unexpected exception when creating namespace");
                     throw ex1;
                 }
             }
@@ -221,7 +254,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             consumer = new ResourceUsageReader();
             pTask = new ResourceUsageWriterTask();
         } catch (Exception ex) {
-            LOG.error("Error initializing resource usage transport manager", ex);
+            log.error().exception(ex).log("Error initializing resource usage transport manager");
             throw ex;
         }
     }
@@ -268,7 +301,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             pTask.close();
             consumer.close();
         } catch (Exception ex1) {
-            LOG.error("Error closing producer/consumer for resource-usage topic", ex1);
+            log.error().exception(ex1).log("Error closing producer/consumer for resource-usage topic");
         }
     }
 }

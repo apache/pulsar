@@ -29,7 +29,8 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.logging.LogLevel;
@@ -39,17 +40,17 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import lombok.CustomLog;
 import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
 
-@Slf4j
+@CustomLog
 public class Ipv4Proxy {
     @Getter
     private int localPort;
     private final String backendServerHost;
     private final int backendServerPort;
-    private final EventLoopGroup serverGroup = new NioEventLoopGroup(1);
-    private final EventLoopGroup workerGroup = new NioEventLoopGroup();
+    private final EventLoopGroup serverGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+    private final EventLoopGroup workerGroup = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
     private ChannelFuture localServerChannel;
     private ServerBootstrap serverBootstrap = new ServerBootstrap();
     private List<Channel> frontChannels = Collections.synchronizedList(new ArrayList<>());
@@ -74,7 +75,7 @@ public class Ipv4Proxy {
             .bind(localPort).sync();
         if (localServerChannel.isSuccess()) {
             localPort = ((InetSocketAddress) localServerChannel.channel().localAddress()).getPort();
-            log.info("Proxy started on port: {}", localPort);
+            log.info().attr("port", localPort).log("Proxy started");
         } else {
             throw new RuntimeException("Failed to bind to port: " + localPort, localServerChannel.cause());
         }

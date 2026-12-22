@@ -22,11 +22,12 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.net.URL;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import lombok.extern.slf4j.Slf4j;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -47,7 +48,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
-@Slf4j
+@CustomLog
 public class GetPartitionMetadataMultiBrokerTest extends GetPartitionMetadataTest {
 
     private PulsarService pulsar2;
@@ -97,7 +98,7 @@ public class GetPartitionMetadataMultiBrokerTest extends GetPartitionMetadataTes
         doInitConf();
         pulsar2 = new PulsarService(conf);
         pulsar2.start();
-        url2 = new URL(pulsar2.getWebServiceAddress());
+        url2 = URI.create(pulsar2.getWebServiceAddress()).toURL();
         admin2 = PulsarAdmin.builder().serviceHttpUrl(url2.toString()).build();
         clientWithHttpLookup2 =
                 (PulsarClientImpl) PulsarClient.builder().serviceUrl(pulsar2.getWebServiceAddress()).build();
@@ -135,7 +136,7 @@ public class GetPartitionMetadataMultiBrokerTest extends GetPartitionMetadataTes
         } catch (Exception ex) {
             // If the namespace bundle has not been loaded yet, it means no non-persistent topic was created. So
             //   this behavior is also correct.
-            // This error is not expected, a seperated PR is needed to fix this issue.
+            // This error is not expected, a separate PR is needed to fix this issue.
             assertTrue(ex.getMessage().contains("Failed to find ownership for"));
         }
     }
@@ -148,7 +149,7 @@ public class GetPartitionMetadataMultiBrokerTest extends GetPartitionMetadataTes
         } catch (Exception ex) {
             // If the namespace bundle has not been loaded yet, it means no non-persistent topic was created. So
             //   this behavior is also correct.
-            // This error is not expected, a seperated PR is needed to fix this issue.
+            // This error is not expected, a separate PR is needed to fix this issue.
             assertTrue(ex.getMessage().contains("Failed to find ownership for"));
         }
     }
@@ -283,7 +284,7 @@ public class GetPartitionMetadataMultiBrokerTest extends GetPartitionMetadataTes
                 PartitionedTopicMetadata topicMetadata = client
                         .getPartitionedTopicMetadata(topicNameStr, paramMetadataAutoCreationEnabled, false)
                         .join();
-                log.info("Get topic metadata: {}", topicMetadata.partitions);
+                log.info().attr("partitions", topicMetadata.partitions).log("Get topic metadata");
             } catch (Exception ex) {
                 Throwable unwrapEx = FutureUtil.unwrapCompletionException(ex);
                 assertTrue(unwrapEx instanceof PulsarClientException.TopicDoesNotExistException
