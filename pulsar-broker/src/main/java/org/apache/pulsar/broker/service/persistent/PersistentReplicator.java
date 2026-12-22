@@ -837,9 +837,13 @@ public abstract class PersistentReplicator extends AbstractReplicator
     protected long delayReadRetry() {
         long waitTimeMillis;
         synchronized (inFlightTasks) {
-            // Acknowledgements can cause many failing reads before the pending retry. Only a new retry
-            // grows the backoff, otherwise these reads would raise it to the maximum at once.
-            waitTimeMillis = readRetryScheduled ? readRetryDelayMillis : readFailureBackoff.next().toMillis();
+            if (readRetryScheduled) {
+                // Acknowledgements can cause many failing reads before the pending retry. Only a new retry
+                // grows the backoff, otherwise these reads would raise it to the maximum at once.
+                // Return under this lock. After it, the timer can expire, and its old delay would start again.
+                return readRetryDelayMillis;
+            }
+            waitTimeMillis = readFailureBackoff.next().toMillis();
         }
         try {
             scheduleReadRetry(waitTimeMillis);
