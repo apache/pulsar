@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.loadbalance.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -519,6 +520,91 @@ public class AvgShedderTest {
         assertEquals(bundlesToUnload.get("broker3").size(), 10,
                 "the second pair, broker4 and broker3, kept its hit counts and sheds without new hits");
         assertEquals(bundlesToUnload.size(), 10);
+    }
+
+    private LoadData initLoadDataForBrokerPair(double overloadedMsgRate, double underloadedMsgRate) {
+        LoadData loadData = new LoadData();
+        BrokerData overloaded = initBrokerData();
+        overloaded.getLocalData().setCpu(new ResourceUsage(80, 100));
+        overloaded.getLocalData().setMsgRateIn(overloadedMsgRate);
+        loadData.getBrokerData().put("overloaded", overloaded);
+        BrokerData underloaded = initBrokerData();
+        underloaded.getLocalData().setCpu(new ResourceUsage(10, 100));
+        underloaded.getLocalData().setMsgRateIn(underloadedMsgRate);
+        loadData.getBrokerData().put("underloaded", underloaded);
+        return loadData;
+    }
+
+    private static ServiceConfiguration initConfForBrokerPair() {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setLoadBalancerAvgShedderHitCountHighThreshold(1);
+        return conf;
+    }
+
+    @Test
+    public void testKeepSmallBundlesWhenHotBundleExceedsShare() {
+        // The share is (71000 - 11000) * 0.5 = 30000. The hot bundle doesn't fit, and the small bundles carry 250.
+        LoadData loadData = initLoadDataForBrokerPair(71000, 11000);
+        BrokerData overloaded = loadData.getBrokerData().get("overloaded");
+        addBundles(loadData, overloaded, "hot-", 1, 67000);
+        addBundles(loadData, overloaded, "small-", 250, 1);
+
+        assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
+                .as("the small bundles carry less than 1% of the share")
+                .isEmpty();
+    }
+
+    @Test
+    public void testKeepSmallBundlesAfterMediumBundle() {
+        // The share is 30000. The medium bundle fits, and the small bundles carry 250.
+        LoadData loadData = initLoadDataForBrokerPair(71000, 11000);
+        BrokerData overloaded = loadData.getBrokerData().get("overloaded");
+        addBundles(loadData, overloaded, "hot-", 1, 60000);
+        addBundles(loadData, overloaded, "medium-", 1, 5000);
+        addBundles(loadData, overloaded, "small-", 250, 1);
+
+        assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
+                .containsExactly("medium-0");
+    }
+
+    @Test
+    public void testKeepSmallBundlesWhenShareIsNearlyFull() {
+        // The share is (21000 - 2200) * 0.5 = 9400. Ten large bundles fill 9000 of it, which leaves 400.
+        LoadData loadData = initLoadDataForBrokerPair(21000, 2200);
+        BrokerData overloaded = loadData.getBrokerData().get("overloaded");
+        addBundles(loadData, overloaded, "large-", 20, 900);
+        addBundles(loadData, overloaded, "small-", 1000, 3);
+
+        assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
+                .as("the small bundles carry 3000, but only 400 of it fits into the share")
+                .hasSize(10)
+                .allMatch(bundle -> bundle.startsWith("large-"));
+    }
+
+    @Test
+    public void testManySmallBundlesFillShare() {
+        // A broker without load, for example after a restart. The share is 20000 * 0.5 = 10000, which is 500 bundles.
+        // Each bundle carries only 0.2% of the share.
+        LoadData loadData = initLoadDataForBrokerPair(20000, 0);
+        addBundles(loadData, loadData.getBrokerData().get("overloaded"), "small-", 1000, 20);
+
+        assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
+                .as("the bundles fill at least 95% of the share")
+                .hasSizeBetween(475, 500);
+    }
+
+    @Test
+    public void testMaxUnloadBundleNumPerSheddingDoesNotStopSmallBundles() {
+        // The share is 10000. The 10 bundles that the limit allows carry 200, which is 2% of the share.
+        LoadData loadData = initLoadDataForBrokerPair(20000, 0);
+        addBundles(loadData, loadData.getBrokerData().get("overloaded"), "small-", 1000, 20);
+        ServiceConfiguration conf = initConfForBrokerPair();
+        conf.setMaxUnloadBundleNumPerShedding(10);
+
+        assertThat(avgShedder.findBundlesForUnloading(loadData, conf).values())
+                .as("the limit makes a shedding round smaller, it doesn't stop the shedding")
+                .hasSize(10);
     }
 
     @Test
