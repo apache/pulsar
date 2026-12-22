@@ -75,6 +75,31 @@ public class PendingAcksMapTest {
     }
 
     @Test
+    public void addPendingAckAndGetReplaced_ReturnsReplacedRemainingUnacked() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> null);
+
+        assertEquals(pendingAcksMap.addPendingAckAndGetReplaced(1L, 1L, 6, 123), PendingAcksMap.PENDING_ACK_NOT_FOUND);
+        assertTrue(pendingAcksMap.updateRemainingUnacked(1L, 1L, 2));
+
+        assertEquals(pendingAcksMap.addPendingAckAndGetReplaced(1L, 1L, 6, 123), 4);
+        assertEquals(pendingAcksMap.getRemainingUnacked(1L, 1L), 6);
+        assertEquals(pendingAcksMap.size(), 1);
+    }
+
+    @Test
+    public void addPendingAckAndGetReplaced_ReturnsNotAllowedWhenNotAdded() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksAddHandler addHandler = mock(PendingAcksMap.PendingAcksAddHandler.class);
+        when(addHandler.handleAdding(any(), anyLong(), anyLong(), anyInt())).thenReturn(false);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> addHandler, () -> null);
+
+        assertEquals(pendingAcksMap.addPendingAckAndGetReplaced(1L, 1L, 1, 123),
+                PendingAcksMap.PENDING_ACK_ADD_NOT_ALLOWED);
+        assertFalse(pendingAcksMap.contains(1L, 1L));
+    }
+
+    @Test
     public void forEach_ProcessesAllPendingAcks() {
         Consumer consumer = createMockConsumer("consumer1");
         PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> null);

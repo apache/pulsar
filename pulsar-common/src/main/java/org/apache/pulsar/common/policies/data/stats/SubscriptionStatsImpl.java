@@ -215,6 +215,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         msgDelayed = 0;
         msgInReplay = 0;
         unackedMessages = 0;
+        blockedSubscriptionOnUnackedMsgs = false;
         type = null;
         msgRateExpired = 0;
         msgExpired = 0;
@@ -261,6 +262,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         this.msgDelayed += stats.msgDelayed;
         this.msgInReplay += stats.msgInReplay;
         this.unackedMessages += stats.unackedMessages;
+        this.blockedSubscriptionOnUnackedMsgs |= stats.blockedSubscriptionOnUnackedMsgs;
         this.type = stats.type;
         this.msgRateExpired += stats.msgRateExpired;
         this.msgExpired += stats.msgExpired;

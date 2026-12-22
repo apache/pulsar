@@ -20,6 +20,8 @@ package org.apache.pulsar.cli.converters;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToIntegerConverter;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.testng.annotations.DataProvider;
@@ -69,12 +71,39 @@ public class ByteConversionTest {
     }
 
     @DataProvider
+    public static Object[][] overflowingByteUnitUtilTestCases() {
+        return new Object[][] {
+                {"9007199254740992K"}, // 2^53 * 2^10 = 2^63, wraps to Long.MIN_VALUE
+                {"8796093022208M"}, // 2^43 * 2^20 = 2^63
+                {"8589934592G"}, // 2^33 * 2^30 = 2^63
+                {"8388608T"}, // 2^23 * 2^40 = 2^63, wraps to Long.MIN_VALUE
+                {"8388608t"},
+                {"16777216T"}, // 2^24 * 2^40 = 2^64, wraps to 0
+                {"8388609T"}, // wraps to a negative number
+                {"-8388609T"}, // below Long.MIN_VALUE
+        };
+    }
+
+    @DataProvider
+    public static Object[][] boundaryByteUnitUtilTestCases() {
+        return new Object[][] {
+                {"9007199254740991K", 9007199254740991L * 1024L},
+                {"8796093022207M", 8796093022207L * 1024L * 1024L},
+                {"8589934591G", 8589934591L * 1024L * 1024L * 1024L},
+                {"8388607T", 8388607L * 1024L * 1024L * 1024L * 1024L},
+                {"-8388608T", Long.MIN_VALUE},
+                {"9223372036854775807", Long.MAX_VALUE},
+        };
+    }
+
+    @DataProvider
     public static Object[][] overflowingByteUnitIntegerConverterTestCases() {
         return new Object[][] {
                 {"2G"},
                 {"2g"},
                 {"100G"},
                 {"100T"},
+                {"16777216T"}, // 2^64 wraps to 0 in a long, which would pass Math.toIntExact
         };
     }
 
@@ -110,6 +139,24 @@ public class ByteConversionTest {
     public void testFailedByteUnitIntegerConverter(String input) {
         ByteUnitToIntegerConverter converter = new ByteUnitToIntegerConverter();
         assertThrows(TypeConversionException.class, () -> converter.convert(input));
+    }
+
+    @Test(dataProvider = "overflowingByteUnitUtilTestCases")
+    public void testOverflowingByteUnitUtilConversion(String input) {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+                () -> ByteUnitUtil.validateSizeString(input));
+        assertTrue(e.getMessage().contains("'" + input + "'"), e.getMessage());
+    }
+
+    @Test(dataProvider = "overflowingByteUnitUtilTestCases")
+    public void testOverflowingByteUnitToLongConverter(String input) {
+        ByteUnitToLongConverter converter = new ByteUnitToLongConverter();
+        assertThrows(TypeConversionException.class, () -> converter.convert(input));
+    }
+
+    @Test(dataProvider = "boundaryByteUnitUtilTestCases")
+    public void testBoundaryByteUnitUtilConversion(String input, long expected) {
+        assertEquals(ByteUnitUtil.validateSizeString(input), expected);
     }
 
     @Test(dataProvider = "overflowingByteUnitIntegerConverterTestCases")

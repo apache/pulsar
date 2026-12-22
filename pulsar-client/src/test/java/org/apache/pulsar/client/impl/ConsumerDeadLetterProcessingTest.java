@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -30,6 +31,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -49,14 +51,23 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.DeadLetterProducerBuilderCustomizer;
 import org.apache.pulsar.client.api.Message;
@@ -77,6 +88,7 @@ import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandMessage;
+import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
@@ -89,6 +101,10 @@ public class ConsumerDeadLetterProcessingTest {
     private static final byte[] PAYLOAD = "same-original-payload".getBytes(StandardCharsets.UTF_8);
     private static final MessageIdImpl ORIGINAL_ID = new MessageIdImpl(1, 1, -1);
     private static final int MAX_REDELIVERIES = 2;
+
+    private enum ChunkTimeout {
+        SINGLE_TOPIC, WITH_BACKOFF
+    }
 
     private enum SendCompletion {
         SUCCESS,
@@ -129,6 +145,14 @@ public class ConsumerDeadLetterProcessingTest {
     }
 
     @DataProvider
+    public Object[][] chunkSendCompletions() {
+        return new Object[][] {
+                {SendCompletion.SUCCESS, false}, {SendCompletion.SUCCESS, true},
+                {SendCompletion.FAILURE, false}, {SendCompletion.CANCELLATION, false}
+        };
+    }
+
+    @DataProvider
     public Object[][] partialBatchSendFailures() {
         return new Object[][] {
                 {new IllegalStateException("Controlled second DLQ message construction failure")},
@@ -144,6 +168,260 @@ public class ConsumerDeadLetterProcessingTest {
     @DataProvider
     public Object[][] rejectedBatchNotifications() {
         return new Object[][] {{0}, {1}};
+    }
+
+    @DataProvider
+    public Object[][] chunkTimeouts() {
+        return new Object[][] {{ChunkTimeout.SINGLE_TOPIC}, {ChunkTimeout.WITH_BACKOFF}};
+    }
+
+    @Test(dataProvider = "chunkTimeouts", timeOut = 30000)
+    public void testDisconnectedChunkTimeoutReleasesSequence(ChunkTimeout timeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId id = fixture.receiveChunk();
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            assertThat(consumer.isConnected()).isFalse();
+            expireMessage(consumer, id);
+            consumer.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+
+            assertThat(fixture.sends).isEmpty();
+            assertThat(fixture.writtenEntries).isEmpty();
+            assertThat(consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testChunkedNegativeAckDuringDeadLetterSend(boolean deserialize) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, true)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId original = fixture.receiveChunk();
+            MessageId id = deserialize ? MessageId.fromByteArray(original.toByteArray()) : original;
+            fixture.nack(id);
+            fixture.nack(id);
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            fixture.nack(id);
+            assertThat(fixture.writtenEntries).isEmpty();
+            fixture.consumer.closeAsync().get(1, TimeUnit.SECONDS);
+            assertThat(fixture.acknowledgments).hasSize(1);
+            assertThat(fixture.redeliveries).isZero();
+        }
+    }
+
+    @DataProvider
+    public Object[][] reconsumeRedeliveryCounts() {
+        return new Object[][] {{0, false}, {MAX_REDELIVERIES, false}, {MAX_REDELIVERIES, true}};
+    }
+
+    @Test(dataProvider = "reconsumeRedeliveryCounts", timeOut = 30000)
+    public void testReconsumeLaterFailureThenRetryAcksAllChunks(int redeliveryCount, boolean redeliverBeforeRetry)
+            throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false, true)) {
+            fixture.deliverChunks(redeliveryCount);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            try {
+                CompletableFuture<Void> first = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                fixture.completeSend(0, SendCompletion.FAILURE);
+                assertThat(first.isCompletedExceptionally()).isTrue();
+                int nextSendIndex = 1;
+                if (redeliveryCount == MAX_REDELIVERIES) {
+                    assertThat(fixture.sends).hasSize(2);
+                    fixture.completeSend(1, SendCompletion.FAILURE);
+                    nextSendIndex = 2;
+                }
+                assertThat(fixture.redeliveries).isEqualTo(1);
+                if (redeliverBeforeRetry) {
+                    fixture.deliverChunks(MAX_REDELIVERIES + 1);
+                    assertThat(fixture.sends).hasSize(3);
+                    fixture.completeSend(nextSendIndex++, SendCompletion.FAILURE);
+                    assertThat(fixture.redeliveries).isEqualTo(2);
+                }
+                assertThat(fixture.acknowledgments).isEmpty();
+
+                CompletableFuture<Void> second = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                fixture.completeSend(nextSendIndex, SendCompletion.SUCCESS);
+                second.get(1, TimeUnit.SECONDS);
+                assertThat(fixture.acknowledgments).hasSize(1);
+                assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+            } finally {
+                message.release();
+            }
+        }
+    }
+
+    @Test(dataProvider = "chunkTimeouts", timeOut = 30000)
+    public void testReconnectBetweenAckTimeoutAndRedelivery(ChunkTimeout timeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId id = fixture.receiveChunk();
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            fixture.onTimeout = () -> {
+                consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+                consumer.connectionOpened(fixture.newConnection()).join();
+            };
+            expireMessage(consumer, id);
+            assertThat(consumer.isConnected()).isTrue();
+            assertThat(fixture.sends).isEmpty();
+            assertThat(consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(fixture.redeliveries).isEqualTo(1);
+            assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedDeadLetterSendKeepsChunksForPendingAck() throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, true)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId id = fixture.receiveChunk();
+            expireMessage(fixture.consumer, id);
+            assertThat(fixture.sends).hasSize(1);
+
+            fixture.consumer.acknowledgeAsync(MessageId.fromByteArray(id.toByteArray())).get(1, TimeUnit.SECONDS);
+            fixture.completeSend(0, SendCompletion.FAILURE);
+            assertThat(fixture.acknowledgments).isEmpty();
+            fixture.consumer.closeAsync().get(1, TimeUnit.SECONDS);
+            assertThat(fixture.acknowledgments).hasSize(1);
+            assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testOldNegativeAckLeavesNewDeliveryQueued(boolean deserialize) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId original = fixture.receiveChunk();
+            consumer.negativeAcknowledge(deserialize ? MessageId.fromByteArray(original.toByteArray()) : original);
+            Timeout oldNack = fixture.lastTimeout;
+
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            consumer.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            oldNack.task().run(oldNack);
+
+            fixture.assertNewDeliveryCanBeAcknowledged(original);
+        }
+    }
+
+    @DataProvider
+    public Object[][] queuedRedeliveries() {
+        return new Object[][] {
+                {ChunkTimeout.SINGLE_TOPIC, true}, {ChunkTimeout.SINGLE_TOPIC, false},
+                {ChunkTimeout.WITH_BACKOFF, true}, {ChunkTimeout.WITH_BACKOFF, false}
+        };
+    }
+
+    @Test(dataProvider = "queuedRedeliveries", timeOut = 30000)
+    public void testOldTimeoutLeavesNewDeliveryQueued(ChunkTimeout timeout, boolean beforeTimeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId original = fixture.receiveChunk();
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            ClientCnx next = fixture.newConnection();
+            if (beforeTimeout) {
+                consumer.connectionOpened(next).get(1, TimeUnit.SECONDS);
+                fixture.deliverChunks(MAX_REDELIVERIES);
+            } else {
+                fixture.onTimeout = () -> {
+                    consumer.connectionOpened(next).join();
+                    // Queue a fresh delivery after the timeout interceptor and before the queue scan.
+                    when(next.getRemoteEndpointProtocolVersion()).thenAnswer(invocation -> {
+                        fixture.deliverChunks(0);
+                        return ProtocolVersion.v12_VALUE;
+                    }).thenReturn(ProtocolVersion.v12_VALUE);
+                };
+            }
+            expireMessage(consumer, original);
+            fixture.assertNewDeliveryCanBeAcknowledged(original);
+        }
+    }
+
+    @Test(dataProvider = "chunkTimeouts", timeOut = 30000)
+    public void testRedeliveredChunksGetTheirOwnAckTimeout(ChunkTimeout timeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
+            fixture.deliverChunks(MAX_REDELIVERIES - 1);
+            MessageId original = fixture.receiveChunk();
+            tick(tracker);
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            consumer.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId redelivery = fixture.receiveChunk();
+            assertThat(redelivery).isEqualTo(original).isNotSameAs(original);
+            tick(tracker);
+            assertThat(fixture.sends).isEmpty();
+            assertThat(tracker.contains(redelivery)).isTrue();
+            tick(tracker);
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.acknowledgments).hasSize(1);
+        }
+    }
+
+    private static void tick(UnAckedMessageTracker tracker) throws Exception {
+        tracker.timeout.task().run(tracker.timeout);
+    }
+
+    private static void expireMessage(ConsumerBase<?> consumer, MessageId id) throws Exception {
+        UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
+        assertThat(tracker.contains(id)).isTrue();
+        tick(tracker);
+        tick(tracker);
+        assertThat(tracker.contains(id)).isFalse();
+    }
+
+    @Test(dataProvider = "chunkSendCompletions", timeOut = 30000)
+    public void testChunkedDeadLetterOnAckTimeout(SendCompletion completion, boolean groupAcknowledgments)
+            throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, groupAcknowledgments)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId id = fixture.receiveChunk();
+            expireMessage(fixture.consumer, id);
+
+            assertThat(fixture.sends).hasSize(1);
+            assertThat(fixture.acknowledgments).isEmpty();
+            assertThat(fixture.redeliveries).isZero();
+            fixture.completeSend(0, completion);
+            if (groupAcknowledgments) {
+                assertThat(fixture.acknowledgments).isEmpty();
+                assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).containsKey((ChunkMessageIdImpl) id);
+                fixture.consumer.closeAsync().get(1, TimeUnit.SECONDS);
+            }
+            if (completion == SendCompletion.SUCCESS) {
+                assertThat(fixture.acknowledgments).hasSize(1);
+                assertThat(fixture.redeliveries).isZero();
+            } else {
+                assertThat(fixture.acknowledgments).isEmpty();
+                assertThat(fixture.redeliveries).isEqualTo(1);
+            }
+            assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDirectDeadLetterFailureBatchesChunkRedelivery() throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
+            fixture.sourceEntries.clear();
+            for (long entry = 1; entry <= 1001; entry++) {
+                fixture.sourceEntries.add(entry);
+            }
+            fixture.deliverChunks(MAX_REDELIVERIES + 1);
+            assertThat(fixture.sends).hasSize(1);
+            assertThat(fixture.redeliveries).isZero();
+            fixture.completeSend(0, SendCompletion.FAILURE);
+
+            assertThat(fixture.acknowledgments).isEmpty();
+            fixture.assertEntries(fixture.writtenEntries.stream().flatMap(List::stream).toList());
+            assertThat(fixture.writtenEntries).extracting(List::size).allMatch(size -> size > 0 && size <= 1000);
+            // The fixture normally checks each command against the entire sequence on close.
+            fixture.writtenEntries.clear();
+        }
     }
 
     @Test(dataProvider = "duplicateBatchMessages", timeOut = 30000)
@@ -247,6 +525,36 @@ public class ConsumerDeadLetterProcessingTest {
             fixture.assertSentMetadata(1);
             fixture.completeSend(0, SendCompletion.SUCCESS);
             assertThat(fixture.acknowledgments).hasSize(2);
+            fixture.assertLastAcknowledgmentCoversEntry();
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentBatchIndexTimeoutsForwardEachMessageOnce() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            fixture.deliver(MAX_REDELIVERIES);
+            Message<byte[]> first = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            Message<byte[]> second = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(first).isNotNull();
+            assertThat(second).isNotNull();
+            MessageId firstMessageId = first.getMessageId();
+            MessageId secondMessageId = second.getMessageId();
+            try {
+                fixture.consumer.redeliverUnacknowledgedMessages(Set.of(firstMessageId, secondMessageId));
+            } finally {
+                first.release();
+                second.release();
+            }
+
+            assertThat(fixture.sends)
+                    .as("one DLQ send per cached batch message despite one timeout per batch index")
+                    .hasSize(2);
+            fixture.assertSentMetadata(0, 1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            fixture.completeSend(1, SendCompletion.SUCCESS);
+            assertThat(fixture.acknowledgments).hasSize(1);
+            assertThat(fixture.redeliveries).isZero();
             fixture.assertLastAcknowledgmentCoversEntry();
             assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
         }
@@ -397,10 +705,10 @@ public class ConsumerDeadLetterProcessingTest {
             assertThat(customizations.get()).isEqualTo(2);
             assertThat(fixture.sends).isEmpty();
             assertThat(fixture.acknowledgments).isEmpty();
-            Throwable closeFailure = fixture.consumer.closeAsync().handle((ignored, exception) -> exception)
-                    .get(1, TimeUnit.SECONDS);
-            assertThat(closeFailure).as("the failed producer may fail close, but must never leave it pending")
-                    .isNotNull();
+            assertThatThrownBy(() -> fixture.consumer.getDeadLetterProducer())
+                    .as("the failed backoff retry must settle the producer future")
+                    .isInstanceOf(ExecutionException.class);
+            fixture.consumer.closeAsync().get(1, TimeUnit.SECONDS);
         }
     }
 
@@ -654,6 +962,392 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testCloseCancelsQueuedDeadLetterProducerRetry() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled DLQ producer customization failure");
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+            assertThat(fixture.scheduledTasks).isEmpty();
+
+            // Second attempt hits backoff (failureCount == 1) and is queued on the scheduled executor.
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(1);
+            assertThat(customizations.get()).isEqualTo(1);
+
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture)
+                    .as("closing while a DLQ producer retry is queued must complete cleanly without waiting")
+                    .isCompletedWithValue(null);
+            assertThat(fixture.scheduledFutures.get(0).isCancelled())
+                    .as("queued DLQ producer retry timer must be cancelled on close")
+                    .isTrue();
+            assertThatThrownBy(() -> fixture.consumer.getDeadLetterProducer())
+                    .as("cancelling a queued DLQ retry must settle the pending producer future")
+                    .isInstanceOf(ExecutionException.class);
+
+            // Even if the queued task raced with cancel and runs after close, it must not invoke the customizer.
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get())
+                    .as("customizer must not be called again after consumer close")
+                    .isEqualTo(1);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseCancelsQueuedRetryLetterProducerRetry() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, null, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled RLT producer customization failure");
+        }, false, false, true)) {
+            ByteBuf frame = fixture.deliver(0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            CompletableFuture<Void> reconsumeFuture;
+            try {
+                // doReconsumeLater initializes RLT producer twice: attempt 1 fails synchronously (failureCount -> 1),
+                // attempt 2 schedules a backed-off retry on the scheduled executor.
+                reconsumeFuture = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+            } finally {
+                message.release();
+            }
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+            assertThat(fixture.scheduledTasks).hasSize(1);
+            assertThat(reconsumeFuture).isNotDone();
+
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture)
+                    .as("closing while an RLT producer retry is queued must complete cleanly without waiting")
+                    .isCompletedWithValue(null);
+            assertThat(fixture.scheduledFutures.get(0).isCancelled())
+                    .as("queued RLT producer retry timer must be cancelled on close")
+                    .isTrue();
+            assertThat(reconsumeFuture)
+                    .as("cancelling a queued RLT retry must settle callers awaiting it")
+                    .isCompletedExceptionally();
+
+            // Even if the queued task raced with cancel and runs after close, it must not invoke the customizer.
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get())
+                    .as("customizer must not be called again after consumer close")
+                    .isEqualTo(1);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseAwaitsInFlightDeadLetterProducerCreationAndClosesProducer() throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            CompletableFuture<Producer<byte[]>> pendingCreation = new CompletableFuture<>();
+            fixture.pendingProducerCreation = pendingCreation;
+
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(fixture.sends).isEmpty();
+
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture)
+                    .as("close must keep awaiting an already in-flight producer creation")
+                    .isNotDone();
+
+            pendingCreation.complete(fixture.producer);
+            closeFuture.get(1, TimeUnit.SECONDS);
+            verify(fixture.producer).closeAsync();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseAwaitsInFlightBackedOffDeadLetterProducerCreationAndClosesProducer() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            if (customizations.incrementAndGet() == 1) {
+                throw new IllegalStateException("Controlled initial DLQ producer customization failure");
+            }
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            // Second attempt is scheduled with backoff.
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(1);
+
+            // Start the backed-off attempt so createAsync() is in flight before close() begins.
+            CompletableFuture<Producer<byte[]>> pendingCreation = new CompletableFuture<>();
+            fixture.pendingProducerCreation = pendingCreation;
+            fixture.runScheduledTask(0);
+            assertThat(customizations.get()).isEqualTo(2);
+
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture)
+                    .as("close must keep awaiting a backed-off attempt whose creation is already in flight")
+                    .isNotDone();
+            assertThat(fixture.scheduledFutures.get(0).isCancelled()).isFalse();
+
+            pendingCreation.complete(fixture.producer);
+            closeFuture.get(1, TimeUnit.SECONDS);
+            verify(fixture.producer).closeAsync();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseAwaitsRunningBackedOffCustomizerWithRealScheduler() throws Exception {
+        ScheduledExecutorService realScheduler = Executors.newSingleThreadScheduledExecutor();
+        AtomicInteger customizations = new AtomicInteger();
+        CountDownLatch customizerEntered = new CountDownLatch(1);
+        CountDownLatch releaseCustomizer = new CountDownLatch(1);
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            if (customizations.incrementAndGet() == 1) {
+                throw new IllegalStateException("Controlled initial DLQ producer customization failure");
+            }
+            customizerEntered.countDown();
+            try {
+                assertThat(releaseCustomizer.await(5, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }, null, false, false, false, realScheduler, null)) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            // Second attempt is scheduled on the real JDK ScheduledExecutorService.
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(customizerEntered.await(5, TimeUnit.SECONDS))
+                    .as("backed-off retry must enter customizer on the real scheduler")
+                    .isTrue();
+
+            // Close while the scheduled runnable is actively executing inside customizer.
+            // JDK FutureTask.cancel(false) still returns true here; close must NOT treat it as cancelled.
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture)
+                    .as("close must keep awaiting a backed-off retry already executing inside customizer")
+                    .isNotDone();
+
+            releaseCustomizer.countDown();
+            closeFuture.get(5, TimeUnit.SECONDS);
+            verify(fixture.producer).closeAsync();
+            // Wait for any trailing DLQ forwarding continuation on the scheduler before Fixture.close().
+            realScheduler.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseCustomizer.countDown();
+            realScheduler.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseDuringInitialDeadLetterProducerPublicationClosesCreatedProducer() throws Exception {
+        AtomicReference<Fixture> fixtureRef = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Void>> closeFutureRef = new AtomicReference<>();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            // Overlap closeAsync() with initial producer creation before initDeadLetterProducerIfNeeded() returns.
+            closeFutureRef.set(fixtureRef.get().consumer.closeAsync());
+        })) {
+            fixtureRef.set(fixture);
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(closeFutureRef.get()).isNotNull();
+            closeFutureRef.get().get(1, TimeUnit.SECONDS);
+            verify(fixture.producer).closeAsync();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseDuringBackoffRetrySchedulingSettlesFutureAndCancelsTimer() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        AtomicReference<CompletableFuture<Void>> closeFutureRef = new AtomicReference<>();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled DLQ producer customization failure");
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.onSchedule = () -> closeFutureRef.set(fixture.consumer.closeAsync());
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+
+            assertThat(closeFutureRef.get()).isNotNull();
+            assertThat(closeFutureRef.get())
+                    .as("close overlapping with backoff scheduling must complete cleanly without waiting")
+                    .isCompletedWithValue(null);
+            assertThat(fixture.scheduledFutures).hasSize(1);
+            assertThat(fixture.scheduledFutures.get(0).isCancelled())
+                    .as("scheduled retry timer must be cancelled when close overlaps scheduling")
+                    .isTrue();
+            assertThatThrownBy(() -> fixture.consumer.getDeadLetterProducer())
+                    .as("overlapping close must settle the newly created producer future")
+                    .isInstanceOf(ExecutionException.class);
+
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get()).isEqualTo(1);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeCancelsQueuedDeadLetterProducerRetry() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled DLQ producer customization failure");
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(1);
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.consumer.unsubscribeAsync(false).get(1, TimeUnit.SECONDS);
+            assertThat(fixture.scheduledFutures.get(0).isCancelled())
+                    .as("queued DLQ retry timer must be cancelled on successful unsubscribe")
+                    .isTrue();
+            assertThatThrownBy(() -> fixture.consumer.getDeadLetterProducer())
+                    .as("successful unsubscribe must settle the queued DLQ producer future")
+                    .isInstanceOf(ExecutionException.class);
+
+            // Even if the timer runnable fires after unsubscribe, it must not invoke the customizer.
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get())
+                    .as("customizer must not be called again after unsubscribe")
+                    .isEqualTo(1);
+            assertThat(fixture.sends).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRejectedUnsubscribeAllowsSubsequentDeadLetterProducerCreation() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            if (customizations.incrementAndGet() == 1) {
+                throw new IllegalStateException("Controlled initial DLQ producer customization failure");
+            }
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(1);
+
+            CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+            fixture.unsubscribeResponse = unsubscribeResponse;
+            CompletableFuture<Void> unsubscribeFuture = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribeFuture).isNotDone();
+
+            // Timer fires while unsubscribe is still in flight (State.Closing): must not start creation.
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            // Broker rejects unsubscribe -> consumer reverts to Ready and producer creation stays enabled.
+            unsubscribeResponse.completeExceptionally(
+                    new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThatThrownBy(() -> unsubscribeFuture.get(1, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.class);
+
+            // Subsequent retry creates the DLQ producer and forwards the message normally.
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(2);
+            fixture.runScheduledTask(1);
+            assertThat(customizations.get()).isEqualTo(2);
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRetryLetterTimerFiringDuringUnsubscribeDoesNotCloseChannel() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, null, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled RLT producer customization failure");
+        }, false, false, true)) {
+            ByteBuf frame = fixture.deliver(0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            CompletableFuture<Void> reconsumeFuture;
+            try {
+                reconsumeFuture = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+            } finally {
+                message.release();
+            }
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+            assertThat(fixture.scheduledTasks).hasSize(1);
+            assertThat(reconsumeFuture).isNotDone();
+
+            ClientCnx cnx = fixture.consumer.getClientCnx();
+            CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+            fixture.unsubscribeResponse = unsubscribeResponse;
+            CompletableFuture<Void> unsubscribeFuture = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribeFuture).isNotDone();
+
+            // RLT backoff timer fires while unsubscribe is still pending (State.Closing).
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get()).isEqualTo(1);
+            assertThat(reconsumeFuture).isCompletedExceptionally();
+            verify(cnx.ctx(), never()).close();
+
+            // Unsubscribe completes cleanly over the still-open broker channel.
+            unsubscribeResponse.complete(null);
+            unsubscribeFuture.get(1, TimeUnit.SECONDS);
+            verify(cnx.ctx(), never()).close();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRetryLetterCustomizerAlreadyClosedExceptionStillRedeliversOnOpenConsumer() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, null, (context, builder) -> {
+            if (customizations.incrementAndGet() <= 2) {
+                throw new CompletionException(
+                        new PulsarClientException.AlreadyClosedException("External dependency closed"));
+            }
+        }, false, false, true)) {
+            ByteBuf frame = fixture.deliver(0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            try {
+                // Attempt 1 fails synchronously (failureCount -> 1); attempt 2 is queued on backoff timer.
+                CompletableFuture<Void> failedReconsume =
+                        fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                assertThat(customizations.get()).isEqualTo(1);
+                assertThat(fixture.scheduledTasks).hasSize(1);
+
+                // Backed-off attempt 2 also throws wrapped AlreadyClosedException on an open Ready consumer.
+                fixture.runScheduledTask(0);
+                assertThat(customizations.get()).isEqualTo(2);
+                assertThatThrownBy(() -> failedReconsume.get(1, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+                assertThat(fixture.redeliveries)
+                        .as("customizer AlreadyClosedException on an open consumer must still trigger redelivery")
+                        .isEqualTo(1);
+
+                // Once the dependency recovers, the next backed-off retry succeeds and acknowledges the message.
+                CompletableFuture<Void> recoveredReconsume =
+                        fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                assertThat(fixture.scheduledTasks).hasSize(2);
+                fixture.runScheduledTask(1);
+                assertThat(customizations.get()).isEqualTo(3);
+                assertThat(fixture.sends).hasSize(1);
+                fixture.completeSend(0, SendCompletion.SUCCESS);
+                recoveredReconsume.get(1, TimeUnit.SECONDS);
+                assertThat(fixture.acknowledgments).hasSize(1);
+            } finally {
+                message.release();
+            }
+            assertThat(frame.refCnt()).isZero();
+        }
+    }
+
     private static final class TransactionControl {
         private final TransactionImpl transaction;
         private CompletableFuture<Void> commitResult = new CompletableFuture<>();
@@ -672,19 +1366,37 @@ public class ConsumerDeadLetterProcessingTest {
         private final List<TypedMessageBuilder<byte[]>> sentMessages = new ArrayList<>();
         private final List<ByteBuf> frames = new ArrayList<>();
         private final List<Runnable> scheduledTasks = new ArrayList<>();
+        private final List<ScheduledFuture<?>> scheduledFutures = new ArrayList<>();
+        private final List<AtomicBoolean> scheduledTaskStarted = new ArrayList<>();
         private final List<Runnable> notifications = new ArrayList<>();
         private final List<BaseCommand> acknowledgments = new ArrayList<>();
         private final List<CompletableFuture<Void>> transactionAcknowledgments = new ArrayList<>();
         private final PulsarClientImpl client = mock(PulsarClientImpl.class);
         private final TransactionCoordinatorClientImpl coordinator = mock(TransactionCoordinatorClientImpl.class);
+        private final Producer<byte[]> producer;
         private final ConsumerImpl<byte[]> consumer;
         private final boolean batch;
         private boolean queueNotifications;
         private RejectedExecutionException notificationRejection;
         private int notificationsBeforeRejection;
         private Throwable messageCreationFailure;
+        private CompletableFuture<Producer<byte[]>> pendingProducerCreation;
+        private CompletableFuture<ProducerResponse> unsubscribeResponse;
+        private Runnable onSchedule;
+        private Runnable onTimeout;
+        private Timeout lastTimeout;
         private int redeliveries;
+        private final List<Long> sourceEntries;
+        private final List<List<MessageIdData>> writtenEntries = new ArrayList<>();
         private long nextTransactionId;
+
+        private Fixture(ChunkTimeout timeout, boolean groupAcknowledgments) throws Exception {
+            this(timeout, groupAcknowledgments, false);
+        }
+
+        private Fixture(ChunkTimeout timeout, boolean groupAcknowledgments, boolean retryEnable) throws Exception {
+            this(false, null, null, false, groupAcknowledgments, retryEnable, null, timeout);
+        }
 
         private Fixture(boolean batch) throws Exception {
             this(batch, null, false);
@@ -703,9 +1415,25 @@ public class ConsumerDeadLetterProcessingTest {
             this(batch, customizer, failProducerCreation, false);
         }
 
-        @SuppressWarnings("unchecked")
         private Fixture(boolean batch, DeadLetterProducerBuilderCustomizer customizer, boolean failProducerCreation,
                         boolean groupAcknowledgments) throws Exception {
+            this(batch, customizer, null, failProducerCreation, groupAcknowledgments, false);
+        }
+
+        private Fixture(boolean batch, DeadLetterProducerBuilderCustomizer customizer,
+                        DeadLetterProducerBuilderCustomizer retryCustomizer, boolean failProducerCreation,
+                        boolean groupAcknowledgments, boolean retryEnable) throws Exception {
+            this(batch, customizer, retryCustomizer, failProducerCreation, groupAcknowledgments, retryEnable,
+                    null, null);
+        }
+
+        @SuppressWarnings("unchecked")
+        private Fixture(boolean batch, DeadLetterProducerBuilderCustomizer customizer,
+                        DeadLetterProducerBuilderCustomizer retryCustomizer, boolean failProducerCreation,
+                        boolean groupAcknowledgments, boolean retryEnable,
+                        ScheduledExecutorService customScheduledExecutor, ChunkTimeout timeoutMode) throws Exception {
+            // Other messages can be interleaved with the chunks.
+            this.sourceEntries = timeoutMode == null ? List.of(1L) : new ArrayList<>(List.of(1L, 3L, 5L));
             this.batch = batch;
             ClientConfigurationData clientConf = new ClientConfigurationData();
             clientConf.setStatsIntervalSeconds(0);
@@ -714,8 +1442,15 @@ public class ConsumerDeadLetterProcessingTest {
             when(client.getTransactionCoordinatorClient()).thenReturn(coordinator);
             Timer timer = mock(Timer.class);
             when(client.getTimer()).thenReturn(timer);
+            when(client.timer()).thenReturn(timer);
             when(timer.newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class)))
-                    .thenAnswer(invocation -> mock(Timeout.class));
+                    .thenAnswer(invocation -> {
+                        Timeout timeout = mock(Timeout.class);
+                        TimerTask task = invocation.getArgument(0);
+                        when(timeout.task()).thenReturn(task);
+                        lastTimeout = timeout;
+                        return timeout;
+                    });
             when(coordinator.addSubscriptionToTxnAsync(any(TxnID.class), anyString(), anyString()))
                     .thenReturn(CompletableFuture.completedFuture(null));
             when(client.getCnxPool()).thenReturn(mock(ConnectionPool.class));
@@ -739,15 +1474,30 @@ public class ConsumerDeadLetterProcessingTest {
             }).when(internalExecutor).execute(any(Runnable.class));
             when(client.getInternalExecutorService()).thenReturn(internalExecutor);
             when(client.getConnection(anyString(), anyInt())).thenReturn(new CompletableFuture<>());
-            if (failProducerCreation) {
-                ScheduledExecutorProvider scheduled = mock(ScheduledExecutorProvider.class);
+            ScheduledExecutorProvider scheduled = mock(ScheduledExecutorProvider.class);
+            when(client.getScheduledExecutorProvider()).thenReturn(scheduled);
+            if (customScheduledExecutor != null) {
+                when(scheduled.getExecutor(any(Object.class))).thenReturn(customScheduledExecutor);
+            } else {
                 ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
-                when(client.getScheduledExecutorProvider()).thenReturn(scheduled);
                 when(scheduled.getExecutor(any(Object.class))).thenReturn(scheduledExecutor);
                 when(scheduledExecutor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
                         .thenAnswer(invocation -> {
                             scheduledTasks.add(invocation.getArgument(0));
-                            return null;
+                            AtomicBoolean started = new AtomicBoolean();
+                            scheduledTaskStarted.add(started);
+                            ScheduledFuture<?> future = mock(ScheduledFuture.class);
+                            AtomicBoolean cancelled = new AtomicBoolean();
+                            when(future.cancel(anyBoolean())).thenAnswer(cancelInvocation ->
+                                    !started.get() && cancelled.compareAndSet(false, true));
+                            when(future.isCancelled()).thenAnswer(isCancelledInvocation -> cancelled.get());
+                            scheduledFutures.add(future);
+                            if (onSchedule != null) {
+                                Runnable callback = onSchedule;
+                                onSchedule = null;
+                                callback.run();
+                            }
+                            return future;
                         });
             }
             AtomicLong requests = new AtomicLong();
@@ -755,13 +1505,18 @@ public class ConsumerDeadLetterProcessingTest {
             ExecutorProvider external = mock(ExecutorProvider.class);
             when(external.getExecutor()).thenReturn(executor);
 
-            Producer<byte[]> producer = mock(Producer.class);
+            producer = mock(Producer.class);
             ProducerBuilderImpl<byte[]> producerBuilder = mock(ProducerBuilderImpl.class, RETURNS_SELF);
             doReturn(producerBuilder).when(client).newProducer(any(Schema.class));
-            when(producerBuilder.createAsync()).thenReturn(failProducerCreation
-                    ? CompletableFuture.failedFuture(
-                            new IllegalStateException("Controlled DLQ producer creation failure"))
-                    : CompletableFuture.completedFuture(producer));
+            when(producerBuilder.createAsync()).thenAnswer(invocation -> {
+                if (pendingProducerCreation != null) {
+                    return pendingProducerCreation;
+                }
+                return failProducerCreation
+                        ? CompletableFuture.failedFuture(
+                                new IllegalStateException("Controlled DLQ producer creation failure"))
+                        : CompletableFuture.completedFuture(producer);
+            });
             when(producer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
             when(producer.newMessage(any(Schema.class))).thenAnswer(invocation -> {
                 if (sends.size() == 1 && messageCreationFailure != null) {
@@ -783,11 +1538,44 @@ public class ConsumerDeadLetterProcessingTest {
             conf.setBatchIndexAckEnabled(true);
             conf.setPoolMessages(true);
             conf.setAcknowledgementsGroupTimeMicros(groupAcknowledgments ? TimeUnit.HOURS.toMicros(1) : 0);
-            conf.setDeadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(MAX_REDELIVERIES)
-                    .deadLetterTopic(TOPIC + "-DLQ").deadLetterProducerBuilderCustomizer(customizer).build());
-            consumer = ConsumerImpl.newConsumerImpl(client, TOPIC, conf, external, -1, false,
-                    new CompletableFuture<>(), null, Schema.BYTES, null, true);
+            if (timeoutMode != null) {
+                conf.setExpireTimeOfIncompleteChunkedMessageMillis(0);
+                conf.setAckTimeoutMillis(1000);
+                conf.setTickDurationMillis(1000);
+                conf.setNegativeAckRedeliveryBackoff(count -> 0);
+                if (timeoutMode == ChunkTimeout.WITH_BACKOFF) {
+                    conf.setAckTimeoutRedeliveryBackoff(count -> 0);
+                }
+            }
+            conf.setRetryEnable(retryEnable);
+            DeadLetterPolicy.DeadLetterPolicyBuilder policyBuilder = DeadLetterPolicy.builder()
+                    .maxRedeliverCount(MAX_REDELIVERIES)
+                    .deadLetterTopic(TOPIC + "-DLQ")
+                    .deadLetterProducerBuilderCustomizer(customizer);
+            if (retryEnable) {
+                policyBuilder.retryLetterTopic(TOPIC + "-RETRY")
+                        .retryLetterProducerBuilderCustomizer(retryCustomizer);
+            }
+            conf.setDeadLetterPolicy(policyBuilder.build());
+            ConsumerInterceptors<byte[]> interceptors = timeoutMode != null
+                    ? new ConsumerInterceptors<byte[]>(List.of()) {
+                        @Override
+                        public void onAckTimeoutSend(Consumer<byte[]> target, Set<MessageId> ids) {
+                            if (onTimeout != null) {
+                                onTimeout.run();
+                            }
+                        }
+                    }
+                    : null;
+            consumer = ConsumerImpl.newConsumerImpl(client, TOPIC, conf, external, -1,
+                    false, new CompletableFuture<>(), null, Schema.BYTES,
+                    interceptors, true);
             consumer.connectionOpened(newConnection()).get(1, TimeUnit.SECONDS);
+        }
+
+        private void runScheduledTask(int index) {
+            scheduledTaskStarted.get(index).set(true);
+            scheduledTasks.get(index).run();
         }
 
         private void runNotifications() {
@@ -877,6 +1665,30 @@ public class ConsumerDeadLetterProcessingTest {
                     .isZero();
         }
 
+        private MessageId receiveChunk() throws Exception {
+            return receiveAndReleaseApplicationMessages().get(0);
+        }
+
+        private void assertNewDeliveryCanBeAcknowledged(MessageId original) throws Exception {
+            assertThat(sends).isEmpty();
+            assertThat(writtenEntries).isEmpty();
+            MessageId redelivery = receiveChunk();
+            assertThat(redelivery).isEqualTo(original).isNotSameAs(original);
+            consumer.acknowledgeAsync(redelivery).get(1, TimeUnit.SECONDS);
+            assertThat(acknowledgments).hasSize(1);
+        }
+
+        private void nack(MessageId id) throws Exception {
+            consumer.negativeAcknowledge(id);
+            lastTimeout.task().run(lastTimeout);
+        }
+
+        private void deliverChunks(int redeliveryCount) {
+            for (int i = 0; i < sourceEntries.size(); i++) {
+                deliver(redeliveryCount, null, i);
+            }
+        }
+
         private ByteBuf deliver() {
             return deliver(MAX_REDELIVERIES + 1);
         }
@@ -886,9 +1698,17 @@ public class ConsumerDeadLetterProcessingTest {
         }
 
         private ByteBuf deliver(int redeliveryCount, ClientCnx decodedSourceConnection) {
+            return deliver(redeliveryCount, decodedSourceConnection, 0);
+        }
+
+        private ByteBuf deliver(int redeliveryCount, ClientCnx decodedSourceConnection, int chunkIndex) {
             MessageMetadata metadata = new MessageMetadata().setProducerName("dlq-processing-producer")
                     .setSequenceId(1).setPublishTime(1).setPartitionKey("key-0")
                     .setOrderingKey(new byte[] {0}).setEventTime(10);
+            if (sourceEntries.size() > 1) {
+                metadata.setUuid("chunked").setChunkId(chunkIndex).setNumChunksFromMsg(sourceEntries.size())
+                        .setTotalChunkMsgSize(PAYLOAD.length * sourceEntries.size());
+            }
             metadata.addProperty().setKey("application-property").setValue("value-0");
             ByteBuf payload = Unpooled.buffer();
             ByteBuf encoded = null;
@@ -920,7 +1740,7 @@ public class ConsumerDeadLetterProcessingTest {
                 frames.add(frame);
                 CommandMessage command = new CommandMessage().setConsumerId(consumer.consumerId)
                         .setRedeliveryCount(redeliveryCount).setConsumerEpoch(consumer.getConsumerEpoch());
-                command.setMessageId().setLedgerId(1).setEntryId(1);
+                command.setMessageId().setLedgerId(1).setEntryId(sourceEntries.get(chunkIndex));
                 if (decodedSourceConnection == null || !batch) {
                     consumer.messageReceived(command, frame,
                             decodedSourceConnection == null ? consumer.getClientCnx() : decodedSourceConnection);
@@ -981,7 +1801,11 @@ public class ConsumerDeadLetterProcessingTest {
                     .when(context).write(any(ByteBuf.class));
             when(connection.sendRequestWithId(any(ByteBuf.class), anyLong())).thenAnswer(invocation -> {
                 BaseCommand command = decodeAndRelease(invocation.getArgument(0));
-                assertThat(command.getType()).isIn(BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER);
+                assertThat(command.getType()).isIn(
+                        BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER, BaseCommand.Type.UNSUBSCRIBE);
+                if (command.getType() == BaseCommand.Type.UNSUBSCRIBE && unsubscribeResponse != null) {
+                    return unsubscribeResponse;
+                }
                 return CompletableFuture.<ProducerResponse>completedFuture(null);
             });
             when(connection.newAckForReceipt(any(ByteBuf.class), anyLong())).thenAnswer(invocation -> {
@@ -997,17 +1821,18 @@ public class ConsumerDeadLetterProcessingTest {
         private ChannelPromise completeWrite(ByteBuf frame, Channel channel) {
             BaseCommand command = decodeAndRelease(frame);
             if (command.getType() == BaseCommand.Type.ACK) {
-                assertThat(command.getAck().getMessageIdsCount()).isEqualTo(1);
-                assertThat(command.getAck().getMessageIdAt(0).getLedgerId()).isEqualTo(1);
-                assertThat(command.getAck().getMessageIdAt(0).getEntryId()).isEqualTo(1);
                 acknowledgments.add(command);
+                writtenEntries.add(command.getAck().getMessageIdsList());
             } else if (command.getType() == BaseCommand.Type.REDELIVER_UNACKNOWLEDGED_MESSAGES) {
-                assertThat(command.getRedeliverUnacknowledgedMessages().getMessageIdsCount()).isEqualTo(1);
-                assertThat(command.getRedeliverUnacknowledgedMessages().getMessageIdAt(0).getLedgerId()).isEqualTo(1);
-                assertThat(command.getRedeliverUnacknowledgedMessages().getMessageIdAt(0).getEntryId()).isEqualTo(1);
+                writtenEntries.add(command.getRedeliverUnacknowledgedMessages().getMessageIdsList());
                 redeliveries++;
             }
             return new DefaultChannelPromise(channel, ImmediateEventExecutor.INSTANCE).setSuccess();
+        }
+
+        private void assertEntries(List<MessageIdData> ids) {
+            assertThat(ids).extracting(MessageIdData::getLedgerId).containsOnly(1L);
+            assertThat(ids).extracting(MessageIdData::getEntryId).containsExactlyInAnyOrderElementsOf(sourceEntries);
         }
 
         private static BaseCommand decodeAndRelease(ByteBuf frame) {
@@ -1031,6 +1856,7 @@ public class ConsumerDeadLetterProcessingTest {
                 }
                 CompletableFuture<Void> close = consumer.closeAsync();
                 close.handle((ignored, exception) -> null).get(1, TimeUnit.SECONDS);
+                writtenEntries.forEach(this::assertEntries);
             } finally {
                 executor.shutdownNow();
                 // Assertions run before cleanup. Release leaked frames when running against an unpatched consumer.
