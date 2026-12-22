@@ -51,7 +51,11 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
                     initializeCursorPosition(lastPositionCounter);
                     break;
                 case Earliest:
-                    initializeCursorPosition(ledger.getFirstPositionAndCounter());
+                    if (isReadCompacted) {
+                        recoverCursor(ledger.getPreviousPosition(ledger.getFirstPosition()));
+                    } else {
+                        initializeCursorPosition(ledger.getFirstPositionAndCounter());
+                    }
                     break;
             }
         } else if (startCursorPosition.getLedgerId() == PositionFactory.EARLIEST.getLedgerId()) {
@@ -87,6 +91,30 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
                     .attr("readPosition", readPosition)
                     .log("Recovered a non-durable cursor but didn't find a valid read position");
         }
+    }
+
+    // Compacted readers may retain the rewind position of a trimmed ledger.
+    @Override
+    public long getNumberOfEntriesInBacklog(boolean isPrecise) {
+        return super.getNumberOfEntriesInBacklog(isPrecise || readCompacted);
+    }
+
+    @Override
+    public boolean hasBacklog(boolean isPrecise) {
+        return super.hasBacklog(isPrecise || readCompacted);
+    }
+
+    @Override
+    protected long getNumberOfEntries(Range<Position> range) {
+        // Ignore individual ACKs in trimmed ledgers for both backlog counts and cumulative ACKs.
+        if (readCompacted && !ledger.ledgerExists(range.lowerEndpoint().getLedgerId())) {
+            Long next = ledger.getNextValidLedger(range.lowerEndpoint().getLedgerId());
+            if (next == null || next > range.upperEndpoint().getLedgerId()) {
+                return 0;
+            }
+            range = range.intersection(Range.greaterThan(PositionFactory.create(next, -1)));
+        }
+        return super.getNumberOfEntries(range);
     }
 
     @Override
