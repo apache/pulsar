@@ -1517,7 +1517,19 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
         // Remove the metadata before the cursor ledger. Old writes must finish before another
         // cursor can reuse the same name and metadata version.
-        MetaStoreCallback<Void> removal = new MetaStoreCallback<>() {
+        var removal = new MetaStoreCallback<Void>() {
+            private void submit() {
+                // A previous PUT can delay submission until another owner has taken over. Serialize
+                // the recheck and submission with setFenced(), just as for an immediate delete.
+                synchronized (ManagedLedgerImpl.this) {
+                    if (state != State.Fenced) {
+                        store.asyncRemoveCursor(name, consumerName, this);
+                        return;
+                    }
+                }
+                fail(new ManagedLedgerFencedException());
+            }
+
             @Override
             public void operationComplete(Void result, Stat stat) {
                 cursor.asyncDeleteCursorLedger();
@@ -1549,6 +1561,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             @Override
             public void operationFailed(MetaStoreException e) {
+                fail(e);
+            }
+
+            private void fail(ManagedLedgerException e) {
                 cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
@@ -1564,7 +1580,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
             }
         };
-        cursor.drainMetadataWrites().thenRun(() -> store.asyncRemoveCursor(name, consumerName, removal));
+        cursor.drainMetadataWrites().thenRun(removal::submit);
     }
 
     boolean beginCursorMetadataOperation() {

@@ -55,6 +55,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
@@ -81,8 +82,8 @@ public class ManagedCursorRecheckTest extends MockedBookKeeperTestCase {
         config.setCursorPositionFlushSeconds(3600);
     }
 
-    @Test(timeOut = 30000)
-    public void delayedPropertyReplyMustNotRemoveReplacementAfterLedgerReopen() throws Exception {
+    @Test(dataProvider = "booleans", timeOut = 30000)
+    public void delayedPropertyReplyMustNotRemoveReplacementAfterLedgerReopen(boolean fenced) throws Exception {
         String name = "tenant/review/persistent/delete-after-reopen";
         String path = "/managed-ledgers/" + name + "/cursor";
         FaultInjectionMetadataStore store = spy(metadataStore);
@@ -116,7 +117,12 @@ public class ManagedCursorRecheckTest extends MockedBookKeeperTestCase {
                     deleted.completeExceptionally(exception);
                 }
             }, null);
-            closeLedgerWhileReplyIsHeld(oldLedger, releaseReply);
+            if (fenced) {
+                // A new owner can open the ledger immediately, before the old PUT returns.
+                oldLedger.setFenced();
+            } else {
+                closeLedgerWhileReplyIsHeld(oldLedger, releaseReply);
+            }
 
             ManagedLedgerImpl reopened = (ManagedLedgerImpl) gatedFactory.open(name, defaultConfig());
             assertThat(reopened).isNotSameAs(oldLedger);
@@ -128,8 +134,12 @@ public class ManagedCursorRecheckTest extends MockedBookKeeperTestCase {
 
             releaseReply.complete(null);
             write.handle((__, error) -> error).get(5, TimeUnit.SECONDS);
-            // The old delete may be cancelled during unload. It must not remove this new cursor.
-            deleted.handle((__, error) -> error).get(5, TimeUnit.SECONDS);
+            Throwable failure = deleted.handle((__, error) -> error).get(5, TimeUnit.SECONDS);
+            if (fenced) {
+                assertThat(failure).isInstanceOf(ManagedLedgerFencedException.class);
+            } else {
+                assertThat(failure).isNull();
+            }
             assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS))
                     .as("metadata of the replacement cursor after the old delete finished").isPresent();
             assertThat(readCursorInfo(reopened, replacement).getCursorPropertyAt(0).getValue()).isEqualTo("new");
