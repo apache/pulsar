@@ -21,6 +21,7 @@ package org.apache.pulsar.admin.cli;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -141,6 +142,7 @@ public class TestCmdClusters {
 
         cmd.run("list".split("\\s+"));
         Assert.assertEquals(stringWriter.toString(), String.join("\n", clusterList) + "\n");
+        verify(brokers, never()).getRuntimeConfigurations();
 
         @Cleanup
         StringWriter stringWriter1 = new StringWriter();
@@ -149,6 +151,7 @@ public class TestCmdClusters {
         cmd.getCommander().setOut(printWriter1);
         cmd.run("list -c".split("\\s+"));
         Assert.assertEquals(stringWriter1.toString(), String.join("\n", clusterResultList) + "\n");
+        verify(brokers, times(1)).getRuntimeConfigurations();
     }
 
     @Test
