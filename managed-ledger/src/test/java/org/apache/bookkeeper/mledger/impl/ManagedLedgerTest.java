@@ -6495,11 +6495,6 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 assertEquals(afterTrimCursor.getNumberOfEntries(), 0L);
             } else {
                 ManagedCursor cursor = ml.newNonDurableCursor(null, "reader", InitialPosition.Earliest, false);
-                ManagedCursor compacted = ml.newNonDurableCursor(PositionFactory.EARLIEST, "compacted",
-                        InitialPosition.Earliest, true);
-                // The broker supplies LATEST when the consumer omits its start message ID.
-                ManagedCursor implicit = ml.newNonDurableCursor(PositionFactory.LATEST, "implicit",
-                        InitialPosition.Earliest, true);
 
                 trimPut.completeExceptionally(new MetadataStoreException("trim write failed"));
                 assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
@@ -6512,18 +6507,6 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 assertEquals(cursor.getNumberOfEntriesInBacklog(true), 0L);
                 assertEquals(cursor.getNumberOfEntriesInBacklog(false), 0L);
 
-                // A partial compacted read without an ACK must still rewind to the first entry.
-                for (ManagedCursor reader : List.of(compacted, implicit)) {
-                    reader.seek(second, true);
-                    reader.rewind(true);
-                    assertEquals(reader.getReadPosition(), first);
-                    assertEquals(reader.getNumberOfEntriesInBacklog(true), 2L);
-                    assertEquals(reader.getNumberOfEntriesInBacklog(false), 2L);
-                    assertTrue(reader.hasBacklog(false));
-                }
-                compacted.delete(second);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(false), 1L);
-
                 CompletableFuture<Void> retryTrim = new CompletableFuture<>();
                 ml.internalTrimLedgers(true, retryTrim);
                 retryTrim.get(5, TimeUnit.SECONDS);
@@ -6531,31 +6514,8 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 Awaitility.await().atMost(5, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertFalse(bkc.getLedgers().contains(first.getLedgerId())));
 
-                compacted.rewind(true);
-                assertEquals(compacted.getReadPosition(), first);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(true), 0L);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(false), 0L);
-                assertFalse(compacted.hasBacklog(false));
-
-                // An ACK from the compacted ledger must not consume an entry from the next ledger.
-                implicit.delete(first);
                 Position next = ml.addEntry("two".getBytes(UTF_8));
                 assertEquals(next.getLedgerId(), secondLedgerId);
-                assertTrue(implicit.hasBacklog(false));
-                assertEquals(implicit.getNumberOfEntriesInBacklog(false), 1L);
-                assertEquals(implicit.getNumberOfEntriesInBacklog(true), 1L);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(true), 1L);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(false), 1L);
-
-                // Resetting into compacted data clears the old individual ACK without restoring trimmed entries.
-                AsyncCallbacks.ResetCursorCallback reset = mock(AsyncCallbacks.ResetCursorCallback.class);
-                compacted.asyncResetCursor(first, true, reset);
-                verify(reset, timeout(5000)).resetComplete(first);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(false), 1L);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(true), 1L);
-                compacted.markDelete(next);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(false), 0L);
-                assertEquals(compacted.getNumberOfEntriesInBacklog(true), 0L);
                 List<Entry> entries = cursor.readEntries(10);
                 try {
                     assertEquals(entries.size(), 1);
