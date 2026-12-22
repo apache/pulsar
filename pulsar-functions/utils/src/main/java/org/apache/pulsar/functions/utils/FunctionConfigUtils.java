@@ -1071,22 +1071,14 @@ public class FunctionConfigUtils {
                     inputSpecs.putIfAbsent(topicName, ConsumerConfig.builder().isRegexPattern(false).build()));
         }
         if (newConfig.getCustomSerdeInputs() != null) {
-            newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
-                inputSpecs.put(topicName,
-                        ConsumerConfig.builder()
-                                .serdeClassName(serdeClassName)
-                                .isRegexPattern(false)
-                                .build());
-            });
+            newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) ->
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName).build(),
+                            FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, schemaClassname) -> {
-                inputSpecs.put(topicName,
-                        ConsumerConfig.builder()
-                                .schemaType(schemaClassname)
-                                .isRegexPattern(false)
-                                .build());
-            });
+            newConfig.getCustomSchemaInputs().forEach((topicName, schemaType) ->
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().schemaType(schemaType).build(),
+                            FunctionConfigUtils::mergeInputEncoding));
         }
         if (!inputSpecs.isEmpty()) {
             // toBuilder() shares the map with the existing config used to detect changes.
@@ -1188,12 +1180,22 @@ public class FunctionConfigUtils {
         return mergedConfig;
     }
 
+    private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {
+        // Custom mappings define a literal topic and take precedence over the spec's encoding.
+        return mergeInputSpec(encoding, spec, encoding);
+    }
+
     private static ConsumerConfig mergeInputSpec(ConsumerConfig existing, ConsumerConfig update) {
         boolean changeEncoding = isNotBlank(update.getSchemaType()) || isNotBlank(update.getSerdeClassName());
+        return mergeInputSpec(existing, update, changeEncoding ? update : existing);
+    }
+
+    private static ConsumerConfig mergeInputSpec(ConsumerConfig existing, ConsumerConfig update,
+                                                 ConsumerConfig encoding) {
         return ConsumerConfig.builder()
                 .isRegexPattern(existing.isRegexPattern())
-                .schemaType(changeEncoding ? update.getSchemaType() : existing.getSchemaType())
-                .serdeClassName(changeEncoding ? update.getSerdeClassName() : existing.getSerdeClassName())
+                .schemaType(encoding.getSchemaType())
+                .serdeClassName(encoding.getSerdeClassName())
                 .receiverQueueSize(update.getReceiverQueueSize() != null
                         ? update.getReceiverQueueSize() : existing.getReceiverQueueSize())
                 .cryptoConfig(update.getCryptoConfig() != null ? update.getCryptoConfig() : existing.getCryptoConfig())

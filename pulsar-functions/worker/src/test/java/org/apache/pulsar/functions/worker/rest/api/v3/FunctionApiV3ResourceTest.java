@@ -383,6 +383,45 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(spec.getSerdeClassName()).isEmpty();
     }
 
+    @DataProvider
+    public Object[][] switchFromSchema() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "switchFromSchema")
+    public void testUpdateFunctionPreservesInputSpecWithCustomSerde(boolean switchFromSchema) {
+        String topic = "test_src";
+        ConsumerSpec existing = mockedFunctionMetadata.getFunctionDetails().getSource().getInputSpecs(topic);
+        if (switchFromSchema) {
+            existing.clearSerdeClassName().setSchemaType("STRING");
+        }
+        existing.setReceiverQueueSize().setValue(10);
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSerdeInputs(Map.of(topic, TopicSchema.DEFAULT_SERDE));
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(20).build()));
+        update.setParallelism(PARALLELISM + 1);
+
+        ConsumerSpec result = updateAndGetSource(update).getInputSpecs(topic);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(result.getSerdeClassName()).isEqualTo(TopicSchema.DEFAULT_SERDE);
+        assertThat(result.getSchemaType()).isEmpty();
+    }
+
+    @Test
+    public void testUpdateFunctionPreservesInputSpecWithCustomSchema() {
+        String topic = "test_src";
+        mockedFunctionMetadata.getFunctionDetails().getSource().getInputSpecs(topic)
+                .setReceiverQueueSize().setValue(10);
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSchemaInputs(Map.of(topic, "STRING"));
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(20).build()));
+
+        ConsumerSpec result = updateAndGetSource(update).getInputSpecs(topic);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(result.getSchemaType()).isEqualTo("STRING");
+        assertThat(result.getSerdeClassName()).isEmpty();
+    }
+
     @Test
     public void testUpdateFunctionPreservesInputSpecWhenRepeatingInput() {
         String topic = "test_src";
