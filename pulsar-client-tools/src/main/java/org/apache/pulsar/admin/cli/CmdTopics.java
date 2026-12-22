@@ -52,6 +52,7 @@ import org.apache.pulsar.cli.converters.picocli.ByteUnitToIntegerConverter;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.apache.pulsar.client.admin.ListTopicsOptions;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.OffloadProcessStatus;
@@ -1523,8 +1524,8 @@ public class CmdTopics extends CmdBase {
         @Option(names = { "-lt", "--limitTime" },
                 description = "Time limit in second (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "non-positive number for disabling time limit.",
-                converter = TimeUnitToSecondsConverter.class)
-        private Long limitTimeInSec = -1L;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer limitTimeInSec = -1;
 
         @Option(names = { "-p", "--policy" },
                 description = "Retention policy to enforce when the limit is reached. Valid options are: "
@@ -1560,7 +1561,7 @@ public class CmdTopics extends CmdBase {
             String persistentTopic = validatePersistentTopic(topicName);
             getTopics().setBacklogQuota(persistentTopic,
                     BacklogQuota.builder().limitSize(limit)
-                            .limitTime(limitTimeInSec.intValue())
+                            .limitTime(limitTimeInSec)
                             .retentionPolicy(policy)
                             .build(),
                     backlogQuotaType);
@@ -1787,13 +1788,13 @@ public class CmdTopics extends CmdBase {
         @Option(names = { "-t", "--ttl" }, description = "Message TTL for topic in second "
                 + "(or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                 + "allowed range from 1 to Integer.MAX_VALUE", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long messageTTLInSecond;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer messageTTLInSecond;
 
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            getTopics().setMessageTTL(persistentTopic, messageTTLInSecond.intValue());
+            getTopics().setMessageTTL(persistentTopic, messageTTLInSecond);
         }
     }
 
@@ -2814,8 +2815,8 @@ public class CmdTopics extends CmdBase {
         @Option(names = {"--max-inactive-duration", "-t"}, description = "Max duration of topic inactivity "
                 + "in seconds, topics that are inactive for longer than this value will be deleted "
                 + "(eg: 1s, 10s, 1m, 5h, 3d)", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long maxInactiveDurationInSeconds;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer maxInactiveDurationInSeconds;
 
         @Option(names = { "--delete-mode", "-m" }, description = "Mode of delete inactive topic, Valid options are: "
                 + "[delete_when_no_subscriptions, delete_when_subscriptions_caught_up]", required = true)
@@ -2836,7 +2837,7 @@ public class CmdTopics extends CmdBase {
                         + "or delete_when_subscriptions_caught_up");
             }
             getTopics().setInactiveTopicPolicies(persistentTopic, new InactiveTopicPolicies(deleteMode,
-                    maxInactiveDurationInSeconds.intValue(), enableDeleteWhileInactive));
+                    maxInactiveDurationInSeconds, enableDeleteWhileInactive));
         }
     }
 
