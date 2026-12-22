@@ -1399,6 +1399,94 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
     }
 
     @Test(timeOut = 30000)
+    public void testCloseDuringDeleteAfterCursorLedgerWorkerShutdown() throws Exception {
+        @Cleanup("shutdownNow")
+        OrderedExecutor worker = OrderedExecutor.newBuilder().numThreads(1).name("cursor-worker").build();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl ml = factoryWithWorker(worker);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ml.open("late-seed-after-delete", defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Set<Long> before = new HashSet<>(bkc.getLedgers());
+        CompletableFuture<Void> seed = bkc.addEntryResponseGate();
+        CompletableFuture<Void> closing;
+        ResetCursorCallback reset = mock(ResetCursorCallback.class);
+        try {
+            cursor.asyncResetCursor(first, false, reset);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> bkc.getLedgerMap().values().stream()
+                    .anyMatch(lh -> !before.contains(lh.getId()) && lh.getLength() > 0));
+            closing = close(cursor);
+            ledger.deleteCursor(cursor.getName());
+            verify(reset).resetFailed(any(ManagedLedgerException.class), eq(first));
+            worker.shutdown();
+        } finally {
+            seed.complete(null);
+        }
+        closing.get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(before));
+        verifyNoMoreInteractions(reset);
+    }
+
+    @Test(dataProvider = "booleans", timeOut = 30000)
+    public void testCursorDeletionFinishesBeforeLedgerPublication(boolean deleteFails) throws Exception {
+        String name = "delete-before-publication";
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl ml = new ManagedLedgerFactoryImpl(store, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore metaStore, String ledgerName,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                return super.createManagedLedger(bk, spy(metaStore), ledgerName, config, ownershipChecker);
+            }
+        };
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ml.open(name, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Set<Long> before = new HashSet<>(bkc.getLedgers());
+        // During shutdown the DELETE callback can run as soon as the PUT releases it, before the
+        // successful PUT callback installs the ledger. Deliver the DELETE result inline to fix that order.
+        doAnswer(invocation -> {
+            MetaStoreCallback<Void> callback = invocation.getArgument(2);
+            if (deleteFails) {
+                callback.operationFailed(new MetaStoreException("delete failed"));
+            } else {
+                callback.operationComplete(null, null);
+            }
+            return null;
+        }).doCallRealMethod().when(ledger.getStore()).asyncRemoveCursor(eq(name), eq("cursor"), any());
+        CountDownLatch started = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        holdNextCursorPut(store, metadataStore, "/managed-ledgers/" + name + "/cursor", started, release);
+        DeleteCursorCallback delete = mock(DeleteCursorCallback.class);
+        ResetCursorCallback reset = mock(ResetCursorCallback.class);
+        CompletableFuture<Void> closing;
+        try {
+            cursor.asyncResetCursor(first, false, reset);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            closing = close(cursor);
+            ledger.asyncDeleteCursor(cursor.getName(), delete, first);
+        } finally {
+            release.complete(null);
+        }
+        closing.get(5, TimeUnit.SECONDS);
+        verify(reset).resetFailed(any(ManagedLedgerException.class), eq(first));
+        if (deleteFails) {
+            verify(delete).deleteCursorFailed(any(MetaStoreException.class), eq(first));
+            long referenced = readCursorInfo(ledger, cursor).getCursorsLedgerId();
+            assertThat(cursor.getCursorLedger()).isEqualTo(referenced);
+            assertThat(bkc.getLedgers()).contains(referenced);
+            ledger.deleteCursor(cursor.getName());
+        } else {
+            verify(delete).deleteCursorComplete(first);
+            assertThat(cursor.getCursorLedger()).isEqualTo(-1);
+        }
+        Awaitility.await().untilAsserted(() ->
+                assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(before));
+        verifyNoMoreInteractions(reset, delete);
+    }
+
+    @Test(timeOut = 30000)
     public void testCursorPublicationReturnsAfterFactoryShutdown() throws Exception {
         String name = "late-publication";
         String path = "/managed-ledgers/" + name + "/cursor";

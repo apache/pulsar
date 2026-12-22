@@ -220,6 +220,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     // Guard updates to the handle and its read-only flag with the cursor monitor.
     private boolean isCursorLedgerReadOnly = true;
+    // Guarded by the same monitor. DeletingFailed can mean either metadata or ledger deletion failed.
+    private boolean cursorMetadataDeleted;
     private boolean ledgerForceRecovery;
 
     // Stat of the cursor z-node
@@ -4031,8 +4033,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                                      CursorLedgerPublicationCallback callback) {
         // A closing cursor waits for an in-flight ledger switch to finish, so let that switch publish its ledger.
         if (state.isClosed() && state != State.Closing) {
-            ledger.getExecutor().execute(() -> callback.rejected(new MetaStoreException(
-                    new CursorAlreadyClosedException(name + " cursor already closed"))));
+            // The worker may already be stopped. Reject directly so cleanup can release the switch.
+            callback.rejected(new MetaStoreException(
+                    new CursorAlreadyClosedException(name + " cursor already closed")));
             return;
         }
 
@@ -5158,19 +5161,28 @@ public class ManagedCursorImpl implements ManagedCursor {
         CursorLedgerPublicationCallback publication = new CursorLedgerPublicationCallback() {
             @Override
             public void published(Stat stat) {
+                final LedgerHandle oldLedger;
+                final boolean oldLedgerReadOnly;
+                final boolean deleted;
+                synchronized (ManagedCursorImpl.this) {
+                    deleted = cursorMetadataDeleted;
+                    oldLedger = cursorLedger;
+                    oldLedgerReadOnly = isCursorLedgerReadOnly;
+                    if (!deleted) {
+                        cursorLedger = lh;
+                        isCursorLedgerReadOnly = false;
+                    }
+                }
+                if (deleted) {
+                    rejected(new MetaStoreException(
+                            new CursorAlreadyClosedException(name + " cursor already deleted")));
+                    return;
+                }
                 log.info()
                         .attr("ledgerId", lh.getId())
                         .attr("markDeletePosition", markDeletePosition)
                         .attr("readPosition", readPosition)
                         .log("Updated cursor with new ledger");
-                final LedgerHandle oldLedger;
-                final boolean oldLedgerReadOnly;
-                synchronized (ManagedCursorImpl.this) {
-                    oldLedger = cursorLedger;
-                    oldLedgerReadOnly = isCursorLedgerReadOnly;
-                    cursorLedger = lh;
-                    isCursorLedgerReadOnly = false;
-                }
                 if (oldLedgerReadOnly && oldLedger != null) {
                     ManagedLedgerImpl.closeReadHandleAsync(oldLedger, log);
                 }
@@ -5467,6 +5479,11 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void asyncDeleteCursorLedger() {
+        // A successful removal can overtake the PUT callback during shutdown. Either cleanup sees
+        // the installed handle, or the late publication must discard its own candidate.
+        synchronized (this) {
+            cursorMetadataDeleted = true;
+        }
         closeReadOnlyCursorLedger();
         // The cursor z-node has been removed, so it cannot reference a retained ledger anymore.
         deleteRetainedCursorLedgers();
