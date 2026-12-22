@@ -660,8 +660,9 @@ public class SinkConfigUtils {
         if (!isEmpty(pattern)) {
             ConsumerConfig spec = newConfig.getInputSpecs().get(pattern);
             if (spec == null || !spec.isRegexPattern()) {
-                // Supply the regex flag without changing an explicit spec shared with other inputs.
-                ConsumerConfig patternSpec = spec == null ? new ConsumerConfig()
+                // The stored spec is already cloned. Copy an explicit spec since other inputs may share it.
+                ConsumerConfig patternSpec = spec == null
+                        ? mergedConfig.getInputSpecs().getOrDefault(pattern, new ConsumerConfig())
                         : ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
                 patternSpec.setRegexPattern(true);
                 Map<String, ConsumerConfig> inputSpecs = new HashMap<>(newConfig.getInputSpecs());

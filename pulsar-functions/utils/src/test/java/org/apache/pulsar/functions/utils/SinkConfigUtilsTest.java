@@ -393,6 +393,19 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testTopicsPatternWithoutInputSpecKeepsExistingSettings() {
+        SinkConfig existing = createSinkConfig();
+        ConsumerConfig original = existing.getInputSpecs().get("test-input");
+        original.setReceiverQueueSize(20);
+        SinkConfig update = createSinkConfig();
+        update.setInputSpecs(null);
+        update.setTopicsPattern("test-input");
+
+        ConsumerConfig merged = SinkConfigUtils.validateUpdate(existing, update).getInputSpecs().get("test-input");
+        assertThat(merged).isEqualTo(original).isNotSameAs(original);
+    }
+
+    @Test
     public void testMergeDifferentInputSpec() {
         SinkConfig sinkConfig = createSinkConfig();
         sinkConfig.getInputSpecs().put("test-input", ConsumerConfig.builder().isRegexPattern(true)
