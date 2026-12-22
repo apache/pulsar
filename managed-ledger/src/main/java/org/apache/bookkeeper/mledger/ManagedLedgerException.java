@@ -46,6 +46,21 @@ public class ManagedLedgerException extends Exception {
         return new ManagedLedgerException(e);
     }
 
+    // A caller may recycle the endpoints before inspecting the failure or retrying the search.
+    private static Range<Position> snapshotRange(Range<Position> range) {
+        if (!range.hasLowerBound()) {
+            return range.hasUpperBound()
+                    ? Range.upTo(PositionFactory.create(range.upperEndpoint()), range.upperBoundType()) : range;
+        }
+        Position lower = PositionFactory.create(range.lowerEndpoint());
+        if (!range.hasUpperBound()) {
+            return Range.downTo(lower, range.lowerBoundType());
+        }
+        Position upper = PositionFactory.create(range.upperEndpoint());
+        return lower == range.lowerEndpoint() && upper == range.upperEndpoint()
+                ? range : Range.range(lower, range.lowerBoundType(), upper, range.upperBoundType());
+    }
+
     public static class MetaStoreException extends ManagedLedgerException {
         public MetaStoreException(Throwable t) {
             super(t);
@@ -181,8 +196,8 @@ public class ManagedLedgerException extends Exception {
         public FindPositionException(Stage stage, Position failedAt, Range<Position> remaining, Throwable cause) {
             super("Seek failed at " + failedAt + " during " + stage, cause);
             this.stage = stage;
-            this.failedAt = failedAt;
-            this.remaining = remaining;
+            this.failedAt = PositionFactory.create(failedAt);
+            this.remaining = snapshotRange(remaining);
         }
 
         /** @return the failed operation */
@@ -243,7 +258,7 @@ public class ManagedLedgerException extends Exception {
 
         public RangeChangedException(Range<Position> range, @Nullable Throwable cause) {
             super("Search range is no longer valid for seek in " + range, cause);
-            this.range = range;
+            this.range = snapshotRange(range);
         }
 
         /** @return the requested bounds, including any open or unbounded endpoints */

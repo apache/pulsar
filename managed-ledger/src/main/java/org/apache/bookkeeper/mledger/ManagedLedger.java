@@ -261,10 +261,14 @@ public interface ManagedLedger {
      *
      * <p/>This method is not-blocking.
      *
+     * <p>In the BookKeeper implementation, the cursor starts after the supplied entry if it already
+     * exists, or after the last confirmed entry if the supplied position is beyond it. A search's
+     * resume position can therefore be included or skipped depending on when the writer confirms it.
+     * To include a search result at {@code p}, pass {@link #getPreviousPosition(Position) getPreviousPosition(p)}.
+     *
      * @param startCursorPosition
-     *            the position where the cursor should be initialized, or null to start from the current latest entry.
-     *            When starting on a particular cursor position, the first entry to be returned will be the entry next
-     *            to the specified position
+     *            the requested cursor position, {@link PositionFactory#EARLIEST} to read from the beginning,
+     *            or {@code null} to start after the last confirmed entry
      * @return the new NonDurableCursor
      */
     ManagedCursor newNonDurableCursor(Position startCursorPosition) throws ManagedLedgerException;
@@ -714,14 +718,23 @@ public interface ManagedLedger {
 
     /**
      * Finds the first retained, confirmed entry in {@code range} for which {@code atOrAfterTarget}
-     * is true, without moving a cursor. Each call limits its probes to the requested range through
-     * the last confirmed entry captured at the start of the search. Later appends and ledger rollover
+     * is true, without moving a cursor. The candidates include every retained entry in the requested
+     * range through the last confirmed entry captured at the start of the search. Later appends and rollover
      * can affect where to resume, but cannot add a match to this search.
      *
      * <p>{@link SeekResult.Matched} identifies the first match. {@link SeekResult.Exhausted} gives
      * a resume point when all candidates preceded the target. Both report the full effective range,
      * including its first and last entries. {@link SeekResult.Empty} means there were no candidates.
      * Use {@link SeekResult#seekPosition()} when either a match or a resume point is acceptable.
+     *
+     * <p>The examples below move a cursor with {@link ManagedCursor#seek(Position)}. Pause new reads first.
+     * Use {@link ManagedCursor#cancelPendingReadRequest()} to cancel a read still waiting for entries
+     * and let any reads already in flight finish. An earlier read that completes after the seek can
+     * overwrite the new position. Resume reading once the seek completes.
+     *
+     * <p>Support for this operation can vary by managed ledger. For an unsupported ledger, the method
+     * returns a future that fails with {@link UnsupportedOperationException} without evaluating the
+     * predicate. This is the default behavior.
      *
      * <p>The predicate must be stable and monotone in position order, with zero or more false values
      * followed by zero or more true values. For example, given nondecreasing timestamps, use
@@ -774,8 +787,8 @@ public interface ManagedLedger {
      * reaches the search. Once a probe fails, the search stops without retrying or skipping it, even
      * if automatic skipping is enabled. See {@link ManagedLedgerException.FindPositionException} for
      * a bounded retry example and {@link ManagedLedgerException.RangeChangedException} for restarting
-     * after a change to the retained range. A closed or fenced managed ledger reports its corresponding
-     * lifecycle exception.
+     * after a change to the retained range. A managed ledger that supports the search reports the
+     * corresponding lifecycle exception if it is closed or fenced.
      *
      * <p>The search has no built-in overall timeout. A single-entry read timeout does not cover opening
      * an offloaded ledger. Range capture and cached probes can run on the calling thread before this
@@ -787,8 +800,8 @@ public interface ManagedLedger {
      * @param range position bounds, open, closed or unbounded. Endpoints need not identify existing entries.
      * @param atOrAfterTarget true when the entry is at or beyond the target
      * @return a future containing a non-null result, or an exceptional future on failure, including
-     *         {@link IllegalArgumentException} for null arguments and {@link UnsupportedOperationException}
-     *         for implementations that do not support this operation
+     *         {@link UnsupportedOperationException} if the operation is unsupported or
+     *         {@link IllegalArgumentException} for null arguments on a supported ledger
      */
     default CompletableFuture<SeekResult> asyncFindSeekPosition(
             Range<Position> range, Predicate<Entry> atOrAfterTarget) {

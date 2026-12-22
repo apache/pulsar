@@ -22,14 +22,18 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import com.google.common.collect.Range;
 import io.netty.buffer.ByteBuf;
 import java.time.Clock;
 import java.time.Duration;
@@ -45,8 +49,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -54,6 +62,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
@@ -77,6 +86,100 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         ManagedLedger shadowML = factory.open(name, config);
         assertTrue(shadowML instanceof ShadowManagedLedgerImpl);
         return (ShadowManagedLedgerImpl) shadowML;
+    }
+
+    @Test
+    public void testSeekPositionSearchIsUnsupportedOnShadowLedgers() throws Exception {
+        @Cleanup
+        var source = factory.open("source-seek", defaultConfig());
+        source.addEntry(new byte[]{1});
+        var shadow = openShadowManagedLedger("shadow-seek", source.getName());
+        try {
+            assertSeekUnsupported(shadow);
+        } finally {
+            shadow.close();
+        }
+        // The stored source property also identifies a shadow opened without a source in its config.
+        @Cleanup
+        var reopened = factory.open("shadow-seek", defaultConfig());
+        assertSeekUnsupported(reopened);
+    }
+
+    private static void assertSeekUnsupported(ManagedLedger ledger) {
+        var search = ledger.asyncFindSeekPosition(Range.all(), entry -> {
+            throw new AssertionError("A shadow ledger must not evaluate the seek predicate");
+        });
+        assertThatThrownBy(() -> search.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    public void readPastEmptyLedgerWhenShadowWriterLagsSource() throws Exception {
+        var sourceConfig = defaultConfig().setRetentionTime(-1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        sourceConfig.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        @Cleanup
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open("source-empty", sourceConfig);
+        Position first = source.addEntry(new byte[]{1});
+        var shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        var config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow = (ShadowManagedLedgerImpl) shadowFactory.open("shadow-empty", config);
+        @Cleanup
+        var cursor = shadow.openCursor("reader");
+
+        // Metadata still arrives when the shadow cannot open the latest source ledger.
+        OpenBuilder failedOpen = mock(OpenBuilder.class, RETURNS_SELF);
+        doReturn(CompletableFuture.failedFuture(BKException.create(BKException.Code.ReadException)))
+                .when(failedOpen).execute();
+        doReturn(failedOpen).when(shadowBookKeeper).newOpenLedgerOp();
+        source.getConfig().setMaxEntriesPerLedger(1);
+        source.rollCurrentLedgerIfFull();
+        source.getConfig().setMaxEntriesPerLedger(10);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                shadow.getLedgersInfo().lastKey() > first.getLedgerId());
+        long empty = shadow.getLedgersInfo().lastKey();
+
+        // The first append to the empty ledger fails and is retried on its replacement.
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        Position next = source.addEntry(new byte[]{2});
+        assertTrue(next.getLedgerId() > empty);
+        source.terminate();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                next.equals(shadow.getLastConfirmedEntry()) && shadow.getLedgersInfo().containsKey(next.getLedgerId()));
+        // Let the source metadata callback finish submitting the last open before allowing reads.
+        synchronized (shadow) {
+            assertEquals(shadow.getCurrentLedger().getId(), first.getLedgerId());
+            assertEquals(shadow.getLedgersInfo().get(empty).getEntries(), 0L);
+            doCallRealMethod().when(shadowBookKeeper).newOpenLedgerOp();
+        }
+
+        Position start = PositionFactory.create(empty, 0);
+        assertReadPastEmptyLedger(cursor, start);
+        var entries = ManagedLedgerUtils.readEntries(cursor, 1, PositionFactory.LATEST).get(5, TimeUnit.SECONDS);
+        try {
+            assertEquals(entries.stream().map(Entry::getPosition).toList(), List.of(next));
+        } finally {
+            entries.forEach(Entry::release);
+        }
+
+        // A failed open can remove the successor from the shadow's map after the source has confirmed it.
+        shadow.ledgers.remove(next.getLedgerId());
+        assertEquals(shadow.ledgers.lastKey().longValue(), empty);
+        assertReadPastEmptyLedger(cursor, start);
+    }
+
+    private static void assertReadPastEmptyLedger(ManagedCursor cursor, Position start) throws Exception {
+        cursor.seek(start);
+        assertTrue(cursor.hasMoreEntries());
+        // Bound the read so checkReadCompletion cannot keep resubmitting the same position on failure.
+        var entries = ManagedLedgerUtils.readEntries(cursor, 1, start).get(5, TimeUnit.SECONDS);
+        entries.forEach(Entry::release);
+        assertTrue(entries.isEmpty());
+        assertTrue(cursor.getReadPosition().compareTo(start) > 0, "Read stuck on empty ledger " + start);
     }
 
     @Test

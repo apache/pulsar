@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.EntryReadCountHandler;
@@ -65,6 +66,48 @@ import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
+
+    @Test
+    public void failedProbeKeepsItsPositionAndRetryRangeAfterRecycling() {
+        PositionRecyclable lower = PositionRecyclable.get(3, 0);
+        PositionRecyclable probe = PositionRecyclable.get(3, 2);
+        PositionRecyclable upper = PositionRecyclable.get(3, 5);
+        var cause = new IllegalStateException("Read failed");
+        FindPositionException failure;
+        try {
+            failure = new FindPositionException(Stage.READ, probe, Range.closed(lower, upper), cause);
+        } finally {
+            lower.recycle();
+            probe.recycle();
+            upper.recycle();
+        }
+
+        assertProbeFailure(failure, Stage.READ, PositionFactory.create(3, 2),
+                Range.closed(PositionFactory.create(3, 0), PositionFactory.create(3, 5)), cause);
+    }
+
+    @Test
+    public void rangeChangeKeepsTheRequestedBoundsAfterRecycling() {
+        PositionRecyclable lower = PositionRecyclable.get(3, 0);
+        PositionRecyclable upper = PositionRecyclable.get(4, 5);
+        RangeChangedException bounded;
+        RangeChangedException from;
+        RangeChangedException until;
+        try {
+            bounded = new RangeChangedException(Range.openClosed(lower, upper), null);
+            from = new RangeChangedException(Range.atLeast(lower), null);
+            until = new RangeChangedException(Range.lessThan(upper), null);
+        } finally {
+            lower.recycle();
+            upper.recycle();
+        }
+
+        Position first = PositionFactory.create(3, 0);
+        Position last = PositionFactory.create(4, 5);
+        assertThat(bounded.getRange()).isEqualTo(Range.openClosed(first, last));
+        assertThat(from.getRange()).isEqualTo(Range.atLeast(first));
+        assertThat(until.getRange()).isEqualTo(Range.lessThan(last));
+    }
 
     @Test
     public void failedReadCanBeRetriedWithoutSkippingTheFailedPosition() throws Exception {
@@ -344,6 +387,28 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
                 ManagedLedgerFencedException.class);
         assertThat(failure.getSuppressed()).hasSize(1);
         assertProbeFailure(failure.getSuppressed()[0], Stage.READ, first, Range.singleton(first), error);
+    }
+
+    @Test
+    public void fencingTakesPrecedenceOverReleasedReadHandles() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = openWithRollover("seek-fenced-handles");
+        Position first = source.addEntry(new byte[]{1});
+        source.addEntry(new byte[]{2});
+        Position last = source.addEntry(new byte[]{3});
+        assertThat(last.getLedgerId()).isNotEqualTo(first.getLedgerId());
+
+        ManagedLedgerImpl ledger = spy(source);
+        doAnswer(invocation -> {
+            ledger.setFenced();
+            ledger.asyncClose(mock(CloseCallback.class), null);
+            return invocation.callRealMethod();
+        }).when(ledger).getLedgerHandle(first.getLedgerId());
+
+        var search = ledger.asyncFindSeekPosition(Range.singleton(first), entry -> true);
+        ManagedLedgerFencedException failure = failureOf(search, ManagedLedgerFencedException.class);
+        assertThat(failure.getSuppressed()).hasSize(1);
+        assertThat(failure.getSuppressed()[0]).isInstanceOf(ManagedLedgerAlreadyClosedException.class);
     }
 
     @Test

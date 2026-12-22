@@ -3049,9 +3049,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>This implementation currently uses the default behavior for shadow managed ledgers.
+     * Their local metadata can omit a retained ledger before the last confirmed entry.
+     */
     @Override
     public CompletableFuture<SeekResult> asyncFindSeekPosition(
             Range<Position> range, Predicate<Entry> atOrAfterTarget) {
+        if (!ownsLedgerData()) {
+            return ManagedLedger.super.asyncFindSeekPosition(range, atOrAfterTarget);
+        }
         return OpFindSeekPosition.find(this, range, atOrAfterTarget);
     }
 
@@ -3171,9 +3180,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } else {
             LedgerInfo ledgerInfo = ledgers.get(ledgerId);
             if (ledgerInfo == null || ledgerInfo.getEntries() == 0) {
-                // Rollover publishes the new ledger in the map before switching the write handle.
-                // A reader at its first entry must not skip the ledger while it still looks empty.
-                if (ledgerInfo != null && currentLedger != null && ledgerId > currentLedger.getId()) {
+                // A local rollover publishes the ledger before switching the write handle.
+                // A shadow's handle can lag the source even after the empty ledger has closed.
+                if (ledgerInfo != null && currentLedger != null && ledgerId > currentLedger.getId()
+                        && ownsLedgerData()) {
                     opReadEntry.updateReadPosition(opReadEntry.readPosition);
                 } else {
                     opReadEntry.updateReadPosition(PositionFactory.create(ledgerId + 1, 0));
@@ -3623,7 +3633,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
         // Sample the writer first. A rollover after reading the confirmed tail must not make
         // that old tail look final and skip entries appended just before rollover.
-        LedgerHandle writer = currentLedger;
+        LedgerHandle writerAtStart = currentLedger;
         Position lastPosition = lastConfirmedEntry;
 
         if (ledger.getId() == lastPosition.getLedgerId()) {
@@ -3646,6 +3656,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .attr("readEntry", firstEntry)
                     .log("No more messages to read from ledger");
 
+            // A shadow follows the source's handle updates and has no local writer to protect.
+            LedgerHandle writer = ownsLedgerData() ? writerAtStart : currentLedger;
             if (writer == null || ledger.getId() != writer.getId()) {
                 // Cursor was placed past the end of one ledger, move it to the
                 // beginning of the next ledger

@@ -217,8 +217,15 @@ final class OpFindSeekPosition {
             return result;
         }
         Throwable cause = FutureUtil.unwrapCompletionException(error);
-        if (stage == Stage.READ && (cause instanceof ManagedLedgerAlreadyClosedException
-                || cause instanceof ManagedLedgerFencedException)) {
+        if (stage == Stage.READ && cause instanceof ManagedLedgerAlreadyClosedException) {
+            // Closing a fenced ledger releases its read handles but leaves the ledger fenced.
+            if (lifecycleFailure(ledger) instanceof ManagedLedgerFencedException fenced) {
+                fenced.addSuppressed(cause);
+                return CompletableFuture.failedFuture(fenced);
+            }
+            return CompletableFuture.failedFuture(error);
+        }
+        if (stage == Stage.READ && cause instanceof ManagedLedgerFencedException) {
             return CompletableFuture.failedFuture(error);
         }
         // Include the earliest known match. Excluding it could turn a match into a tail seek.

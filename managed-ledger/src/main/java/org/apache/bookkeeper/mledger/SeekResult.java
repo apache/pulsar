@@ -103,20 +103,25 @@ public sealed interface SeekResult {
      * }</pre>
      *
      * <ul>
-     *   <li>Pass the position directly to {@link ManagedCursor#seek(Position)}. Calling
-     *       {@link ManagedLedger#getNextValidPosition} on it can skip the first unread entry. The cursor
-     *       still respects its mark-delete position. A sequential read can cross a ledger boundary,
+     *   <li>Pause new reads, cancel any waiting read and let in-flight reads finish before calling
+     *       {@link ManagedCursor#seek(Position)}. Otherwise an earlier read can overwrite the new position.
+     *       Pass the position directly to {@code seek}. Calling {@link ManagedLedger#getNextValidPosition}
+     *       on it can skip the first unread entry. The cursor still respects its mark-delete position
+     *       and individual acknowledgments. A sequential read can cross a ledger boundary,
      *       but opening the old ledger can still fail. Subsequent cursor reads follow the cursor's
      *       configured policy for skipping non-recoverable data.</li>
-     *   <li>To continue an unbounded search after a miss, use {@code Range.atLeast(p)} with the returned
-     *       position {@code p} and the same predicate. If that search is empty, keep {@code p} and
-     *       wait for more entries before trying again. For a bounded search, check the original upper
-     *       bound before resuming. A miss may already have exhausted the requested range.</li>
+     *   <li>After {@link Exhausted}, continue with the same predicate from the resume position {@code p}.
+     *       With no upper bound, use {@code Range.atLeast(p)}. For a bounded request, stop if
+     *       {@code !range.contains(p)}. Otherwise use {@code range.intersection(Range.atLeast(p))}
+     *       with the original request range to preserve its upper bound. If the next search returns
+     *       {@link Empty}, keep {@code p} and wait for more entries before trying again.</li>
      *   <li>For a point read use {@link Matched#position()}. Passing a resume position to
      *       {@link ManagedLedger#asyncReadEntry} requests that exact coordinate and can fail.</li>
-     *   <li>{@link ManagedLedger#newNonDurableCursor(Position)} starts <em>after</em> a supplied entry.
-     *       To include an existing entry, pass its {@linkplain ManagedLedger#getPreviousPosition
-     *       previous position}.</li>
+     *   <li>In BookKeeper, {@link ManagedLedger#newNonDurableCursor(Position) newNonDurableCursor(p)}
+     *       starts after an existing entry at {@code p}. If {@code p} is beyond the confirmed tail,
+     *       it starts after that tail and may read {@code p} when it arrives. To include {@code p}
+     *       in either case, use {@code ledger.newNonDurableCursor(ledger.getPreviousPosition(p))}.
+     *       This does not prevent retention from removing entries.</li>
      *   <li>When converting to a Java Reader or Consumer message ID, use {@code startMessageIdInclusive()}
      *       to include the starting message. A batch may require additional filtering.</li>
      * </ul>

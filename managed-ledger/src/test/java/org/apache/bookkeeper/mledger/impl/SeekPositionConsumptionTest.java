@@ -143,12 +143,12 @@ public class SeekPositionConsumptionTest extends MockedBookKeeperTestCase {
         var previous = ledger.getCurrentLedger();
         roll(ledger, last);
         var next = ledger.getCurrentLedger();
+        Position resume = resumeAfter(ledger, last);
+        assertThat(resume).isEqualTo(PositionFactory.create(next.getId(), 0));
+        cursor.seek(resume);
         try {
             // Reproduce the interval between adding the ledger to the map and publishing its write handle.
             ledger.currentLedger = previous;
-            Position resume = resumeAfter(ledger, last);
-            assertThat(resume).isEqualTo(PositionFactory.create(next.getId(), 0));
-            cursor.seek(resume);
             assertThat(readOne(cursor)).isEmpty();
             assertThat(cursor.getReadPosition()).isEqualTo(resume);
         } finally {
