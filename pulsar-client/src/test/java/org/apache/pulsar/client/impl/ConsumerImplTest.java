@@ -61,6 +61,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -1390,6 +1391,92 @@ public class ConsumerImplTest {
         assertThatThrownBy(seek::join).hasCauseInstanceOf(PulsarClientException.ConnectException.class);
         // Only the subscribe
         verify(newCluster, times(1)).sendRequestWithId(any(), anyLong());
+    }
+
+    /**
+     * A seek interrupted by a cluster switch fails only once the subscribe on the new cluster is sent: a seek that the
+     * app retries from the failure reaches the new cluster after the subscribe.
+     */
+    @Test
+    public void testSeekRetriedFromClusterSwitchFailureIsSentAfterSubscribe() {
+        // The subscribe on the new cluster needs a schema
+        createConsumer(consumerConf, topic, null, Schema.BYTES);
+        PulsarClientImpl client = consumer.getClient();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(client.getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        // Without a connection, the seek waits for a retry that this test never runs
+        CompletableFuture<Void> retried = consumer.seekAsync(1L).exceptionallyCompose(e -> consumer.seekAsync(2L));
+
+        ClientCnx newCluster = ClientTestFixtures.mockClientCnx();
+        List<BaseCommand.Type> requests = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf cmd = invocation.getArgument(0);
+            requests.add(commandType(cmd));
+            cmd.release();
+            return CompletableFuture.completedFuture(null);
+        }).when(newCluster).sendRequestWithId(any(), anyLong());
+        when(client.getClusterGeneration()).thenReturn(1L);
+        consumer.connectionOpened(newCluster).join();
+
+        assertThat(requests).containsExactly(BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.SEEK);
+        retried.join();
+    }
+
+    /**
+     * The cleanup of a successful seek response from the previous cluster must not run on the new cluster's state: a
+     * cluster switch that comes while the cleanup drains the queue waits for it, and keeps the message of the new
+     * cluster that arrives after it.
+     */
+    @Test
+    public void testSeekResponseCleanupInterruptedByClusterSwitchKeepsMessagesOfNewCluster() {
+        // The subscribe on the new cluster needs a schema
+        createConsumer(consumerConf, topic, null, Schema.BYTES);
+        PulsarClientImpl client = consumer.getClient();
+        ClientCnx previousCluster = ClientTestFixtures.mockClientCnx();
+        CompletableFuture<ProducerResponse> seekResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return seekResponse;
+        }).when(previousCluster).sendRequestWithId(any(), anyLong());
+        consumer.setClientCnx(previousCluster);
+        @SuppressWarnings("unchecked")
+        MessageImpl<byte[]> messageOfPreviousCluster = mock(MessageImpl.class);
+        when(messageOfPreviousCluster.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
+        consumer.incomingMessages.offer(messageOfPreviousCluster);
+        ConsumerImpl<byte[]> seekingConsumer = spy(consumer);
+        CompletableFuture<Void> seek = seekingConsumer.seekAsync(1L);
+
+        ClientCnx newCluster = ClientTestFixtures.mockClientCnx();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(newCluster).sendRequestWithId(any(), anyLong());
+        when(client.getClusterGeneration()).thenReturn(1L);
+        @SuppressWarnings("unchecked")
+        MessageImpl<byte[]> messageOfNewCluster = mock(MessageImpl.class);
+        when(messageOfNewCluster.getMessageId()).thenReturn(new MessageIdImpl(1, 1, -1));
+        CompletableFuture<Void> switched = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            if (invocation.getArgument(0) == messageOfPreviousCluster && !switched.isDone()) {
+                // The cleanup is draining the queue: switch, and let the new cluster deliver a message
+                CompletableFuture.supplyAsync(() -> seekingConsumer.connectionOpened(newCluster))
+                        .thenCompose(subscribed -> subscribed)
+                        .thenRun(() -> seekingConsumer.incomingMessages.offer(messageOfNewCluster))
+                        .whenComplete((__, e) -> switched.complete(null));
+                try {
+                    switched.get(1, TimeUnit.SECONDS);
+                } catch (TimeoutException expected) {
+                    // The switch waits for the cleanup
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(seekingConsumer).discardIncomingMessage(any());
+
+        seekResponse.complete(null);
+        switched.join();
+
+        assertThat(seekingConsumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(seekingConsumer.incomingMessages.poll()).isSameAs(messageOfNewCluster);
     }
 
     @Test

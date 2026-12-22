@@ -143,8 +143,8 @@ public class AcknowledgementsGroupingTrackerTest {
             assertThat(tracker.isDuplicate(batch1)).isFalse();
 
             // Seek cleanup is repeated before the new connection is installed.
-            tracker.flushAndClean();
-            tracker.flushAndClean();
+            tracker.flushAndClean().run();
+            tracker.flushAndClean().run();
             assertThat(tracker.isDuplicate(cumulative)).isFalse();
             assertThat(tracker.isDuplicate(individual)).isFalse();
             assertThat(tracker.isDuplicate(batch0)).as("seek must allow replay of the acknowledged batch index")
@@ -205,7 +205,7 @@ public class AcknowledgementsGroupingTrackerTest {
 
             doReturn(null).when(resettingConsumer).getClientCnx();
             if (clean) {
-                tracker.flushAndClean();
+                tracker.flushAndClean().run();
             }
             // The replay creates a fresh batch ack set, and the application acknowledges index 1.
             tracker.addAcknowledgment(replayBatch1, AckType.Individual, Collections.emptyMap());

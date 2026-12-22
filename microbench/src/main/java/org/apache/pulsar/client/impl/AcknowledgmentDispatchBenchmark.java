@@ -93,7 +93,7 @@ public class AcknowledgmentDispatchBenchmark {
         }
         if ("insert".equals(pendingIds)) {
             // The disconnected flush does not serialize commands; clear bounds the pending set between groups.
-            tracker.flushAndClean();
+            tracker.flushAndClean().run();
         }
         return pending;
     }

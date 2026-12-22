@@ -637,12 +637,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     }
 
-    /**
-     * Send the pending acknowledgments if the consumer is subscribed, and drop the rest. Fails the receipts of the
-     * dropped ones on the calling thread, which must hold no lock their callbacks may need.
-     */
     @Override
-    public void flushAndClean() {
+    public Runnable flushAndClean() {
         flush();
         final CompletableFuture<Void> individualAckReceipt;
         final CompletableFuture<Void> cumulativeAckReceipt;
@@ -660,7 +656,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 previousBatchIndexAcks.clear();
             }
             if (!ackReceiptEnabled) {
-                return;
+                return () -> { };
             }
             // The flush handed the receipts of the sent acknowledgments to their requests
             individualAckReceipt = currentIndividualAckFuture;
@@ -670,10 +666,13 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         } finally {
             lock.writeLock().unlock();
         }
-        PulsarClientException.MessageAcknowledgeException e = new PulsarClientException.MessageAcknowledgeException(
-                "The acknowledgments were dropped before they were sent");
-        individualAckReceipt.completeExceptionally(e);
-        cumulativeAckReceipt.completeExceptionally(e);
+        return () -> {
+            PulsarClientException.MessageAcknowledgeException e =
+                    new PulsarClientException.MessageAcknowledgeException(
+                            "The acknowledgments were dropped before they were sent");
+            individualAckReceipt.completeExceptionally(e);
+            cumulativeAckReceipt.completeExceptionally(e);
+        };
     }
 
     @Override
