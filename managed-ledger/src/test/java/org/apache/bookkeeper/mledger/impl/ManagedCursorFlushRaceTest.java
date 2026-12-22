@@ -18,21 +18,33 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -149,5 +161,78 @@ public class ManagedCursorFlushRaceTest extends MockedBookKeeperTestCase {
         }
         throw new AssertionError("The ack thread never reached updateLastMarkDeleteEntryToLatest. Ack stack: "
                 + Arrays.toString(ackThread.getStackTrace()) + ", ack failure: " + ackFailure.get());
+    }
+
+    @DataProvider
+    public static Object[][] throttledAckScenarios() {
+        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "throttledAckScenarios", timeOut = 30000)
+    public void testRecoveryAfterFlushDuringThrottledAck(boolean individualAck, boolean initiallyDirty)
+            throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0.001);
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        ManagedLedger ledger = factory.open("flush-during-throttled-ack", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = spy(ledger.addEntry(new byte[] {1}));
+        Position second = ledger.addEntry(new byte[] {2});
+        Position batch = ledger.addEntry(new byte[] {3});
+        Map<String, Long> firstProperties = Map.of("version", 1L);
+        Map<String, Long> expectedProperties = individualAck ? firstProperties : Map.of("version", 2L);
+
+        // Consume the only permit. A partial batch ACK dirties the cursor without moving its position.
+        cursor.markDelete(first, firstProperties);
+        if (initiallyDirty) {
+            cursor.delete(AckSetStateUtil.createPositionWithAckSet(
+                    batch.getLedgerId(), batch.getEntryId(), new long[] {2L}));
+        }
+        assertThat(cursor.isDirty()).isEqualTo(initiallyDirty);
+
+        // Stop inside the queue lock after the cursor advances but before it publishes the deferred entry.
+        CompletableFuture<Void> publishing = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            if (Thread.holdsLock(cursor.pendingMarkDeleteOps)) {
+                publishing.complete(null);
+                resume.get(5, TimeUnit.SECONDS);
+            }
+            return invocation.callRealMethod();
+        }).when(first).compareTo(second);
+
+        FutureTask<Void> ack = new FutureTask<>(() -> {
+            if (individualAck) {
+                cursor.delete(second);
+            } else {
+                cursor.markDelete(second, expectedProperties);
+            }
+            return null;
+        });
+        new DefaultThreadFactory("throttled-ack").newThread(ack).start();
+        try {
+            publishing.get(5, TimeUnit.SECONDS);
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(second);
+            cursor.flush();
+        } finally {
+            resume.complete(null);
+        }
+        ack.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
+        assertThat(cursor.isDirty()).as("The throttled ACK still needs a flush").isTrue();
+
+        cursor.setThrottleMarkDelete(0);
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> second.equals(cursor.getPersistentMarkDeletedPosition()));
+
+        // Recover before close can persist the in-memory state and mask a lost flush.
+        @Cleanup("shutdown")
+        ManagedLedgerFactory recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledger.getName(), config).openCursor("sub");
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(second);
+        assertThat(recovered.getProperties()).isEqualTo(expectedProperties);
+        if (initiallyDirty) {
+            assertThat(recovered.getBatchPositionAckSet(batch)).containsExactly(2L);
+        }
     }
 }
