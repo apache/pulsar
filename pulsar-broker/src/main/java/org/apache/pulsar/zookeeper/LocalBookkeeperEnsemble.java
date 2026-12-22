@@ -332,8 +332,10 @@ public class LocalBookkeeperEnsemble {
         // stream storage port
         conf.setProperty("storageserver.grpc.port", streamStoragePort);
 
-        // storage server settings
-        conf.setProperty("storage.range.store.dirs", bkDataDirName + "/ranges/data");
+        // Temporary ensembles must not share a RocksDB range store.
+        String rangeStoreDir = isNotBlank(bkDataDirName)
+                ? bkDataDirName + "/ranges/data" : createTempDirectory("bk-ranges").getPath();
+        conf.setProperty("storage.range.store.dirs", rangeStoreDir);
 
         // initialize the stream storage metadata
         ClusterInitializer initializer = new ZkClusterInitializer(zkServers);
@@ -346,9 +348,12 @@ public class LocalBookkeeperEnsemble {
 
         this.streamStorage = new StreamStorageLifecycleComponent(bkConf, NullStatsLogger.INSTANCE);
         this.streamStorage.start();
-        log.debug().attr("port", streamStoragePort).log("Local BK stream storage started (port: )");
+        log.info().attr("port", streamStoragePort).attr("rangeStoreDir", rangeStoreDir)
+                .log("Looking up the default Stream Storage namespace");
+        initializeDefaultNamespace();
+    }
 
-        // create a default namespace
+    private void initializeDefaultNamespace() throws Exception {
         try (StorageAdminClient admin = StorageClientBuilder.newBuilder()
              .withSettings(StorageClientSettings.newBuilder()
                  .serviceUri("bk://localhost:" + streamStoragePort)
