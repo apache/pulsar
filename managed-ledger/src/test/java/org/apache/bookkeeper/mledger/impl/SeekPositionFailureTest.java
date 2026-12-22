@@ -24,6 +24,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -34,6 +36,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,7 +56,9 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedE
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.RangeChangedException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.SeekResult;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
@@ -416,6 +421,75 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
         }), ManagedLedgerFencedException.class);
         assertThat(failure.getSuppressed()).hasSize(1);
         assertProbeFailure(failure.getSuppressed()[0], Stage.EVALUATE, first, Range.closed(first, last), error);
+    }
+
+    @Test
+    public void captureCannotSkipAMatchDuringTrimRollback() throws Exception {
+        checkTrimRollback(false);
+    }
+
+    @Test
+    public void successorCannotSkipALedgerDuringTrimRollback() throws Exception {
+        checkTrimRollback(true);
+    }
+
+    private void checkTrimRollback(boolean resume) throws Exception {
+        MetaStore store = mock(MetaStore.class);
+        var failure = new IllegalStateException("synchronous trim submission failure");
+        doThrow(failure).when(store).asyncUpdateLedgerIds(any(), any(), any(), any());
+        @Cleanup
+        ManagedLedgerImpl ledger = spy(new ManagedLedgerImpl(
+                factory, bkc, store, defaultConfig(), factory.scheduledExecutor, "seek-trim-rollback"));
+        Position first = PositionFactory.create(3, 0);
+        Position target = PositionFactory.create(4, 0);
+        Position last = PositionFactory.create(5, 0);
+        var middle = spy(new LedgerInfo().setLedgerId(4).setEntries(1));
+        ledger.ledgers.put(3L, new LedgerInfo().setLedgerId(3).setEntries(1));
+        ledger.ledgers.put(4L, middle);
+        ledger.ledgers.put(5L, new LedgerInfo().setLedgerId(5).setEntries(1));
+        ledger.lastConfirmedEntry = last;
+        doAnswer(invocation -> {
+            assertThat(Thread.holdsLock(ledger)).as("read under the ledger monitor").isFalse();
+            ReadEntryCallback callback = invocation.getArgument(1);
+            callback.readEntryComplete(entryAt(invocation.getArgument(0)), invocation.getArgument(2));
+            return null;
+        }).when(ledger).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
+
+        Predicate<Entry> reached = entry -> {
+            assertThat(Thread.holdsLock(ledger)).as("predicate under the ledger monitor").isFalse();
+            return entry.getPosition().compareTo(target) >= 0;
+        };
+        FutureTask<CompletableFuture<SeekResult>> seek;
+        SeekResult expected;
+        if (resume) {
+            // Capture before trimming, then finish the last probe during rollback.
+            var read = holdRead(ledger, first);
+            var search = ledger.asyncFindSeekPosition(Range.singleton(first), reached);
+            var complete = read.get(5, TimeUnit.SECONDS);
+            seek = new FutureTask<>(() -> {
+                complete.accept(entryAt(first));
+                return search;
+            });
+            expected = new SeekResult.Exhausted(target, Range.singleton(first));
+        } else {
+            seek = new FutureTask<>(() -> ledger.asyncFindSeekPosition(Range.all(), reached));
+            expected = new SeekResult.Matched(target, Range.closed(first, last));
+        }
+
+        // Pause the real rollback after restoring ledger 3, just before putting ledger 4 back.
+        doAnswer(invocation -> {
+            if (Thread.holdsLock(ledger) && ledger.ledgers.containsKey(3L) && !ledger.ledgers.containsKey(4L)) {
+                Thread worker = new Thread(seek);
+                worker.start();
+                Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                        .until(() -> seek.isDone() || worker.getState() == Thread.State.BLOCKED);
+            }
+            return invocation.callRealMethod();
+        }).when(middle).getLedgerId();
+        var trim = new CompletableFuture<Void>();
+        ledger.internalTrimLedgers(true, trim);
+        assertThat(failureOf(trim, IllegalStateException.class)).isSameAs(failure);
+        assertResult(seek.get(5, TimeUnit.SECONDS), expected);
     }
 
     @Test

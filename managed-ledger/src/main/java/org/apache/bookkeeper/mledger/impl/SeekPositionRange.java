@@ -45,7 +45,11 @@ final class SeekPositionRange {
     private final Position last;
 
     SeekPositionRange(ManagedLedgerImpl ledger, Range<Position> range) throws RangeChangedException {
-        size = capture(ledger, range);
+        // A failed trim restores its prefix one ledger at a time under this monitor.
+        // Both endpoints can be present while an intermediate ledger is still missing.
+        synchronized (ledger) {
+            size = capture(ledger, range);
+        }
         last = spans.isEmpty() ? null : spans.get(spans.size() - 1).positionAt(size - 1);
     }
 
@@ -165,14 +169,17 @@ final class SeekPositionRange {
     Position successor(ManagedLedgerImpl ledger) {
         // Anchor the successor to the captured entry. A live "next valid" lookup can fall back
         // to a newer confirmed tail if a replacement ledger is published during the lookup.
-        NavigableMap<Long, LedgerInfo> ledgers = ledger.getLedgersInfo();
-        Long nextLedger = ledgers.higherKey(last.getLedgerId());
-        if (nextLedger != null) {
-            // Seeing the next ledger guarantees that the previous ledger's entry count is final.
-            // Entries appended there before rollover must still be read first.
-            LedgerInfo sealed = ledgers.get(last.getLedgerId());
-            if (sealed != null && last.getEntryId() == sealed.getEntries() - 1) {
-                return PositionFactory.create(nextLedger, 0);
+        // A partial trim rollback can also hide the immediate successor from higherKey.
+        synchronized (ledger) {
+            NavigableMap<Long, LedgerInfo> ledgers = ledger.getLedgersInfo();
+            Long nextLedger = ledgers.higherKey(last.getLedgerId());
+            if (nextLedger != null) {
+                // Seeing the next ledger guarantees that the previous ledger's entry count is final.
+                // Entries appended there before rollover must still be read first.
+                LedgerInfo sealed = ledgers.get(last.getLedgerId());
+                if (sealed != null && last.getEntryId() == sealed.getEntries() - 1) {
+                    return PositionFactory.create(nextLedger, 0);
+                }
             }
         }
         return last.getNext();
