@@ -186,8 +186,6 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             readBatchSize = newReadBatchSize;
         }
 
-        readFailureBackoff.reduceToHalf();
-
         Consumer currentConsumer = getActiveConsumer();
 
         if (isKeyHashRangeFiltered) {
@@ -205,6 +203,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
 
         if (currentConsumer == null || readConsumer != currentConsumer || topic.isTransferring()) {
+            readFailureBackoff.reduceToHalf();
             // Active consumer has changed since the read request has been issued, or the topic is being transferred to
             // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
             if (log.isDebugEnabled()) {
@@ -239,6 +238,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 recoverFromFilterFailure(entries, currentConsumer);
                 return;
             }
+            // Filter failures retry with the same backoff as read failures.
+            readFailureBackoff.reduceToHalf();
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
         }
     }

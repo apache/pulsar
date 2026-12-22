@@ -19,14 +19,19 @@
 package org.apache.pulsar.broker.service.persistent;
 
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import io.netty.util.concurrent.Promise;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -42,6 +47,8 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
@@ -54,11 +61,13 @@ import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -202,6 +211,92 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
             config.setDispatcherReadFailureBackoffInitialTimeInMs(originalInitialTimeInMs);
         }
         admin.topics().delete(topicName, false);
+    }
+
+    @DataProvider
+    public static Object[][] singleActiveConsumerTypes() {
+        return new Object[][] {{CommandSubscribe.SubType.Exclusive}, {CommandSubscribe.SubType.Failover}};
+    }
+
+    @Test(dataProvider = "singleActiveConsumerTypes")
+    public void testRepeatedFilterFailuresIncreaseRetryDelay(CommandSubscribe.SubType type) throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        try {
+            admin.topics().createSubscription(topicName, "s1", MessageId.earliest);
+            PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+            ManagedCursor cursor = mock(ManagedCursor.class);
+            Consumer consumer = mock(Consumer.class);
+            when(consumer.getAvgMessagesPerEntry()).thenReturn(1);
+            List<Long> delays = new ArrayList<>();
+            var dispatcher = new PersistentDispatcherSingleActiveConsumer(cursor, type, 0, topic,
+                    topic.getSubscription("s1")) {
+                private boolean failFilter;
+
+                void completeRead(long entryId, boolean failFilter) throws Exception {
+                    this.failFilter = failFilter;
+                    EntryImpl entry = EntryImpl.createWithRetainedDuplicate(PositionFactory.create(1, entryId),
+                            Unpooled.EMPTY_BUFFER, null, new MessageMetadata());
+                    // The read callback is private: no read was issued, so the current read epoch is 0.
+                    Method readEntriesComplete = PersistentDispatcherSingleActiveConsumer.class.getDeclaredMethod(
+                            "readEntriesComplete", List.class, Consumer.class, long.class, long.class);
+                    readEntriesComplete.setAccessible(true);
+                    readEntriesComplete.invoke(this, List.of(entry), consumer, DEFAULT_CONSUMER_EPOCH, 0L);
+                    assertThat(entry.refCnt()).isZero();
+                }
+
+                @Override
+                protected void scheduleReadOnActiveConsumer() {
+                    // Drive read completions synchronously.
+                }
+
+                @Override
+                protected EntryFilter.FilterResult runFiltersForEntry(List<EntryFilter> filters, Entry entry,
+                        MessageMetadata metadata, Consumer consumer) {
+                    if (failFilter) {
+                        throw new IllegalStateException("filter failed");
+                    }
+                    return EntryFilter.FilterResult.ACCEPT;
+                }
+
+                @Override
+                void scheduleReadEntriesWithDelay(Consumer consumer, long delay) {
+                    delays.add(delay);
+                }
+
+                @Override
+                protected void dispatchEntriesToConsumer(Consumer consumer, List<Entry> entries,
+                        EntryBatchSizes batchSizes, EntryBatchIndexesAcks indexesAcks, SendMessageInfo info,
+                        long epoch) {
+                    entries.forEach(Entry::release);
+                    batchSizes.recyle();
+                    indexesAcks.recycle();
+                }
+            };
+            dispatcher.addConsumer(consumer).join();
+
+            for (int i = 0; i < 4; i++) {
+                dispatcher.completeRead(1, true);
+            }
+            verify(cursor, times(4)).seek(PositionFactory.create(1, 1), false);
+
+            // A successful retry halves the backoff for the next failure.
+            dispatcher.completeRead(1, false);
+            dispatcher.completeRead(2, true);
+            verify(cursor).seek(PositionFactory.create(1, 2), false);
+
+            long initial = getConfig().getDispatcherReadFailureBackoffInitialTimeInMs();
+            long max = getConfig().getDispatcherReadFailureBackoffMaxTimeInMs();
+            long[] expected = {initial, initial * 2, max, max, max / 2};
+            assertThat(delays).hasSize(expected.length);
+            for (int i = 0; i < expected.length; i++) {
+                // Backoff.next() subtracts up to 10% jitter, but never goes below the initial delay.
+                assertThat(delays.get(i)).as("retry %s in %s", i + 1, delays)
+                        .isBetween(Math.max(initial, expected[i] - expected[i] / 10), expected[i]);
+            }
+        } finally {
+            admin.topics().delete(topicName, false);
+        }
     }
 
     @Test
