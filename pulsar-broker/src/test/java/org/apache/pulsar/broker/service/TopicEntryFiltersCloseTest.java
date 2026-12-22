@@ -19,6 +19,8 @@
 package org.apache.pulsar.broker.service;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
@@ -26,15 +28,25 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.expectThrows;
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentSubscription;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.plugin.EntryFilter;
@@ -47,10 +59,12 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.EntryFilters;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -77,6 +91,136 @@ public class TopicEntryFiltersCloseTest extends ProducerConsumerBase {
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @DataProvider
+    public Object[][] topicDomains() {
+        return new Object[][] {{"persistent"}, {"non-persistent"}};
+    }
+
+    private Subscription createSubscription(String domain, EntryFilter filter) throws Exception {
+        String name = newTopicName().replace("persistent://", domain + "://");
+        admin.lookups().lookupTopic(name);
+        AbstractTopic topic = (AbstractTopic) pulsar.getBrokerService().getOrCreateTopic(name).get();
+        topic.entryFilters = Pair.of("test", List.of(filter));
+        Subscription sub;
+        if (topic instanceof PersistentTopic persistent) {
+            PersistentSubscription subscription = mock(PersistentSubscription.class);
+            persistent.getSubscriptions().put("sub", subscription);
+            sub = subscription;
+        } else {
+            NonPersistentSubscription subscription = mock(NonPersistentSubscription.class);
+            ((NonPersistentTopic) topic).getSubscriptions().put("sub", subscription);
+            sub = subscription;
+        }
+        when(sub.getTopic()).thenReturn(topic);
+        return sub;
+    }
+
+    @Test(dataProvider = "topicDomains", timeOut = 60_000)
+    public void testEntryFiltersRemainUsableUntilSubscriptionsClose(String domain) throws Exception {
+        EntryFilter filter = mock(EntryFilter.class);
+        Subscription sub = createSubscription(domain, filter);
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        when(sub.close(eq(true), any())).thenReturn(drained);
+        EntryFilterSupport dispatcher = new EntryFilterSupport(sub);
+        CompletableFuture<Void> closing = sub.getTopic().close(false);
+        try {
+            verify(sub).close(eq(true), any());
+            assertFalse(closing.isDone());
+            verify(filter, never()).close();
+            assertEquals(dispatcher.runFiltersForEntry(null, null, null), EntryFilter.FilterResult.ACCEPT);
+            verify(filter).filterEntry(any(), any());
+        } finally {
+            drained.complete(null);
+            closing.get(30, TimeUnit.SECONDS);
+        }
+        verify(filter).close();
+    }
+
+    @DataProvider
+    public Object[][] closeModes() {
+        return new Object[][] {
+                {"persistent", true, false}, {"non-persistent", true, false},
+                {"persistent", true, true}, {"non-persistent", true, true},
+                {"persistent", false, false}, {"non-persistent", false, false}
+        };
+    }
+
+    @Test(dataProvider = "closeModes", timeOut = 60_000)
+    public void testActiveBatchOutlivesClose(String domain, boolean disconnect, boolean force) throws Exception {
+        EntryFilter filter = mock(EntryFilter.class);
+        Subscription sub = createSubscription(domain, filter);
+        AbstractTopic topic = (AbstractTopic) sub.getTopic();
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        when(sub.close(eq(disconnect), any())).thenReturn(drained);
+        if (!force) {
+            drained.complete(null);
+        }
+        AbstractBaseDispatcher dispatcher = mock(AbstractBaseDispatcher.class,
+                withSettings().useConstructor(sub, conf).defaultAnswer(CALLS_REAL_METHODS));
+        IllegalArgumentException failure = new IllegalArgumentException("filter failed");
+        when(filter.filterEntry(any(), any())).thenAnswer(invocation -> {
+            // Complete shutdown inside the batch. Even a failed batch must release the filters on exit.
+            topic.close(disconnect, force).get(30, TimeUnit.SECONDS);
+            verify(filter, never()).close();
+            throw failure;
+        });
+        try {
+            assertSame(expectThrows(IllegalArgumentException.class, () -> dispatcher.filterEntriesForConsumer(
+                    new MessageMetadata[1], 0, List.of(mock(Entry.class)), null, null, null, null, false, null)),
+                    failure);
+        } finally {
+            drained.complete(null);
+        }
+        verify(filter).close();
+        // A refresh that publishes after shutdown must not let a late caller use the closed list.
+        dispatcher.refreshEntryFilters();
+        expectThrows(IllegalStateException.class, () -> dispatcher.runFiltersForEntry(null, null, null));
+        verify(filter).filterEntry(any(), any());
+        if (!disconnect) {
+            when(sub.disconnect(any())).thenReturn(CompletableFuture.completedFuture(null));
+            topic.close(true, true).get(30, TimeUnit.SECONDS);
+            verify(filter).close();
+        }
+    }
+
+    @Test(dataProvider = "topicDomains", timeOut = 60_000)
+    public void testLateRefreshAfterPolicySwap(String domain) throws Exception {
+        Subscription sub = createSubscription(domain, mock(EntryFilter.class));
+        AbstractTopic topic = (AbstractTopic) sub.getTopic();
+        when(sub.close(eq(true), any())).thenReturn(CompletableFuture.completedFuture(null));
+        EntryFilterSupport pending = new EntryFilterSupport(sub);
+        // Model the interval between publishing a new policy and refreshing the last dispatcher.
+        EntryFilter replacement = mock(EntryFilter.class);
+        topic.entryFilters = Pair.of("replacement", List.of(replacement));
+        EntryFilterSupport refreshed = new EntryFilterSupport(sub);
+        when(replacement.filterEntry(any(), any())).thenAnswer(invocation -> {
+            topic.close(false).get(30, TimeUnit.SECONDS);
+            pending.refreshEntryFilters();
+            assertSame(pending.entryFilters, topic.getEntryFilters());
+            verify(replacement, never()).close();
+            expectThrows(IllegalStateException.class, () -> pending.runFiltersForEntry(null, null, null));
+            return EntryFilter.FilterResult.ACCEPT;
+        });
+        assertEquals(refreshed.runFiltersForEntry(null, null, null), EntryFilter.FilterResult.ACCEPT);
+        verify(replacement).close();
+        verify(replacement).filterEntry(any(), any());
+    }
+
+    @Test(dataProvider = "topicDomains", timeOut = 60_000)
+    public void testFailedClosePreservesEntryFilters(String domain) throws Exception {
+        EntryFilter filter = mock(EntryFilter.class);
+        Subscription sub = createSubscription(domain, filter);
+        EntryFilterSupport dispatcher = new EntryFilterSupport(sub);
+        when(sub.close(eq(true), any())).thenReturn(CompletableFuture.failedFuture(new IOException("close failed")))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        expectThrows(ExecutionException.class, () -> sub.getTopic().close(false).get(30, TimeUnit.SECONDS));
+        verify(filter, never()).close();
+        dispatcher.runFiltersForEntry(null, null, null);
+        verify(filter).filterEntry(any(), any());
+        sub.getTopic().close(false).get(30, TimeUnit.SECONDS);
+        verify(filter).close();
     }
 
     /** A provider whose filters are mocks, remembered by the filter name they were loaded for. */

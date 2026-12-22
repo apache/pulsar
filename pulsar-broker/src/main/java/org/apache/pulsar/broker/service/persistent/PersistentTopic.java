@@ -2146,24 +2146,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         shadowReplicators.forEach((__, replicator) -> futures.add(replicator.terminate()));
         if (closeType != CloseTypes.transferring) {
             futures.add(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(
-                brokerService.getPulsar(), topic).thenAccept(lookupData -> {
-                    producers.values().forEach(producer -> futures.add(producer.disconnect(lookupData)));
+                brokerService.getPulsar(), topic).thenCompose(lookupData -> {
+                    List<CompletableFuture<Void>> clients = new ArrayList<>();
+                    producers.values().forEach(producer -> clients.add(producer.disconnect(lookupData)));
                     // Topics unloaded due to the ExtensibleLoadManager undergo closing twice: first with
                     // disconnectClients = false, second with disconnectClients = true. The check below identifies the
                     // cases when Topic.close is called outside the scope of the ExtensibleLoadManager. In these
                     // situations, we must pursue the regular Subscription.close, as Topic.close is invoked just once.
                     if (isTransferring()) {
-                        subscriptions.forEach((s, sub) -> futures.add(sub.disconnect(lookupData)));
+                        subscriptions.forEach((s, sub) -> clients.add(sub.disconnect(lookupData)));
                     } else {
-                        subscriptions.forEach((s, sub) -> futures.add(sub.close(true, lookupData)));
+                        subscriptions.forEach((s, sub) -> clients.add(sub.close(true, lookupData)));
                     }
+                    return FutureUtil.waitForAll(clients);
                 }
             ));
         } else {
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
-
-        closeEntryFilters();
 
         if (topicCompactionService != null) {
             try {
@@ -2196,6 +2196,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         Runnable closeLedgerAfterCloseClients = (() -> ledger.asyncClose(new CloseCallback() {
             @Override
             public void closeComplete(Object ctx) {
+                closeEntryFilters();
                 if (closeType != CloseTypes.transferring) {
                     // Everything is now closed, remove the topic from map
                     disposeTopic(closeFuture);
@@ -2209,11 +2210,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 log.error()
                         .exception(exception)
                         .log("Failed to close managed ledger, proceeding anyway.");
-                if (closeType != CloseTypes.transferring) {
-                    disposeTopic(closeFuture);
-                } else {
-                    closeFuture.complete(null);
-                }
+                closeComplete(ctx);
             }
         }, null));
 

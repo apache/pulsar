@@ -102,12 +102,26 @@ public class EntryFilterSupport {
     public EntryFilter.FilterResult runFiltersForEntry(FilterContext context, Entry entry,
                                                        MessageMetadata msgMetadata, Consumer consumer) {
         final List<EntryFilter> filters = entryFilters;
-        if (hasFilter) {
-            fillContext(context, msgMetadata, subscription, consumer);
-            return getFilterResult(context, entry, filters);
-        } else {
+        if (filters.isEmpty()) {
             return EntryFilter.FilterResult.ACCEPT;
         }
+        AbstractTopic topic = acquireEntryFilterBatch();
+        try {
+            fillContext(context, msgMetadata, subscription, consumer);
+            return getFilterResult(context, entry, filters);
+        } finally {
+            if (topic != null) {
+                topic.releaseEntryFilterBatch();
+            }
+        }
+    }
+
+    protected AbstractTopic acquireEntryFilterBatch() {
+        if (subscription.getTopic() instanceof AbstractTopic topic) {
+            topic.acquireEntryFilterBatch();
+            return topic;
+        }
+        return null;
     }
 
     private void fillContext(FilterContext context, MessageMetadata msgMetadata,
