@@ -29,6 +29,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.Codec;
 
@@ -58,30 +59,27 @@ public class ShadowReplicator extends PersistentReplicator {
     protected boolean replicateEntries(List<Entry> entries, InFlightTask inFlightTask) {
         boolean atLeastOneMessageSentForReplication = false;
 
-        try {
-            // This flag is set to true when we skip at least one local message,
-            // in order to skip remaining local messages.
-            boolean skipRemainingMessages = false;
-            for (int i = 0; i < entries.size(); i++) {
-                Entry entry = entries.get(i);
+        // This flag is set to true when we skip at least one local message,
+        // in order to skip remaining local messages.
+        boolean skipRemainingMessages = false;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            MessageImpl msg = null;
+            boolean handedToProducer = false;
+            try {
                 // Skip the messages since the replicator need to fetch the schema info to replicate the schema to the
                 // remote cluster. Rewind the cursor first and continue the message read after fetched the schema.
                 if (skipRemainingMessages) {
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
                     continue;
                 }
                 int length = entry.getLength();
                 ByteBuf headersAndPayload = entry.getDataBuffer();
-                MessageImpl msg;
                 try {
                     msg = MessageImpl.deserializeMetadataWithEmptyPayload(headersAndPayload);
                 } catch (Throwable t) {
                     log.error("[{}] Failed to deserialize message at {} (buffer size: {}): {}", replicatorId,
                             entry.getPosition(), length, t.getMessage(), t);
                     cursor.asyncDelete(entry.getPosition(), this, entry.getPosition());
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
                     continue;
                 }
 
@@ -92,13 +90,12 @@ public class ShadowReplicator extends PersistentReplicator {
                                 replicatorId, entry.getPosition(), msg.getReplicateTo());
                     }
                     cursor.asyncDelete(entry.getPosition(), this, entry.getPosition());
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
-                    msg.recycle();
                     continue;
                 }
 
-                if (STATE_UPDATER.get(this) != State.Started || inFlightTask.isSkipReadResultDueToCursorRewind()) {
+                ProducerImpl producer = this.producer;
+                if (STATE_UPDATER.get(this) != State.Started || producer == null
+                        || inFlightTask.isSkipReadResultDueToCursorRewind()) {
                     // The producer is not ready yet after having stopped/restarted. Drop the message because it will
                     // recovered when the producer is ready
                     if (log.isDebugEnabled()) {
@@ -106,9 +103,11 @@ public class ShadowReplicator extends PersistentReplicator {
                                 replicatorId, entry.getPosition());
                     }
                     skipRemainingMessages = true;
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
-                    msg.recycle();
+                    if (producer == null && !inFlightTask.isSkipReadResultDueToCursorRewind()) {
+                        // A disconnect cleared the producer during this batch. Nothing else rewinds the cursor.
+                        beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Disconnecting);
+                        doRewindCursorAndDelayReadRetry();
+                    }
                     continue;
                 }
 
@@ -128,12 +127,28 @@ public class ShadowReplicator extends PersistentReplicator {
                 headersAndPayload.retain();
 
                 // Increment pending messages for messages produced locally
+                // From here on, the send callback gives back the permit and releases the entry. It can do so
+                // before sendAsync returns.
+                handedToProducer = true;
                 producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
                 atLeastOneMessageSentForReplication = true;
+            } catch (Throwable e) {
+                log.error("[{}] Unexpected exception in replication task for shadow topic: {}",
+                        replicatorId, e.getMessage(), e);
+                skipRemainingMessages = true;
+                // Pause the reads and discard a read in progress. Otherwise that read would move the read position past
+                // the unsent entries again after the rewind.
+                beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Failed_Publishing);
+                doRewindCursorAndDelayReadRetry();
+            } finally {
+                if (!handedToProducer) {
+                    inFlightTask.incCompletedEntries();
+                    entry.release();
+                    if (msg != null) {
+                        msg.recycle();
+                    }
+                }
             }
-        } catch (Exception e) {
-            log.error("[{}] Unexpected exception in replication task for shadow topic: {}",
-                    replicatorId, e.getMessage(), e);
         }
         return atLeastOneMessageSentForReplication;
     }
