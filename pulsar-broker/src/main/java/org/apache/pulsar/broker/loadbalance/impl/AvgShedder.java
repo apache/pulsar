@@ -61,6 +61,8 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
     private final Map<String, MutableInt> brokerHitCountForHigh = new HashMap<>();
     private final Map<String, MutableInt> brokerHitCountForLow = new HashMap<>();
     private static final double MB = 1024 * 1024;
+    // Each unload closes the topics of the bundle, so the last part of the traffic to offload isn't worth many unloads.
+    private static final double MIN_REMAINING_OFFLOAD_RATIO = 0.05;
 
     @Override
     public Multimap<String, String> findBundlesForUnloading(LoadData loadData, ServiceConfiguration conf) {
@@ -189,31 +191,45 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
                 isMsgRateToOffload, trafficMarkedToOffload);
 
         Map<String, NamespaceBundleStats> ownerLastStats = maxLocalBrokerData.getLastStats();
-        loadData.getBundleDataForLoadShedding().entrySet().stream().filter(e ->
+        List<Pair<String, Double>> candidates = loadData.getBundleDataForLoadShedding().entrySet().stream().filter(e ->
                 maxLocalBrokerData.getBundles().contains(e.getKey())
         ).filter(e ->
                 !loadData.getRecentlyUnloadedBundles().containsKey(e.getKey())
         ).map((e) -> {
             NamespaceBundleStats latestStats = ownerLastStats != null ? ownerLastStats.get(e.getKey()) : null;
             double traffic = getEffectiveBundleTraffic(e.getValue(), latestStats, isMsgRateToOffload);
-            return Pair.of(e, traffic);
+            return Pair.of(e.getKey(), traffic);
         }).sorted((e1, e2) ->
                 Double.compare(e2.getRight(), e1.getRight())
-        ).forEach(e -> {
-            Map.Entry<String, BundleData> bundle = e.getLeft();
-            double traffic = e.getRight();
+        ).toList();
+
+        final double minRemainingOffload = trafficMarkedToOffload.doubleValue() * MIN_REMAINING_OFFLOAD_RATIO;
+        double remainingCandidateTraffic = candidates.stream().mapToDouble(Pair::getRight).sum();
+        for (Pair<String, Double> candidate : candidates) {
             if (reachedUnloadBundleLimit(selectedBundlesCache, maxUnloadBundleNum)) {
-                return;
+                break;
             }
+            String bundle = candidate.getLeft();
+            double traffic = candidate.getRight();
             if (traffic > 0 && traffic <= trafficMarkedToOffload.doubleValue()) {
-                selectedBundlesCache.put(overloadedBroker, bundle.getKey());
-                pendingBundleToUnload.put(bundle.getKey(), new PendingUnload(overloadedBroker, underloadedBroker));
+                // The candidates are sorted by traffic, so this bundle and all later ones are small enough to fit.
+                if (Math.min(remainingCandidateTraffic, trafficMarkedToOffload.doubleValue()) < minRemainingOffload) {
+                    log.debug().attr("broker", overloadedBroker)
+                            .attr("isMsgRateToOffload", isMsgRateToOffload)
+                            .attr("remainingCandidateTraffic", remainingCandidateTraffic)
+                            .attr("trafficMarkedToOffload", trafficMarkedToOffload)
+                            .log("The remaining bundles can offload too little traffic, skipping them");
+                    break;
+                }
+                selectedBundlesCache.put(overloadedBroker, bundle);
+                pendingBundleToUnload.put(bundle, new PendingUnload(overloadedBroker, underloadedBroker));
                 trafficMarkedToOffload.add(-traffic);
                 log.debug().attr("bundle", bundle).attr("isMsgRateToOffload", isMsgRateToOffload)
                         .attr("traffic", traffic)
                         .log("Found bundle to unload");
             }
-        });
+            remainingCandidateTraffic -= traffic;
+        }
     }
 
     private static boolean reachedUnloadBundleLimit(Multimap<String, String> selectedBundlesCache,
