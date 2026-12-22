@@ -100,7 +100,7 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
     @Override
     public void addOpenClosed(long lowerLedgerId, long lowerEntryIdOpen, long upperLedgerId, long upperEntryId) {
-        if (lowerLedgerId == upperLedgerId && lowerEntryIdOpen == upperEntryId) {
+        if (lowerLedgerId == upperLedgerId && lowerEntryIdOpen >= upperEntryId) {
             return;
         }
         if (enableMultiEntry) {

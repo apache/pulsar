@@ -93,6 +93,7 @@ public class PositionRangeSetTest {
     public void testEmptyRangesDoNotAffectBounds(boolean enableMultiEntry) {
         PositionRangeSet rangeSet = new PositionRangeSet(CONSUMER, enableMultiEntry);
         rangeSet.addOpenClosed(1, -1, 1, -1);
+        rangeSet.addOpenClosed(1, 10, 1, 5);
         assertNull(rangeSet.firstRange());
         assertNull(rangeSet.lastRange());
         assertNull(rangeSet.span());
