@@ -384,19 +384,53 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
-    public void testUpdateFunctionPreservesInputSpecWhenRepeatingTopicsPattern() {
+    public void testUpdateFunctionPreservesInputSpecWhenRepeatingInput() {
+        String topic = "test_src";
+        mockedFunctionMetadata.getFunctionDetails().getSource().getInputSpecs(topic)
+                .setReceiverQueueSize().setValue(10);
+        FunctionConfig update = new FunctionConfig();
+        update.setInputs(List.of(topic));
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(20).build()));
+
+        ConsumerSpec result = updateAndGetSource(update).getInputSpecs(topic);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(20);
+    }
+
+    @DataProvider
+    public Object[][] repeatedTopicsPatternSpecs() {
+        return new Object[][] {
+                {ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(20).build(), 20},
+                {ConsumerConfig.builder().receiverQueueSize(20).build(), 20},
+                {new ConsumerConfig(), 10}
+        };
+    }
+
+    @Test(dataProvider = "repeatedTopicsPatternSpecs")
+    public void testUpdateFunctionPreservesInputSpecWhenRepeatingTopicsPattern(ConsumerConfig spec, int expectedSize) {
         String pattern = "test_src";
         ConsumerSpec existing = mockedFunctionMetadata.getFunctionDetails().getSource().getInputSpecs(pattern);
         existing.setIsRegexPattern(true).setPoolMessages(true).setReceiverQueueSize().setValue(10);
         FunctionConfig update = new FunctionConfig();
         update.setTopicsPattern(pattern);
-        update.setInputSpecs(new LinkedHashMap<>());
-        update.getInputSpecs().put(pattern, ConsumerConfig.builder().isRegexPattern(true).poolMessages(true).build());
+        update.setInputSpecs(Map.of(pattern, spec));
         update.setParallelism(PARALLELISM + 1);
 
         ConsumerSpec result = updateAndGetSource(update).getInputSpecs(pattern);
+        assertThat(result.isIsRegexPattern()).isTrue();
         assertThat(result.isPoolMessages()).isTrue();
-        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(10);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(expectedSize);
+    }
+
+    @Test
+    public void testUpdateFunctionKeepsTopicsPatternWhenAlsoListedInInputs() {
+        String pattern = "test_src";
+        mockedFunctionMetadata.getFunctionDetails().getSource().getInputSpecs(pattern).setIsRegexPattern(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setInputs(List.of(pattern));
+        update.setTopicsPattern(pattern);
+        update.setParallelism(PARALLELISM + 1);
+
+        assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
     }
 
     private SourceSpec updateAndGetSource(FunctionConfig update) {

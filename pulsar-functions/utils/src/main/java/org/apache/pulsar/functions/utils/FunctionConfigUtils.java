@@ -1061,17 +1061,14 @@ public class FunctionConfigUtils {
             mergedConfig.setInputSpecs(new HashMap<>());
         }
 
-        if (newConfig.getInputs() != null) {
-            newConfig.getInputs().forEach((topicName -> {
-                inputSpecs.put(topicName,
-                        ConsumerConfig.builder().isRegexPattern(false).build());
-            }));
+        if (isNotEmpty(newConfig.getTopicsPattern())) {
+            // topicsPattern supplies the regex flag even when the explicit spec omits it.
+            inputSpecs.merge(newConfig.getTopicsPattern(), ConsumerConfig.builder().isRegexPattern(true).build(),
+                    (spec, pattern) -> mergeInputSpec(pattern, spec));
         }
-        if (newConfig.getTopicsPattern() != null && !newConfig.getTopicsPattern().isEmpty()) {
-            inputSpecs.put(newConfig.getTopicsPattern(),
-                    ConsumerConfig.builder()
-                            .isRegexPattern(true)
-                            .build());
+        if (newConfig.getInputs() != null) {
+            newConfig.getInputs().forEach(topicName ->
+                    inputSpecs.putIfAbsent(topicName, ConsumerConfig.builder().isRegexPattern(false).build()));
         }
         if (newConfig.getCustomSerdeInputs() != null) {
             newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {

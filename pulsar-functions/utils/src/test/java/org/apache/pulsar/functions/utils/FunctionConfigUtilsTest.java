@@ -328,6 +328,18 @@ public class FunctionConfigUtilsTest {
         FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
     }
 
+    @Test(expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "isRegexPattern for input topic test-input cannot be altered")
+    public void testMergeRejectsChangingTopicToPatternWithMatchingInputSpec() {
+        FunctionConfig existing = createFunctionConfig();
+        existing.getInputSpecs().get("test-input").setRegexPattern(false);
+        FunctionConfig update = createFunctionConfig();
+        update.setTopicsPattern("test-input");
+        update.setInputSpecs(Map.of("test-input", ConsumerConfig.builder().receiverQueueSize(20).build()));
+
+        FunctionConfigUtils.validateUpdate(existing, update);
+    }
+
     @Test
     public void testMergeDifferentInputSpec() {
         FunctionConfig existingConfig = createFunctionConfig();
