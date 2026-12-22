@@ -3742,9 +3742,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         }
                     }
                 }
-                for (MarkDeleteEntry entry : failedMarkDeletes) {
-                    entry.callback.markDeleteFailed(exception, entry.ctx);
-                }
+                failMarkDeletes(failedMarkDeletes, exception);
                 completeLedgerSwitch(completedSwitch);
             }
         });
@@ -3762,7 +3760,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 entry.callback.markDeleteFailed(exception, entry.ctx);
             } catch (Throwable t) {
                 // A failing callback must not skip the remaining ones or interrupt the caller's cleanup
-                log.warn("[{}-{}] Failed to complete a queued mark-delete callback", ledger.getName(), name, t);
+                log.warn("[{}-{}] Failed to complete a queued mark-delete callback for {}", ledger.getName(), name,
+                        entry.newPosition, t);
             }
         }
     }
