@@ -21,6 +21,7 @@ package org.apache.pulsar.admin.cli;
 import static org.apache.pulsar.common.naming.TopicName.DEFAULT_NAMESPACE;
 import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
@@ -293,6 +294,27 @@ public class TestCmdTopics {
     }
 
     @SuppressWarnings("deprecation")
+    @Test
+    public void testSetMessageTTLRejectsValueThatDoesNotFitInInt() throws Exception {
+        // 4294967296 seconds does not fit in an int; (int) 4294967296L == 0 would silently disable the TTL.
+        cmdTopics.run("set-message-ttl public/default/topic -t 4294967296s".split("\\s+"));
+        verify(mockTopics, never()).setMessageTTL(anyString(), anyInt());
+    }
+
+    @Test
+    public void testSetBacklogQuotaRejectsLimitTimeThatDoesNotFitInInt() throws Exception {
+        cmdTopics.run(("set-backlog-quota public/default/topic -t message_age -p producer_request_hold "
+                + "--limitTime 4294967296s").split("\\s+"));
+        verify(mockTopics, never()).setBacklogQuota(anyString(), any(), any());
+    }
+
+    @Test
+    public void testSetInactiveTopicPoliciesRejectsDurationThatDoesNotFitInInt() throws Exception {
+        cmdTopics.run(("set-inactive-topic-policies public/default/topic -e -m delete_when_no_subscriptions "
+                + "--max-inactive-duration 4294967296s").split("\\s+"));
+        verify(mockTopics, never()).setInactiveTopicPolicies(anyString(), any());
+    }
+
     @Test
     public void testSetRetentionRejectsTimeOverflowingIntMinutes() throws Exception {
         // 4294967296 minutes does not fit in an int; (int) 4294967296L == 0, which means "no retention".
