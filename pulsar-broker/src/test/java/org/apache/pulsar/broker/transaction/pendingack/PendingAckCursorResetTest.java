@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.transaction.pendingack;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -94,6 +95,7 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
                 .topic(normalTopic)
                 .enableBatching(true)
                 .batchingMaxMessages(4)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
                 .create();
         for (int i = 0; i < 4; i++) {
             producer.newMessage().value(("msg-" + i).getBytes(StandardCharsets.UTF_8)).sendAsync();
@@ -117,13 +119,7 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         txn.commit().get();
 
         // The position is in pending-ack state after the commit; a successful reset must drop it.
-        Topic t = getPulsarServiceList().get(0)
-                .getBrokerService()
-                .getTopic("persistent://" + normalTopic, false)
-                .get()
-                .orElseThrow();
-        PersistentSubscription subscription = (PersistentSubscription) t.getSubscription(subscriptionName);
-        PendingAckHandleImpl pendingAckHandle = (PendingAckHandleImpl) subscription.getPendingAckHandle();
+        PendingAckHandleImpl pendingAckHandle = getPendingAckHandle(normalTopic, subscriptionName);
         Position batchPosition = PositionFactory.create(firstMessageId.getLedgerId(), firstMessageId.getEntryId());
         Awaitility.await().untilAsserted(() -> assertTrue(
                 pendingAckHandle.getIndividualAckPositions().containsKey(batchPosition)));
@@ -150,7 +146,7 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
     }
 
     /**
-     * A reset keeps hiding the batch index that an OPEN transaction has acknowledged.
+     * A reset keeps only the open transaction's index hidden when two transactions ack the same batch.
      */
     @Test
     public void testSeekKeepsBatchIndexOfOpenTxnHidden() throws Exception {
@@ -168,6 +164,7 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
                 .topic(normalTopic)
                 .enableBatching(true)
                 .batchingMaxMessages(4)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
                 .create();
         for (int i = 0; i < 4; i++) {
             producer.newMessage().value(("msg-" + i).getBytes(StandardCharsets.UTF_8)).sendAsync();
@@ -182,31 +179,107 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
 
         // index 0 is acknowledged by a transaction that stays open
         Transaction openTxn = getTxn();
-        consumer.acknowledgeAsync(received.get(0).getMessageId(), openTxn).get();
+        try {
+            consumer.acknowledgeAsync(received.get(0).getMessageId(), openTxn).get();
+            Transaction committedTxn = getTxn();
+            consumer.acknowledgeAsync(received.get(1).getMessageId(), committedTxn).get();
+            committedTxn.commit().get();
 
-        consumer.close();
-        admin.topics().resetCursor(normalTopic, subscriptionName, MessageId.earliest);
+            consumer.close();
+            admin.topics().resetCursor(normalTopic, subscriptionName, MessageId.earliest);
 
-        @Cleanup
-        Consumer<byte[]> reconnectedConsumer = pulsarClient.newConsumer()
-                .topic(normalTopic)
-                .subscriptionName(subscriptionName)
-                .subscriptionType(SubscriptionType.Shared)
-                .subscribe();
-        Set<String> payloads = new HashSet<>();
-        for (int i = 0; i < 3; i++) {
-            Message<byte[]> message = reconnectedConsumer.receive(10, TimeUnit.SECONDS);
-            assertNotNull(message);
-            payloads.add(new String(message.getValue(), StandardCharsets.UTF_8));
+            @Cleanup
+            Consumer<byte[]> reconnectedConsumer = pulsarClient.newConsumer()
+                    .topic(normalTopic)
+                    .subscriptionName(subscriptionName)
+                    .subscriptionType(SubscriptionType.Shared)
+                    .subscribe();
+            Set<String> payloads = new HashSet<>();
+            for (int i = 0; i < 3; i++) {
+                Message<byte[]> message = reconnectedConsumer.receive(10, TimeUnit.SECONDS);
+                assertNotNull(message);
+                payloads.add(new String(message.getValue(), StandardCharsets.UTF_8));
+            }
+            assertEquals(payloads, Set.of("msg-1", "msg-2", "msg-3"));
+            assertNoMoreMessages(reconnectedConsumer);
+        } finally {
+            openTxn.abort().get();
         }
-        assertEquals(payloads, Set.of("msg-1", "msg-2", "msg-3"));
-        assertEquals(reconnectedConsumer.receive(2, TimeUnit.SECONDS), null);
+    }
+
+    @Test
+    public void testSeekRestoresOpenTxnBatchAckAfterMarkDelete() throws Exception {
+        String topic = NAMESPACE1 + "/testSeekRestoresOpenTxnBatchAckAfterMarkDelete";
+        String subscription = "test";
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .isAckReceiptEnabled(true)
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(true)
+                .batchingMaxMessages(4)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < 12; i++) {
+            producer.sendAsync(new byte[]{(byte) i});
+        }
+        producer.flush();
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            ids.add(message.getMessageId());
+        }
+        MessageIdAdv first = (MessageIdAdv) ids.get(0);
+        assertEquals(first.getBatchSize(), 4);
+        Position position = PositionFactory.create(first.getLedgerId(), first.getEntryId());
+        PendingAckHandleImpl handle = getPendingAckHandle(topic, subscription);
+        Transaction openTxn = getTxn();
+        try {
+            consumer.acknowledgeAsync(first, openTxn).get();
+            assertNotNull(handle.getPositionInPendingAck(position));
+
+            // Move mark-delete past the first batch, then let an individual ack prune its cached mask.
+            consumer.acknowledgeCumulative(ids.get(7));
+            for (int i = 8; i < 12; i++) {
+                consumer.acknowledge(ids.get(i));
+            }
+            Awaitility.await().untilAsserted(() -> assertNull(handle.getPositionInPendingAck(position)));
+            consumer.close();
+            admin.topics().resetCursor(topic, subscription, MessageId.earliest);
+
+            @Cleanup
+            Consumer<byte[]> reconnected = pulsarClient.newConsumer()
+                    .topic(topic)
+                    .subscriptionName(subscription)
+                    .subscriptionType(SubscriptionType.Exclusive)
+                    .subscribe();
+            Message<byte[]> next = reconnected.receive(10, TimeUnit.SECONDS);
+            assertNotNull(next);
+            assertEquals(next.getMessageId(), ids.get(1), "Index 0 is still held by the open transaction");
+            assertEquals(handle.getIndividualAckPositions().get(position).getRight().intValue(), first.getBatchSize());
+        } finally {
+            openTxn.abort().get();
+        }
+    }
+
+    private PendingAckHandleImpl getPendingAckHandle(String topic, String subscriptionName) throws Exception {
+        Topic t = getPulsarServiceList().get(0).getBrokerService()
+                .getTopic("persistent://" + topic, false).get().orElseThrow();
+        PersistentSubscription subscription = (PersistentSubscription) t.getSubscription(subscriptionName);
+        return (PendingAckHandleImpl) subscription.getPendingAckHandle();
     }
 
     private Transaction getTxn() throws Exception {
         return pulsarClient
                 .newTransaction()
-                .withTransactionTimeout(10, TimeUnit.SECONDS)
+                .withTransactionTimeout(2, TimeUnit.MINUTES)
                 .build()
                 .get();
     }
