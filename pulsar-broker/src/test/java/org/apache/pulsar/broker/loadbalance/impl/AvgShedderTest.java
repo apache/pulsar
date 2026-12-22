@@ -565,6 +565,7 @@ public class AvgShedderTest {
         addBundles(loadData, overloaded, "small-", 250, 1);
 
         assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
+                .as("the medium bundle fits, and the small bundles carry less than 1% of the share")
                 .containsExactly("medium-0");
     }
 
@@ -580,6 +581,28 @@ public class AvgShedderTest {
                 .as("the small bundles carry 3000, but only 400 of it fits into the share")
                 .hasSize(10)
                 .allMatch(bundle -> bundle.startsWith("large-"));
+    }
+
+    @Test
+    public void testOffloadThroughputOfBundlesWithLowMsgRate() {
+        // The message rate share is 101250 * 0.5 = 50625. The hot bundle doesn't fit, and the large message bundles
+        // carry only 1000. They carry 1000 MB/s, almost all of the throughput of the broker.
+        final double mb = 1024 * 1024;
+        LoadData loadData = initLoadDataForBrokerPair(101250, 0);
+        BrokerData overloaded = loadData.getBrokerData().get("overloaded");
+        overloaded.getLocalData().setMsgThroughputIn(1010 * mb);
+        addBundles(loadData, overloaded, "hot-", 1, 100000);
+        addBundles(loadData, overloaded, "large-messages-", 20, 50);
+        addBundles(loadData, overloaded, "small-", 250, 1);
+        loadData.getBundleData().get("hot-0").getShortTermData().setMsgThroughputIn(10 * mb);
+        for (int i = 0; i < 20; i++) {
+            loadData.getBundleData().get("large-messages-" + i).getShortTermData().setMsgThroughputIn(50 * mb);
+        }
+
+        assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
+                .as("the bundles with large messages carry the load of the broker, the small bundles don't")
+                .hasSize(20)
+                .allMatch(bundle -> bundle.startsWith("large-messages-"));
     }
 
     @Test
