@@ -135,8 +135,7 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         when(entries.get(1).getLedgerId()).thenThrow(failure);
 
         assertUnsentEntriesReleasedAndRetried(fixture, replicator, entries);
-        // ShadowReplicator retains a sent entry once more than it releases it. #25732 fixed this on master.
-        entries.get(0).getDataBuffer().release();
+        releaseLeakedReference(entries.get(0));
     }
 
     @DataProvider
@@ -162,8 +161,12 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
             verify(entry).release();
         }
         assertThat(task.getCompletedEntries()).as("completed entries").isEqualTo(BATCH_SIZE);
-        // The mocked producer did not release the payload of the first entry.
-        entries.get(0).getDataBuffer().release();
+        if (shadow) {
+            releaseLeakedReference(entries.get(0));
+        } else {
+            // The mocked producer did not release the payload of the first entry.
+            entries.get(0).getDataBuffer().release();
+        }
     }
 
     @Test(dataProvider = "replicatorTypes")
@@ -190,8 +193,7 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isZero();
         verify(fixture.cursor).rewind();
         if (shadow) {
-            // ShadowReplicator retains a sent entry once more than it releases it. #25732 fixed this on master.
-            entries.get(0).getDataBuffer().release();
+            releaseLeakedReference(entries.get(0));
         } else {
             assertThat(entries.get(0).getDataBuffer().refCnt()).as("references to the failed entry").isZero();
         }
@@ -334,6 +336,17 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         callback.getValue().sendComplete(null, null);
         verify(entries.get(0)).release();
         assertThat(task.isDone()).as("the read batch is done").isTrue();
+    }
+
+    /**
+     * ShadowReplicator retains a sent entry once more than it releases it, until the backport of #25732 is merged.
+     */
+    private static void releaseLeakedReference(Entry sentEntry) {
+        ByteBuf buffer = sentEntry.getDataBuffer();
+        assertThat(buffer.refCnt()).as("references to the sent entry").isLessThanOrEqualTo(1);
+        if (buffer.refCnt() == 1) {
+            buffer.release();
+        }
     }
 
     private static List<Entry> entriesWithMarker() {

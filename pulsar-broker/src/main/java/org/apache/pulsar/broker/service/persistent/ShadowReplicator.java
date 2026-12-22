@@ -126,10 +126,10 @@ public class ShadowReplicator extends PersistentReplicator {
 
                 headersAndPayload.retain();
 
+                // Increment pending messages for messages produced locally
                 // From here on, the send callback gives back the permit and releases the entry. It can do so
                 // before sendAsync returns.
                 handedToProducer = true;
-                // Increment pending messages for messages produced locally
                 producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
                 atLeastOneMessageSentForReplication = true;
             } catch (Throwable e) {
