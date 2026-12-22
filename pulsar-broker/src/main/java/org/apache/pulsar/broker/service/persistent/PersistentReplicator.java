@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Data;
 import lombok.Getter;
@@ -321,7 +322,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 log.debug("Skip the reading because there is a pending read task");
             } else if (waitForCursorRewindingRefCnf > 0) {
                 log.debug("Skip the reading due to new detected schema");
-            } else if (state != Started) {
+            } else if (state != Started && state != Disconnected) {
+                // A disconnected replicator does read, because readEntriesComplete starts the producer again.
                 log.debug("Skip the reading because producer has not started");
             } else {
                 int permits = getPermitsIfNoPendingRead();
@@ -481,7 +483,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         boolean atLeastOneMessageSentForReplication = replicateEntries(entries, inFlightTask);
 
-        if (atLeastOneMessageSentForReplication && !isWritable()) {
+        if (atLeastOneMessageSentForReplication && !isWritable() && getInflightMessagesCount() > 0) {
             // Don't read any more entries until the current pending entries are persisted
             if (log.isDebugEnabled()) {
                 log.debug("[{}] Pausing replication traffic. at-least-one: {} is-writable: {}", replicatorId,
@@ -524,10 +526,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
         public void sendComplete(Throwable exception, OpSendMsgStats opSendMsgStats) {
             if (exception != null && !(exception instanceof PulsarClientException.InvalidMessageException)) {
                 replicator.recordPublishFailure(exception);
+                ProducerImpl producer = replicator.producer;
                 log.error("[{}] Error producing on remote broker， in-flight messages: {}, producer pending queue size:"
                         + " {}",
                         replicator.replicatorId, replicator.inFlightTasks,
-                        replicator.producer.getPendingQueueSize(), exception);
+                        producer == null ? 0 : producer.getPendingQueueSize(), exception);
                 // cursor should be rewound since it was incremented when readMoreEntries
                 replicator.beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Failed_Publishing);
                 replicator.doRewindCursor(false);
@@ -551,13 +554,13 @@ public abstract class PersistentReplicator extends AbstractReplicator
             // producer is still not "writable".
             int permits = replicator.getPermitsIfNoPendingRead();
             if (replicator.producerQueueSize - permits < replicator.producerQueueThreshold) {
-                if (replicator.producerQueueSize == permits || replicator.producer.isWritable()) {
+                if (replicator.producerQueueSize == permits || replicator.isWritable()) {
                     replicator.readMoreEntries();
                 } else {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] Not resuming reads. pending: {} is-writable: {}",
                                 replicator.replicatorId, replicator.producerQueueSize - permits,
-                                replicator.producer.isWritable());
+                                replicator.isWritable());
                     }
                 }
             }
@@ -622,13 +625,15 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     @Override
     public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-        completeFailedReadTask(ctx, exception);
+        synchronized (inFlightTasks) {
+            completeFailedReadTask(ctx, exception);
+        }
         handleReadFailure(exception, ctx);
     }
 
     private void handleReadFailure(ManagedLedgerException exception, Object ctx) {
-        if (state != Started) {
-            log.info("[{}] Replicator was disconnected while reading entries."
+        if (state == Terminating || state == Terminated) {
+            log.info("[{}] Replicator was terminated while reading entries."
                             + " Stop reading. Replicator state: {}",
                     replicatorId, STATE_UPDATER.get(this));
             return;
@@ -666,6 +671,10 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         InFlightTask inFlightTask = (InFlightTask) ctx;
         if (inFlightTask.entries == null) {
+            if (inFlightTask.isSkipReadResultDueToCursorRewind() && state != Terminated && state != Terminating) {
+                // A read can move the read position to the next ledger and then fail, which overwrites the rewind.
+                cursor.rewind();
+            }
             inFlightTask.readFailureMessage = diagnostics.readFailed(inFlightTask.readPos, exception);
             inFlightTask.setEntries(Collections.emptyList());
         } else {
@@ -937,7 +946,13 @@ public abstract class PersistentReplicator extends AbstractReplicator
         case MarkerType.REPLICATED_SUBSCRIPTION_SNAPSHOT_REQUEST_VALUE:
         case MarkerType.REPLICATED_SUBSCRIPTION_SNAPSHOT_RESPONSE_VALUE:
         case MarkerType.REPLICATED_SUBSCRIPTION_UPDATE_VALUE:
-            topic.receivedReplicatedSubscriptionMarker(position, markerType, payload);
+            try {
+                topic.receivedReplicatedSubscriptionMarker(position, markerType, payload);
+            } catch (RuntimeException e) {
+                // The caller discards this marker in any case. Retrying it would block the replication.
+                log.error("[{}] Skipping a replicated subscription marker at {} that can't be handled: {}",
+                        replicatorId, position, e.getMessage(), e);
+            }
             break;
 
         default:
@@ -1098,13 +1113,19 @@ public abstract class PersistentReplicator extends AbstractReplicator
             cursor.rewind();
             waitTimeMillis = readFailureBackoff.next();
         }
-        brokerService.executor().schedule(() -> {
-            synchronized (inFlightTasks) {
-                waitForCursorRewindingRefCnf -= 1;
-                reasonOfWaitForCursorRewinding = null;
-            }
-            readMoreEntries();
-        }, waitTimeMillis, TimeUnit.MILLISECONDS);
+        try {
+            brokerService.executor().schedule(() -> {
+                synchronized (inFlightTasks) {
+                    waitForCursorRewindingRefCnf -= 1;
+                    reasonOfWaitForCursorRewinding = null;
+                }
+                readMoreEntries();
+            }, waitTimeMillis, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            // The executor rejects tasks only when the broker shuts down, so the reads stay paused. The caller must
+            // still be able to release its entries.
+            log.warn("[{}] Failed to schedule the read retry", replicatorId, e);
+        }
     }
 
     protected void doRewindCursor(boolean triggerReadMoreEntries) {
