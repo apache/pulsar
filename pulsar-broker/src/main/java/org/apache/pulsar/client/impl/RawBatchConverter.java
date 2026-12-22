@@ -78,27 +78,32 @@ public class RawBatchConverter {
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = metadata.getUncompressedSize();
         ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
+        try {
+            List<MessageCompactionData> messageCompactionDataList = new ArrayList<>();
 
-        List<MessageCompactionData> messageCompactionDataList = new ArrayList<>();
-
-        SingleMessageMetadata smm = new SingleMessageMetadata();
-        for (int i = 0; i < batchSize; i++) {
-            ByteBuf singleMessagePayload = Commands.deSerializeSingleMessageInBatch(uncompressedPayload,
-                smm,
-                0, batchSize);
-            MessageId id = new BatchMessageIdImpl(msg.getMessageIdData().getLedgerId(),
-                msg.getMessageIdData().getEntryId(),
-                msg.getMessageIdData().getPartition(),
-                i);
-            if (!smm.isCompactedOut()) {
-                messageCompactionDataList.add(new MessageCompactionData(id,
-                    smm.hasPartitionKey() ? smm.getPartitionKey() : null,
-                    smm.hasPayloadSize() ? smm.getPayloadSize() : 0, smm.getEventTime()));
+            SingleMessageMetadata smm = new SingleMessageMetadata();
+            for (int i = 0; i < batchSize; i++) {
+                ByteBuf singleMessagePayload = Commands.deSerializeSingleMessageInBatch(uncompressedPayload,
+                    smm,
+                    0, batchSize);
+                try {
+                    MessageId id = new BatchMessageIdImpl(msg.getMessageIdData().getLedgerId(),
+                        msg.getMessageIdData().getEntryId(),
+                        msg.getMessageIdData().getPartition(),
+                        i);
+                    if (!smm.isCompactedOut()) {
+                        messageCompactionDataList.add(new MessageCompactionData(id,
+                            smm.hasPartitionKey() ? smm.getPartitionKey() : null,
+                            smm.hasPayloadSize() ? smm.getPayloadSize() : 0, smm.getEventTime()));
+                    }
+                } finally {
+                    singleMessagePayload.release();
+                }
             }
-            singleMessagePayload.release();
+            return messageCompactionDataList;
+        } finally {
+            uncompressedPayload.release();
         }
-        uncompressedPayload.release();
-        return messageCompactionDataList;
     }
 
     public static List<ImmutableTriple<MessageId, String, Integer>> extractIdsAndKeysAndSize(
@@ -190,34 +195,36 @@ public class RawBatchConverter {
                 ByteBuf singleMessagePayload = Commands.deSerializeSingleMessageInBatch(uncompressedPayload,
                                                                                         singleMessageMetadata,
                                                                                         0, batchSize);
-                MessageId id = new BatchMessageIdImpl(msg.getMessageIdData().getLedgerId(),
-                                                      msg.getMessageIdData().getEntryId(),
-                                                      msg.getMessageIdData().getPartition(),
-                                                      i);
-                if (singleMessageMetadata.isCompactedOut()) {
-                    // we may read compacted out message from the compacted topic
-                    Commands.serializeSingleMessageInBatchWithPayload(emptyMetadata,
-                            Unpooled.EMPTY_BUFFER, batchBuffer);
-                } else if (!singleMessageMetadata.hasPartitionKey()) {
-                    if (retainNullKey) {
-                        messagesRetained++;
-                        Commands.serializeSingleMessageInBatchWithPayload(singleMessageMetadata,
-                                singleMessagePayload, batchBuffer);
-                    } else {
+                try {
+                    MessageId id = new BatchMessageIdImpl(msg.getMessageIdData().getLedgerId(),
+                                                          msg.getMessageIdData().getEntryId(),
+                                                          msg.getMessageIdData().getPartition(),
+                                                          i);
+                    if (singleMessageMetadata.isCompactedOut()) {
+                        // we may read compacted out message from the compacted topic
                         Commands.serializeSingleMessageInBatchWithPayload(emptyMetadata,
                                 Unpooled.EMPTY_BUFFER, batchBuffer);
+                    } else if (!singleMessageMetadata.hasPartitionKey()) {
+                        if (retainNullKey) {
+                            messagesRetained++;
+                            Commands.serializeSingleMessageInBatchWithPayload(singleMessageMetadata,
+                                    singleMessagePayload, batchBuffer);
+                        } else {
+                            Commands.serializeSingleMessageInBatchWithPayload(emptyMetadata,
+                                    Unpooled.EMPTY_BUFFER, batchBuffer);
+                        }
+                    } else if (filter.test(singleMessageMetadata.getPartitionKey(), id)
+                               && singleMessagePayload.readableBytes() > 0) {
+                        messagesRetained++;
+                        Commands.serializeSingleMessageInBatchWithPayload(singleMessageMetadata,
+                                                                          singleMessagePayload, batchBuffer);
+                    } else {
+                        Commands.serializeSingleMessageInBatchWithPayload(emptyMetadata,
+                                                                          Unpooled.EMPTY_BUFFER, batchBuffer);
                     }
-                } else if (filter.test(singleMessageMetadata.getPartitionKey(), id)
-                           && singleMessagePayload.readableBytes() > 0) {
-                    messagesRetained++;
-                    Commands.serializeSingleMessageInBatchWithPayload(singleMessageMetadata,
-                                                                      singleMessagePayload, batchBuffer);
-                } else {
-                    Commands.serializeSingleMessageInBatchWithPayload(emptyMetadata,
-                                                                      Unpooled.EMPTY_BUFFER, batchBuffer);
+                } finally {
+                    singleMessagePayload.release();
                 }
-
-                singleMessagePayload.release();
             }
 
             if (messagesRetained > 0) {
