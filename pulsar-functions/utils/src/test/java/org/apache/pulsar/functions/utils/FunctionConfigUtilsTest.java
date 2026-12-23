@@ -375,6 +375,58 @@ public class FunctionConfigUtilsTest {
         assertThat(mergedConfig).isEqualTo(existingConfig);
     }
 
+    @DataProvider
+    public Object[][] customSchemaInputs() {
+        ConsumerConfig string = ConsumerConfig.builder().schemaType("STRING").receiverQueueSize(5).build();
+        return new Object[][] {
+                {"{\"schemaType\":\"AVRO\",\"schemaProperties\":{\"a\":\"1\"},\"consumerProperties\":{\"b\":\"2\"}}",
+                        ConsumerConfig.builder().schemaType("AVRO").schemaProperties(Map.of("a", "1"))
+                                .consumerProperties(Map.of("b", "2")).receiverQueueSize(5).build()},
+                // registration ignores the other consumer settings
+                {" {\"schemaType\":\"STRING\",\"serdeClassName\":\"test-serde\",\"receiverQueueSize\":10}", string},
+                {"\"STRING\"", string},
+                // registration accepts an empty schema type, an update then keeps the existing one
+                {"{\"schemaType\":\"\"}", ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(5).build()},
+                {"STRING", string},
+                {"org.example.TestSchema",
+                        ConsumerConfig.builder().schemaType("org.example.TestSchema").receiverQueueSize(5).build()},
+        };
+    }
+
+    @Test(dataProvider = "customSchemaInputs")
+    public void testMergeCustomSchemaInputs(String customSchemaInput, ConsumerConfig expected) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.getInputSpecs().put("test-input",
+                ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(5).build());
+        FunctionConfig newFunctionConfig = createFunctionConfig();
+        newFunctionConfig.setInputSpecs(null);
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+
+        assertThat(mergedConfig.getInputSpecs()).containsExactlyEntriesOf(Map.of("test-input", expected));
+    }
+
+    @DataProvider
+    public Object[][] malformedCustomSchemaInputs() {
+        return new Object[][] {
+                {"{\"schemaType\":\"STRING\""},
+                {"{}"},
+                {"{\"schemaType\":null}"},
+                {"{\"serdeClassName\":\"test-serde\"}"},
+        };
+    }
+
+    @Test(dataProvider = "malformedCustomSchemaInputs", expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Topic test-input has an incorrect schema Info.*")
+    public void testMergeRejectsMalformedCustomSchemaInput(String customSchemaInput) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        FunctionConfig newFunctionConfig = createFunctionConfig();
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
+
+        FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+    }
+
     @Test
     public void testMergeDifferentLogTopic() {
         FunctionConfig functionConfig = createFunctionConfig();
