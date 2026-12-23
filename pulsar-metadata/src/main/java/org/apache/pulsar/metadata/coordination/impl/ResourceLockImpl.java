@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.coordination.impl;
 
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -47,7 +48,6 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
     private volatile T value;
     private long version;
     private final CompletableFuture<Void> expiredFuture;
-    private boolean revalidateAfterReconnection = false;
     private final Backoff backoff;
     private final FutureUtil.Sequencer<Void> sequencer;
     private final ScheduledExecutorService executor;
@@ -285,16 +285,6 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
         });
     }
 
-    synchronized CompletableFuture<Void> revalidateIfNeededAfterReconnection() {
-        if (revalidateAfterReconnection) {
-            revalidateAfterReconnection = false;
-            log.warn().attr("path", path).log("Revalidate lock after reconnection");
-            return silentRevalidateOnce();
-        } else {
-            return CompletableFuture.completedFuture(null);
-        }
-    }
-
     /**
      * Revalidate the distributed lock if it is not released.
      * This method is thread-safe and it will perform multiple re-validation operations in turn.
@@ -319,8 +309,6 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                             // We failed to revalidate the lock due to connectivity issue
                             // Continue assuming we hold the lock, until we can revalidate it, either
                             // on Reconnected or SessionReestablished events.
-                            revalidateAfterReconnection = true;
-
                             long delayMillis = backoff.next().toMillis();
                             log.warn().attr("path", path).exceptionMessage(realCause)
                                     .attr("retryInSeconds", delayMillis / 1000.0)
@@ -358,15 +346,19 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                                         "Path " + path + " is already created as non-ephemeral"));
                     }
 
-                    T existingValue;
+                    boolean sameValue;
                     try {
-                        existingValue = serde.deserialize(path, res.getValue(), res.getStat());
+                        T existingValue = serde.deserialize(path, res.getValue(), res.getStat());
+                        // Not all lock values implement equals(). Without comparing the content, our own lock would be
+                        // recreated each time, and the notification of its deletion would revalidate it again.
+                        sameValue = newValue.equals(existingValue) || (res.getStat().isCreatedBySelf()
+                                && Arrays.equals(serde.serialize(path, newValue), res.getValue()));
                     } catch (Throwable t) {
                         return FutureUtils.exception(t);
                     }
 
                     synchronized (ResourceLockImpl.this) {
-                        if (!newValue.equals(existingValue) && !res.getStat().isCreatedBySelf()) {
+                        if (!sameValue && !res.getStat().isCreatedBySelf()) {
                             // Another session holds the lock. Report it even if release started, so that a
                             // validation in flight expires this handle before release can delete that lock.
                             return FutureUtils.exception(
@@ -378,7 +370,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                             return CompletableFuture.failedFuture(
                                     new IllegalStateException("Lock was not in valid state: " + state));
                         }
-                        if (newValue.equals(existingValue)) {
+                        if (sameValue) {
                             // The lock value is still the same, that means that we're the
                             // logical "owners" of the lock.
 
