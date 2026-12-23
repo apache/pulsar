@@ -1296,17 +1296,18 @@ public class ScalableTopicController {
                     new IllegalStateException("Controller closed for scalable topic: " + topicName));
         }
         return leaderElection.elect(brokerId)
-                .thenAccept(state -> {
+                .whenComplete((state, ex) -> {
                     if (state == LeaderElectionState.Following || closed) {
                         // A follower holds no lock. Closing its election keeps the election from
                         // taking the lock over by itself once the lock is deleted, before this
                         // controller can check the topic: onControllerLockDeleted() re-elects.
-                        // Closed while electing, this controller closes what elect() reopened.
+                        // Closed while electing, this controller closes what elect() reopened,
+                        // also if it failed: the election would be retried and take the lock.
                         leaderElection.asyncClose();
                     }
-                    log.info().attr("state", state)
-                            .log("Leader election for scalable topic");
-                });
+                })
+                .thenAccept(state -> log.info().attr("state", state)
+                        .log("Leader election for scalable topic"));
     }
 
     public boolean isLeader() {

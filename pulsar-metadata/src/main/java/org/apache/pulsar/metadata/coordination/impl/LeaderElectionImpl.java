@@ -69,9 +69,12 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
 
     private final ScheduledExecutorService executor;
     private final FutureUtil.Sequencer<Void> sequencer;
-    // A newer session event or close supersedes even a retry already queued on the sequencer.
-    private long revalidationGeneration;
-    private ScheduledFuture<?> revalidationRetry;
+    // The scheduled retry of a failed election cycle, if any. Once the election settles, a newer session event arrives
+    // or the election is closed, the retry is cancelled, and the generation stops one already queued on the sequencer.
+    private long electionRetryGeneration;
+    private ScheduledFuture<?> electionRetry;
+    // Whether a failure was logged since the last cancellation: the failures of the retries are only logged at debug
+    private boolean electionFailureLogged;
 
     private enum InternalState {
         Init, ElectionInProgress, LeaderIsPresent, Closed
@@ -156,7 +159,57 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
         }
 
         this.proposedValue = Optional.of(proposedValue);
-        return elect();
+        return electWithRetry();
+    }
+
+    /**
+     * Run an election cycle, and if it fails and leaves the election unsettled, retry it until the election settles or
+     * is closed. An unsettled election ignores the notifications, so nothing else would continue it.
+     *
+     * @return the result of this cycle, without its retries
+     */
+    private synchronized CompletableFuture<LeaderElectionState> electWithRetry() {
+        CompletableFuture<LeaderElectionState> result = FutureUtil.supplySafely(this::elect);
+        result.whenComplete((state, ex) -> {
+            if (ex != null) {
+                scheduleElectionRetry(ex);
+            }
+        });
+        return result;
+    }
+
+    private synchronized void scheduleElectionRetry(Throwable ex) {
+        // Cycles can overlap, such as a retry and the one of a caller that elects again. What matters is whether the
+        // election is left unsettled, not which cycle failed.
+        if (internalState != InternalState.ElectionInProgress || electionRetry != null) {
+            return;
+        }
+        if (electionFailureLogged) {
+            log.debug().attr("path", path).exception(ex).log("Leader election has failed again, retrying");
+        } else {
+            log.warn().attr("path", path).exception(ex).log("Leader election has failed, retrying");
+            electionFailureLogged = true;
+        }
+        long generation = electionRetryGeneration;
+        electionRetry = executor.schedule(() -> submitElectionTask(() -> retryElection(generation)),
+                LEADER_ELECTION_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private synchronized CompletableFuture<Void> retryElection(long generation) {
+        if (generation != electionRetryGeneration) {
+            return CompletableFuture.completedFuture(null);
+        }
+        electionRetry = null;
+        return resyncLeadership();
+    }
+
+    private void cancelElectionRetry() {
+        electionRetryGeneration++;
+        electionFailureLogged = false;
+        if (electionRetry != null) {
+            electionRetry.cancel(false);
+            electionRetry = null;
+        }
     }
 
     private synchronized CompletableFuture<LeaderElectionState> elect() {
@@ -236,6 +289,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
     private synchronized void changeState(LeaderElectionState les) {
         internalState = InternalState.LeaderIsPresent;
         holdsLockProvisionally = false;
+        cancelElectionRetry();
         if (this.leaderElectionState != les) {
             this.leaderElectionState = les;
             try {
@@ -278,6 +332,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
                                     .log("Acquired leadership");
                             internalState = InternalState.LeaderIsPresent;
                             holdsLockProvisionally = false;
+                            cancelElectionRetry();
                             leaderKnown(Optional.of(value));
                             if (leaderElectionState != LeaderElectionState.Leading) {
                                 leaderElectionState = LeaderElectionState.Leading;
@@ -340,7 +395,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
         }
 
         internalState = InternalState.Closed;
-        cancelSessionRevalidation();
+        cancelElectionRetry();
         coordinationService.removeLeaderElection(path, this);
         // A closed election reports "no leader" rather than waiting or failing: callers like the
         // extensible load manager's handleNoChannelOwnerError() key off the resulting
@@ -452,55 +507,30 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
     }
 
     void handleSessionNotification(SessionEvent event) {
-        submitSessionTask(() -> {
+        submitElectionTask(() -> {
             synchronized (LeaderElectionImpl.this) {
-                cancelSessionRevalidation();
+                cancelElectionRetry();
                 if (!event.isConnected() || internalState == InternalState.Init
                         || internalState == InternalState.Closed) {
                     return CompletableFuture.completedFuture(null);
                 }
                 log.info().attr("path", path).attr("event", event).log("Revalidating leadership");
-                return revalidateSession(revalidationGeneration);
+                return resyncLeadership();
             }
         });
     }
 
-    private void cancelSessionRevalidation() {
-        revalidationGeneration++;
-        if (revalidationRetry != null) {
-            revalidationRetry.cancel(false);
-            revalidationRetry = null;
-        }
-    }
-
-    private void submitSessionTask(Supplier<CompletableFuture<Void>> task) {
+    private void submitElectionTask(Supplier<CompletableFuture<Void>> task) {
         sequencer.sequential(() -> FutureUtil.composeAsync(task, executor));
     }
 
-    private synchronized CompletableFuture<Void> revalidateSession(long generation) {
-        if (generation != revalidationGeneration) {
-            return CompletableFuture.completedFuture(null);
-        }
-        return FutureUtil.supplySafely(this::elect).handle((state, ex) -> {
-            sessionRevalidationCompleted(generation, state, ex);
+    private CompletableFuture<Void> resyncLeadership() {
+        return electWithRetry().handle((state, ex) -> {
+            if (ex == null) {
+                log.info().attr("path", path).attr("state", state).log("Resynced leadership");
+            }
             return null;
         });
-    }
-
-    private synchronized void sessionRevalidationCompleted(long generation, LeaderElectionState state, Throwable ex) {
-        if (generation != revalidationGeneration) {
-            return;
-        }
-        if (ex == null) {
-            revalidationRetry = null;
-            log.info().attr("path", path).attr("state", state).log("Resynced leadership");
-            return;
-        }
-        if (revalidationRetry == null) {
-            log.warn().attr("path", path).exception(ex).log("Failed to revalidate leadership, retrying");
-        }
-        revalidationRetry = executor.schedule(() -> submitSessionTask(() -> revalidateSession(generation)),
-                LEADER_ELECTION_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
     }
 
     // Called for the notifications on the path of this election
@@ -527,30 +557,20 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
                 leaderUnknown();
 
                 if (proposedValue.isPresent()) {
-                    elect()
+                    electWithRetry()
                             .exceptionally(ex -> {
                                 synchronized (LeaderElectionImpl.this) {
                                     if (internalState == InternalState.Closed) {
-                                        // Closed while re-electing: there's nothing to report nor to retry
+                                        // Closed while re-electing: there's nothing to report
                                         log.debug().attr("path", path)
                                                 .log("Leader election closed while re-electing");
                                         return null;
                                     }
-                                    log.warn().attr("path", path).exception(ex).log("Leader election has failed");
                                     try {
                                         stateChangesListener.accept(leaderElectionState);
                                     } catch (Throwable t) {
                                         log.warn().exception(t).log("Exception in state change listener");
                                     }
-
-                                    executor.schedule(() -> {
-                                        synchronized (LeaderElectionImpl.this) {
-                                            if (internalState != InternalState.Closed) {
-                                                log.info().attr("path", path).log("Retrying Leader election");
-                                                elect();
-                                            }
-                                        }
-                                    }, LEADER_ELECTION_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
                                 }
                                 return null;
                             });

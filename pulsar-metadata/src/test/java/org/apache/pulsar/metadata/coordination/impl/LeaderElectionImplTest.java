@@ -21,7 +21,6 @@ package org.apache.pulsar.metadata.coordination.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -36,6 +35,7 @@ import static org.mockito.Mockito.when;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -48,6 +48,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -69,7 +70,7 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
-import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class LeaderElectionImplTest extends BaseMetadataStoreTest {
@@ -157,10 +158,9 @@ public class LeaderElectionImplTest extends BaseMetadataStoreTest {
                 new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build()));
         @Cleanup
         CoordinationServiceImpl cs = new CoordinationServiceImpl(store);
-        // Lets the test run the retry the election schedules
-        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        var retries = new ArrayDeque<Runnable>();
         LeaderElectionImpl<String> le = new LeaderElectionImpl<>(cs, store, String.class, path, __ -> {
-        }, executor);
+        }, manualRetryExecutor(retries, mock(ScheduledFuture.class)));
         assertThat(le.elect("test-1").join()).isEqualTo(LeaderElectionState.Leading);
 
         // The lock is deleted and the election fails to take it again: it schedules a retry
@@ -168,14 +168,136 @@ public class LeaderElectionImplTest extends BaseMetadataStoreTest {
         store.failConditional(new MetadataStoreException("injected"),
                 (op, p) -> op == OperationType.GET && p.equals(path));
         le.handlePathNotification(new Notification(NotificationType.Deleted, path));
-        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
-        verify(executor).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(retries).hasSize(1);
 
         le.close();
-        retry.getValue().run();
+        retries.remove().run();
 
         assertThat(store.get(path).join()).as("lock of the closed election").isEmpty();
         assertThat(le.getState()).isEqualTo(LeaderElectionState.NoLeader);
+        assertThat(retries).isEmpty();
+    }
+
+    @DataProvider
+    public static Object[][] firstElectionOrReElection() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "firstElectionOrReElection", timeOut = 20000)
+    public void failedElectionIsRetriedUntilItSettles(boolean firstElection) throws Exception {
+        String path = "/failedElectionIsRetriedUntilItSettles";
+        @Cleanup
+        var store = new FaultInjectionMetadataStore(
+                new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build()));
+        @Cleanup
+        var cs = new CoordinationServiceImpl(store);
+        var retries = new ArrayDeque<Runnable>();
+        var states = new ArrayDeque<LeaderElectionState>();
+        @Cleanup
+        var election = new LeaderElectionImpl<>(cs, store, String.class, path, states::add,
+                manualRetryExecutor(retries, mock(ScheduledFuture.class)));
+
+        if (firstElection) {
+            store.setAlwaysFail(new MetadataStoreException("store unavailable"));
+            assertThatThrownBy(() -> election.elect("broker").join()).hasRootCauseMessage("store unavailable");
+        } else {
+            assertThat(election.elect("broker").join()).isEqualTo(LeaderElectionState.Leading);
+            store.delete(path, Optional.empty()).join();
+            store.setAlwaysFail(new MetadataStoreException("store unavailable"));
+            election.handlePathNotification(new Notification(NotificationType.Deleted, path));
+        }
+        for (int i = 0; i < 3; i++) {
+            assertThat(retries).as("retries scheduled after %s failed retries", i).hasSize(1);
+            retries.remove().run();
+        }
+        assertThat(election.getState()).isEqualTo(LeaderElectionState.NoLeader);
+        store.unsetAlwaysFail();
+        assertThat(retries).hasSize(1);
+        retries.remove().run();
+
+        assertThat(election.getState()).isEqualTo(LeaderElectionState.Leading);
+        assertThat(states.getLast()).isEqualTo(LeaderElectionState.Leading);
+        assertThat(election.getLeaderValueIfPresent()).contains("broker");
+        assertThat(store.get(path).join()).as("lock of the leader").isPresent();
+        assertThat(retries).as("retries of the settled election").isEmpty();
+    }
+
+    @Test(timeOut = 20000)
+    public void retryDoesNotDisturbAnElectionSettledMeanwhile() throws Exception {
+        String path = "/retryDoesNotDisturbAnElectionSettledMeanwhile";
+        @Cleanup
+        var store = new FaultInjectionMetadataStore(
+                new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build()));
+        @Cleanup
+        var cs = new CoordinationServiceImpl(store);
+        var retries = new ArrayDeque<Runnable>();
+        var scheduled = mock(ScheduledFuture.class);
+        var electionRef = new AtomicReference<LeaderElectionImpl<String>>();
+        @Cleanup
+        var election = new LeaderElectionImpl<>(cs, store, String.class, path, state -> {
+            if (state == LeaderElectionState.NoLeader) {
+                // Like ScalableTopicController
+                electionRef.get().elect("broker");
+            }
+        }, manualRetryExecutor(retries, scheduled));
+        electionRef.set(election);
+        assertThat(election.elect("broker").join()).isEqualTo(LeaderElectionState.Leading);
+
+        // The re-election fails and its retry is scheduled, then the listener elects again, which succeeds
+        store.delete(path, Optional.empty()).join();
+        store.failConditional(new MetadataStoreException("request timed out"),
+                (op, p) -> op == OperationType.GET && p.equals(path));
+        election.handlePathNotification(new Notification(NotificationType.Deleted, path));
+        assertThat(election.getState()).isEqualTo(LeaderElectionState.Leading);
+        assertThat(retries).hasSize(1);
+
+        // The retry comes too late to be cancelled, while the store fails
+        store.setAlwaysFail(new MetadataStoreException("request timed out"));
+        retries.remove().run();
+        store.unsetAlwaysFail();
+
+        // The leader still notices that its lock is deleted
+        store.delete(path, Optional.empty()).join();
+        election.handlePathNotification(new Notification(NotificationType.Deleted, path));
+        assertThat(store.get(path).join()).as("lock after the second deletion").isPresent();
+        assertThat(election.getState()).isEqualTo(LeaderElectionState.Leading);
+        verify(scheduled).cancel(false);
+        assertThat(retries).isEmpty();
+    }
+
+    @Test(timeOut = 20000)
+    public void electionLeftUnsettledByAnOverlappingCycleIsRetried() throws Exception {
+        String path = "/electionLeftUnsettledByAnOverlappingCycleIsRetried";
+        @Cleanup
+        var store = spy(new FaultInjectionMetadataStore(
+                new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build())));
+        @Cleanup
+        var cs = new CoordinationServiceImpl(store);
+        var retries = new ArrayDeque<Runnable>();
+        @Cleanup
+        var election = new LeaderElectionImpl<>(cs, store, String.class, path, __ -> {
+        }, manualRetryExecutor(retries, mock(ScheduledFuture.class)));
+
+        // The second cycle settles the election while the first one still reads the lock
+        var heldRead = new CompletableFuture<Optional<GetResult>>();
+        doReturn(heldRead).doCallRealMethod().when(store).get(path);
+        var firstCycle = election.elect("broker");
+        assertThat(election.elect("broker").join()).isEqualTo(LeaderElectionState.Leading);
+
+        // The first cycle found no lock, so it conflicts with the second one, and fails to read the lock again
+        store.failConditional(new MetadataStoreException("request timed out"),
+                (op, p) -> op == OperationType.GET && p.equals(path));
+        heldRead.complete(Optional.empty());
+        assertThatThrownBy(firstCycle::join).hasRootCauseMessage("request timed out");
+        assertThat(retries).hasSize(1);
+        retries.remove().run();
+
+        // The leader still notices that its lock is deleted
+        store.delete(path, Optional.empty()).join();
+        election.handlePathNotification(new Notification(NotificationType.Deleted, path));
+        assertThat(store.get(path).join()).as("lock after the deletion").isPresent();
+        assertThat(election.getState()).isEqualTo(LeaderElectionState.Leading);
+        assertThat(retries).isEmpty();
     }
 
     @Test(timeOut = 20000)
@@ -186,18 +308,9 @@ public class LeaderElectionImplTest extends BaseMetadataStoreTest {
                 new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build())));
         @Cleanup
         var cs = new CoordinationServiceImpl(store);
-        // Run immediate work inline and advance each five-second timer explicitly.
-        var executor = mock(ScheduledExecutorService.class);
         var timers = new ArrayDeque<Runnable>();
         var scheduled = mock(ScheduledFuture.class);
-        doAnswer(inv -> {
-            inv.<Runnable>getArgument(0).run();
-            return null;
-        }).when(executor).execute(any(Runnable.class));
-        doAnswer(inv -> {
-            timers.add(inv.getArgument(0));
-            return scheduled;
-        }).when(executor).schedule(any(Runnable.class), eq(5L), eq(TimeUnit.SECONDS));
+        var executor = manualRetryExecutor(timers, scheduled);
         var states = new ArrayDeque<LeaderElectionState>();
         @Cleanup
         var election = new LeaderElectionImpl<>(cs, store, String.class, path, states::add, executor);
@@ -485,6 +598,22 @@ public class LeaderElectionImplTest extends BaseMetadataStoreTest {
         assertThat(stateChanges).as("state changes").isEmpty();
         assertThat(le.getState()).isEqualTo(LeaderElectionState.NoLeader);
         assertThat(store.get(path).join()).as("lock of the closed election").isEmpty();
+    }
+
+    /**
+     * An executor that runs immediate work inline and collects the five-second retries, which the test runs explicitly.
+     */
+    private static ScheduledExecutorService manualRetryExecutor(Queue<Runnable> retries, ScheduledFuture<?> scheduled) {
+        var executor = mock(ScheduledExecutorService.class);
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).execute(any(Runnable.class));
+        doAnswer(inv -> {
+            retries.add(inv.getArgument(0));
+            return scheduled;
+        }).when(executor).schedule(any(Runnable.class), eq(5L), eq(TimeUnit.SECONDS));
+        return executor;
     }
 
     /**

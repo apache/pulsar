@@ -106,6 +106,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
+import org.apache.pulsar.metadata.api.coordination.LeaderElection;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
@@ -623,6 +624,27 @@ public class ScalableTopicControllerTest {
                 "the controller lock must be given back");
         verify(scalableTopics, times(0)).createSegmentAsync(anyString(), any());
         racing.close().join();
+    }
+
+    @Test
+    public void testElectionReopenedByAClosedControllerIsClosedWhenItFails() throws Exception {
+        LeaderElection<?> election = mock(LeaderElection.class);
+        when(election.asyncClose()).thenReturn(CompletableFuture.completedFuture(null));
+        CoordinationService mockedCoordinationService = mock(CoordinationService.class);
+        doReturn(election).when(mockedCoordinationService).getLeaderElection(any(), anyString(), any());
+        ScalableTopicController closing = new ScalableTopicController(topicName, resources, brokerService,
+                mockedCoordinationService);
+        // Closed right before it elects, which reopens the election
+        doAnswer(inv -> {
+            closing.close();
+            return CompletableFuture.failedFuture(new MetadataStoreException("request timed out"));
+        }).when(election).elect(any());
+
+        assertThatThrownBy(() -> closing.initialize().get(5, TimeUnit.SECONDS))
+                .hasRootCauseMessage("request timed out");
+
+        // By close(), and once the election it reopened failed: that one would be retried otherwise
+        verify(election, times(2)).asyncClose();
     }
 
     /**
