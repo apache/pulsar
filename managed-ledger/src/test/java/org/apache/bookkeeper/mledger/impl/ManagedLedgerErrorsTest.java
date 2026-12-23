@@ -1659,6 +1659,31 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @Test(timeOut = 20000)
+    public void testLedgerCreatedAfterCloseIsDeleted() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1)
+                .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("ledger-created-after-close", config);
+
+        // The entry fills the ledger. BookKeeper gets the add, the close of the full ledger and the creation of the
+        // next ledger, in this order: hold the creation
+        CompletableFuture<Void> creationGate = bkc.promiseAfter(2);
+        Position firstPos = ledger.addEntry("entry-1".getBytes(UTF_8));
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> creationGate.getNumberOfDependents() > 0);
+        assertEquals(ledger.getState(), ManagedLedgerImpl.State.CreatingLedger);
+
+        ledger.close();
+        assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId()));
+
+        creationGate.complete(null);
+        // The mock BookKeeper answers the requests in order: when it has created this ledger, it has also created the
+        // ledger of the managed ledger
+        WriteHandle laterLedger = bkc.newCreateLedgerOp().withPassword(new byte[0]).execute()
+                .get(5, TimeUnit.SECONDS);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId(), laterLedger.getId())));
+    }
+
     @DataProvider
     public Object[][] trimFailureCases() {
         return new Object[][] {
