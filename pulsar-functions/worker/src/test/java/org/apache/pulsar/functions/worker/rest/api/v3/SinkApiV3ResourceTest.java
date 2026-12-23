@@ -912,6 +912,42 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     }
 
     @Test
+    public void testUpdateSinkAppliesReceiverQueueSizeWhenTopicsPatternIsRepeated() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        var existing = mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs("test_src");
+        existing.setIsRegexPattern(true);
+        existing.setReceiverQueueSize().setValue(10);
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicsPattern("test_src");
+        update.setInputSpecs(new HashMap<>(Map.of("test_src",
+                ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(20).build())));
+        update.setParallelism(PARALLELISM + 1);
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var input = metadata.getValue().getFunctionDetails().getSource().getInputSpecs("test_src");
+        assertTrue(input.isIsRegexPattern());
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 20);
+    }
+
+    @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateSinkWithOnlyAnExistingTopicsPattern() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        var existing = mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs("test_src");
+        existing.setIsRegexPattern(true);
+        existing.setReceiverQueueSize().setValue(20);
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicsPattern("test_src");
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+    }
+
+    @Test
     public void testUpdateSinkWithUrl() throws Exception {
         Configurator.setRootLevel(Level.DEBUG);
 
