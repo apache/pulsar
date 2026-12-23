@@ -54,6 +54,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -130,6 +131,7 @@ import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.zookeeper.KeeperException;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 import org.mockito.internal.util.MockUtil;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -153,6 +155,14 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     private NonPersistentTopics nonPersistentTopic;
     private volatile NamespaceResources namespaceResourcesOverride;
     private volatile Function<NamespaceName, CompletableFuture<List<String>>> listPersistentTopicsAsyncHandler;
+    // Spies that reference this method's broker, which Mockito's inline mock maker would keep, with the broker, until
+    // the JVM exits: released once the broker is closed.
+    private final List<Object> ownedMocks = new CopyOnWriteArrayList<>();
+
+    private <T> T ownMock(T mock) {
+        ownedMocks.add(mock);
+        return mock;
+    }
 
     @BeforeClass
     public void initPersistentTopics() throws Exception {
@@ -241,6 +251,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         namespaceResourcesOverride = null;
         listPersistentTopicsAsyncHandler = null;
         super.internalCleanup();
+        ownedMocks.forEach(mock -> Mockito.framework().clearInlineMock(mock));
+        ownedMocks.clear();
     }
 
     @Test
@@ -2078,6 +2090,29 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, timeout(5000).times(1)).resume(metaCaptor.capture());
         partitionedTopicMetadata = metaCaptor.getValue();
         Assert.assertEquals(partitionedTopicMetadata.partitions, 6);
+    }
+
+    @Test
+    public void testSetReplicatedSubscriptionStatusKeepsErrorOfPartition() throws Exception {
+        String topicName = "testSetReplicatedSubscriptionStatusKeepsErrorOfPartition";
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/" + testNamespaceLocal + "/"
+                + topicName, 2);
+        PulsarAdmin adminFromPulsar = ownMock(spy(pulsar.getAdminClient()));
+        doReturn(adminFromPulsar).when(pulsar).getAdminClient();
+        Topics topics = ownMock(spy(adminFromPulsar.topics()));
+        doReturn(topics).when(adminFromPulsar).topics();
+        doReturn(CompletableFuture.failedFuture(new PulsarAdminException.ConflictException(
+                new Exception("test cause"), "test conflict", Response.Status.CONFLICT.getStatusCode())))
+                .when(topics).setReplicatedSubscriptionStatusAsync(anyString(), anyString(), anyBoolean());
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.setReplicatedSubscriptionStatus(response, testTenant, testNamespaceLocal, topicName, "sub",
+                false, true);
+
+        ArgumentCaptor<RestException> captor = ArgumentCaptor.forClass(RestException.class);
+        verify(response, timeout(5000).times(1)).resume(captor.capture());
+        assertThat(captor.getValue().getResponse().getStatus()).as("status code").isEqualTo(409);
+        assertThat(captor.getValue().getMessage()).as("reason").isEqualTo("test conflict");
     }
 
     @Test
