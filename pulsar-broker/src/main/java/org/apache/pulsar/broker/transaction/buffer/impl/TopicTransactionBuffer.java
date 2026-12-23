@@ -1133,26 +1133,26 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             FillEntryQueueCallback fillEntryQueueCallback = new FillEntryQueueCallback(entryQueue,
                     managedCursor, TopicTransactionBufferRecover.this);
             try {
-                if (lastConfirmedEntry.getEntryId() != -1) {
-                    while (!shouldStopRecovery()
-                            && lastConfirmedEntry.compareTo(currentLoadPosition) > 0
-                            && fillEntryQueueCallback.fillQueue()) {
-                        Entry entry = entryQueue.poll();
-                        if (entry != null) {
-                            try {
-                                currentLoadPosition = PositionFactory.create(entry.getLedgerId(),
-                                        entry.getEntryId());
-                                callBack.handleTxnEntry(entry);
-                            } finally {
-                                entry.release();
-                            }
-                        } else {
-                            try {
-                                Thread.sleep(1);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new CompletionException(e);
-                            }
+                // The last confirmed entry of a terminated topic can point to an empty ledger (entry id -1) while the
+                // earlier ledgers hold entries to replay. fillQueue() ends the loop when there is nothing to read.
+                while (!shouldStopRecovery()
+                        && lastConfirmedEntry.compareTo(currentLoadPosition) > 0
+                        && fillEntryQueueCallback.fillQueue()) {
+                    Entry entry = entryQueue.poll();
+                    if (entry != null) {
+                        try {
+                            currentLoadPosition = PositionFactory.create(entry.getLedgerId(),
+                                    entry.getEntryId());
+                            callBack.handleTxnEntry(entry);
+                        } finally {
+                            entry.release();
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(1);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new CompletionException(e);
                         }
                     }
                 }
