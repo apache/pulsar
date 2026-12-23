@@ -642,6 +642,50 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         assertThat(recovered.getProperties()).isEqualTo(Map.of("ack", 4L));
     }
 
+    @Test(timeOut = 30000)
+    public void testFlushRetriesIndividualAckAfterCursorPublicationFailure() throws Exception {
+        String name = "individual-ack-after-publication-failure";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position gap = ledger.addEntry("gap".getBytes());
+        Position third = ledger.addEntry("third".getBytes());
+        cursor.markDelete(first, Map.of("ack", 1L));
+
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        AsyncCallbacks.DeleteCallback ack = mock(AsyncCallbacks.DeleteCallback.class);
+        try {
+            cursor.startCreatingNewMetadataLedger();
+            cursor.asyncDelete(third, ack, third);
+            assertThat(cursor.isMessageDeleted(third)).isTrue();
+            assertThat(cursor.isDirty()).isFalse();
+            synchronized (cursor.pendingMarkDeleteOps) {
+                assertThat(cursor.pendingMarkDeleteOps).hasSize(1);
+            }
+            metadataStore.failConditional(new MetadataStoreException("injected cursor publication failure"),
+                    (op, path) -> op == OperationType.PUT && path.equals("/managed-ledgers/" + name + "/cursor"));
+        } finally {
+            createGate.complete(null);
+        }
+
+        verify(ack, timeout(5000)).deleteFailed(any(MetaStoreException.class), eq(third));
+        assertThat(cursor.state).isEqualTo(ManagedCursorImpl.State.NoLedger);
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                cursor.state != ManagedCursorImpl.State.SwitchingLedger
+                        && cursor.inProgressMarkDeletePersistPosition == null);
+
+        // Closing the original cursor could persist the missing ACK and hide the failed retry.
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recovery = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recovery.open(name, ledger.getConfig()).openCursor(cursor.getName());
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(first);
+        assertThat(recovered.getProperties()).isEqualTo(Map.of("ack", 1L));
+        assertThat(recovered.isMessageDeleted(gap)).isFalse();
+        assertThat(recovered.isMessageDeleted(third)).isTrue();
+        verifyNoMoreInteractions(ack);
+    }
+
     @Test(dataProvider = "booleans", timeOut = 30000)
     public void testDeferredAckRemainsPendingFlushAfterLedgerCreationFailure(boolean queuedAck) throws Exception {
         String ledgerName = "flush-during-cursor-ledger-switch";

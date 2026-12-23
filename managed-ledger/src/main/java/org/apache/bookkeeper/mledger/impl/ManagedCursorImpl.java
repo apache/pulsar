@@ -4569,6 +4569,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                     // Only a BookKeeper failure allows a metadata fallback on a live cursor.
                     if (failure != null && (failure instanceof MetaStoreException || state.isClosed())) {
                         List<MarkDeleteEntry> failed = drainPendingMarkDeletes();
+                        // An individual ACK can be the only queued write and has no flush callback to retry it.
+                        if (!failed.isEmpty() && !state.isClosed()) {
+                            isDirty = true;
+                        }
                         afterUnlock = () -> notifyMarkDeleteCallbacks(failed, failure);
                     } else {
                         afterUnlock = flushPendingMarkDeletes();
