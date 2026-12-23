@@ -4416,6 +4416,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         failedMarkDeletes = new ArrayList<>(pendingMarkDeleteOps);
                         pendingMarkDeleteOps.clear();
                         if (!failedMarkDeletes.isEmpty()) {
+                            retainDroppedMarkDeletes(failedMarkDeletes);
                             // The dropped mark-deletes were never persisted. A queued flush() has already cleared
                             // the dirty flag and its callback only logs, so arm it again like
                             // internalMarkDelete does on failure, to let the next flush retry the position.
@@ -4433,6 +4434,22 @@ public class ManagedCursorImpl implements ManagedCursor {
                 completeLedgerSwitch(completedSwitch);
             }
         });
+    }
+
+    // Called under pendingMarkDeleteOps. A queued mark-delete has already moved markDeletePosition, but only
+    // internalMarkDelete records it in lastMarkDeleteEntry, which is what flush() and close persist.
+    private void retainDroppedMarkDeletes(List<MarkDeleteEntry> dropped) {
+        if (isCompactionCursor()) {
+            // The compactor deletes its new compacted ledger when this acknowledgment fails, so keep the checkpoint
+            // that references the previous one.
+            return;
+        }
+        for (MarkDeleteEntry entry : dropped) {
+            // A dropped reset has failed. A reset that completed can leave entries queued ahead of the live cursor.
+            if (!entry.resetsCursor && entry.positionForPersistence().compareTo(markDeletePosition) <= 0) {
+                advanceCheckpoint(entry.forPersistence());
+            }
+        }
     }
 
     private List<MarkDeleteEntry> drainPendingMarkDeletes() {

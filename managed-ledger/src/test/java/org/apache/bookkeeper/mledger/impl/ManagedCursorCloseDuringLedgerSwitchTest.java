@@ -20,12 +20,14 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -38,6 +40,7 @@ import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -50,7 +53,9 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTestCase {
@@ -361,6 +366,116 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         } finally {
             gatedFactory.shutdown();
         }
+    }
+
+    @DataProvider
+    public static Object[][] droppedAckScenarios() {
+        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "droppedAckScenarios", timeOut = 30000)
+    public void testAckDroppedByFailedLedgerSwitchIsPersistedLater(boolean individualAck, boolean cleanClose)
+            throws Exception {
+        String ledgerName = "ack-dropped-by-failed-cursor-ledger-switch";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position acknowledged = ledger.addEntry("acknowledged".getBytes());
+        ledger.addEntry("last".getBytes());
+        Map<String, Long> firstProperties = Map.of("version", 1L);
+        Map<String, Long> expectedProperties = individualAck ? firstProperties : Map.of("version", 2L);
+        cursor.markDelete(first, firstProperties);
+        ledger.close();
+
+        // The first acknowledgment after a reload waits for a new cursor ledger. Reject its publication once.
+        ManagedLedger reloaded = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reloadedCursor = (ManagedCursorImpl) reloaded.openCursor("cursor");
+        failNextCursorPut(ledgerName, "cursor");
+        assertThatThrownBy(() -> {
+            if (individualAck) {
+                reloadedCursor.delete(acknowledged);
+            } else {
+                reloadedCursor.markDelete(acknowledged, expectedProperties);
+            }
+        }).isInstanceOf(MetaStoreException.class);
+        assertThat(reloadedCursor.getMarkDeletedPosition()).isEqualTo(acknowledged);
+        assertThat(reloadedCursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
+
+        if (cleanClose) {
+            reloaded.close();
+        } else {
+            reloadedCursor.flush();
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> acknowledged.equals(reloadedCursor.getPersistentMarkDeletedPosition()));
+        }
+        assertRecoveredCursor(ledgerName, "cursor", acknowledged, expectedProperties);
+    }
+
+    @Test(timeOut = 30000)
+    public void testClosePersistsAckDroppedWhileClosing() throws Exception {
+        String ledgerName = "close-with-ack-dropped-by-failed-switch";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position acknowledged = ledger.addEntry("acknowledged".getBytes());
+
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        CompletableFuture<Void> markDeleteFuture = markDelete(cursor, acknowledged);
+        Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.SwitchingLedger);
+        CompletableFuture<Void> closeFuture = close(cursor);
+        createGate.completeExceptionally(BKException.create(BKException.Code.NoBookieAvailableException));
+
+        assertThat(markDeleteFuture.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
+        closeFuture.get(10, TimeUnit.SECONDS);
+        assertCursorInfoPosition(readCursorInfo(ledger, cursor), acknowledged);
+        ledger.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetDroppedWithAckIsNotPersistedLater() throws Exception {
+        String ledgerName = "reset-dropped-with-ack";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position acknowledged = ledger.addEntry("acknowledged".getBytes());
+        ledger.addEntry("between".getBytes());
+        Position resetReadPosition = ledger.addEntry("reset-read-position".getBytes());
+
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        CompletableFuture<Void> markDeleteFuture = markDelete(cursor, acknowledged);
+        CompletableFuture<Void> resetFuture = resetCursor(cursor, resetReadPosition);
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 2);
+        failNextCursorPut(ledgerName, "cursor");
+        createGate.complete(null);
+        assertThat(markDeleteFuture.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
+        assertThat(resetFuture.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
+
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> acknowledged.equals(cursor.getPersistentMarkDeletedPosition()));
+        assertRecoveredCursor(ledgerName, "cursor", acknowledged, Map.of());
+    }
+
+    @Test(timeOut = 30000)
+    public void testDroppedCompactionAckKeepsPreviousCompactedLedger() throws Exception {
+        String ledgerName = "compaction-ack-dropped-by-failed-switch";
+        String cursorName = "__compaction";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursor cursor = ledger.openCursor(cursorName);
+        Position first = ledger.addEntry("first".getBytes());
+        Position second = ledger.addEntry("second".getBytes());
+        Map<String, Long> previousCompactedLedger = Map.of("CompactedTopicLedger", 1L);
+        cursor.markDelete(first, previousCompactedLedger);
+        ledger.close();
+
+        // The compactor deletes the new compacted ledger when its acknowledgment fails.
+        ManagedLedger reloaded = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reloadedCursor = (ManagedCursorImpl) reloaded.openCursor(cursorName);
+        failNextCursorPut(ledgerName, cursorName);
+        assertThatThrownBy(() -> reloadedCursor.markDelete(second, Map.of("CompactedTopicLedger", 2L)))
+                .isInstanceOf(MetaStoreException.class);
+
+        reloadedCursor.flush();
+        reloaded.close();
+        assertRecoveredCursor(ledgerName, cursorName, first, previousCompactedLedger);
     }
 
     @Test(timeOut = 30000)
@@ -693,6 +808,25 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
                     }
                 });
         return future.get(10, TimeUnit.SECONDS);
+    }
+
+    private void failNextCursorPut(String ledgerName, String cursorName) {
+        String cursorPath = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        metadataStore.failConditional(new MetadataStoreException("injected cursor metadata failure"),
+                (operation, path) -> operation == OperationType.PUT && path.equals(cursorPath));
+    }
+
+    // Recovers with another factory, so that a ledger that is still open cannot save its state first.
+    private void assertRecoveredCursor(String ledgerName, String cursorName, Position position,
+            Map<String, Long> properties) throws Exception {
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        try {
+            ManagedCursor recovered = recoveryFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+            assertThat(recovered.getMarkDeletedPosition()).isEqualTo(position);
+            assertThat(recovered.getProperties()).isEqualTo(properties);
+        } finally {
+            recoveryFactory.shutdown();
+        }
     }
 
     private void assertCursorInfoPosition(ManagedCursorInfo info, Position position) {
