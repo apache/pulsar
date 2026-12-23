@@ -462,6 +462,37 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
     }
 
     @Test
+    public void testNonPositiveMinReadBatchSizeKeepsReadBatchSizePositiveAfterReadFailure() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+
+        int originalMinReadBatchSize = getConfig().getDispatcherMinReadBatchSize();
+        getConfig().setDispatcherMinReadBatchSize(0);
+        try {
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    new PersistentDispatcherMultipleConsumers(topic, sub.getCursor(), sub) {
+                        @Override
+                        void scheduleReadEntriesWithDelay(Exception exception, ReadType readType, long delay) {
+                            // The test only drives the read-failure path; do not arm a real read.
+                        }
+                    };
+
+            dispatcher.readEntriesFailed(new ManagedLedgerException("read failed"),
+                    PersistentDispatcherMultipleConsumers.ReadType.Normal);
+
+            // The batch size grows by doubling, so it can't recover from 0.
+            Assert.assertEquals(dispatcher.readBatchSize, 1);
+        } finally {
+            getConfig().setDispatcherMinReadBatchSize(originalMinReadBatchSize);
+        }
+        admin.topics().delete(topicName, false);
+    }
+
+    @Test
     public void testRaceConditionInTrackDelayedDelivery() throws Exception {
         final int numThreads = 16;
         final int operationsPerThread = 2000;

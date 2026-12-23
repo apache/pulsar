@@ -1469,7 +1469,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
         }
 
-        readBatchSize = serviceConfig.getDispatcherMinReadBatchSize();
+        // readBatchSize grows by doubling, so it could not recover from a non-positive value
+        readBatchSize = Math.max(serviceConfig.getDispatcherMinReadBatchSize(), 1);
         // Skip read if the waitTimeMillis is a nagetive value.
         if (waitTimeMillis >= 0) {
             scheduleReadEntriesWithDelay(exception, readType, waitTimeMillis);

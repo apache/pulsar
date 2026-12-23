@@ -1726,6 +1726,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
         dynamic = true,
+        minValue = 1,
         category = CATEGORY_SERVER,
         doc = "Min number of entries to read from bookkeeper. By default it is 1 entries."
             + "When there is an error occurred on reading entries from bookkeeper, the broker"

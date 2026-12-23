@@ -588,7 +588,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             // the old read position.
             // Keep the next handoff read bounded after the I/O failure without applying the old owner's retry delay
             // to the new active consumer.
-            readBatchSize = serviceConfig.getDispatcherMinReadBatchSize();
+            readBatchSize = getMinReadBatchSize();
             scheduleReadOnActiveConsumer();
             return;
         }
@@ -625,9 +625,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
 
         // Reduce read batch size to avoid flooding bookies with retries
-        readBatchSize = serviceConfig.getDispatcherMinReadBatchSize();
+        readBatchSize = getMinReadBatchSize();
 
         scheduleReadEntriesWithDelay(consumer, waitTimeMillis);
+    }
+
+    private int getMinReadBatchSize() {
+        // readBatchSize grows by doubling, so it could not recover from a non-positive value
+        return Math.max(serviceConfig.getDispatcherMinReadBatchSize(), 1);
     }
 
     @VisibleForTesting

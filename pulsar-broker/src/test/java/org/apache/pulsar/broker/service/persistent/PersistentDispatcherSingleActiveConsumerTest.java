@@ -169,6 +169,48 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
         admin.topics().delete(topicName, false);
     }
 
+    @Test
+    public void testNonPositiveMinReadBatchSizeKeepsReadBatchSizePositiveAfterReadFailure() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+
+        ServiceConfiguration config = getConfig();
+        int originalMinReadBatchSize = config.getDispatcherMinReadBatchSize();
+        config.setDispatcherMinReadBatchSize(0);
+        try {
+            PersistentDispatcherSingleActiveConsumer dispatcher =
+                    new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                            CommandSubscribe.SubType.Exclusive, 0, topic, sub) {
+                        @Override
+                        protected void scheduleReadOnActiveConsumer() {
+                            // The test only drives the read-failure path; do not arm a real read.
+                        }
+
+                        @Override
+                        void scheduleReadEntriesWithDelay(Consumer consumer, long delayMillis) {
+                            // The test only drives the read-failure path; do not arm a real read.
+                        }
+                    };
+            Consumer consumer = mock(Consumer.class);
+            dispatcher.addConsumer(consumer).get();
+
+            // A failed read of the active consumer. The batch size grows by doubling, so it can't recover from 0.
+            dispatcher.readEntriesFailed(new ManagedLedgerException("read failed"), consumer, 0);
+            Assert.assertEquals(dispatcher.readBatchSize, 1);
+
+            // A failed read of a consumer that is no longer active.
+            dispatcher.readEntriesFailed(new ManagedLedgerException("read failed"), mock(Consumer.class), 0);
+            Assert.assertEquals(dispatcher.readBatchSize, 1);
+        } finally {
+            config.setDispatcherMinReadBatchSize(originalMinReadBatchSize);
+        }
+        admin.topics().delete(topicName, false);
+    }
+
     @DataProvider
     public static Object[][] singleActiveConsumerTypes() {
         return new Object[][] {{CommandSubscribe.SubType.Exclusive}, {CommandSubscribe.SubType.Failover}};
