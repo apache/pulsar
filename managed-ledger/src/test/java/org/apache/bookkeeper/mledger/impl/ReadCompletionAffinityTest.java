@@ -36,8 +36,10 @@ import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -720,18 +722,17 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testCachedReadBeforeFirstConfirmationAfterRollover() throws Exception {
-        CompletableFuture<Void> cached = new CompletableFuture<>();
-        @Cleanup("shutdown")
-        ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+    private ManagedLedgerFactoryImpl createFactoryWithConfirmationHook(
+            AtomicReference<CompletableFuture<Void>> nextConfirmation) throws Exception {
+        return new ManagedLedgerFactoryImpl(metadataStore, bkc) {
             @Override
             protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
                     ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
                 return new ManagedLedgerImpl(this, bk, store, config, scheduledExecutor, name, ownershipChecker) {
                     @Override
                     void updateLastPositionAndCounter(Position addedEntry) {
-                        if (addedEntry.getLedgerId() > getLastConfirmedEntry().getLedgerId()) {
+                        CompletableFuture<Void> cached = nextConfirmation.getAndSet(null);
+                        if (cached != null) {
                             // Run the read inline after cache insertion and before publishing the new LAC.
                             cached.complete(null);
                         }
@@ -740,6 +741,13 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
                 };
             }
         };
+    }
+
+    @Test(timeOut = 30000)
+    public void testCachedReadBeforeFirstConfirmationAfterRollover() throws Exception {
+        AtomicReference<CompletableFuture<Void>> nextConfirmation = new AtomicReference<>();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = createFactoryWithConfirmationHook(nextConfirmation);
         @Cleanup
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open("cached-read-after-rollover",
                 defaultConfig().setMaxEntriesPerLedger(2).setReadEntriesCallbackInline(true));
@@ -753,7 +761,8 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
         assertThat(cursor.getReadPosition()).isEqualTo(first);
 
         ledger.entryCache.clear();
-        assertThat(cached).isNotDone();
+        CompletableFuture<Void> cached = new CompletableFuture<>();
+        nextConfirmation.set(cached);
         CompletableFuture<List<Position>> earlyRead = cached.thenCompose(__ -> {
             assertThat(ledger.entryCache.getSize()).isPositive();
             assertThat(ledger.getLastConfirmedEntry()).isEqualTo(tail);
@@ -766,6 +775,80 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
         assertThat(readPositions(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(first);
         cursor.delete(first);
         assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
+    }
+
+    @DataProvider
+    public Object[][] rolloverReadSequences() {
+        return new Object[][] {{0xC0FFEEL, true, 3}, {0x5EEDL, false, 7}};
+    }
+
+    @Test(dataProvider = "rolloverReadSequences", timeOut = 60000)
+    public void testRolloverReadsAgainstConfirmedEntries(long seed, boolean inline, int capacity) throws Exception {
+        Random random = new Random(seed);
+        AtomicReference<CompletableFuture<Void>> nextConfirmation = new AtomicReference<>();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = createFactoryWithConfirmationHook(nextConfirmation);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open("rollover-reads-" + seed,
+                defaultConfig().setMaxEntriesPerLedger(capacity).setReadEntriesCallbackInline(inline));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+
+        for (int round = 0; round < 24; round++) {
+            // Alternate the first add after rollover with an add following a random confirmed prefix.
+            int prefix = round % 2 == 0 ? 0 : 1 + random.nextInt(capacity - 1);
+            int requested = 1 + random.nextInt(capacity + 1);
+            boolean evict = random.nextBoolean();
+            List<Position> positions = new ArrayList<>();
+            try {
+                for (int i = 0; i < prefix; i++) {
+                    positions.add(ledger.addEntry(new byte[] {(byte) i}));
+                }
+                Position start = cursor.getReadPosition();
+                CompletableFuture<Void> cached = new CompletableFuture<>();
+                nextConfirmation.set(cached);
+                CompletableFuture<List<Position>> earlyRead = cached.thenCompose(__ -> {
+                    if (evict) {
+                        ledger.entryCache.clear();
+                    }
+                    return readPositions(cursor, requested);
+                });
+                Position added = ledger.addEntry(new byte[] {(byte) prefix});
+                List<Position> delivered = new ArrayList<>(earlyRead.get(5, TimeUnit.SECONDS));
+                assertThat(delivered).containsExactlyElementsOf(positions.subList(0, Math.min(prefix, requested)));
+                if (prefix == 0) {
+                    assertThat(start).isEqualTo(added);
+                    assertThat(cursor.getReadPosition()).isEqualTo(start);
+                }
+                positions.add(added);
+
+                // Drain without rewinding so an early position advance cannot hide a skipped entry.
+                for (int i = prefix + 1; i < capacity; i++) {
+                    positions.add(ledger.addEntry(new byte[] {(byte) i}));
+                }
+                while (delivered.size() < positions.size()) {
+                    List<Position> batch = readPositions(cursor, 1 + random.nextInt(capacity)).get(5, TimeUnit.SECONDS);
+                    assertThat(batch).isNotEmpty();
+                    delivered.addAll(batch);
+                }
+                assertThat(delivered).containsExactlyElementsOf(positions);
+                Position tail = positions.get(capacity - 1);
+                Awaitility.await().pollInterval(1, TimeUnit.MILLISECONDS)
+                        .until(() -> ledger.getCurrentLedger().getId() > tail.getLedgerId());
+                if (random.nextBoolean()) {
+                    Collections.shuffle(delivered, random);
+                    for (Position position : delivered) {
+                        cursor.delete(position);
+                    }
+                } else {
+                    cursor.markDelete(tail);
+                }
+                assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+                cursor.rewind();
+            } catch (Exception | AssertionError error) {
+                throw new AssertionError("seed=" + seed + ", round=" + round + ", prefix=" + prefix
+                        + ", requested=" + requested + ", evict=" + evict + ", inline=" + inline, error);
+            }
+        }
     }
 
     @Test(timeOut = 30000)
