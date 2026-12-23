@@ -22,12 +22,19 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
@@ -45,6 +52,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -204,6 +214,89 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                     .log("Last confirmed entries after write to future ledger");
             assertEquals(sourceML.lastConfirmedEntry, shadowML.lastConfirmedEntry);
         }
+    }
+
+    @Test(timeOut = 20000)
+    public void testShadowClosesHandleOfPreviousSourceLedger() throws Exception {
+        ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_ML", defaultConfig()
+                .setMaxEntriesPerLedger(1)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        ShadowManagedLedgerImpl shadowML = openShadowManagedLedger("shadow_ML", "source_ML");
+        LedgerHandle firstHandle = spy(shadowML.currentLedger);
+        shadowML.currentLedger = firstHandle;
+
+        // Each entry fills a ledger of the source, and the next one is written to a new ledger
+        sourceML.addEntry(new byte[10]);
+        LedgerHandle secondHandle = spyCurrentLedgerAfterSwitchFrom(shadowML, firstHandle);
+        verify(firstHandle, timeout(5000)).closeAsync();
+        verify(secondHandle, never()).closeAsync();
+
+        sourceML.addEntry(new byte[10]);
+        LedgerHandle thirdHandle = spyCurrentLedgerAfterSwitchFrom(shadowML, secondHandle);
+        verify(secondHandle, timeout(5000)).closeAsync();
+        verify(thirdHandle, never()).closeAsync();
+    }
+
+    private static LedgerHandle spyCurrentLedgerAfterSwitchFrom(ShadowManagedLedgerImpl shadowML,
+                                                                LedgerHandle previous) throws Exception {
+        Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> shadowML.currentLedger != previous);
+        // The switch runs on the executor of the managed ledger: let it finish before replacing the handle
+        awaitExecutorTasks(shadowML);
+        LedgerHandle current = spy(shadowML.currentLedger);
+        shadowML.currentLedger = current;
+        return current;
+    }
+
+    @Test(timeOut = 20000)
+    public void testShadowClosesHandleReplacedWhileLoading() throws Exception {
+        ManagedLedger sourceML = factory.open("source_ML");
+        sourceML.addEntry(new byte[10]);
+
+        // Hold the open of the source's last ledger that the load of the shadow waits for
+        CompletableFuture<ReadHandle> heldOpen = new CompletableFuture<>();
+        OpenBuilder heldOpenBuilder = mock(OpenBuilder.class, RETURNS_SELF);
+        when(heldOpenBuilder.execute()).thenReturn(heldOpen);
+        BookKeeper bookKeeper = spy(bkc);
+        doReturn(heldOpenBuilder).doCallRealMethod().when(bookKeeper).newOpenLedgerOp();
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName("source_ML");
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ManagedLedgerImpl shadowML =
+                factory.createManagedLedger(bookKeeper, factory.getMetaStore(), "shadow_ML", config, null);
+        CompletableFuture<Void> loaded = new CompletableFuture<>();
+        shadowML.initialize(new ManagedLedgerImpl.ManagedLedgerInitializeLedgerCallback() {
+            @Override
+            public void initializeComplete() {
+                loaded.complete(null);
+            }
+
+            @Override
+            public void initializeFailed(ManagedLedgerException e) {
+                loaded.completeExceptionally(e);
+            }
+        }, null);
+        verify(heldOpenBuilder, timeout(5000)).execute();
+
+        // An update of the source makes the shadow open the same ledger once more, and this open completes first
+        sourceML.setProperty("key", "value");
+        Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> shadowML.currentLedger != null);
+        awaitExecutorTasks(shadowML);
+        LedgerHandle replacedHandle = spy(shadowML.currentLedger);
+        shadowML.currentLedger = replacedHandle;
+
+        LedgerHandle loadedHandle = (LedgerHandle) bkc.newOpenLedgerOp()
+                .withLedgerId(replacedHandle.getId())
+                .withDigestType(config.getDigestType())
+                .withPassword(config.getPassword())
+                .execute().get(5, TimeUnit.SECONDS);
+        heldOpen.complete(loadedHandle);
+        loaded.get(5, TimeUnit.SECONDS);
+
+        assertSame(shadowML.currentLedger, loadedHandle);
+        verify(replacedHandle, timeout(5000)).closeAsync();
+        shadowML.close();
     }
 
     private ManagedLedgerImpl openSourceManagedLedgerWithClosedLedgers(String name) throws Exception {
