@@ -128,8 +128,14 @@ public class TransactionBufferCloseTest extends TransactionTestBase {
         producer.send("before-close");
         assertReceived(consumer, "before-close");
 
-        // Fail the close of the topic at one of its subscriptions. This puts the topic back into service.
+        // The client sends acks asynchronously. An ack that is lost in the close would make the broker deliver
+        // "before-close" again.
         PersistentTopic persistentTopic = getPersistentTopic(topic);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(persistentTopic.getSubscription("sub").getNumberOfEntriesInBacklog(true))
+                        .as("backlog").isZero());
+
+        // Fail the close of the topic at one of its subscriptions. This puts the topic back into service.
         PersistentSubscription failingSubscription = mock(PersistentSubscription.class);
         when(failingSubscription.close(anyBoolean(), any()))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("injected close failure")));
