@@ -48,7 +48,10 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
@@ -61,6 +64,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.awaitility.Awaitility;
 import org.testng.SkipException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -714,6 +718,54 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
             bkc.setReadHandleInterceptor(null);
             ledger.close();
         }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCachedReadBeforeFirstConfirmationAfterRollover() throws Exception {
+        CompletableFuture<Void> cached = new CompletableFuture<>();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                return new ManagedLedgerImpl(this, bk, store, config, scheduledExecutor, name, ownershipChecker) {
+                    @Override
+                    void updateLastPositionAndCounter(Position addedEntry) {
+                        if (addedEntry.getLedgerId() > getLastConfirmedEntry().getLedgerId()) {
+                            // Run the read inline after cache insertion and before publishing the new LAC.
+                            cached.complete(null);
+                        }
+                        super.updateLastPositionAndCounter(addedEntry);
+                    }
+                };
+            }
+        };
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open("cached-read-after-rollover",
+                defaultConfig().setMaxEntriesPerLedger(2).setReadEntriesCallbackInline(true));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        ledger.addEntry(new byte[] {0});
+        Position tail = ledger.addEntry(new byte[] {1});
+        Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > tail.getLedgerId());
+        cursor.markDelete(tail);
+        cursor.rewind();
+        Position first = PositionFactory.create(ledger.getCurrentLedger().getId(), 0);
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+
+        ledger.entryCache.clear();
+        assertThat(cached).isNotDone();
+        CompletableFuture<List<Position>> earlyRead = cached.thenCompose(__ -> {
+            assertThat(ledger.entryCache.getSize()).isPositive();
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(tail);
+            return readPositions(cursor, 1);
+        });
+        assertThat(ledger.addEntry(new byte[] {2})).isEqualTo(first);
+        assertThat(earlyRead.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+
+        assertThat(readPositions(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(first);
+        cursor.delete(first);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
     }
 
     @Test(timeOut = 30000)
