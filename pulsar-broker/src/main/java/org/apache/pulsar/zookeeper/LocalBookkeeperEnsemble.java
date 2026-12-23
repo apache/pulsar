@@ -28,6 +28,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.DEFAULT_STREAM_CONF;
 import static org.apache.commons.io.FileUtils.cleanDirectory;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
@@ -89,6 +90,8 @@ import org.apache.zookeeper.server.ZooKeeperServer;
 @CustomLog
 public class LocalBookkeeperEnsemble {
     public static final int CONNECTION_TIMEOUT = 30000;
+    private static final int MAX_DELETE_ATTEMPTS = 5;
+    private static final long DELETE_RETRY_DELAY_MS = 100;
 
     int numberOfBookies;
     private final boolean clearOldData;
@@ -592,13 +595,42 @@ public class LocalBookkeeperEnsemble {
         log.debug("Local ZK/BK stopped");
         for (File managedDir : temporaryDirectories) {
             log.info().attr("directory", managedDir).log("deleting test directory");
-            try {
-                FileUtils.deleteDirectory(managedDir);
-            } catch (Exception e) {
-                log.warn().attr("directory", managedDir).exception(e).log("failed to delete test directory");
-            }
+            deleteTemporaryDirectory(managedDir);
         }
         temporaryDirectories.clear();
+    }
+
+    /**
+     * Closing the stream storage does not wait for its range stores, and each store deletes its own files when it
+     * closes. A delete that overlaps with that can fail, so it is retried before the directory is given up.
+     */
+    private void deleteTemporaryDirectory(File directory) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                deleteDirectory(directory);
+                return;
+            } catch (Exception e) {
+                if (attempt == MAX_DELETE_ATTEMPTS || !sleepBeforeNextDelete()) {
+                    log.warn().attr("directory", directory).exception(e).log("failed to delete test directory");
+                    return;
+                }
+            }
+        }
+    }
+
+    private static boolean sleepBeforeNextDelete() {
+        try {
+            Thread.sleep(DELETE_RETRY_DELAY_MS);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    @VisibleForTesting
+    void deleteDirectory(File directory) throws IOException {
+        FileUtils.deleteDirectory(directory);
     }
 
     /* Watching SyncConnected event from ZooKeeper */

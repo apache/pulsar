@@ -25,8 +25,12 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import java.io.File;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.bookkeeper.proto.BookieServer;
@@ -87,6 +91,31 @@ public class LocalBookkeeperEnsembleTest {
             PortManager.releaseLockedPort(port);
         }
         assertThat(rangeStoreDir).as("Temporary range store after stopping the ensemble").doesNotExist();
+    }
+
+    /**
+     * The range stores of the stream storage may still be deleting their files when the ensemble deletes its
+     * temporary directories, which makes that delete fail. Stopping the ensemble must try again.
+     */
+    @Test
+    public void testStopRetriesAFailedDirectoryDelete() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        LocalBookkeeperEnsemble ensemble = new LocalBookkeeperEnsemble(1, 0) {
+            @Override
+            void deleteDirectory(File directory) throws IOException {
+                if (attempts.incrementAndGet() == 1) {
+                    throw new DirectoryNotEmptyException(directory.getPath());
+                }
+                super.deleteDirectory(directory);
+            }
+        };
+        File directory = Files.createTempDirectory("bk-ranges").toFile();
+        ensemble.temporaryDirectories.add(directory);
+
+        ensemble.stop();
+
+        assertThat(directory).as("Temporary directory after a failed first delete").doesNotExist();
+        assertThat(attempts).as("Delete attempts").hasValue(2);
     }
 
     /**
