@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import javax.ws.rs.core.Response;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
@@ -898,11 +899,60 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         updateDefaultSink();
     }
 
+    @DataProvider
+    public Object[][] topicEncodings() {
+        return new Object[][] {{DEFAULT_SERDE}, {"STRING"}};
+    }
+
+    @Test(dataProvider = "topicEncodings")
+    public void testUpdateSinkPreservesReceiverQueueSizeWithTopicEncoding(String encoding) throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        SinkConfig update = new SinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+        update.setInputSpecs(new HashMap<>(Map.of("test_src",
+                ConsumerConfig.builder().receiverQueueSize(20).build())));
+        if (DEFAULT_SERDE.equals(encoding)) {
+            update.setTopicToSerdeClassName(Map.of("test_src", encoding));
+        } else {
+            update.setTopicToSchemaType(Map.of("test_src", encoding));
+        }
+        var existing = mockExistingInput("test_src", spec -> {
+            spec.setReceiverQueueSize(receiverQueueSizeOf(10));
+            if (!DEFAULT_SERDE.equals(encoding)) {
+                spec.clearSerdeClassName().setSchemaType(encoding);
+            }
+        });
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var reloaded = FunctionMetaData.parseFrom(metadata.getValue().toByteArray());
+        assertEquals(reloaded.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+        var input = reloaded.getFunctionDetails().getSource().getInputSpecsOrThrow("test_src");
+        assertEquals(input.getSerdeClassName(), existing.getSerdeClassName());
+        assertEquals(input.getSchemaType(), existing.getSchemaType());
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 20, encoding);
+    }
+
+    @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateSinkWithOnlyAnExistingTopicEncoding() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockExistingInput("test_src", spec -> spec.setReceiverQueueSize(receiverQueueSizeOf(10)));
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicToSerdeClassName(Map.of("test_src", DEFAULT_SERDE));
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+    }
+
     @Test
     public void testUpdateSinkAppliesReceiverQueueSizeWhenTopicsPatternIsRepeated() throws Exception {
         mockWorkerUtils();
         mockFunctionCommon(TENANT, NAMESPACE, sink);
-        mockExistingRegexInput("test_src", 10);
+        mockExistingInput("test_src",
+                spec -> spec.setIsRegexPattern(true).setReceiverQueueSize(receiverQueueSizeOf(10)));
 
         SinkConfig update = new SinkConfig();
         update.setTopicsPattern("test_src");
@@ -923,22 +973,28 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     public void testUpdateSinkWithOnlyAnExistingTopicsPattern() throws Exception {
         mockWorkerUtils();
         mockFunctionCommon(TENANT, NAMESPACE, sink);
-        mockExistingRegexInput("test_src", 20);
+        mockExistingInput("test_src",
+                spec -> spec.setIsRegexPattern(true).setReceiverQueueSize(receiverQueueSizeOf(20)));
 
         SinkConfig update = new SinkConfig();
         update.setTopicsPattern("test_src");
         resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
     }
 
-    private void mockExistingRegexInput(String topic, int receiverQueueSize) {
+    private static Function.ConsumerSpec.ReceiverQueueSize receiverQueueSizeOf(int value) {
+        return Function.ConsumerSpec.ReceiverQueueSize.newBuilder().setValue(value).build();
+    }
+
+    private Function.ConsumerSpec mockExistingInput(String topic,
+                                                    Consumer<Function.ConsumerSpec.Builder> change) {
         var metaData = mockedFunctionMetaData.toBuilder();
         var source = metaData.getFunctionDetailsBuilder().getSourceBuilder();
-        source.putInputSpecs(topic, source.getInputSpecsOrThrow(topic).toBuilder()
-                .setIsRegexPattern(true)
-                .setReceiverQueueSize(Function.ConsumerSpec.ReceiverQueueSize.newBuilder()
-                        .setValue(receiverQueueSize))
-                .build());
+        var builder = source.getInputSpecsOrThrow(topic).toBuilder();
+        change.accept(builder);
+        var spec = builder.build();
+        source.putInputSpecs(topic, spec);
         when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(metaData.build());
+        return spec;
     }
 
     @Test
