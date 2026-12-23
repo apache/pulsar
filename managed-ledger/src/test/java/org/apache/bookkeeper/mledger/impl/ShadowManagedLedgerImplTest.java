@@ -19,12 +19,18 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -39,12 +45,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -58,6 +70,7 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -315,6 +328,178 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         }
         assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
         assertEquals(ledgerIds(shadow), ledgerIds(source));
+    }
+
+    /**
+     * An open of a ledger by the shadow. It stays in progress until the test completes or fails it.
+     */
+    private record PendingOpen(LedgerHandle handle, CompletableFuture<ReadHandle> result) {
+        void complete() {
+            result.complete(handle);
+        }
+
+        void fail() {
+            result.completeExceptionally(BKException.create(BKException.Code.BookieHandleNotAvailableException));
+        }
+    }
+
+    /**
+     * Opens a shadow of a source that fills its ledgers with two entries and has one entry in its first ledger. The
+     * shadow's opens of the ledgers after that one are added to {@code opens}.
+     */
+    private ShadowManagedLedgerImpl openShadowWithPendingOpens(ManagedLedgerFactoryImpl shadowFactory,
+                                                               BookKeeper shadowBookKeeper, ManagedLedgerImpl source,
+                                                               BlockingQueue<PendingOpen> opens) throws Exception {
+        source.addEntry(new byte[10]);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow =
+                (ShadowManagedLedgerImpl) shadowFactory.open("shadow_of_" + source.getName(), config);
+
+        doAnswer(newOpen -> {
+            OpenBuilder builder = spy((OpenBuilder) newOpen.callRealMethod());
+            doAnswer(execute -> {
+                CompletableFuture<?> realOpen = (CompletableFuture<?>) execute.callRealMethod();
+                return realOpen.thenCompose(handle -> {
+                    PendingOpen open = new PendingOpen(spy((LedgerHandle) handle), new CompletableFuture<>());
+                    opens.add(open);
+                    return open.result();
+                });
+            }).when(builder).execute();
+            return builder;
+        }).when(shadowBookKeeper).newOpenLedgerOp();
+        return shadow;
+    }
+
+    private ManagedLedgerImpl openSourceWithTwoEntriesPerLedger(String name) throws Exception {
+        return (ManagedLedgerImpl) factory.open(name, defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+    }
+
+    private static PendingOpen takeOpen(BlockingQueue<PendingOpen> opens, long ledgerId) throws Exception {
+        PendingOpen open = opens.poll(10, TimeUnit.SECONDS);
+        assertThat(open).as("open of source ledger %s", ledgerId).isNotNull();
+        assertThat(open.handle().getId()).isEqualTo(ledgerId);
+        return open;
+    }
+
+    @Test
+    public void testFailedOpenOfNewSourceLedgerIsRetried() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_open_retry");
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        BlockingQueue<PendingOpen> opens = new LinkedBlockingQueue<>();
+        ShadowManagedLedgerImpl shadow = openShadowWithPendingOpens(shadowFactory, shadowBookKeeper, source, opens);
+
+        byte[] data = new byte[10];
+        source.addEntry(data);
+        Position position = source.addEntry(data);
+        assertThat(position.getLedgerId()).isGreaterThan(shadow.currentLedger.getId());
+        CompletableFuture<Position> added = new CompletableFuture<>();
+        shadow.asyncAddEntry(data, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                added.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                added.completeExceptionally(exception);
+            }
+        }, position);
+
+        // The metadata of the source doesn't change between these opens
+        takeOpen(opens, position.getLedgerId()).fail();
+        takeOpen(opens, position.getLedgerId()).fail();
+        PendingOpen lastOpen = takeOpen(opens, position.getLedgerId());
+        assertThat(added).isNotDone();
+        lastOpen.complete();
+
+        assertThat(added).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(position);
+        assertThat(shadow.currentLedger).isSameAs(lastOpen.handle());
+        assertThat(shadow.getLastConfirmedEntry()).isEqualTo(position);
+    }
+
+    @DataProvider
+    public Object[][] closeOrFence() {
+        return new Object[][]{{ManagedLedgerImpl.State.Closed}, {ManagedLedgerImpl.State.Fenced}};
+    }
+
+    @Test(dataProvider = "closeOrFence")
+    public void testOpenOfSourceLedgerIsNotRetriedAfterCloseOrFence(ManagedLedgerImpl.State state) throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_no_retry_" + state);
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        BlockingQueue<PendingOpen> opens = new LinkedBlockingQueue<>();
+        ShadowManagedLedgerImpl shadow = openShadowWithPendingOpens(shadowFactory, shadowBookKeeper, source, opens);
+
+        source.addEntry(new byte[10]);
+        long newLedgerId = source.addEntry(new byte[10]).getLedgerId();
+        takeOpen(opens, newLedgerId).fail();
+        if (state == ManagedLedgerImpl.State.Closed) {
+            shadow.close();
+        } else {
+            shadow.setFenced();
+        }
+        clearInvocations(shadowBookKeeper);
+
+        verify(shadowBookKeeper, after(1000).never()).newOpenLedgerOp();
+        assertThat(shadow.getState()).isEqualTo(state);
+    }
+
+    @Test
+    public void testSourceLedgerOpenedAfterCloseIsDiscarded() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_open_after_close");
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        BlockingQueue<PendingOpen> opens = new LinkedBlockingQueue<>();
+        ShadowManagedLedgerImpl shadow = openShadowWithPendingOpens(shadowFactory, shadowBookKeeper, source, opens);
+
+        source.addEntry(new byte[10]);
+        long newLedgerId = source.addEntry(new byte[10]).getLedgerId();
+        takeOpen(opens, newLedgerId).fail();
+        PendingOpen retry = takeOpen(opens, newLedgerId);
+        shadow.close();
+        retry.complete();
+
+        verify(retry.handle(), timeout(10000)).closeAsync();
+        awaitExecutorTasks(shadow);
+        assertThat(shadow.getState()).isEqualTo(ManagedLedgerImpl.State.Closed);
+        assertThat(shadow.currentLedger.getId()).isNotEqualTo(newLedgerId);
+    }
+
+    @Test
+    public void testRetriedOpenDoesNotReplaceNewerSourceLedger() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_open_replaced");
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        BlockingQueue<PendingOpen> opens = new LinkedBlockingQueue<>();
+        ShadowManagedLedgerImpl shadow = openShadowWithPendingOpens(shadowFactory, shadowBookKeeper, source, opens);
+
+        source.addEntry(new byte[10]);
+        long secondLedgerId = source.addEntry(new byte[10]).getLedgerId();
+        takeOpen(opens, secondLedgerId).fail();
+        PendingOpen retry = takeOpen(opens, secondLedgerId);
+
+        source.addEntry(new byte[10]);
+        long thirdLedgerId = source.addEntry(new byte[10]).getLedgerId();
+        PendingOpen openOfThirdLedger = takeOpen(opens, thirdLedgerId);
+        openOfThirdLedger.complete();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(shadow.currentLedger).isSameAs(openOfThirdLedger.handle()));
+
+        retry.complete();
+        verify(retry.handle(), timeout(10000)).closeAsync();
+        awaitExecutorTasks(shadow);
+        assertThat(shadow.currentLedger).isSameAs(openOfThirdLedger.handle());
+        verify(openOfThirdLedger.handle(), never()).closeAsync();
     }
 
     @Test

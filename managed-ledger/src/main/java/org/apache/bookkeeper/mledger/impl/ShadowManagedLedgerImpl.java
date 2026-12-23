@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import lombok.CustomLog;
@@ -41,6 +42,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.proto.NestedPositionInfo;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.metadata.api.Stat;
 
 /**
@@ -363,42 +365,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         // open the last ledger.
         if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {
             ledgers.put(lastLedgerId, newLedgerInfos.get(lastLedgerId));
-            mbean.startDataLedgerOpenOp();
-            AsyncCallback.OpenCallback opencb = (rc, lh, ctx1) -> executor.execute(() -> {
-                        mbean.endDataLedgerOpenOp();
-                        log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened new source ledger");
-                        if (rc == BKException.Code.OK) {
-                            LedgerInfo info = new LedgerInfo()
-                                    .setLedgerId(lastLedgerId)
-                                    .setEntries(lh.getLastAddConfirmed() + 1)
-                                    .setSize(lh.getLength())
-                                    .setTimestamp(clock.millis());
-                            ledgers.put(lastLedgerId, info);
-                            currentLedger = lh;
-                            currentLedgerEntries = 0;
-                            currentLedgerSize = 0;
-                            initLastConfirmedEntry();
-                            updateLedgersIdsComplete(null);
-                            maybeUpdateCursorBeforeTrimmingConsumedLedger();
-                        } else if (isNoSuchLedgerExistsException(rc)) {
-                            log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
-                            ledgers.remove(lastLedgerId);
-                        } else {
-                            log.error().attr("name", name)
-                                    .attr("ledgerId", lastLedgerId)
-                                    .attr("errorMessage", BKException.getMessage(rc))
-                                    .log("Failed to open source ledger");
-                        }
-                    });
-            //open ledger in readonly mode.
-            bookKeeper.newOpenLedgerOp()
-                    .withRecovery(false)
-                    .withLedgerId(lastLedgerId)
-                    .withDigestType(config.getDigestType())
-                    .withPassword(config.getPassword())
-                    .withOrderingKey(name)
-                    .execute()
-                    .whenComplete((rh, ex) -> completeOpenCallback(log, lastLedgerId, opencb, rh, ex));
+            openLastSourceLedger(lastLedgerId, stat, Backoff.create());
         }
 
         //handle old ledgers deleted.
@@ -414,6 +381,84 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * Opens the last ledger of the source and makes it the current ledger. If that fails, the open is retried: the adds
+     * for the ledger wait until it is open, and the source may not change again to trigger another open.
+     *
+     * @param sourceStat the version of the source's metadata that lists the ledger as the last one
+     */
+    private void openLastSourceLedger(long ledgerId, Stat sourceStat, Backoff backoff) {
+        mbean.startDataLedgerOpenOp();
+        AsyncCallback.OpenCallback opencb = (rc, lh, ctx) -> executor.execute(() -> {
+            mbean.endDataLedgerOpenOp();
+            log.debug().attr("name", name).attr("ledgerId", ledgerId).log("Opened new source ledger");
+            if (rc == BKException.Code.OK) {
+                switchToSourceLedger(lh, sourceStat);
+            } else if (isNoSuchLedgerExistsException(rc)) {
+                log.warn().attr("name", name).attr("ledgerId", ledgerId).log("Source ledger not found");
+                ledgers.remove(ledgerId);
+            } else {
+                log.error().attr("name", name)
+                        .attr("ledgerId", ledgerId)
+                        .attr("errorMessage", BKException.getMessage(rc))
+                        .log("Failed to open source ledger");
+                scheduleOpenLastSourceLedger(ledgerId, sourceStat, backoff);
+            }
+        });
+        //open ledger in readonly mode.
+        bookKeeper.newOpenLedgerOp()
+                .withRecovery(false)
+                .withLedgerId(ledgerId)
+                .withDigestType(config.getDigestType())
+                .withPassword(config.getPassword())
+                .withOrderingKey(name)
+                .execute()
+                .whenComplete((rh, ex) -> completeOpenCallback(log, ledgerId, opencb, rh, ex));
+    }
+
+    private synchronized void scheduleOpenLastSourceLedger(long ledgerId, Stat sourceStat, Backoff backoff) {
+        if (!shouldRetryOpen(sourceStat)) {
+            return;
+        }
+        getScheduledExecutor().schedule(() -> {
+            synchronized (this) {
+                if (shouldRetryOpen(sourceStat)) {
+                    openLastSourceLedger(ledgerId, sourceStat, backoff);
+                }
+            }
+        }, backoff.next().toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * A newer version of the source's metadata opens its last ledger itself, with its own retries.
+     */
+    private boolean shouldRetryOpen(Stat sourceStat) {
+        return state != State.Closed && !state.isFenced() && sourceLedgersStat == sourceStat;
+    }
+
+    private synchronized void switchToSourceLedger(LedgerHandle lh, Stat sourceStat) {
+        // An open can complete after the one that a newer version of the source's metadata started
+        boolean replaced = sourceLedgersStat != sourceStat
+                && currentLedger != null && currentLedger.getId() >= lh.getId();
+        if (replaced || state == State.Closed) {
+            log.debug().attr("name", name).attr("ledgerId", lh.getId()).attr("state", state)
+                    .log("Source ledger is no longer needed, closing its handle");
+            lh.closeAsync();
+            return;
+        }
+        LedgerInfo info = new LedgerInfo()
+                .setLedgerId(lh.getId())
+                .setEntries(lh.getLastAddConfirmed() + 1)
+                .setSize(lh.getLength())
+                .setTimestamp(clock.millis());
+        ledgers.put(lh.getId(), info);
+        currentLedger = lh;
+        currentLedgerEntries = 0;
+        currentLedgerSize = 0;
+        initLastConfirmedEntry();
+        updateLedgersIdsComplete(null);
+        maybeUpdateCursorBeforeTrimmingConsumedLedger();
+    }
 
     @Override
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
