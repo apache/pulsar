@@ -440,9 +440,8 @@ public class BookkeeperSchemaStorage implements SchemaStorage {
                                 .exception(cause)
                                 .log("Failed to create schema locator with position");
                         if (cause instanceof AlreadyExistsException || cause instanceof BadVersionException) {
-                            return deleteLedgerAsync(schemaId, position.getLedgerId(),
-                                    "schema locator creation failed")
-                                    .thenCompose(__ -> FutureUtil.failedFuture(cause));
+                            return resolveLocatorConflict(schemaId, position.getLedgerId(), 0L, cause,
+                                    "schema locator creation failed");
                         }
                         return FutureUtil.failedFuture(cause);
                     });
@@ -572,12 +571,64 @@ public class BookkeeperSchemaStorage implements SchemaStorage {
                     .exception(cause)
                     .log("Failed to update schema locator with position");
             if (cause instanceof AlreadyExistsException || cause instanceof BadVersionException) {
-                return deleteLedgerAsync(schemaId, position.getLedgerId(),
-                        "schema locator update failed")
-                        .thenCompose(__ -> FutureUtil.failedFuture(cause));
+                return resolveLocatorConflict(schemaId, position.getLedgerId(), nextVersion, cause,
+                        "schema locator update failed");
             }
             return FutureUtil.failedFuture(cause);
         });
+    }
+
+    /**
+     * Handle a version conflict on the write of a schema locator that references a new ledger.
+     *
+     * <p>The conflict doesn't prove that another writer won. When the reply to a committed write is lost, the metadata
+     * store retries the write, and the retry conflicts with the write itself. Delete the ledger only if the stored
+     * locator doesn't reference it: losing a referenced ledger makes the registry delete all versions of the schema.
+     *
+     * @return the new schema version if the write was committed. Otherwise, a future failed with the conflict, or with
+     *         the read error if the stored locator can't be read. The latter doesn't make the caller retry immediately,
+     *         which could leave another ledger behind on each attempt.
+     */
+    private CompletableFuture<Long> resolveLocatorConflict(String schemaId, long ledgerId, long newVersion,
+                                                           Throwable conflict, String reason) {
+        String path = getSchemaPath(schemaId);
+        return FutureUtil.supplySafely(() -> store.sync(path))
+                .thenCompose(__ -> {
+                    locatorEntryCache.invalidate(path);
+                    return getSchemaLocator(path);
+                })
+                .handle((locator, readError) -> {
+                    if (readError != null) {
+                        Throwable cause = FutureUtil.unwrapCompletionException(readError);
+                        log.warn()
+                                .attr("schemaId", schemaId)
+                                .attr("ledgerId", ledgerId)
+                                .exception(cause)
+                                .log("Failed to read the schema locator after a conflict."
+                                        + " Keeping the new schema ledger, because the locator may reference it");
+                        return FutureUtil.<Long>failedFuture(cause);
+                    }
+                    if (locator.isPresent() && referencesLedger(locator.get().locator, ledgerId)) {
+                        log.info()
+                                .attr("schemaId", schemaId)
+                                .attr("ledgerId", ledgerId)
+                                .attr("version", newVersion)
+                                .log("The conflicting schema locator write was already committed");
+                        return completedFuture(newVersion);
+                    }
+                    return deleteLedgerAsync(schemaId, ledgerId, reason)
+                            .thenCompose(__ -> FutureUtil.<Long>failedFuture(conflict));
+                })
+                .thenCompose(Function.identity());
+    }
+
+    private static boolean referencesLedger(SchemaLocator locator, long ledgerId) {
+        for (int i = 0; i < locator.getIndexsCount(); i++) {
+            if (locator.getIndexAt(i).getPosition().getLedgerId() == ledgerId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private CompletableFuture<Void> deleteLedgerAsync(String schemaId, long ledgerId, String reason) {
