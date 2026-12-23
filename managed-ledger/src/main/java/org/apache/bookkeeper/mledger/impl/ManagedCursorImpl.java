@@ -966,7 +966,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         .attr("errorMessage", BKException.getMessage(rc))
                         .log("Error opening metadata ledger");
                 // Rewind to the oldest entry available
-                initialize(getRollbackPosition(info), rollbackProperties, cursorProperties, callback);
+                rollBackToMetadataPosition(info, rollbackProperties, callback);
                 return;
             } else if (rc != BKException.Code.OK) {
                 log.warn()
@@ -984,7 +984,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 log.warn().attr("ledgerId", ledgerId).log("Error reading from metadata ledger: no entries in ledger");
                 ManagedLedgerImpl.closeReadHandleAsync(lh, log);
                 // Rewind to last cursor snapshot available
-                initialize(getRollbackPosition(info), rollbackProperties, cursorProperties, callback);
+                rollBackToMetadataPosition(info, rollbackProperties, callback);
                 return;
             }
 
@@ -997,7 +997,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                             .attr("errorMessage", BKException.getMessage(rc1))
                             .log("Error reading from metadata ledger");
                     // Rewind to the oldest entry available
-                    initialize(getRollbackPosition(info), rollbackProperties, cursorProperties, callback);
+                    rollBackToMetadataPosition(info, rollbackProperties, callback);
                     return;
                 } else if (rc1 != BKException.Code.OK) {
                     ManagedLedgerImpl.closeReadHandleAsync(lh, log);
@@ -1055,6 +1055,29 @@ public class ManagedCursorImpl implements ManagedCursor {
             log.error().attr("ledgerId", ledgerId).exception(t).log("Encountered error on opening cursor ledger");
             openCallback.openComplete(BKException.Code.UnexpectedConditionException, null, null);
         }
+    }
+
+    /**
+     * Rolls the cursor back to the position snapshotted in the ManagedCursorInfo, because the cursor ledger that it
+     * references cannot be used, and deletes that ledger once the cursor z-node no longer references it.
+     */
+    private void rollBackToMetadataPosition(ManagedCursorInfo info, Map<String, Long> properties,
+                                            VoidCallback callback) {
+        long oldLedgerId = info.getCursorsLedgerId();
+        initialize(getRollbackPosition(info), properties, cursorProperties, new VoidCallback() {
+            @Override
+            public void operationComplete() {
+                callback.operationComplete();
+                // The cursor does not keep a handle to this ledger, so no later ledger switch or close deletes it.
+                asyncDeleteLedger(oldLedgerId, DEFAULT_LEDGER_DELETE_RETRIES);
+            }
+
+            @Override
+            public void operationFailed(ManagedLedgerException exception) {
+                // The cursor z-node may still reference the ledger, so the next recovery needs it.
+                callback.operationFailed(exception);
+            }
+        });
     }
 
     public void recoverIndividualDeletedMessages(PositionInfo positionInfo) {
@@ -5103,32 +5126,32 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void asyncDeleteLedger(final LedgerHandle lh) {
-        asyncDeleteLedger(lh, DEFAULT_LEDGER_DELETE_RETRIES);
+        if (lh != null) {
+            asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
+        }
     }
 
-    private void asyncDeleteLedger(final LedgerHandle lh, int retry) {
-        if (lh == null || retry <= 0) {
-            if (lh != null) {
-                log.warn().attr("ledgerId", lh.getId()).log("Failed to delete cursor ledger after retries");
-            }
+    private void asyncDeleteLedger(final long ledgerId, int retry) {
+        if (retry <= 0) {
+            log.warn().attr("ledgerId", ledgerId).log("Failed to delete cursor ledger after retries");
             return;
         }
 
         ledger.mbean.startCursorLedgerDeleteOp();
-        bookkeeper.asyncDeleteLedger(lh.getId(), (rc, ctx) -> {
+        bookkeeper.asyncDeleteLedger(ledgerId, (rc, ctx) -> {
             ledger.mbean.endCursorLedgerDeleteOp();
             if (rc != BKException.Code.OK) {
                 log.warn()
-                        .attr("ledgerId", lh.getId())
+                        .attr("ledgerId", ledgerId)
                         .attr("errorMessage", BKException.getMessage(rc))
                         .log("Failed to delete cursor ledger");
                 if (!isNoSuchLedgerExistsException(rc)) {
-                    ledger.getScheduledExecutor().schedule(() -> asyncDeleteLedger(lh, retry - 1),
+                    ledger.getScheduledExecutor().schedule(() -> asyncDeleteLedger(ledgerId, retry - 1),
                         DEFAULT_LEDGER_DELETE_BACKOFF_TIME_SEC, TimeUnit.SECONDS);
                 }
                 return;
             } else {
-                log.info().attr("ledgerId", lh.getId()).log("Successfully closed and deleted cursor ledger");
+                log.info().attr("ledgerId", ledgerId).log("Successfully closed and deleted cursor ledger");
             }
         }, null);
     }
