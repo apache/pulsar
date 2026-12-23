@@ -656,11 +656,19 @@ public class SinkConfigUtils {
                         ConsumerConfig.builder().isRegexPattern(false).build());
             }));
         }
-        if (newConfig.getTopicsPattern() != null && !newConfig.getTopicsPattern().isEmpty()) {
-            newConfig.getInputSpecs().put(newConfig.getTopicsPattern(),
-                    ConsumerConfig.builder()
-                            .isRegexPattern(true)
-                            .build());
+        String pattern = newConfig.getTopicsPattern();
+        if (!isEmpty(pattern)) {
+            ConsumerConfig spec = newConfig.getInputSpecs().get(pattern);
+            if (spec == null || !spec.isRegexPattern()) {
+                // The stored spec is already cloned. Copy an explicit spec since other inputs may share it.
+                ConsumerConfig patternSpec = spec == null
+                        ? mergedConfig.getInputSpecs().getOrDefault(pattern, new ConsumerConfig())
+                        : ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
+                patternSpec.setRegexPattern(true);
+                Map<String, ConsumerConfig> inputSpecs = new HashMap<>(newConfig.getInputSpecs());
+                inputSpecs.put(pattern, patternSpec);
+                newConfig.setInputSpecs(inputSpecs);
+            }
         }
         if (newConfig.getTopicToSerdeClassName() != null) {
             newConfig.getTopicToSerdeClassName().forEach((topicName, serdeClassName) -> {
