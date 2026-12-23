@@ -4832,7 +4832,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             .attr("topic", topicName)
                                             .exception(exception)
                                             .log("Failed to trigger compaction on topic");
-                                    resumeAsyncResponseExceptionally(asyncResponse, exception);
+                                    asyncResponse.resume(new RestException(exception));
                                     return null;
                                 }
                             }

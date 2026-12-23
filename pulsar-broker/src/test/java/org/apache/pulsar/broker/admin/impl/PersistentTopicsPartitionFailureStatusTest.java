@@ -99,13 +99,13 @@ public class PersistentTopicsPartitionFailureStatusTest {
     }
 
     @Test
-    public void testTriggerCompactionKeepsPartitionStatus() throws Exception {
+    public void testUnloadKeepsPartitionStatus() throws Exception {
         PartitionedTopics topics = new PartitionedTopics(2);
-        topics.requestCompaction();
+        topics.requestUnload();
 
-        topics.compactions.get(1).complete(null);
-        topics.compactions.get(0).completeExceptionally(new PulsarAdminException.ConflictException(
-                new IllegalStateException("compaction already running"), "conflict", 409));
+        topics.unloads.get(1).complete(null);
+        topics.unloads.get(0).completeExceptionally(new PulsarAdminException.ConflictException(
+                new IllegalStateException("partition is fenced"), "conflict", 409));
 
         RestException error = resumedError(topics.response);
         assertThat(error.getResponse().getStatus()).isEqualTo(409);
@@ -138,7 +138,7 @@ public class PersistentTopicsPartitionFailureStatusTest {
         private final Topics adminTopics = mock(Topics.class);
         private final AsyncResponse response = mock(AsyncResponse.class);
         private final List<CompletableFuture<List<String>>> subscriptions = new ArrayList<>();
-        private final List<CompletableFuture<Void>> compactions = new ArrayList<>();
+        private final List<CompletableFuture<Void>> unloads = new ArrayList<>();
         private final List<CompletableFuture<Void>> deletes = new ArrayList<>();
         private final PartitionedTopicMetadata metadata;
 
@@ -156,9 +156,9 @@ public class PersistentTopicsPartitionFailureStatusTest {
                 CompletableFuture<List<String>> subs = new CompletableFuture<>();
                 subscriptions.add(subs);
                 when(adminTopics.getSubscriptionsAsync(eq(partition))).thenReturn(subs);
-                CompletableFuture<Void> compaction = new CompletableFuture<>();
-                compactions.add(compaction);
-                when(adminTopics.triggerCompactionAsync(eq(partition))).thenReturn(compaction);
+                CompletableFuture<Void> unload = new CompletableFuture<>();
+                unloads.add(unload);
+                when(adminTopics.unloadAsync(eq(partition))).thenReturn(unload);
                 CompletableFuture<Void> delete = new CompletableFuture<>();
                 deletes.add(delete);
                 when(adminTopics.deleteSubscriptionAsync(eq(partition), eq("sub"), eq(false))).thenReturn(delete);
@@ -169,8 +169,8 @@ public class PersistentTopicsPartitionFailureStatusTest {
             internalGetSubscriptions(response, true);
         }
 
-        private void requestCompaction() {
-            internalTriggerCompaction(response, true);
+        private void requestUnload() {
+            internalUnloadTopic(response, true);
         }
 
         /**
