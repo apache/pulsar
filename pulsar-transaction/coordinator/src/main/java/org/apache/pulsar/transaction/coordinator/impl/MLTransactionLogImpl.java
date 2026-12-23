@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -46,6 +47,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.apache.pulsar.transaction.coordinator.TransactionLog;
@@ -248,6 +250,50 @@ public class MLTransactionLogImpl implements TransactionLog {
         }
 
         public void start() {
+            ManagedLedgerException readFailure;
+            while ((readFailure = replayUntilReadFailure()) != null) {
+                if (!canRetryRead(readFailure) || !waitBeforeReadRetry()) {
+                    transactionLogReplayCallback.replayFailed(readFailure);
+                    return;
+                }
+            }
+            transactionLogReplayCallback.replayComplete();
+        }
+
+        private boolean canRetryRead(ManagedLedgerException readFailure) {
+            // A non-recoverable failure gets here only when autoSkipNonRecoverableData is disabled. The read position
+            // then stays at the lost data, and every retry fails too.
+            // A rejected completion means that the managed ledger executor is shutting down. The read position has
+            // already moved past the entries that were not delivered, so a retry would skip them.
+            return !(readFailure instanceof ManagedLedgerException.NonRecoverableLedgerException)
+                    && !(readFailure.getCause() instanceof RejectedExecutionException);
+        }
+
+        /**
+         * Waits on the replay thread, which has nothing else to do until the replay ends.
+         *
+         * @return false if the thread was interrupted, because its executor is being shut down
+         */
+        private boolean waitBeforeReadRetry() {
+            long delayMs = fillEntryQueueCallback.nextReadRetryDelayMs();
+            log.warn().attr("tcId", tcId).attr("retryDelayMs", delayMs)
+                    .log("Transaction log read failed during the replay, retrying it");
+            try {
+                Thread.sleep(delayMs);
+                return true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        /**
+         * Replays the entries up to the end of the log, or up to a failed read. The entries that were read before the
+         * failure have been handled when this method returns, and the next call continues after them.
+         *
+         * @return the read failure, or null if the replay is complete
+         */
+        private ManagedLedgerException replayUntilReadFailure() {
             while (fillEntryQueueCallback.fillQueue() || entryQueue.size() > 0) {
                 Entry entry = entryQueue.poll();
                 if (entry != null) {
@@ -295,7 +341,7 @@ public class MLTransactionLogImpl implements TransactionLog {
                     }
                 }
             }
-            transactionLogReplayCallback.replayComplete();
+            return fillEntryQueueCallback.takeReadFailure();
         }
     }
 
@@ -325,11 +371,19 @@ public class MLTransactionLogImpl implements TransactionLog {
 
         private final AtomicLong outstandingReadsRequests = new AtomicLong(0);
         private volatile boolean isReadable = true;
+        // A read failure that the replay thread has not handled yet. No read is issued while it is set.
+        private volatile ManagedLedgerException readFailure;
+        // Not thread-safe. The replay thread uses it only when no read is outstanding.
+        private final Backoff readRetryBackoff = Backoff.create();
         private static final int NUMBER_OF_PER_READ_ENTRY = 100;
 
         boolean fillQueue() {
             if (entryQueue.size() + NUMBER_OF_PER_READ_ENTRY < entryQueue.capacity()
                     && outstandingReadsRequests.get() == 0) {
+                // Checked after outstandingReadsRequests, because readEntriesFailed sets it before the decrement.
+                if (readFailure != null) {
+                    return false;
+                }
                 if (cursor.hasMoreEntries()) {
                     outstandingReadsRequests.incrementAndGet();
                     readAsync(NUMBER_OF_PER_READ_ENTRY, this);
@@ -354,7 +408,21 @@ public class MLTransactionLogImpl implements TransactionLog {
                 }
             }, entries.size());
 
+            readRetryBackoff.reset();
             outstandingReadsRequests.decrementAndGet();
+        }
+
+        /**
+         * Returns the failure that stopped the reads, or null, and allows reads again.
+         */
+        ManagedLedgerException takeReadFailure() {
+            ManagedLedgerException failure = readFailure;
+            readFailure = null;
+            return failure;
+        }
+
+        long nextReadRetryDelayMs() {
+            return readRetryBackoff.next().toMillis();
         }
 
         @Override
@@ -365,6 +433,7 @@ public class MLTransactionLogImpl implements TransactionLog {
                     || exception instanceof ManagedLedgerException.CursorAlreadyClosedException) {
                 isReadable = false;
             } else {
+                readFailure = exception;
                 outstandingReadsRequests.decrementAndGet();
             }
             log.error().exception(exception).log("Transaction log init fail error!");

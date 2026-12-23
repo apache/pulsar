@@ -20,6 +20,7 @@ package org.apache.pulsar.transaction.coordinator;
 
 import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.State.WriteFailed;
 import static org.apache.pulsar.transaction.coordinator.impl.DisabledTxnLogBufferedWriterMetricsStats.DISABLED_BUFFERED_WRITER_METRICS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -31,9 +32,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -581,6 +585,119 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         }
         transactionMetadataStore.newTransaction(5000, null).get();
 
+    }
+
+    @DataProvider(name = "unretryableReadFailures")
+    public Object[][] unretryableReadFailures() {
+        return new Object[][]{
+                {BKException.create(BKException.Code.NoSuchLedgerExistsException),
+                        ManagedLedgerException.LedgerNotExistException.class},
+                // the read position has already moved past the entries of a read whose completion was rejected
+                {new ManagedLedgerException(new RejectedExecutionException()), ManagedLedgerException.class},
+        };
+    }
+
+    @Test(dataProvider = "unretryableReadFailures")
+    public void testRecoveryFailsOnUnretryableReadFailure(Exception readFailure, Class<?> expectedFailure)
+            throws Exception {
+        ManagedLedgerFactoryConfig factoryConf = new ManagedLedgerFactoryConfig();
+        factoryConf.setMaxCacheSize(0);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConf);
+        TxnID txnInFirstLedger = writeTransactionInNewLedger(factory);
+        TxnID txnInSecondLedger = writeTransactionInNewLedger(factory);
+
+        MLTransactionMetadataStore failedStore = openStore(factory);
+        AtomicInteger failedReads = failReadsOfLedger(ledgerIdAt(failedStore, 1), Integer.MAX_VALUE, readFailure);
+        CompletableFuture<TransactionMetadataStore> failedInit = failedStore.init(new TransactionRecoverTrackerImpl());
+        assertThat(failedInit).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(expectedFailure.asSubclass(Throwable.class));
+        // The first read goes on into the unreadable ledger and returns the entry of the first ledger. The second read
+        // starts at the unreadable ledger, so its failure is reported, and it is not retried.
+        assertThat(failedReads).hasValue(2);
+        assertThat(failedStore.getState()).isEqualTo(TransactionMetadataStoreState.State.Close);
+
+        // The next attempt reads the log from the start again, so it also recovers the transaction that the failed
+        // attempt had already read.
+        bkc.setReadHandleInterceptor(null);
+        @Cleanup("closeAsync")
+        MLTransactionMetadataStore store = openStore(factory);
+        store.init(new TransactionRecoverTrackerImpl()).get(10, TimeUnit.SECONDS);
+        assertThat(store.getTxnMetaMap()).containsOnlyKeys(
+                txnInFirstLedger.getLeastSigBits(), txnInSecondLedger.getLeastSigBits());
+    }
+
+    @Test
+    public void testRecoveryRetriesTransientReadFailureWithBackoff() throws Exception {
+        ManagedLedgerFactoryConfig factoryConf = new ManagedLedgerFactoryConfig();
+        factoryConf.setMaxCacheSize(0);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConf);
+        TxnID txnInFirstLedger = writeTransactionInNewLedger(factory);
+        TxnID txnInSecondLedger = writeTransactionInNewLedger(factory);
+
+        @Cleanup("closeAsync")
+        MLTransactionMetadataStore store = openStore(factory);
+        // The replay sees all but the first of these failures, see testRecoveryFailsOnUnretryableReadFailure.
+        AtomicInteger failedReads = failReadsOfLedger(ledgerIdAt(store, 1), 4,
+                BKException.create(BKException.Code.BookieHandleNotAvailableException));
+        long startNanos = System.nanoTime();
+        store.init(new TransactionRecoverTrackerImpl()).get(30, TimeUnit.SECONDS);
+
+        assertThat(failedReads).hasValue(4);
+        // The retries wait for 100, 200 and 400 ms, each with a jitter of up to 5%.
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)).isGreaterThanOrEqualTo(600);
+        // Each log entry was replayed once.
+        assertThat(store.getTxnMetaMap()).containsOnlyKeys(
+                txnInFirstLedger.getLeastSigBits(), txnInSecondLedger.getLeastSigBits());
+        assertThat(store.getTxnMetaMap().values()).allSatisfy(txn -> assertThat(txn.getRight()).hasSize(1));
+    }
+
+    private MLTransactionMetadataStore openStore(ManagedLedgerFactory factory) throws Exception {
+        TransactionCoordinatorID transactionCoordinatorID = new TransactionCoordinatorID(1);
+        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        MLTransactionSequenceIdGenerator sequenceIdGenerator = new MLTransactionSequenceIdGenerator();
+        managedLedgerConfig.setManagedLedgerInterceptor(sequenceIdGenerator);
+        MLTransactionLogImpl transactionLog = new MLTransactionLogImpl(transactionCoordinatorID, factory,
+                managedLedgerConfig, new TxnLogBufferedWriterConfig(), transactionTimer,
+                DISABLED_BUFFERED_WRITER_METRICS);
+        transactionLog.initialize().get(10, TimeUnit.SECONDS);
+        return new MLTransactionMetadataStore(transactionCoordinatorID, transactionLog,
+                new TransactionTimeoutTrackerImpl(), sequenceIdGenerator, 0L);
+    }
+
+    /**
+     * Opening the transaction log creates a ledger, so each call adds a ledger with one open transaction to the log.
+     */
+    private TxnID writeTransactionInNewLedger(ManagedLedgerFactory factory) throws Exception {
+        MLTransactionMetadataStore store = openStore(factory);
+        store.init(new TransactionRecoverTrackerImpl()).get(10, TimeUnit.SECONDS);
+        TxnID txnID = store.newTransaction(5000, null).get(10, TimeUnit.SECONDS);
+        store.closeAsync().get(10, TimeUnit.SECONDS);
+        return txnID;
+    }
+
+    private static long ledgerIdAt(MLTransactionMetadataStore store, int index) {
+        return new ArrayList<>(store.getManagedLedger().getLedgersInfo().keySet()).get(index);
+    }
+
+    /**
+     * Fails the first reads of a ledger.
+     *
+     * @return the number of reads that have failed
+     */
+    private AtomicInteger failReadsOfLedger(long failedLedgerId, int maxFailures, Exception failure) {
+        AtomicInteger failedReads = new AtomicInteger();
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (ledgerId != failedLedgerId || failedReads.get() >= maxFailures) {
+                return CompletableFuture.completedFuture(entries);
+            }
+            failedReads.incrementAndGet();
+            entries.close();
+            return CompletableFuture.failedFuture(failure);
+        });
+        return failedReads;
     }
 
     public class TransactionTimeoutTrackerImpl implements TransactionTimeoutTracker {
