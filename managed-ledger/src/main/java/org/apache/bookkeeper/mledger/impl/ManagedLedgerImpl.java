@@ -594,9 +594,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     log.info().attr("lastConfirmedEntry", lastConfirmedEntry)
                             .log("Recovering managed ledger terminated");
                 }
+                // A shadow managed ledger has already loaded the ledgers of its source. Its own stored list can still
+                // contain older ledgers, which the source has deleted since. For others, the list is empty here.
+                long firstLedgerId = ledgers.isEmpty() ? -1 : ledgers.firstKey();
                 for (int i = 0; i < mlInfo.getLedgerInfosCount(); i++) {
                     LedgerInfo ls = mlInfo.getLedgerInfoAt(i);
-                    ledgers.put(ls.getLedgerId(), ls);
+                    if (ls.getLedgerId() >= firstLedgerId) {
+                        ledgers.put(ls.getLedgerId(), ls);
+                    }
                 }
 
                 Map<String, String> loadedProperties = new ConcurrentHashMap<>();
