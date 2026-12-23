@@ -69,6 +69,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -891,6 +892,55 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
         updateDefaultSink();
+    }
+
+    @DataProvider
+    public Object[][] topicEncodings() {
+        return new Object[][] {{DEFAULT_SERDE}, {"STRING"}};
+    }
+
+    @Test(dataProvider = "topicEncodings")
+    public void testUpdateSinkPreservesReceiverQueueSizeWithTopicEncoding(String encoding) throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        var existing = mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs("test_src");
+        existing.setReceiverQueueSize().setValue(10);
+
+        SinkConfig update = new SinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+        update.setInputSpecs(new HashMap<>(Map.of("test_src",
+                ConsumerConfig.builder().receiverQueueSize(20).build())));
+        if (DEFAULT_SERDE.equals(encoding)) {
+            update.setTopicToSerdeClassName(Map.of("test_src", encoding));
+        } else {
+            existing.clearSerdeClassName();
+            existing.setSchemaType(encoding);
+            update.setTopicToSchemaType(Map.of("test_src", encoding));
+        }
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var reloaded = new FunctionMetaData();
+        reloaded.parseFrom(metadata.getValue().toByteArray());
+        assertEquals(reloaded.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+        var input = reloaded.getFunctionDetails().getSource().getInputSpecs("test_src");
+        assertEquals(input.getSerdeClassName(), existing.getSerdeClassName());
+        assertEquals(input.getSchemaType(), existing.getSchemaType());
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 20, encoding);
+    }
+
+    @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateSinkWithOnlyAnExistingTopicEncoding() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs("test_src")
+                .setReceiverQueueSize().setValue(10);
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicToSerdeClassName(Map.of("test_src", DEFAULT_SERDE));
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
     }
 
     @Test

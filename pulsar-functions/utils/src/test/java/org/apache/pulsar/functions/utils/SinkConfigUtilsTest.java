@@ -442,6 +442,52 @@ public class SinkConfigUtilsTest {
         assertEquals(sinkConfig.getInputSpecs().get("test-input").getReceiverQueueSize().intValue(), 1000);
     }
 
+    @Test
+    public void testTopicEncodingsPreserveSharedInputSpec() {
+        SinkConfig existing = createSinkConfig();
+        existing.setInputSpecs(Map.of("first", new ConsumerConfig(), "second", new ConsumerConfig()));
+        SinkConfig update = createSinkConfig();
+        ConsumerConfig shared = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        update.setInputSpecs(new HashMap<>(Map.of("first", shared, "second", shared)));
+        update.setTopicToSerdeClassName(Map.of("first", "test-serde"));
+        update.setTopicToSchemaType(Map.of("second", "STRING"));
+
+        Map<String, ConsumerConfig> merged = SinkConfigUtils.validateUpdate(existing, update).getInputSpecs();
+        assertThat(merged.get("first")).isEqualTo(ConsumerConfig.builder()
+                .serdeClassName("test-serde").receiverQueueSize(20).poolMessages(true).build());
+        assertThat(merged.get("second")).isEqualTo(ConsumerConfig.builder()
+                .schemaType("STRING").receiverQueueSize(20).poolMessages(true).build());
+        assertThat(shared.getSerdeClassName()).isNull();
+        assertThat(shared.getSchemaType()).isNull();
+    }
+
+    @Test
+    public void testSchemaTypeTakesPrecedenceWhenTopicIsInBothEncodingMaps() {
+        ConsumerConfig settings = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        SinkConfig existing = createSinkConfig();
+        existing.setInputSpecs(Map.of("explicit", new ConsumerConfig(), "stored", settings));
+        SinkConfig update = createSinkConfig();
+        update.setInputSpecs(new HashMap<>(Map.of("explicit", settings)));
+        update.setTopicToSerdeClassName(Map.of("explicit", "test-serde", "stored", "test-serde"));
+        update.setTopicToSchemaType(Map.of("explicit", "STRING", "stored", "STRING"));
+
+        ConsumerConfig expected = ConsumerConfig.builder()
+                .schemaType("STRING").receiverQueueSize(20).poolMessages(true).build();
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getInputSpecs())
+                .isEqualTo(Map.of("explicit", expected, "stored", expected));
+    }
+
+    @Test
+    public void testTopicEncodingCannotTurnRegexIntoLiteralInput() {
+        SinkConfig existing = createSinkConfig();
+        SinkConfig update = createSinkConfig();
+        update.setTopicToSerdeClassName(Map.of("test-input", "test-serde"));
+
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class,
             expectedExceptionsMessageRegExp = "Processing Guarantees cannot be altered")
     public void testMergeDifferentProcessingGuarantees() {
