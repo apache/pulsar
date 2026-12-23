@@ -18,10 +18,10 @@
  */
 package org.apache.pulsar.broker.web;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response.Status;
-import java.util.concurrent.TimeoutException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.ErrorData;
 import org.testng.annotations.Test;
@@ -62,22 +62,23 @@ public class RestExceptionTest {
     }
 
     @Test
-    public void testPulsarAdminExceptionKeepsStatusAndHttpError() {
-        RestException testException = new RestException(new PulsarAdminException.ConflictException(
-                new IllegalStateException("partition is fenced"), "conflict", 409));
+    public void testPulsarAdminExceptionFromServer() {
+        RestException testException = new RestException(
+                new PulsarAdminException(new Exception("test cause"), "test http error", 405));
 
-        assertEquals(testException.getResponse().getStatus(), Status.CONFLICT.getStatusCode());
-        assertEquals(((ErrorData) testException.getResponse().getEntity()).reason, "conflict");
+        assertThat(testException.getResponse().getStatus()).as("status code").isEqualTo(405);
+        assertThat(((ErrorData) testException.getResponse().getEntity()).reason).as("reason")
+                .isEqualTo("test http error");
     }
 
     @Test
-    public void testPulsarAdminExceptionWithoutHttpErrorKeepsMessage() {
-        // A transport failure such as a timeout has no HTTP response, so httpError is null
-        PulsarAdminException timeout = new PulsarAdminException(new TimeoutException("request timed out"));
-        RestException testException = new RestException(timeout);
+    public void testPulsarAdminExceptionWithoutResponseFromServer() {
+        RestException testException = new RestException(
+                new PulsarAdminException.TimeoutException(new Exception("test request timeout")));
 
-        assertEquals(testException.getResponse().getStatus(), Status.INTERNAL_SERVER_ERROR.getStatusCode());
-        assertEquals(((ErrorData) testException.getResponse().getEntity()).reason, timeout.getMessage());
+        assertThat(testException.getResponse().getStatus()).as("status code").isEqualTo(500);
+        assertThat(((ErrorData) testException.getResponse().getEntity()).reason).as("reason")
+                .contains("test request timeout");
     }
 
 }

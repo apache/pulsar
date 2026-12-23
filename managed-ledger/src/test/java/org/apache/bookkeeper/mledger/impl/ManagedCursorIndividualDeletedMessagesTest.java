@@ -88,6 +88,13 @@ public class ManagedCursorIndividualDeletedMessagesTest {
         cursor.recoverIndividualDeletedMessages(positionInfo);
         assertEquals(deletedMessages.size(), 5);
         assertEquals(deletedMessages.asRanges(), expectedRangeList);
+
+        // (4) Ledger 1 ends at entry 99, so only the first entry of ledger 3 is in this range.
+        cursor.recoverIndividualDeletedMessages(createPositionInfo(createMessageRange(1, 99, 3, 0)));
+        Range<Position> expected = createPositionRange(3, -1, 3, 0);
+        assertEquals(deletedMessages.firstRange(), expected);
+        assertEquals(deletedMessages.lastRange(), expected);
+        assertEquals(deletedMessages.span(), expected);
     }
 
     private static LedgerInfo createLedgerInfo(long ledgerId, long entries, long size) {

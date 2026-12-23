@@ -68,6 +68,12 @@ class BatchingExecutorWrapper implements Executor {
         long getWeight();
     }
 
+    interface BatchHandover extends WeightedRunnable {
+        void beforeOffer();
+
+        void runInBatch(long submitted, long started);
+    }
+
     @SuppressWarnings("rawtypes")
     private static final AtomicReferenceFieldUpdater<BatchingExecutorWrapper, MpscUnboundedArrayQueue>
             HANDOVER_QUEUE_UPDATER = AtomicReferenceFieldUpdater.newUpdater(BatchingExecutorWrapper.class,
@@ -122,7 +128,11 @@ class BatchingExecutorWrapper implements Executor {
      */
     @Override
     public void execute(Runnable command) {
-        handoverQueue().offer(command);
+        var queue = handoverQueue();
+        if (command instanceof BatchHandover handover) {
+            handover.beforeOffer();
+        }
+        queue.offer(command);
         scheduleHandover(command);
     }
 
@@ -163,7 +173,8 @@ class BatchingExecutorWrapper implements Executor {
         RuntimeException submittedRejection = null;
         while (handoverScheduled.compareAndSet(false, true)) {
             try {
-                delegate.execute(this::runHandoverBatch);
+                long submittedAt = System.nanoTime();
+                delegate.execute(() -> runHandoverBatch(submittedAt));
                 break;
             } catch (RuntimeException e) {
                 if (rejectQueuedTasks(submitted, e)) {
@@ -207,7 +218,8 @@ class BatchingExecutorWrapper implements Executor {
         return submittedQueued;
     }
 
-    private void runHandoverBatch() {
+    private void runHandoverBatch(long submittedAt) {
+        long startedAt = System.nanoTime();
         MpscUnboundedArrayQueue<Runnable> queue = handoverQueue;
         int items = 0;
         long weight = 0;
@@ -235,7 +247,11 @@ class BatchingExecutorWrapper implements Executor {
                 weight += commandWeight;
             }
             try {
-                command.run();
+                if (command instanceof BatchHandover handover) {
+                    handover.runInBatch(submittedAt, startedAt);
+                } else {
+                    command.run();
+                }
             } catch (Throwable t) {
                 runFailureConsumer.accept(t);
             }

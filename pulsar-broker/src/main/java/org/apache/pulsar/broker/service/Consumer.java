@@ -155,6 +155,7 @@ public class Consumer {
     private volatile boolean blockedConsumerOnUnackedMsgs = false;
 
     private final Map<String, String> metadata;
+    private final String consumerInstanceId;
 
     private final KeySharedMeta keySharedMeta;
 
@@ -167,7 +168,6 @@ public class Consumer {
     private static final long [] EMPTY_ACK_SET = new long[0];
 
     private static final double avgPercent = 0.9;
-    private boolean preciseDispatcherFlowControl;
     private final String clientAddress; // IP address only, no port number included
     private final MessageId startMessageId;
     private final boolean isAcknowledgmentAtBatchIndexLevelEnabled;
@@ -187,6 +187,19 @@ public class Consumer {
     private volatile Attributes openTelemetryAttributes;
     private static final AtomicReferenceFieldUpdater<Consumer, Attributes> OPEN_TELEMETRY_ATTRIBUTES_FIELD_UPDATER =
             AtomicReferenceFieldUpdater.newUpdater(Consumer.class, Attributes.class, "openTelemetryAttributes");
+
+    /** Broker interceptor create/close lifecycle state, see {@link BrokerInterceptorLifecycle}. */
+    private volatile int brokerInterceptorState = BrokerInterceptorLifecycle.NEW;
+    private static final AtomicIntegerFieldUpdater<Consumer> BROKER_INTERCEPTOR_STATE_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "brokerInterceptorState");
+    /**
+     * Bit i is set when interceptor i (see {@code BrokerInterceptors}) returned normally from {@code consumerCreated}.
+     * Bits for interceptors 64 and up go in {@link #brokerInterceptorCreatedOverflow}, which stays null unless more
+     * than 64 interceptors are configured. Both are written on the connection event loop before the transition to
+     * CREATED, which publishes them.
+     */
+    private long brokerInterceptorCreatedMask;
+    private long[] brokerInterceptorCreatedOverflow;
 
     @Getter
     @Setter
@@ -214,6 +227,16 @@ public class Consumer {
                     Map<String, String> metadata, boolean readCompacted,
                     KeySharedMeta keySharedMeta, MessageId startMessageId,
                     long consumerEpoch, SchemaType schemaType) {
+        this(subscription, subType, topicName, consumerId, priorityLevel, consumerName, isDurable, cnx, appId,
+                metadata, readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType, null);
+    }
+
+    public Consumer(Subscription subscription, SubType subType, String topicName, long consumerId,
+                    int priorityLevel, String consumerName,
+                    boolean isDurable, TransportCnx cnx, String appId,
+                    Map<String, String> metadata, boolean readCompacted,
+                    KeySharedMeta keySharedMeta, MessageId startMessageId,
+                    long consumerEpoch, SchemaType schemaType, String consumerInstanceId) {
         this.subscription = subscription;
         this.subType = subType;
         this.topicName = topicName;
@@ -246,11 +269,11 @@ public class Consumer {
         // Ensure we start from compacted view
         this.startMessageId = (readCompacted && startMessageId == null) ? MessageId.earliest : startMessageId;
 
-        this.preciseDispatcherFlowControl = cnx.isPreciseDispatcherFlowControl();
         PERMITS_RECEIVED_WHILE_CONSUMER_BLOCKED_UPDATER.set(this, 0);
         MESSAGE_PERMITS_UPDATER.set(this, 0);
         UNACKED_MESSAGES_UPDATER.set(this, 0);
 
+        this.consumerInstanceId = subType == SubType.Failover ? consumerInstanceId : null;
         this.metadata = metadata != null ? metadata : Collections.emptyMap();
 
         stats = new ConsumerStatsImpl();
@@ -303,6 +326,7 @@ public class Consumer {
         this.isDurable = false;
         this.isPersistentTopic = false;
         this.metadata = null;
+        this.consumerInstanceId = null;
         this.keySharedMeta = null;
         this.clientAddress = null;
         this.startMessageId = null;
@@ -410,14 +434,22 @@ public class Consumer {
                     } else {
                         remainingUnacked = batchSize;
                     }
-                    sendingAllowed =
-                            pendingAcks.addPendingAckIfAllowed(entry.getLedgerId(), entry.getEntryId(),
+                    int replacedRemainingUnacked =
+                            pendingAcks.addPendingAckAndGetReplaced(entry.getLedgerId(), entry.getEntryId(),
                                     remainingUnacked, stickyKeyHash);
+                    sendingAllowed = replacedRemainingUnacked != PendingAcksMap.PENDING_ACK_ADD_NOT_ALLOWED;
+                    if (replacedRemainingUnacked > 0) {
+                        // The entry is sent again while it is still pending, for example after an aborted
+                        // transaction. Its replaced remaining count is already in unackedMessages.
+                        unackedMessages -= replacedRemainingUnacked;
+                    }
                     if (!sendingAllowed) {
                         // sending isn't allowed when pending acks doesn't accept adding the entry
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
                         // because of race conditions, it might be resolved at the time of sending
                         totalEntries--;
+                        // the entry never entered pendingAcks, so no ack can ever decrement it
+                        unackedMessages -= remainingUnacked;
                         entries.set(i, null);
                         entry.release();
                         log.debug()
@@ -498,6 +530,11 @@ public class Consumer {
         incrementUnackedMessages(unackedMessages);
     }
 
+    @VisibleForTesting
+    void decrementUnackedMessagesAndReconcileBlockedStateForTesting(int messagesToRemove) {
+        decrementUnackedMessagesAndReconcileBlockedState(messagesToRemove);
+    }
+
     void notifyChannelWritable() {
         subscription.notifyChannelWritable(this);
     }
@@ -515,8 +552,52 @@ public class Consumer {
     }
 
     public void close(boolean isResetCursor) throws BrokerServiceException {
-        subscription.removeConsumer(this, isResetCursor);
-        cnx.removedConsumer(this);
+        try {
+            subscription.removeConsumer(this, isResetCursor);
+            cnx.removedConsumer(this);
+        } finally {
+            // removeConsumer throws when the dispatcher no longer has this consumer (e.g. Exclusive/Failover), which
+            // must not suppress the close callback: this is the only place it is sent.
+            // Broker-initiated close can run under dispatcher/subscription locks; notify off the connection thread.
+            // Interceptor close is idempotent via claimBrokerInterceptorClose; repeat closes are required for
+            // STICKY Key_Shared selector cleanup when subscribe and disconnect race.
+            cnx.scheduleNotifyConsumerClosed(this);
+        }
+    }
+
+    /**
+     * Internal broker API, not for plugin use: records that interceptor {@code interceptorIndex} returned normally from
+     * {@code consumerCreated}, so it receives the matching close callback. Called by {@code BrokerInterceptors}.
+     */
+    public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
+        if (interceptorIndex < Long.SIZE) {
+            brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        } else {
+            brokerInterceptorCreatedOverflow = BrokerInterceptorLifecycle.setOverflowBit(
+                    brokerInterceptorCreatedOverflow, interceptorIndex);
+        }
+    }
+
+    /** Internal broker API, not for plugin use. See {@link #markBrokerInterceptorCreatedNotified(int)}. */
+    public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
+        return BrokerInterceptorLifecycle.isCreatedBitSet(brokerInterceptorCreatedMask,
+                brokerInterceptorCreatedOverflow, interceptorIndex);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#startCreate}. */
+    boolean startBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.startCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#finishCreate}. */
+    boolean finishBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.finishCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code consumerCreated} succeeded. */
+    boolean claimBrokerInterceptorClose() {
+        return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
+                && (brokerInterceptorCreatedMask != 0 || brokerInterceptorCreatedOverflow != null);
     }
 
     public void disconnect() {
@@ -540,7 +621,7 @@ public class Consumer {
     public void doUnsubscribe(final long requestId, boolean force) {
         subscription.doUnsubscribe(this, force).thenAccept(v -> {
             log.info("Unsubscribed successfully");
-            cnx.removedConsumer(this);
+            // close() on the doUnsubscribe path already scheduled consumerClosed on the connection thread.
             cnx.getCommandSender().sendSuccessResponse(requestId);
         }).exceptionally(exception -> {
             log.warn().exception(exception).log("Unsubscribe failed");
@@ -669,10 +750,8 @@ public class Consumer {
                 }
                 txnPositions.add(Pair.of(ackOwnerConsumer, MutablePair.of(position, batchSize)));
 
-                // TODO: If the transaction is later aborted, the unacked count is NOT restored, leading
-                // to an incorrect (lower) unacked message count. Fixing this requires coordinating
-                // with PendingAckHandle's commit/abort callbacks to defer consumer-level state
-                // updates until the transaction outcome is determined.
+                // If the transaction is later aborted, PendingAckHandleImpl removes the pending ack of the
+                // entry from the consumers and the dispatcher redelivers it, which counts it again.
                 if (hasAckSet && ackedCount > 0) {
                     boolean updated = ackOwnerConsumer.updateRemainingUnacked(
                             position.getLedgerId(), position.getEntryId(), (int) ackedCount);
@@ -1509,6 +1588,22 @@ public class Consumer {
         }
     }
 
+    /**
+     * Remove the pending ack of the given entry and decrement the consumer's unacked message counter by its remaining
+     * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
+     * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
+     * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     *
+     * @param ledgerId the ledger ID of the entry
+     * @param entryId the entry ID of the entry
+     */
+    public void removePendingAckAndDecrementUnacked(long ledgerId, long entryId) {
+        int removed = removePendingAckAndGetRemainingUnacked(ledgerId, entryId);
+        if (removed != PENDING_ACK_NOT_FOUND) {
+            decrementUnackedMessagesAndReconcileBlockedState(removed);
+        }
+    }
+
     public int getPriorityLevel() {
         return priorityLevel;
     }
@@ -1614,7 +1709,7 @@ public class Consumer {
     }
 
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return cnx.isPreciseDispatcherFlowControl();
     }
 
     public int getMaxUnackedMessages() {
@@ -1649,6 +1744,10 @@ public class Consumer {
 
     public Map<String, String> getMetadata() {
         return metadata;
+    }
+
+    String consumerInstanceId() {
+        return consumerInstanceId;
     }
     public Attributes getOpenTelemetryAttributes() {
         if (openTelemetryAttributes != null) {

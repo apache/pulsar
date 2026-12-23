@@ -151,17 +151,21 @@ public abstract class ResourceGroupsBase extends AdminResource {
                     internalCreateResourceGroup(rgName, rgConfig);
                 }
             } catch (Exception e) {
+                if (isNot307And4xxException(e)) {
+                    log.error()
+                            .attr("resourceGroup", rgName)
+                            .exceptionMessage(e)
+                            .log("Failed to create/update ResourceGroup");
+                }
+                throw new RestException(e);
+            }
+        } catch (Exception e) {
+            if (isNot307And4xxException(e)) {
                 log.error()
                         .attr("resourceGroup", rgName)
                         .exceptionMessage(e)
                         .log("Failed to create/update ResourceGroup");
-                throw new RestException(e);
             }
-        } catch (Exception e) {
-            log.error()
-                    .attr("resourceGroup", rgName)
-                    .exceptionMessage(e)
-                    .log("Failed to create/update ResourceGroup");
             throw new RestException(e);
         }
     }
@@ -202,10 +206,12 @@ public abstract class ResourceGroupsBase extends AdminResource {
             resourceGroupResources().deleteResourceGroup(rgName);
             log.info().attr("resourceGroup", rgName).log("Deleted ResourceGroup");
         } catch (Exception e) {
-            log.error()
-                    .attr("resourceGroup", rgName)
-                    .exception(e)
-                    .log("Failed to delete ResourceGroup .");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("resourceGroup", rgName)
+                        .exception(e)
+                        .log("Failed to delete ResourceGroup .");
+            }
             throw new RestException(e);
         }
     }
