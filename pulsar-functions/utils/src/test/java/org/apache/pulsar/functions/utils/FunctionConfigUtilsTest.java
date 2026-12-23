@@ -350,6 +350,8 @@ public class FunctionConfigUtilsTest {
                 // registration ignores the other consumer settings
                 {" {\"schemaType\":\"STRING\",\"serdeClassName\":\"test-serde\",\"receiverQueueSize\":10}", string},
                 {"\"STRING\"", string},
+                // registration takes an empty schema type as the default schema
+                {"{\"schemaType\":\"\"}", ConsumerConfig.builder().schemaType("").build()},
                 {"STRING", string},
                 {"org.example.TestSchema", ConsumerConfig.builder().schemaType("org.example.TestSchema").build()},
         };
@@ -368,12 +370,22 @@ public class FunctionConfigUtilsTest {
         assertThat(mergedConfig.getInputSpecs()).containsExactlyEntriesOf(Map.of("test-input", expected));
     }
 
-    @Test(expectedExceptions = IllegalArgumentException.class,
-            expectedExceptionsMessageRegExp = "Topic test-input has an incorrect schema Info")
-    public void testMergeRejectsMalformedCustomSchemaInput() {
+    @DataProvider
+    public Object[][] malformedCustomSchemaInputs() {
+        return new Object[][] {
+                {"{\"schemaType\":\"STRING\""},
+                {"{}"},
+                {"{\"schemaType\":null}"},
+                {"{\"serdeClassName\":\"test-serde\"}"},
+        };
+    }
+
+    @Test(dataProvider = "malformedCustomSchemaInputs", expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Topic test-input has an incorrect schema Info.*")
+    public void testMergeRejectsMalformedCustomSchemaInput(String customSchemaInput) {
         FunctionConfig functionConfig = createFunctionConfig();
         FunctionConfig newFunctionConfig = createFunctionConfig();
-        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", "{\"schemaType\":\"STRING\""));
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
 
         FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
     }

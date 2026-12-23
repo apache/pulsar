@@ -1200,6 +1200,11 @@ public class FunctionConfigUtils {
             throw new IllegalArgumentException(
                     String.format("Topic %s has an incorrect schema Info", topicName), e);
         }
+        // Registration rejects a missing schema type too, but takes an empty one as the default schema
+        if (parsed.getSchemaType() == null) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info: schemaType is missing", topicName));
+        }
         // Keep only the settings that registration takes from a custom schema input
         ConsumerConfig consumerConfig =
                 ConsumerConfig.builder().schemaType(parsed.getSchemaType()).isRegexPattern(false).build();
