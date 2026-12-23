@@ -3922,6 +3922,9 @@ public class ManagedCursorImpl implements ManagedCursor {
         lock.readLock().lock();
         try {
             return hasWritableCursorLedger()
+                    // Recovery reads this ledger only if the cursor z-node references it. After a failed ledger switch,
+                    // the position may have been stored in the z-node itself, which then references no ledger.
+                    && managedCursorInfo.getCursorsLedgerId() == cursorLedger.getId()
                     && getConfig().getMaxUnackedRangesToPersist() > 0
                     && individualDeletedMessages.size() > getConfig().getMaxUnackedRangesToPersistInMetadataStore();
         } finally {
