@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
@@ -115,6 +116,52 @@ public class ZKMetadataStoreTest {
                 lock.release().join();
 
                 assertThat(lock.getLockExpiredFuture()).isCompleted();
+                var node = newOwner.get(path).join();
+                assertThat(node).as("lock of the new owner").isPresent();
+                assertThat(node.get().getValue()).isEqualTo(value);
+                assertThat(node.get().getStat().isCreatedBySelf()).isTrue();
+            }
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void lockReleaseRetriedBeforeTheFirstDeleteIsAppliedKeepsTheLockOfTheNewOwner() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        try (var server = new TestZKServer();
+             var newOwner = new ZKMetadataStore(server.getConnectionString(), config, false);
+             var connected = new ZKMetadataStore(server.getConnectionString(), config, false)) {
+            var zk = (PulsarZooKeeperClient) connected.getZkClient();
+            PulsarZooKeeperClient client = mock(PulsarZooKeeperClient.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client, config);
+                 var service = new CoordinationServiceImpl(store)) {
+                String path = "/lock";
+                byte[] value = "\"new-owner\"".getBytes(StandardCharsets.UTF_8);
+                var lock = service.getLockManager(String.class).acquireLock(path, "old-owner").join();
+
+                // The reply to the first delete is lost while the server is still committing it. The server applies it
+                // before the next write that it gets, while a read that it gets earlier still sees the old node.
+                var lose = new AtomicBoolean(true);
+                var uncommitted = new AtomicReference<Iterable<Op>>();
+                doAnswer(invocation -> {
+                    Iterable<Op> ops = invocation.getArgument(0);
+                    MultiCallback callback = invocation.getArgument(1);
+                    Object context = invocation.getArgument(2);
+                    int type = ops.iterator().next().getType();
+                    if (type == OpCode.delete && lose.compareAndSet(true, false)) {
+                        uncommitted.set(ops);
+                        callback.processResult(Code.CONNECTIONLOSS.intValue(), null, context, null);
+                    } else if ((type == OpCode.delete || type == OpCode.check) && uncommitted.get() != null) {
+                        zk.multi(uncommitted.getAndSet(null), (rc, path1, ctx, results) -> newOwner
+                                .put(path, value, Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral))
+                                .thenRun(() -> zk.multi(ops, callback, context)), null);
+                    } else {
+                        zk.multi(ops, callback, context);
+                    }
+                    return null;
+                }).when(client).multi(any(), any(MultiCallback.class), any());
+
+                lock.release().join();
+
                 var node = newOwner.get(path).join();
                 assertThat(node).as("lock of the new owner").isPresent();
                 assertThat(node.get().getValue()).isEqualTo(value);
