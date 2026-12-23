@@ -74,14 +74,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         context.messageId = messageId;
         context.consumer = consumer;
         context.redeliveryCount = redeliveryCount;
-        context.ackSetInMessageId = BatchMessageIdImpl.newAckSet(context.getNumMessages());
-        boolean isAckSetNotEmpty = ackSet != null && ackSet.size() > 0;
-        long[] ackSetArray = SafeCollectionUtils.longListToArray(ackSet);
-        if (isAckSetNotEmpty) {
-            context.ackSetInMessageId.and(BitSet.valueOf(ackSetArray));
-        }
-        context.ackBitSet = isAckSetNotEmpty
-                ? BitSetRecyclable.valueOf(ackSetArray)
+        context.ackBitSet = (ackSet != null && ackSet.size() > 0)
+                ? BitSetRecyclable.valueOf(SafeCollectionUtils.longListToArray(ackSet))
                 : null;
         return context;
     }
@@ -128,6 +122,14 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                                        MessagePayload payload,
                                        boolean containMetadata,
                                        Schema<T> schema) {
+        if (ackSetInMessageId == null) {
+            // All message ids of the entry share this ack set. It must cover the number of messages that the processor
+            // reports, because the metadata only has the right number for the Pulsar format.
+            ackSetInMessageId = BatchMessageIdImpl.newAckSet(numMessages);
+            if (ackBitSet != null) {
+                ackSetInMessageId.and(BitSet.valueOf(ackBitSet.toLongArray()));
+            }
+        }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
             return consumer.newSingleMessage(index,
