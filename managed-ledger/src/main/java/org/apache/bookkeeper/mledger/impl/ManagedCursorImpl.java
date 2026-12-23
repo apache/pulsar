@@ -2417,6 +2417,14 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     /**
+     * Whether a read failed because an entry of an existing ledger is lost, which is to be skipped. The failure doesn't
+     * tell which entry it is, and a read that joined a pending read of more entries fails for any of those.
+     */
+    private boolean isSkippableEntryLoss(ManagedLedgerException exception) {
+        return shouldSkipNonRecoverableData(exception) && !(exception instanceof LedgerNotExistException);
+    }
+
+    /**
      * Acknowledges the replay positions whose data is lost, like a normal read that fails on them does: the whole
      * ledger when it doesn't exist anymore, otherwise only the given positions.
      *
@@ -2601,7 +2609,17 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    /**
+     * Reads a replay position on its own. When the read fails because an entry is lost, the position is read once more
+     * before it's reported as lost: the read may have joined another cursor's pending range read, which failed because
+     * of a different entry and has ended by then. The second read can still join another range read that started in the
+     * meantime.
+     */
     private void readReplayPosition(Position position, ReplayEntryCallback cb, Object ctx) {
+        readReplayPosition(position, true, cb, ctx);
+    }
+
+    private void readReplayPosition(Position position, boolean readAgainIfLost, ReplayEntryCallback cb, Object ctx) {
         ledger.asyncReadEntry(position, REPLAYED_ENTRY_EXPECTED_READ_COUNT, new ReadEntryCallback() {
             @Override
             public void readEntryComplete(Entry entry, Object readCtx) {
@@ -2611,9 +2629,26 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             @Override
             public void readEntryFailed(ManagedLedgerException exception, Object readCtx) {
+                if (readAgainIfLost && isSkippableEntryLoss(exception)) {
+                    readReplayPositionAfterFailure(position, false, cb, readCtx);
+                    return;
+                }
                 cb.readEntryFailed(position, exception, readCtx);
             }
         }, ctx);
+    }
+
+    /**
+     * Reads a replay position from the callback of a failed read, and reports a failure to issue the read, which
+     * nothing else would there.
+     */
+    private void readReplayPositionAfterFailure(Position position, boolean readAgainIfLost, ReplayEntryCallback cb,
+                                                Object ctx) {
+        try {
+            readReplayPosition(position, readAgainIfLost, cb, ctx);
+        } catch (Throwable t) {
+            cb.readEntryFailed(position, ManagedLedgerException.getManagedLedgerException(t), ctx);
+        }
     }
 
     private void readReplayRange(List<Position> wanted, ReplayEntryCallback cb, Object ctx) {
@@ -2654,20 +2689,15 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             @Override
             public void readEntriesFailed(ManagedLedgerException exception, Object readCtx) {
-                // An entry of an existing ledger is lost, and the failure doesn't tell which one: read the wanted
-                // entries one by one, so that only the lost ones are skipped
-                boolean readOneByOne = shouldSkipNonRecoverableData(exception)
-                        && !(exception instanceof LedgerNotExistException);
+                // The failure doesn't tell which entry is lost: read the wanted entries one by one, so that only the
+                // lost ones are skipped
+                boolean readOneByOne = isSkippableEntryLoss(exception);
                 wantedEntries.forEach((long entryId) -> {
                     Position position = PositionFactory.create(ledgerId, entryId);
-                    if (!readOneByOne) {
+                    if (readOneByOne) {
+                        readReplayPositionAfterFailure(position, true, cb, ctx);
+                    } else {
                         cb.readEntryFailed(position, exception, ctx);
-                        return;
-                    }
-                    try {
-                        readReplayPosition(position, cb, ctx);
-                    } catch (Throwable t) {
-                        cb.readEntryFailed(position, ManagedLedgerException.getManagedLedgerException(t), ctx);
                     }
                 });
             }
