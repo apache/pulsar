@@ -63,6 +63,7 @@ import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarServerException;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry.SchemaAndMetadata;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
@@ -92,11 +93,13 @@ import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
+import org.apache.zookeeper.AddWatchMode;
 import org.apache.zookeeper.AsyncCallback.MultiCallback;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
 import org.apache.zookeeper.Op;
 import org.apache.zookeeper.OpResult;
+import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
 import org.assertj.core.api.InstanceOfAssertFactories;
@@ -174,13 +177,17 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
     }
 
     private void setupSchemaRegistry() throws Exception {
-        BookkeeperSchemaStorage storage = new BookkeeperSchemaStorage(pulsar);
+        setupSchemaRegistry(pulsar);
+    }
+
+    private void setupSchemaRegistry(PulsarService pulsarService) throws Exception {
+        BookkeeperSchemaStorage storage = new BookkeeperSchemaStorage(pulsarService);
         storage.start();
         Map<SchemaType, SchemaCompatibilityCheck> checkMap = new HashMap<>();
         checkMap.put(SchemaType.AVRO, new AvroSchemaCompatibilityCheck());
         checkMap.put(SchemaType.PROTOBUF_NATIVE, new ProtobufNativeSchemaAdvancedCompatibilityCheck());
         checkMap.put(SchemaType.KEY_VALUE, new KeyValueSchemaCompatibilityCheck(checkMap));
-        schemaRegistryService = new SchemaRegistryServiceImpl(storage, checkMap, MockClock, pulsar);
+        schemaRegistryService = new SchemaRegistryServiceImpl(storage, checkMap, MockClock, pulsarService);
 
         var schemaRegistryStats =
                 Mockito.spy((SchemaRegistryStats) FieldUtils.readField(schemaRegistryService, "stats", true));
@@ -446,9 +453,8 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
         CompletableFuture<Void> locatorCommitted = new CompletableFuture<>();
         CompletableFuture<Void> connectionLoss = new CompletableFuture<>();
         @Cleanup
-        ZKMetadataStore store = metadataStoreLosingLocatorReply(schemaId, locatorCommitted, connectionLoss);
-        Mockito.doReturn(store).when(pulsar).getLocalMetadataStore();
-        setupSchemaRegistry();
+        ZKMetadataStore store = metadataStoreLosingLocatorReply(schemaId, locatorCommitted, connectionLoss, false);
+        setupSchemaRegistry(pulsarServiceWithLocalMetadataStore(store));
 
         CompletableFuture<SchemaVersion> put = schemaRegistryService.putSchemaIfAbsent(
                 schemaId, schemaData2, SchemaCompatibilityStrategy.ALWAYS_COMPATIBLE);
@@ -474,9 +480,8 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
         CompletableFuture<Void> locatorCommitted = new CompletableFuture<>();
         @Cleanup
         ZKMetadataStore store = metadataStoreLosingLocatorReply(schemaId, locatorCommitted,
-                CompletableFuture.completedFuture(null));
-        Mockito.doReturn(store).when(pulsar).getLocalMetadataStore();
-        setupSchemaRegistry();
+                CompletableFuture.completedFuture(null), true);
+        setupSchemaRegistry(pulsarServiceWithLocalMetadataStore(store));
         pulsarTestContext.getMockZooKeeper().failConditional(KeeperException.Code.APIERROR,
                 (op, path) -> op == MockZooKeeper.Op.SYNC && path.equals("/schemas/" + schemaId));
 
@@ -494,9 +499,13 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
     /**
      * Create a metadata store for which ZooKeeper commits the next write of the schema locator, but the client gets a
      * connection loss instead of the reply once {@code connectionLoss} completes.
+     *
+     * @param watchChanges whether the store gets change notifications. Without them, a locator that it has cached stays
+     *                     stale until it is invalidated, as if the notification of the committed write was late.
      */
     private ZKMetadataStore metadataStoreLosingLocatorReply(String schemaId, CompletableFuture<Void> locatorCommitted,
-                                                            CompletableFuture<Void> connectionLoss) {
+                                                            CompletableFuture<Void> connectionLoss,
+                                                            boolean watchChanges) throws Exception {
         String locatorPath = "/schemas/" + schemaId;
         MockZooKeeper server = pulsarTestContext.getMockZooKeeper();
         ZooKeeper client = Mockito.mock(ZooKeeper.class, AdditionalAnswers.delegatesTo(server));
@@ -518,7 +527,21 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
             }, invocation.getArgument(2));
             return null;
         }).when(client).multi(Mockito.any(), Mockito.any(MultiCallback.class), Mockito.any());
+        if (!watchChanges) {
+            Mockito.doNothing().when(client)
+                    .addWatch(Mockito.anyString(), Mockito.any(Watcher.class), Mockito.any(AddWatchMode.class));
+        }
         return new ZKMetadataStore(client);
+    }
+
+    /**
+     * Wrap the broker's {@link PulsarService} instead of stubbing it, because other threads, such as the notification
+     * thread of its metadata store, use it at the same time and could consume the stubbing.
+     */
+    private PulsarService pulsarServiceWithLocalMetadataStore(ZKMetadataStore store) {
+        PulsarService pulsarService = Mockito.mock(PulsarService.class, AdditionalAnswers.delegatesTo(pulsar));
+        Mockito.doReturn(store).when(pulsarService).getLocalMetadataStore();
+        return pulsarService;
     }
 
     private List<PulsarMockLedgerHandle> schemaLedgers(PulsarMockBookKeeper bookKeeper, String schemaId) {
