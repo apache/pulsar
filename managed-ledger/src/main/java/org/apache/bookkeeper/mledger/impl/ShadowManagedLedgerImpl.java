@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.Errors.isNoSuchLedgerExistsException;
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -63,6 +64,11 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         this.sourceMLName = config.getShadowSourceName();
         // ShadowManagedLedgerImpl does not implement add entry timeout yet, so this variable will always be false.
         this.currentLedgerTimeoutTriggered = new AtomicBoolean(false);
+    }
+
+    @VisibleForTesting
+    MetaStore.UpdateCallback<ManagedLedgerInfo> getSourceManagedLedgerInfoCallback() {
+        return sourceManagedLedgerInfoCallback;
     }
 
     /**
@@ -316,16 +322,6 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
         sourceLedgersStat = stat;
 
-        if (mlInfo.hasTerminatedPosition()) {
-            NestedPositionInfo terminatedPosition = mlInfo.getTerminatedPosition();
-            lastConfirmedEntry =
-                    PositionFactory.create(terminatedPosition.getLedgerId(), terminatedPosition.getEntryId());
-            log.info().attr("name", name)
-                    .attr("source", sourceMLName)
-                    .attr("lastConfirmedEntry", lastConfirmedEntry)
-                    .log("Process managed ledger terminated");
-        }
-
         TreeMap<Long, LedgerInfo> newLedgerInfos = new TreeMap<>();
         for (int i = 0; i < mlInfo.getLedgerInfosCount(); i++) {
             LedgerInfo ls = mlInfo.getLedgerInfoAt(i);
@@ -359,6 +355,18 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 }
             }
         }
+        // One notification can cover both rollover and termination. Publish the closed ledger counts
+        // before the terminal LAC so readers cannot mistake a newly closed ledger for an empty one.
+        if (mlInfo.hasTerminatedPosition()) {
+            NestedPositionInfo terminatedPosition = mlInfo.getTerminatedPosition();
+            lastConfirmedEntry =
+                    PositionFactory.create(terminatedPosition.getLedgerId(), terminatedPosition.getEntryId());
+            log.info().attr("name", name)
+                    .attr("source", sourceMLName)
+                    .attr("lastConfirmedEntry", lastConfirmedEntry)
+                    .log("Process managed ledger terminated");
+        }
+
         Long lastLedgerId = newLedgerInfos.lastKey();
         // open the last ledger.
         if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {

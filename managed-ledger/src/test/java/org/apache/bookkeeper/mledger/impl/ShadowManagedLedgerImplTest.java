@@ -23,8 +23,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -61,6 +64,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
@@ -269,6 +273,107 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         // The same skip must now count the newly confirmed entry.
         cursor.skipEntries(1, ManagedCursor.IndividualDeletedEntries.Exclude);
         assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
+    }
+
+    private ShadowManagedLedgerImpl openShadowWithFailingSubsequentOpens(ManagedLedger source,
+            ManagedLedgerFactoryImpl shadowFactory, PulsarMockBookKeeper shadowBookKeeper) throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow = (ShadowManagedLedgerImpl) shadowFactory.open("shadow_terminated", config);
+        // Keep the original shadow handle while source metadata updates continue to arrive.
+        OpenBuilder failedOpen = mock(OpenBuilder.class, RETURNS_SELF);
+        doReturn(CompletableFuture.failedFuture(BKException.create(BKException.Code.ReadException)))
+                .when(failedOpen).execute();
+        doReturn(failedOpen).when(shadowBookKeeper).newOpenLedgerOp();
+        return shadow;
+    }
+
+    private static CompletableFuture<List<Position>> readOne(ManagedCursor cursor, Position limit) {
+        return ManagedLedgerUtils.readEntries(cursor, 1, limit).thenApply(entries -> {
+            try {
+                return entries.stream().map(Entry::getPosition).toList();
+            } finally {
+                entries.forEach(Entry::release);
+            }
+        });
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadPastEmptyLedgerWhenShadowHandleLagsTermination() throws Exception {
+        @Cleanup
+        ManagedLedger source = factory.open("source_terminated", defaultConfig().setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        Position first = source.addEntry(new byte[] {0});
+        PulsarMockBookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        ShadowManagedLedgerImpl shadow = openShadowWithFailingSubsequentOpens(source, shadowFactory, shadowBookKeeper);
+        ManagedCursor cursor = shadow.openCursor("cursor");
+
+        Position tail = source.addEntry(new byte[] {1});
+        Awaitility.await().until(() -> shadow.getNextValidLedger(tail.getLedgerId()) != null);
+        long emptyLedger = shadow.getNextValidLedger(tail.getLedgerId());
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        Position replacement = source.addEntry(new byte[] {2});
+        assertThat(replacement.getLedgerId()).isGreaterThan(emptyLedger);
+        source.terminate();
+        Awaitility.await().until(() -> replacement.equals(shadow.getLastConfirmedEntry()));
+        // Finish processing the termination notification before allowing on-demand opens for reads.
+        CompletableFuture.runAsync(() -> { }, shadow.getExecutor()).get(5, TimeUnit.SECONDS);
+        doCallRealMethod().when(shadowBookKeeper).newOpenLedgerOp();
+        assertThat(shadow.getCurrentLedger().getId()).isEqualTo(first.getLedgerId());
+        cursor.markDelete(tail);
+        cursor.rewind();
+        Position start = PositionFactory.create(emptyLedger, 0);
+        assertThat(cursor.getReadPosition()).isEqualTo(start);
+        assertThat(cursor.hasMoreEntries()).isTrue();
+
+        // Bound the read so a stuck cursor fails the assertion instead of continually rescheduling.
+        assertThat(readOne(cursor, start).get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getReadPosition()).isGreaterThan(start);
+        assertThat(readOne(cursor, PositionFactory.LATEST).get(5, TimeUnit.SECONDS)).containsExactly(replacement);
+    }
+
+    @Test(timeOut = 30000)
+    public void testShadowReadDuringCombinedRolloverAndTermination() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open("source_combined", defaultConfig()
+                .setMaxEntriesPerLedger(2).setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        source.addEntry(new byte[] {0});
+        PulsarMockBookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        ShadowManagedLedgerImpl shadow = openShadowWithFailingSubsequentOpens(source, shadowFactory, shadowBookKeeper);
+        ManagedCursor cursor = shadow.openCursor("cursor");
+        Position tail = source.addEntry(new byte[] {1});
+        Awaitility.await().until(() -> shadow.getNextValidLedger(tail.getLedgerId()) != null);
+
+        // A single metadata notification can cover both closing the next ledger and terminating its successor.
+        var updates = shadow.getSourceManagedLedgerInfoCallback();
+        shadowFactory.getMetaStore().unwatchManagedLedgerInfo(source.getName(), updates);
+        Position first = source.addEntry(new byte[] {2});
+        source.addEntry(new byte[] {3});
+        Position end = source.addEntry(new byte[] {4});
+        source.terminate();
+        cursor.seek(first);
+        assertThat(shadow.getLedgersInfo().get(first.getLedgerId()).getEntries()).isZero();
+
+        // Poll just before the shadow processes the closed ledger counts. It must keep the first entry.
+        ManagedLedgerInfo latest = spy(source.getManagedLedgerInfo());
+        CompletableFuture<Void> beforeCounts = new CompletableFuture<>();
+        CompletableFuture<List<Position>> poll = beforeCounts.thenCompose(__ -> readOne(cursor, first));
+        doAnswer(invocation -> {
+            beforeCounts.complete(null);
+            return invocation.callRealMethod();
+        }).doCallRealMethod().when(latest).getLedgerInfosCount();
+        updates.onUpdate(latest, source.ledgersStat);
+        assertThat(poll.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+        Awaitility.await().until(() -> end.equals(shadow.getLastConfirmedEntry()));
+        CompletableFuture.runAsync(() -> { }, shadow.getExecutor()).get(5, TimeUnit.SECONDS);
+        doCallRealMethod().when(shadowBookKeeper).newOpenLedgerOp();
+        assertThat(readOne(cursor, PositionFactory.LATEST).get(5, TimeUnit.SECONDS)).containsExactly(first);
     }
 
     @Test

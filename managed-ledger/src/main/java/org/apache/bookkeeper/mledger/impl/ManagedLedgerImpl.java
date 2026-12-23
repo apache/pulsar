@@ -3162,11 +3162,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // ledger handles (read & write)for the same ledger.
             internalReadFromLedger(currentLedger, opReadEntry);
         } else {
+            // Sample the LAC before the entry count so an old zero cannot be paired with a later LAC.
+            Position lac = lastConfirmedEntry;
             LedgerInfo ledgerInfo = ledgers.get(ledgerId);
             if (ledgerInfo == null || ledgerInfo.getEntries() == 0) {
-                // A new ledger is in the map before its handle becomes current. In particular, a shadow
-                // ledger may still be opening it. Its zero entry count is not a final count.
-                if (currentLedger != null && ledgerId > currentLedger.getId()) {
+                // Wait for a new ledger's handle only until the LAC passes it. A shadow's handle can
+                // lag behind a confirmed replacement, and staying here would reschedule the same read.
+                if (currentLedger != null && ledgerId > currentLedger.getId() && ledgerId >= lac.getLedgerId()) {
                     opReadEntry.updateReadPosition(opReadEntry.readPosition);
                 } else {
                     opReadEntry.updateReadPosition(PositionFactory.create(ledgerId + 1, 0));
