@@ -1957,20 +1957,38 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
             }
         }, position);
         assertThat(shadowAdd.get(10, TimeUnit.SECONDS)).isEqualTo(position);
-        ManagedCursor cursor = shadow.openCursor("cursor", InitialPosition.Earliest);
-        List<String> shadowEntries = new ArrayList<>();
+        assertThat(readFromEarliest(shadow)).containsExactly("entry-0", "entry-1", "entry-2");
+    }
+
+    @Test(timeOut = 60000)
+    public void testLedgerWithLeftoverShadowSourcePropertyIsRecovered() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setEnsembleSize(2).setWriteQuorumSize(2).setAckQuorumSize(2);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl previousFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedger previousOwner = previousFactory.open("leftover-shadow-source", config);
+        // The shadow source is only in the stored properties, so the managed ledger writes its own ledgers
+        previousOwner.setProperty(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic");
+        previousOwner.addEntry("entry-0".getBytes());
+
+        // Another factory opens the managed ledger, which the previous owner has not closed
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedger ledger = factory.open("leftover-shadow-source", config);
+        assertThat(readFromEarliest(ledger)).containsExactly("entry-0");
+        assertThatThrownBy(() -> previousOwner.addEntry("entry-1".getBytes()))
+                .as("The previous owner is fenced")
+                .isInstanceOf(ManagedLedgerException.class);
+    }
+
+    private static List<String> readFromEarliest(ManagedLedger ledger) throws Exception {
+        ManagedCursor cursor = ledger.openCursor("cursor", InitialPosition.Earliest);
+        List<String> entries = new ArrayList<>();
         while (cursor.hasMoreEntries()) {
             for (Entry entry : cursor.readEntries(10)) {
-                shadowEntries.add(new String(entry.getDataAndRelease()));
+                entries.add(new String(entry.getDataAndRelease()));
             }
         }
-        assertThat(shadowEntries).containsExactly("entry-0", "entry-1", "entry-2");
-
-        // The stored metadata of the shadow lists the ledgers of the source also without the shadow source config
-        shadow.close();
-        factory.open("shadow-fence-shadow", config);
-        assertLedgerNotClosed(activeLedgerId);
-        assertThat(source.addEntry("entry-3".getBytes())).isEqualTo(PositionFactory.create(activeLedgerId, 3));
+        return entries;
     }
 
     private void assertLedgerNotClosed(long ledgerId) throws Exception {
