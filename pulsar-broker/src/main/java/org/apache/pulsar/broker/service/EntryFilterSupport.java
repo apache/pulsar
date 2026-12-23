@@ -21,7 +21,6 @@ package org.apache.pulsar.broker.service;
 import java.util.Collections;
 import java.util.List;
 import org.apache.bookkeeper.mledger.Entry;
-import org.apache.commons.collections4.CollectionUtils;
 import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.FilterContext;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -31,7 +30,6 @@ public class EntryFilterSupport {
     // entryFilterNames is dynamic, so the filters are re-resolved by refreshEntryFilters() while the dispatcher
     // is in use.
     protected volatile List<EntryFilter> entryFilters;
-    protected volatile boolean hasFilter;
     protected final FilterContext filterContext;
     protected final Subscription subscription;
     // Serializes the refreshes. It is not the dispatcher monitor, so a refresh does not wait for a dispatch batch.
@@ -55,9 +53,7 @@ public class EntryFilterSupport {
      */
     public final void refreshEntryFilters() {
         synchronized (refreshLock) {
-            final List<EntryFilter> resolved = resolveEntryFilters();
-            this.entryFilters = resolved;
-            this.hasFilter = CollectionUtils.isNotEmpty(resolved);
+            this.entryFilters = resolveEntryFilters();
         }
     }
 
