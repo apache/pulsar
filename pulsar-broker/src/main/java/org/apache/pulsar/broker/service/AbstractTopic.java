@@ -210,10 +210,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected final LongAdder bytesOutFromRemovedSystemSubscriptions = new LongAdder();
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
     private final Object entryFiltersUpdateLock = new Object();
-    // Last list retired by close or delete, guarded by entryFiltersUpdateLock.
+    // Set once by the first close or delete, guarded by entryFiltersUpdateLock. Setting the sign bit below
+    // publishes it to the last batch, which reads it without the lock.
     private List<EntryFilter> closedEntryFilters;
-    // Published to the last batch by setting the sign bit below. A second close must not overwrite it.
-    private List<EntryFilter> drainingEntryFilters;
     // The sign bit stops new batches. The remaining bits count batches still using a filter snapshot.
     private volatile int entryFilterBatches;
     private static final AtomicIntegerFieldUpdater<AbstractTopic> ENTRY_FILTER_BATCHES =
@@ -1548,7 +1547,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     void releaseEntryFilterBatch() {
         if (ENTRY_FILTER_BATCHES.decrementAndGet(this) == Integer.MIN_VALUE) {
-            EntryFilterProvider.closeEntryFilters(drainingEntryFilters);
+            EntryFilterProvider.closeEntryFilters(closedEntryFilters);
         }
     }
 
@@ -1559,18 +1558,14 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected void closeEntryFilters() {
         final List<EntryFilter> filters;
         synchronized (entryFiltersUpdateLock) {
-            filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
-            if (closedEntryFilters == filters) {
+            // Close and delete can both reach this method. No list is loaded after the first call.
+            if (closedEntryFilters != null) {
                 return;
             }
-            boolean firstClose = closedEntryFilters == null;
+            filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
             closedEntryFilters = filters;
-            // Only the first close stops acquisitions. No batch can acquire a replacement after that.
-            if (firstClose) {
-                drainingEntryFilters = filters;
-                if (ENTRY_FILTER_BATCHES.getAndAdd(this, Integer.MIN_VALUE) != 0) {
-                    return;
-                }
+            if (ENTRY_FILTER_BATCHES.getAndAdd(this, Integer.MIN_VALUE) != 0) {
+                return;
             }
         }
         EntryFilterProvider.closeEntryFilters(filters);

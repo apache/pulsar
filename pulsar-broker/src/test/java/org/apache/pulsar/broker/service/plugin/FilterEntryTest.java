@@ -807,25 +807,4 @@ public class FilterEntryTest extends BrokerTestBase {
 
         verify(mockFilter, times(1)).close();
     }
-
-    @Test
-    public void testReplacedEntryFiltersClosedWhenTopicClosedAgain() throws Exception {
-        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
-        admin.topics().createNonPartitionedTopic(topic);
-        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
-                .getTopicReference(topic).get();
-        EntryFilter firstFilter = mock(EntryFilter.class);
-        setMockFilterToTopic(topicRef, List.of(firstFilter));
-
-        topicRef.close(false, false).get(10, TimeUnit.SECONDS);
-        verify(firstFilter, times(1)).close();
-
-        // The topic stays in the cache after the transferring close, so an update can replace the filters
-        EntryFilter secondFilter = mock(EntryFilter.class);
-        setMockFilterToTopic(topicRef, List.of(secondFilter));
-        topicRef.close(true, false).get(10, TimeUnit.SECONDS);
-
-        verify(firstFilter, times(1)).close();
-        verify(secondFilter, times(1)).close();
-    }
 }

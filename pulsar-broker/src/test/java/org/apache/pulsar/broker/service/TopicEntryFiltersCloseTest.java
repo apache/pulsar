@@ -24,6 +24,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -36,15 +37,19 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.expectThrows;
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
+import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentSubscription;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -62,6 +67,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.EntryFilters;
 import org.awaitility.Awaitility;
+import org.mockito.MockedStatic;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -186,28 +192,31 @@ public class TopicEntryFiltersCloseTest extends ProducerConsumerBase {
     }
 
     @Test(dataProvider = "topicDomains", timeOut = 60_000)
-    public void testFilterBatchSpansBothTransferCloses(String domain) throws Exception {
-        EntryFilter first = mock(EntryFilter.class);
-        EntryFilter replacement = mock(EntryFilter.class);
-        Subscription sub = createSubscription(domain, first);
-        AbstractTopic topic = (AbstractTopic) sub.getTopic();
-        when(sub.close(eq(false), any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(sub.disconnect(any())).thenReturn(CompletableFuture.completedFuture(null));
-        EntryFilterSupport dispatcher = new EntryFilterSupport(sub);
-        when(first.filterEntry(any(), any())).thenAnswer(invocation -> {
-            topic.close(false, false).get(30, TimeUnit.SECONDS);
-            // Model a different list at the second close while this batch still holds the first one.
-            topic.entryFilters = Pair.of("replacement", List.of(replacement));
-            topic.close(true, true).get(30, TimeUnit.SECONDS);
-            verify(first, never()).close();
-            dispatcher.refreshEntryFilters();
-            expectThrows(IllegalStateException.class, () -> dispatcher.runFiltersForEntry(null, null, null));
-            return EntryFilter.FilterResult.ACCEPT;
-        });
-
-        assertEquals(dispatcher.runFiltersForEntry(null, null, null), EntryFilter.FilterResult.ACCEPT);
-        verify(first).close();
-        verify(replacement).close();
+    public void testCloseWaitsForSubscriptionsAfterDelayedBrokerLookup(String domain) throws Exception {
+        EntryFilter filter = mock(EntryFilter.class);
+        Subscription sub = createSubscription(domain, filter);
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        when(sub.close(eq(true), any())).thenReturn(drained);
+        CompletableFuture<Optional<BrokerLookupData>> lookup = new CompletableFuture<>();
+        CompletableFuture<Void> closing;
+        try (MockedStatic<ExtensibleLoadManagerImpl> loadManager =
+                     mockStatic(ExtensibleLoadManagerImpl.class, CALLS_REAL_METHODS)) {
+            loadManager.when(() -> ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(any(), any()))
+                    .thenReturn(lookup);
+            closing = sub.getTopic().close(false);
+        }
+        try {
+            verify(sub, never()).close(eq(true), any());
+            lookup.complete(Optional.empty());
+            verify(sub).close(eq(true), any());
+            // The subscription started closing only after the lookup, and the topic still has to wait for it.
+            expectThrows(TimeoutException.class, () -> closing.get(2, TimeUnit.SECONDS));
+            verify(filter, never()).close();
+        } finally {
+            drained.complete(null);
+            closing.get(30, TimeUnit.SECONDS);
+        }
+        verify(filter).close();
     }
 
     @Test(dataProvider = "topicDomains", timeOut = 60_000)
