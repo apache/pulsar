@@ -553,6 +553,9 @@ public class PersistentSubscription extends AbstractSubscription {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.updateLastActive();
         Position previousMarkDeletePosition = cursor.getMarkDeletedPosition();
+        if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleActiveConsumerDispatcher) {
+            singleActiveConsumerDispatcher.entriesAcknowledged(positions, ackType);
+        }
 
         if (ackType == AckType.Cumulative) {
 
@@ -583,6 +586,9 @@ public class PersistentSubscription extends AbstractSubscription {
                         log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
                                 + ml.getLedgersInfo().keySet());
                     }
+                    if (ml.isTerminated()) {
+                        notifyIfReachedEndOfTopic();
+                    }
                     return CompletableFuture.completedFuture(null);
                 }
             }
@@ -608,11 +614,8 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }
 
-        if (topic.getManagedLedger().isTerminated() && !cursor.hasBacklog(false)) {
-            // Notify all consumer that the end of topic was reached
-            if (dispatcher != null) {
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
+        if (topic.getManagedLedger().isTerminated()) {
+            notifyIfReachedEndOfTopic();
         }
 
         return future;
@@ -1975,12 +1978,20 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     void topicTerminated() {
-        if (!cursor.hasBacklog(false)) {
-            // notify the consumers if there are consumers connected to this topic.
-            if (null != dispatcher) {
-                // Immediately notify the consumer that there are no more available messages
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
+        // Immediately notify the consumer that there are no more available messages
+        notifyIfReachedEndOfTopic();
+    }
+
+    private void notifyIfReachedEndOfTopic() {
+        Dispatcher dispatcher = this.dispatcher;
+        // notify the consumers if there are consumers connected to this topic.
+        if (dispatcher == null || cursor.hasBacklog(false)) {
+            return;
+        }
+        if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleActiveConsumerDispatcher) {
+            singleActiveConsumerDispatcher.notifyReachedEndOfTopic();
+        } else {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
         }
     }
 
