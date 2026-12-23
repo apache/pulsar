@@ -6495,6 +6495,11 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 assertEquals(afterTrimCursor.getNumberOfEntries(), 0L);
             } else {
                 ManagedCursor cursor = ml.newNonDurableCursor(null, "reader", InitialPosition.Earliest, false);
+                ManagedCursor explicitCompacted = ml.newNonDurableCursor(PositionFactory.EARLIEST,
+                        "explicit-compacted", InitialPosition.Earliest, true);
+                // The broker supplies LATEST when a non-durable consumer omits its start message ID.
+                ManagedCursor implicitCompacted = ml.newNonDurableCursor(PositionFactory.LATEST,
+                        "implicit-compacted", InitialPosition.Earliest, true);
 
                 trimPut.completeExceptionally(new MetadataStoreException("trim write failed"));
                 assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
@@ -6507,12 +6512,44 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 assertEquals(cursor.getNumberOfEntriesInBacklog(true), 0L);
                 assertEquals(cursor.getNumberOfEntriesInBacklog(false), 0L);
 
+                Position expectedCompactedMarkDelete = PositionFactory.create(first.getLedgerId(), -1);
+                assertTrue(implicitCompacted.putProperty("prop", 1L));
+                assertEquals(implicitCompacted.getProperties().get("prop"), Long.valueOf(1L));
+                assertTrue(implicitCompacted.removeProperty("prop"));
+                assertFalse(implicitCompacted.getProperties().containsKey("prop"));
+                for (ManagedCursor reader : List.of(explicitCompacted, implicitCompacted)) {
+                    assertEquals(reader.getMarkDeletedPosition(), expectedCompactedMarkDelete);
+                    assertEquals(reader.getReadPosition(), first);
+                    Position seekPos = second.getNext();
+                    reader.seek(seekPos, true);
+                    assertEquals(reader.getReadPosition(), seekPos);
+                    reader.rewind(true);
+                    assertEquals(reader.getReadPosition(), first);
+                    assertEquals(reader.getNumberOfEntriesInBacklog(true), 2L);
+                }
+
                 CompletableFuture<Void> retryTrim = new CompletableFuture<>();
+                delayNextTrimPut.set(true);
                 ml.internalTrimLedgers(true, retryTrim);
+                assertFalse(delayNextTrimPut.get());
+                ManagedCursor compactedDuringSuccessfulTrim = ml.newNonDurableCursor(PositionFactory.LATEST,
+                        "compacted-during-success", InitialPosition.Earliest, true);
+                assertEquals(compactedDuringSuccessfulTrim.getMarkDeletedPosition(), expectedCompactedMarkDelete);
+                assertEquals(compactedDuringSuccessfulTrim.getReadPosition(), first);
+                releaseRetryPut.complete(null);
                 retryTrim.get(5, TimeUnit.SECONDS);
                 assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
                 Awaitility.await().atMost(5, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertFalse(bkc.getLedgers().contains(first.getLedgerId())));
+
+                Position nextLedgerStart = PositionFactory.create(secondLedgerId, 0);
+                for (ManagedCursor reader : List.of(explicitCompacted, implicitCompacted,
+                        compactedDuringSuccessfulTrim)) {
+                    reader.seek(nextLedgerStart, true);
+                    assertEquals(reader.getReadPosition(), nextLedgerStart);
+                    reader.rewind(true);
+                    assertEquals(reader.getReadPosition(), first);
+                }
 
                 Position next = ml.addEntry("two".getBytes(UTF_8));
                 assertEquals(next.getLedgerId(), secondLedgerId);
