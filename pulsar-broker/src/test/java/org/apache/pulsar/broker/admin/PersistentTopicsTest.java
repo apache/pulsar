@@ -20,6 +20,7 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_CONSUMABLE;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -2056,6 +2057,29 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, timeout(5000).times(1)).resume(metaCaptor.capture());
         partitionedTopicMetadata = metaCaptor.getValue();
         Assert.assertEquals(partitionedTopicMetadata.partitions, 6);
+    }
+
+    @Test
+    public void testSetReplicatedSubscriptionStatusKeepsErrorOfPartition() throws Exception {
+        String topicName = "testSetReplicatedSubscriptionStatusKeepsErrorOfPartition";
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/" + testNamespaceLocal + "/"
+                + topicName, 2);
+        PulsarAdmin adminFromPulsar = ownMock(spy(pulsar.getAdminClient()));
+        doReturn(adminFromPulsar).when(pulsar).getAdminClient();
+        Topics topics = ownMock(spy(adminFromPulsar.topics()));
+        doReturn(topics).when(adminFromPulsar).topics();
+        doReturn(CompletableFuture.failedFuture(new PulsarAdminException.ConflictException(
+                new Exception("test cause"), "test conflict", Response.Status.CONFLICT.getStatusCode())))
+                .when(topics).setReplicatedSubscriptionStatusAsync(anyString(), anyString(), anyBoolean());
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.setReplicatedSubscriptionStatus(response, testTenant, testNamespaceLocal, topicName, "sub",
+                false, true);
+
+        ArgumentCaptor<RestException> captor = ArgumentCaptor.forClass(RestException.class);
+        verify(response, timeout(5000).times(1)).resume(captor.capture());
+        assertThat(captor.getValue().getResponse().getStatus()).as("status code").isEqualTo(409);
+        assertThat(captor.getValue().getMessage()).as("reason").isEqualTo("test conflict");
     }
 
     @Test
