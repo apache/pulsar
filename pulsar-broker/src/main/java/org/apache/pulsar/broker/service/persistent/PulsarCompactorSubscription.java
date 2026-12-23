@@ -23,6 +23,7 @@ import static org.apache.pulsar.broker.service.AbstractBaseDispatcher.checkAndAp
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -70,15 +71,12 @@ public class PulsarCompactorSubscription extends PersistentSubscription {
     }
 
     /**
-     * The compactor owns this cursor, so it can never be replicated. Disabling is still delegated, so that a
-     * replicated status that was set before is removed from the cursor properties.
+     * The compactor owns this cursor, so it can never be replicated. Disabling still works, so that a replicated
+     * status that was set before is removed from the cursor properties.
      */
     @Override
-    public boolean setReplicated(boolean replicated) {
-        if (replicated) {
-            return false;
-        }
-        return super.setReplicated(false);
+    public Optional<String> getReplicatedStatusRejectionReason() {
+        return Optional.of("Cannot enable replicated subscriptions on the compaction subscription");
     }
 
     @Override
