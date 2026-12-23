@@ -2963,6 +2963,49 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 PositionFactory.create(emptyLedgerId, -1L));
     }
 
+    @Test
+    public void testReaderReachesEndOfTopicWhenAllDataIsTrimmed() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/reader-end-of-trimmed-topic");
+        // Retain the data until the explicit trim below, since a ledger rollover also trims in the background
+        admin.namespaces().setRetention("my-tenant/my-ns", new RetentionPolicies(-1, -1));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
+                .orElseThrow();
+        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        for (int i = 0; i < 4; i++) {
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 3));
+
+        final var subName = "reader-sub";
+        // Don't prefetch the messages, so that the reader reads them from the compacted ledger
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).readCompacted(true).topic(topic)
+                .subscriptionName(subName).receiverQueueSize(1).startMessageId(MessageId.earliest).create();
+        triggerAndWaitCompaction(topic);
+
+        // Trim all the messages. Only the empty current ledger is left.
+        ml.getConfig().setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        final var trimFuture = new CompletableFuture<Void>();
+        ml.trimConsumedLedgersInBackground(trimFuture);
+        trimFuture.get(10, TimeUnit.SECONDS);
+        assertEquals(ml.getLedgersInfo().size(), 1);
+        final var subscription = persistentTopic.getSubscription(subName);
+        assertEquals(subscription.getNumberOfEntriesInBacklog(false), 4);
+
+        admin.topics().terminateTopic(topic);
+        for (int i = 0; i < 4; i++) {
+            assertFalse(reader.hasReachedEndOfTopic());
+            final var msg = reader.readNext(10, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            assertEquals(msg.getKey(), "key-" + i);
+        }
+        Awaitility.await().untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+        assertEquals(subscription.getNumberOfEntriesInBacklog(false), 0);
+    }
+
     private ManagedCursorInfo readCursorInfo(String ledgerName, String cursorName) throws InterruptedException {
         MetaStore metaStore =
                 ((ManagedLedgerFactoryImpl) pulsar.getDefaultManagedLedgerFactory()).getMetaStore();

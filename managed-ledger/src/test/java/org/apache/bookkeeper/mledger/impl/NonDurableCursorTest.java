@@ -755,10 +755,17 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getMarkDeletedPosition(), markDeletedPosition);
         assertEquals(cursor.getReadPosition(), positions.get(0));
         assertEstimatedBacklog(cursor, 4);
+        assertTrue(hasTrimmedLedgerInBacklog(cursor, positions.get(3)));
+        // The backlog of a cursor that is opened after the trim doesn't include them
+        ManagedCursor lateCursor = newReadCompactedCursor(ledger, "late-cursor");
+        assertEstimatedBacklog(lateCursor, 0);
+        assertFalse(hasTrimmedLedgerInBacklog(lateCursor, positions.get(3)));
 
         // Acknowledge the trimmed entries. The compacted data doesn't have all of them.
         cursor.markDelete(positions.get(1));
         assertEstimatedBacklog(cursor, 2);
+        // The cursor had not read these entries. It can still read the next ones from the compacted data.
+        assertEquals(cursor.getReadPosition(), positions.get(1).getNext());
         cursor.markDelete(positions.get(2));
         assertEstimatedBacklog(cursor, 1);
         cursor.markDelete(positions.get(3));
@@ -770,6 +777,7 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         assertEstimatedBacklog(cursor, 2);
         cursor.markDelete(positions.get(5));
         assertEstimatedBacklog(cursor, 0);
+        assertFalse(hasTrimmedLedgerInBacklog(cursor, positions.get(3)));
 
         // Move past all the trimmed entries at once
         assertEstimatedBacklog(skippingCursor, 6);
@@ -788,6 +796,10 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
     private static ManagedCursor newReadCompactedCursor(ManagedLedger ledger, String name) throws Exception {
         return ledger.newNonDurableCursor(PositionFactory.EARLIEST, name,
                 CommandSubscribe.InitialPosition.Earliest, true);
+    }
+
+    private static boolean hasTrimmedLedgerInBacklog(ManagedCursor cursor, Position position) {
+        return ((NonDurableCursorImpl) cursor).hasTrimmedLedgerInBacklog(position.getLedgerId());
     }
 
     private static void assertEstimatedBacklog(ManagedCursor cursor, long expected) {

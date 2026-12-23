@@ -54,6 +54,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursor
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -574,12 +575,16 @@ public class PersistentSubscription extends AbstractSubscription {
                 // For compacted consumer, we should ignore the position that does not exist in the managed ledger,
                 // otherwise, the `asyncMarkDelete` call could jump the read position to the active ledger, which will
                 // skip all entries present in the compacted ledger but not present in the managed ledger.
+                // Only the cursor whose backlog still includes the trimmed ledger has to acknowledge the position, and
+                // it doesn't skip these entries.
                 final var consumer = singleConsumerDispatcher.getActiveConsumer();
                 final var ml = cursor.getManagedLedger();
                 if (consumer != null
                         && consumer.readCompacted()
                         && !cursor.isDurable()
-                        && ml.getOptionalLedgerInfo(position.getLedgerId()).isEmpty()) {
+                        && ml.getOptionalLedgerInfo(position.getLedgerId()).isEmpty()
+                        && !(cursor instanceof NonDurableCursorImpl nonDurableCursor
+                        && nonDurableCursor.hasTrimmedLedgerInBacklog(position.getLedgerId()))) {
                     if (ml.getFirstPosition() == null || position.getLedgerId() > ml.getFirstPosition().getLedgerId()) {
                         log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
                                 + ml.getLedgersInfo().keySet());

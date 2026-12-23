@@ -40,7 +40,7 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     // Number of entries, by ledger id, of the ledgers that were trimmed before this cursor acknowledged them. The
     // managed ledger can't count these entries anymore, but they are part of the backlog until the mark-delete position
-    // moves past them. Only used when reading compacted data, and guarded by the write lock of the cursor.
+    // moves past them. Only used when reading compacted data, and guarded by the lock of the cursor.
     private final NavigableMap<Long, Long> trimmedLedgers = new TreeMap<>();
 
     NonDurableCursorImpl(BookKeeper bookkeeper, ManagedLedgerImpl ledger, String cursorName,
@@ -138,6 +138,12 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     @Override
     Position setAcknowledgedPosition(Position newMarkDeletePosition) {
+        if (trimmedLedgers.containsKey(newMarkDeletePosition.getLedgerId())
+                && readPosition.compareTo(newMarkDeletePosition) <= 0) {
+            // As in rewind(), don't let the read position move on to the next retained ledger. Otherwise, the remaining
+            // data in the compacted ledger will be skipped.
+            setReadPosition(newMarkDeletePosition.getNext());
+        }
         Position acknowledgedPosition = super.setAcknowledgedPosition(newMarkDeletePosition);
         updateConsumedCounterAfterTrim();
         return acknowledgedPosition;
@@ -157,6 +163,19 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
             }
         } finally {
             lock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * Whether the backlog of this cursor still includes the entries of the given ledger, although it was trimmed. The
+     * cursor can acknowledge them without skipping the data that it has not read from the compacted ledger yet.
+     */
+    public boolean hasTrimmedLedgerInBacklog(long ledgerId) {
+        lock.readLock().lock();
+        try {
+            return trimmedLedgers.containsKey(ledgerId);
+        } finally {
+            lock.readLock().unlock();
         }
     }
 
