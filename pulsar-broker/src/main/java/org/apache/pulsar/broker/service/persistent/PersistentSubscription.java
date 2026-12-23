@@ -614,6 +614,9 @@ public class PersistentSubscription extends AbstractSubscription {
                 checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
             }
         }
+        if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleConsumerDispatcher) {
+            singleConsumerDispatcher.handleCompactedOutTail();
+        }
 
         return future;
     }
@@ -1981,6 +1984,8 @@ public class PersistentSubscription extends AbstractSubscription {
                 // Immediately notify the consumer that there are no more available messages
                 checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
             }
+        } else if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleConsumerDispatcher) {
+            singleConsumerDispatcher.handleCompactedOutTail();
         }
     }
 

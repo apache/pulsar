@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -41,7 +42,7 @@ public class CompactedTopicUtils {
             TopicCompactionService topicCompactionService, ManagedCursor cursor, int maxEntries,
             long bytesToRead, Position maxReadPosition, boolean readFromEarliest, boolean wait) {
         return asyncReadCompactedEntries(topicCompactionService, cursor, maxEntries, bytesToRead, maxReadPosition,
-                readFromEarliest, wait, null, null);
+                readFromEarliest, wait, null, null, null);
     }
 
     /**
@@ -59,21 +60,27 @@ public class CompactedTopicUtils {
      * @param onOriginalLedgerRead called with the position from which the reader moves on to the original ledger,
      *                             when a read finishes the compacted snapshot or reads the original ledger; may be
      *                             {@code null}
+     * @param onCompactedOutTail called with the read position of the cursor and the position it moves on to, when a
+     *                           read finds no entries in the rest of the compacted snapshot. Compaction dropped the
+     *                           messages in between, if any, so no consumer receives or acknowledges them; may be
+     *                           {@code null}
      */
     @Beta
     public static CompletableFuture<List<Entry>> asyncReadCompactedEntries(
             TopicCompactionService topicCompactionService, ManagedCursor cursor, int maxEntries,
             long bytesToRead, Position maxReadPosition, boolean readFromEarliest, boolean wait,
-            @Nullable Position originalLedgerReadPosition, @Nullable Consumer<Position> onOriginalLedgerRead) {
+            @Nullable Position originalLedgerReadPosition, @Nullable Consumer<Position> onOriginalLedgerRead,
+            @Nullable BiConsumer<Position, Position> onCompactedOutTail) {
         Objects.requireNonNull(topicCompactionService);
         Objects.requireNonNull(cursor);
         checkArgument(maxEntries > 0);
 
+        final Position cursorReadPosition = cursor.getReadPosition();
         final Position readPosition;
         if (readFromEarliest) {
             readPosition = PositionFactory.EARLIEST;
         } else {
-            readPosition = cursor.getReadPosition();
+            readPosition = cursorReadPosition;
         }
 
         // Once retention has trimmed the original ledger at that position, only the compacted ledger has the data.
@@ -108,6 +115,7 @@ public class CompactedTopicUtils {
                                 seekToPosition = readPosition;
                             }
                             cursor.seek(seekToPosition);
+                            notifyCompactedOutTail(cursorReadPosition, seekToPosition, onCompactedOutTail);
                             notifyIfPastHorizon(seekToPosition, lastCompactedPosition, onOriginalLedgerRead);
                             return entries;
                         }
@@ -126,6 +134,7 @@ public class CompactedTopicUtils {
                             }
                             if (result.isEmpty()) {
                                 cursor.seek(originalLedgerLimit, true);
+                                notifyCompactedOutTail(cursorReadPosition, originalLedgerLimit, onCompactedOutTail);
                                 return result;
                             }
                         }
@@ -178,6 +187,13 @@ public class CompactedTopicUtils {
                                             @Nullable Consumer<Position> onOriginalLedgerRead) {
         if (onOriginalLedgerRead != null && nextReadPosition.compareTo(lastCompactedPosition) > 0) {
             onOriginalLedgerRead.accept(nextReadPosition);
+        }
+    }
+
+    private static void notifyCompactedOutTail(Position cursorReadPosition, Position nextReadPosition,
+                                               @Nullable BiConsumer<Position, Position> onCompactedOutTail) {
+        if (onCompactedOutTail != null && cursorReadPosition.compareTo(nextReadPosition) < 0) {
+            onCompactedOutTail.accept(cursorReadPosition, nextReadPosition);
         }
     }
 
