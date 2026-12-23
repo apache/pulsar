@@ -46,7 +46,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageRouter;
@@ -360,7 +359,7 @@ public class PartitionedProducerImplTest {
         ProducerConfigurationData producerConfData = new ProducerConfigurationData();
         producerConfData.setMessageRoutingMode(MessageRoutingMode.CustomPartition);
         producerConfData.setCustomMessageRouter(new CustomMessageRouter());
-        producerConfData.setAutoUpdatePartitionsIntervalSeconds(1, TimeUnit.MILLISECONDS);
+        producerConfData.setAutoUpdatePartitionsIntervalSeconds(0);
 
         PartitionedProducerImpl<?> impl = new PartitionedProducerImpl<>(
                 clientImpl, topicName, producerConfData, 1, null, null, null);

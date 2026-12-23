@@ -442,8 +442,9 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
     }
 
     public void setAutoUpdatePartitionsIntervalSeconds(int interval, TimeUnit timeUnit) {
-        checkArgument(interval > 0, "interval needs to be > 0");
-        this.autoUpdatePartitionsIntervalSeconds = timeUnit.toSeconds(interval);
+        long intervalSeconds = timeUnit.toSeconds(interval);
+        checkArgument(intervalSeconds >= 1, "Auto update partition interval needs to be >= 1 second");
+        this.autoUpdatePartitionsIntervalSeconds = intervalSeconds;
     }
 
     @JsonIgnore
