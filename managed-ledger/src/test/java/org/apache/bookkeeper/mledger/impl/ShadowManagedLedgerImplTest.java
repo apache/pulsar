@@ -22,9 +22,11 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -58,6 +60,8 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -632,5 +636,92 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    private record SourceInfo(ManagedLedgerInfo info, Stat stat) {
+    }
+
+    private SourceInfo readSourceInfo(String name) throws Exception {
+        CompletableFuture<SourceInfo> sourceInfo = new CompletableFuture<>();
+        factory.getMetaStore().getManagedLedgerInfo(name, false, new MetaStore.MetaStoreCallback<>() {
+            @Override
+            public void operationComplete(ManagedLedgerInfo mlInfo, Stat stat) {
+                sourceInfo.complete(new SourceInfo(mlInfo, stat));
+            }
+
+            @Override
+            public void operationFailed(ManagedLedgerException.MetaStoreException e) {
+                sourceInfo.completeExceptionally(e);
+            }
+        });
+        return sourceInfo.get(5, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public Object[][] firstReadHasSourceUpdate() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "firstReadHasSourceUpdate")
+    public void testOpenWhenSourceUpdateArrivesBeforeFirstRead(boolean firstReadHasSourceUpdate) throws Exception {
+        String sourceName = "source_update_before_read_" + firstReadHasSourceUpdate;
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open(sourceName, defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        source.addEntry(new byte[10]);
+        SourceInfo beforeUpdate = readSourceInfo(sourceName);
+
+        // Hold the first read of the source's ledger list
+        MetaStore store = spy(factory.getMetaStore());
+        CompletableFuture<MetaStore.MetaStoreCallback<ManagedLedgerInfo>> firstRead = new CompletableFuture<>();
+        doAnswer(invocation -> firstRead.complete(invocation.getArgument(3))).when(store)
+                .getManagedLedgerInfo(eq(sourceName), eq(false), isNull(), any());
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(sourceName);
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        @Cleanup ShadowManagedLedgerImpl shadow = new ShadowManagedLedgerImpl(factory, bkc, store, config,
+                factory.scheduledExecutor, "shadow_update_before_read_" + firstReadHasSourceUpdate, null);
+        CompletableFuture<Void> initialized = new CompletableFuture<>();
+        shadow.initialize(new ManagedLedgerImpl.ManagedLedgerInitializeLedgerCallback() {
+            @Override
+            public void initializeComplete() {
+                initialized.complete(null);
+            }
+
+            @Override
+            public void initializeFailed(ManagedLedgerException e) {
+                initialized.completeExceptionally(e);
+            }
+        }, null);
+        MetaStore.MetaStoreCallback<ManagedLedgerInfo> firstReadCallback = firstRead.get(5, TimeUnit.SECONDS);
+        ArgumentCaptor<MetaStore.UpdateCallback<ManagedLedgerInfo>> updateCallback = ArgumentCaptor.captor();
+        verify(store).watchManagedLedgerInfo(eq(sourceName), updateCallback.capture());
+
+        // The source rolls over. The watch reports that at some point too, but the update has to be processed before
+        // the first read completes.
+        source.addEntry(new byte[10]);
+        source.addEntry(new byte[10]);
+        SourceInfo afterUpdate = readSourceInfo(sourceName);
+        assertEquals(afterUpdate.info().getLedgerInfosCount(), 2);
+        updateCallback.getValue().onUpdate(afterUpdate.info(), afterUpdate.stat());
+        awaitExecutorTasks(shadow);
+
+        SourceInfo read = firstReadHasSourceUpdate ? afterUpdate : beforeUpdate;
+        firstReadCallback.operationComplete(read.info(), read.stat());
+        initialized.get(10, TimeUnit.SECONDS);
+        assertEquals(ledgerIds(shadow), ledgerIds(source));
+        assertEquals(shadow.currentLedger.getId(), source.currentLedger.getId());
+        assertEquals(shadow.getLastConfirmedEntry(), source.getLastConfirmedEntry());
+        assertEquals(shadow.getNumberOfEntries(), 3);
+
+        // Later updates of the source are still applied
+        source.addEntry(new byte[10]);
+        source.addEntry(new byte[10]);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertEquals(ledgerIds(shadow), ledgerIds(source));
+            assertEquals(shadow.currentLedger.getId(), source.currentLedger.getId());
+        });
     }
 }
