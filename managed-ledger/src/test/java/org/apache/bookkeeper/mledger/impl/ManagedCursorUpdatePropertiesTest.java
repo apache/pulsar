@@ -1103,6 +1103,74 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
         assertThat(isolatedCursor.putCursorProperty("k", "local")).succeedsWithin(5, TimeUnit.SECONDS);
     }
 
+    @Test
+    public void testPublicationReplyIsAdoptedAfterStoreMigration() throws Exception {
+        // A property update is rejected while the metadata is copied, and the source store serves its re-read.
+        // After the cutover, a publication that started from the same cached record commits on the target store,
+        // which assigns its own creation timestamp. The re-read returns the record that is already cached, so
+        // the cache has not moved and the cursor must adopt the reply of the publication.
+        String ledgerName = "migration-publication-reply-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean rejectNextPut = new AtomicBoolean();
+        AtomicBoolean delayNextRead = new AtomicBoolean();
+        AtomicBoolean onTargetStore = new AtomicBoolean();
+        CompletableFuture<Void> sourceRead = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        CompletableFuture<Void> releaseReply = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (rejectNextPut.compareAndSet(true, false)) {
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("store is read-only"));
+            }
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+            if (!onTargetStore.get()) {
+                return real;
+            }
+            return real.thenCompose(stat -> {
+                committed.complete(null);
+                return releaseReply.thenApply(__ -> new Stat(path, stat.getVersion(),
+                        stat.getCreationTimestamp() + TimeUnit.HOURS.toMillis(1), stat.getModificationTimestamp(),
+                        stat.isEphemeral(), stat.isCreatedBySelf()));
+            });
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            if (delayNextRead.compareAndSet(true, false)) {
+                return real.thenCompose(value -> {
+                    sourceRead.complete(null);
+                    return releaseRead.thenApply(__ -> value);
+                });
+            }
+            return real;
+        }).when(spyStore).get(eq(path), any());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursorImpl isolatedCursor = (ManagedCursorImpl) isolatedLedger.openCursor(cursorName);
+        openCursorLedger(isolatedLedger, isolatedCursor);
+
+        rejectNextPut.set(true);
+        delayNextRead.set(true);
+        CompletableFuture<Void> propertyUpdate = isolatedCursor.putCursorProperty("k", "v");
+        assertThat(sourceRead).succeedsWithin(5, TimeUnit.SECONDS);
+        onTargetStore.set(true);
+        CompletableFuture<Void> publication = createCursorMetadataLedger(isolatedCursor);
+        assertThat(committed).succeedsWithin(5, TimeUnit.SECONDS);
+
+        releaseRead.complete(null);
+        assertThat(propertyUpdate).failsWithin(5, TimeUnit.SECONDS);
+        releaseReply.complete(null);
+        assertThat(publication).succeedsWithin(5, TimeUnit.SECONDS);
+        // The closing write uses the cached version, so it fails if the reply was not adopted.
+        isolatedCursor.close();
+    }
+
     /**
      * Opens a cursor ledger for writing.
      *

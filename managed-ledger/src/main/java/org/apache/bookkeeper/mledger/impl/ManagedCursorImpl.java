@@ -563,7 +563,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         synchronized (cursorPropertiesLock) {
             Stat localStat = this.cursorLedgerStat;
             boolean notOlder;
-            if (localStat == null || localStat == expectedStat) {
+            if (localStat == null || isSameRecord(localStat, expectedStat)) {
                 // No concurrent write or refresh moved the cache while this operation was in flight.
                 // The different creation timestamp may be from a metadata store migration.
                 notOlder = true;
@@ -585,6 +585,14 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
             return notOlder;
         }
+    }
+
+    /**
+     * A refresh that finds the record unchanged caches it with a new Stat, so compare the values and not the instances.
+     */
+    private static boolean isSameRecord(Stat stat, Stat other) {
+        return other != null && stat.getVersion() == other.getVersion()
+                && stat.getCreationTimestamp() == other.getCreationTimestamp();
     }
 
     /**
