@@ -292,6 +292,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final AtomicReference<ClientCnx> clientCnxUsedForConsumerRegistration = new AtomicReference<>();
     private final AtomicInteger previousExceptionCount = new AtomicInteger();
     private volatile boolean hasSoughtByTimestamp = false;
+    // Whether a seek replaced the initial position, so that startMessageRollbackDurationInSec no longer applies.
+    // startMessageId can't tell: a seek by timestamp or to the earliest message sets it to the initial value again.
+    private volatile boolean hasSought = false;
     // This field will be set after the state becomes Failed, then the following operations will fail immediately
     private volatile Throwable failReason = null;
 
@@ -1121,6 +1124,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         // startMessageRollbackDurationInSec should be consider only once when consumer connects to first time
         long startMessageRollbackDuration = (startMessageRollbackDurationInSec > 0
+                && !hasSought
                 && startMessageId != null
                 && startMessageId.equals(initialStartMessageId)) ? startMessageRollbackDurationInSec : 0;
 
@@ -3343,6 +3347,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
         hasSoughtByTimestamp = byTimestamp;
+        final boolean originalHasSought = hasSought;
+        hasSought = true;
         cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
             log.info().attr("seekBy", seekBy)
                     .log("Successfully reset subscription to");
@@ -3375,6 +3381,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }).exceptionally(e -> {
             seekMessageId = originSeekMessageId;
             hasSoughtByTimestamp = originalHasSoughtByTimestamp;
+            hasSought = originalHasSought;
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
 

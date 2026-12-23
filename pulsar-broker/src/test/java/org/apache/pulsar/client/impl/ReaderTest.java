@@ -957,6 +957,48 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testSeekReplacesStartMessageRollback() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/seek-replaces-rollback");
+        final long now = System.currentTimeMillis();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        sendWithPublishTime(producer, "old", now - TimeUnit.HOURS.toMillis(5));
+        sendWithPublishTime(producer, "new", now - TimeUnit.HOURS.toMillis(1));
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                .startMessageFromRollbackDuration(2, TimeUnit.HOURS).create();
+        assertNextMessage(reader, "new");
+
+        // A reader gets the messages of a topic in order, so the next one shows where the seek has put the reader.
+        reader.seek(now + TimeUnit.HOURS.toMillis(1));
+        producer.send("marker");
+        assertNextMessage(reader, "marker");
+
+        reader.seek(now - TimeUnit.HOURS.toMillis(6));
+        assertNextMessage(reader, "old");
+
+        reader.seek(MessageId.earliest);
+        assertNextMessage(reader, "old");
+    }
+
+    private static void assertNextMessage(Reader<String> reader, String expected) throws PulsarClientException {
+        Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(message.getValue(), expected);
+    }
+
+    private static void sendWithPublishTime(Producer<String> producer, String value, long publishTime)
+            throws PulsarClientException {
+        TypedMessageBuilderImpl<String> message = (TypedMessageBuilderImpl<String>) producer.newMessage().value(value);
+        message.getMetadataBuilder()
+                .setPublishTime(publishTime)
+                .setProducerName(producer.getProducerName())
+                .setReplicatedFrom("us-west1");
+        message.send();
+    }
+
+    @Test
     public void testReaderBuilderStateOnRetryFailure() throws Exception {
         String ns = "my-property/my-ns";
         String topic = "persistent://" + ns + "/testRetryReader";
