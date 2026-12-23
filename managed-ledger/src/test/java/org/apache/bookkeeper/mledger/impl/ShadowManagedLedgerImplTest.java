@@ -94,6 +94,58 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertEquals(factory.getManagedLedgerInfo(shadowName).version, originalInfo.version);
     }
 
+    private ManagedLedgerImpl openSourceWithTwoEntriesPerLedger(String name) throws Exception {
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open(name, defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        source.addEntry(new byte[10]);
+        return source;
+    }
+
+    private static long rollOverSource(ManagedLedgerImpl source) throws Exception {
+        long oldLedgerId = source.currentLedger.getId();
+        source.addEntry(new byte[10]);
+        source.addEntry(new byte[10]);
+        assertNotEquals(source.currentLedger.getId(), oldLedgerId);
+        return source.currentLedger.getId();
+    }
+
+    private static void awaitCurrentLedger(ShadowManagedLedgerImpl shadow, long ledgerId) {
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(shadow.currentLedger.getId(), ledgerId, shadow.getName() + " did not follow the source"));
+    }
+
+    @Test(timeOut = 30000)
+    public void testAllShadowsOfOneSourceFollowIt() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_two_shadows");
+        ShadowManagedLedgerImpl first = openShadowManagedLedger("shadow_first", source.getName());
+        ShadowManagedLedgerImpl second = openShadowManagedLedger("shadow_second", source.getName());
+
+        long newLedgerId = rollOverSource(source);
+        awaitCurrentLedger(second, newLedgerId);
+        awaitCurrentLedger(first, newLedgerId);
+
+        // Closing one shadow must not stop the other one from following the source
+        second.close();
+        awaitCurrentLedger(first, rollOverSource(source));
+        assertEquals(second.currentLedger.getId(), newLedgerId);
+    }
+
+    @Test(timeOut = 30000)
+    public void testDeletedShadowDoesNotFollowSourceNextToRecreatedOne() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_recreated_shadow");
+        ShadowManagedLedgerImpl deleted = openShadowManagedLedger("shadow_recreated", source.getName());
+        long oldLedgerId = deleted.currentLedger.getId();
+        deleted.delete();
+        ShadowManagedLedgerImpl recreated = openShadowManagedLedger("shadow_recreated", source.getName());
+
+        awaitCurrentLedger(recreated, rollOverSource(source));
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(deleted.currentLedger.getId(), oldLedgerId));
+        assertEquals(deleted.getState(), ManagedLedgerImpl.State.FencedForDeletion);
+    }
+
     @Test
     public void testShadowWrites() throws Exception {
         ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_ML", defaultConfig()

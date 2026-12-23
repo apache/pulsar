@@ -30,6 +30,7 @@ import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.util.List;
@@ -488,15 +489,35 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
         MetaStore store = new MetaStoreImpl(metadataStore, executor);
         metadataStore.put("/managed-ledgers/my_test", "".getBytes(), Optional.empty()).join();
         CompletableFuture<ManagedLedgerInfo> notified = new CompletableFuture<>();
-        MetaStore.UpdateCallback<ManagedLedgerInfo> replacedCallback = (mlInfo, stat) -> { };
-        store.watchManagedLedgerInfo("my_test", replacedCallback);
+        MetaStore.UpdateCallback<ManagedLedgerInfo> unwatchedCallback = (mlInfo, stat) -> { };
+        store.watchManagedLedgerInfo("my_test", unwatchedCallback);
         store.watchManagedLedgerInfo("my_test", (mlInfo, stat) -> notified.complete(mlInfo));
 
-        // Unwatching with the replaced callback, as an instance closed after another one started watching would
-        store.unwatchManagedLedgerInfo("my_test", replacedCallback);
+        // Unwatching with the first callback, as an instance closed after another one started watching would
+        store.unwatchManagedLedgerInfo("my_test", unwatchedCallback);
         metadataStore.put("/managed-ledgers/my_test", "".getBytes(), Optional.empty()).join();
 
         assertNotNull(notified.get(10, TimeUnit.SECONDS));
+    }
+
+    @Test(timeOut = 20000)
+    void everyWatchingCallbackIsNotified() throws Exception {
+        MetaStore store = new MetaStoreImpl(metadataStore, executor);
+        metadataStore.put("/managed-ledgers/my_test", "".getBytes(), Optional.empty()).join();
+        List<CompletableFuture<ManagedLedgerInfo>> notified =
+                List.of(new CompletableFuture<>(), new CompletableFuture<>());
+        for (CompletableFuture<ManagedLedgerInfo> future : notified) {
+            store.watchManagedLedgerInfo("my_test", (mlInfo, stat) -> {
+                future.complete(mlInfo);
+                throw new IllegalStateException("A failing callback must not affect the other one");
+            });
+        }
+
+        metadataStore.put("/managed-ledgers/my_test", "".getBytes(), Optional.empty()).join();
+
+        ManagedLedgerInfo first = notified.get(0).get(10, TimeUnit.SECONDS);
+        ManagedLedgerInfo second = notified.get(1).get(10, TimeUnit.SECONDS);
+        assertNotSame(first, second);
     }
 
     @Test

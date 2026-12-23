@@ -50,7 +50,7 @@ import org.apache.pulsar.metadata.api.Stat;
 public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     private final String sourceMLName;
     private volatile Stat sourceLedgersStat;
-    // Kept so that closing this instance unwatches the source only if no other instance has started watching it
+    // Kept so that this instance can stop watching the source without affecting the other instances that watch it
     private final MetaStore.UpdateCallback<ManagedLedgerInfo> sourceManagedLedgerInfoCallback =
             (managedLedgerInfo, stat) ->
                     executor.execute(() -> processSourceManagedLedgerInfo(managedLedgerInfo, stat));
@@ -419,6 +419,25 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
         store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
         super.asyncClose(callback, ctx);
+    }
+
+    /**
+     * Deleting a managed ledger doesn't close it, so this also stops watching the source, once it is deleted.
+     */
+    @Override
+    public void asyncDelete(AsyncCallbacks.DeleteLedgerCallback callback, Object ctx) {
+        super.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+                callback.deleteLedgerComplete(ctx);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                callback.deleteLedgerFailed(exception, ctx);
+            }
+        }, ctx);
     }
 
     @Override

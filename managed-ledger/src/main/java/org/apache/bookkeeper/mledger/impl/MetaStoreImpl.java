@@ -69,7 +69,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     private final MetadataCompressionConfig ledgerInfoCompressionConfig;
     private final MetadataCompressionConfig cursorInfoCompressionConfig;
 
-    private final Map<String, UpdateCallback<ManagedLedgerInfo>> managedLedgerInfoUpdateCallbackMap;
+    private final Map<String, Set<UpdateCallback<ManagedLedgerInfo>>> managedLedgerInfoUpdateCallbackMap;
 
     // Reusable LightProto objects for compression metadata serialization/deserialization.
     // These are used from MetaStore callbacks which are dispatched on the ordered executor,
@@ -364,12 +364,20 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     @Override
     public void watchManagedLedgerInfo(String ledgerName, UpdateCallback<ManagedLedgerInfo> callback) {
-        managedLedgerInfoUpdateCallbackMap.put(PREFIX + ledgerName, callback);
+        managedLedgerInfoUpdateCallbackMap.compute(PREFIX + ledgerName, (path, currentCallbacks) -> {
+            Set<UpdateCallback<ManagedLedgerInfo>> callbacks =
+                    currentCallbacks != null ? currentCallbacks : ConcurrentHashMap.newKeySet();
+            callbacks.add(callback);
+            return callbacks;
+        });
     }
 
     @Override
     public void unwatchManagedLedgerInfo(String ledgerName, UpdateCallback<ManagedLedgerInfo> callback) {
-        managedLedgerInfoUpdateCallbackMap.remove(PREFIX + ledgerName, callback);
+        managedLedgerInfoUpdateCallbackMap.computeIfPresent(PREFIX + ledgerName, (path, callbacks) -> {
+            callbacks.remove(callback);
+            return callbacks.isEmpty() ? null : callbacks;
+        });
     }
 
     @Override
@@ -377,20 +385,25 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         if (!notification.getPath().startsWith(PREFIX) || notification.getType() != NotificationType.Modified) {
             return;
         }
-        UpdateCallback<ManagedLedgerInfo> callback = managedLedgerInfoUpdateCallbackMap.get(notification.getPath());
-        if (callback == null) {
+        Set<UpdateCallback<ManagedLedgerInfo>> callbacks =
+                managedLedgerInfoUpdateCallbackMap.get(notification.getPath());
+        if (callbacks == null) {
             return;
         }
         String ledgerName = notification.getPath().substring(PREFIX.length());
         store.get(notification.getPath()).thenAcceptAsync(optResult -> {
             if (optResult.isPresent()) {
-                ManagedLedgerInfo info;
-                try {
-                    info = parseManagedLedgerInfo(optResult.get().getValue());
-                    info = updateMLInfoTimestamp(info);
-                    callback.onUpdate(info, optResult.get().getStat());
-                } catch (Exception e) {
-                    log.error().attr("ledgerName", ledgerName).exception(e).log("Error when parseManagedLedgerInfo");
+                for (UpdateCallback<ManagedLedgerInfo> callback : callbacks) {
+                    // Parse the info for each callback: it is mutable, and the managed ledgers keep parts of it
+                    ManagedLedgerInfo info;
+                    try {
+                        info = parseManagedLedgerInfo(optResult.get().getValue());
+                        info = updateMLInfoTimestamp(info);
+                        callback.onUpdate(info, optResult.get().getStat());
+                    } catch (Exception e) {
+                        log.error().attr("ledgerName", ledgerName).exception(e)
+                                .log("Error when parseManagedLedgerInfo");
+                    }
                 }
             }
         }, executor.chooseThread(ledgerName)).exceptionally(ex -> {
