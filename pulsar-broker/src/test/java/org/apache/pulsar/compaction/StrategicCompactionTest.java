@@ -19,24 +19,30 @@
 package org.apache.pulsar.compaction;
 
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateTableViewImpl.MSG_COMPRESSION_TYPE;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -44,6 +50,7 @@ import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.TableView;
@@ -52,6 +59,8 @@ import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.topics.TopicCompactionStrategy;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -235,5 +244,51 @@ public class StrategicCompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(received, messages);
         }
 
+    }
+
+    @Test(timeOut = 60000)
+    public void testCompactionFailsAndKeepsLedgerWhenAcknowledgmentIsNotPersisted() throws Exception {
+        String topic = "persistent://my-property/my-ns/ack-not-persisted-" + UUID.randomUUID();
+        TopicCompactionStrategy<byte[]> strategy = new TopicCompactionStrategyTest.DummyTopicCompactionStrategy();
+        admin.topics().createNonPartitionedTopic(topic);
+        // A throttled mark-delete is reported as successful without being persisted.
+        ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow())
+                .getManagedLedger().getConfig().setThrottleMarkDelete(0);
+
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("key1").value(new byte[]{1}).send();
+            assertThat(compactor.compact(topic, strategy)).succeedsWithin(15, TimeUnit.SECONDS);
+            producer.newMessage().key("key2").value(new byte[]{2}).send();
+        }
+
+        StrategicTwoPhaseCompactor failingCompactor =
+                new StrategicTwoPhaseCompactor(conf, pulsarClient, bk, compactionScheduler) {
+                    @Override
+                    protected CompletableFuture<Void> closeLedger(LedgerHandle ledger) {
+                        // The acknowledgment comes next. Fail to store it in the cursor ledger and then in the
+                        // metadata store, once each.
+                        return super.closeLedger(ledger).thenRun(() -> {
+                            mockZooKeeper.failConditional(KeeperException.Code.SESSIONEXPIRED,
+                                    (op, path) -> op == MockZooKeeper.Op.SET
+                                            && path.endsWith("/" + Compactor.COMPACTION_SUBSCRIPTION));
+                            pulsarTestContext.getMockBookKeeper()
+                                    .addEntryFailAfter(0, BKException.Code.NotEnoughBookiesException);
+                        });
+                    }
+                };
+        assertThat(failingCompactor.compact(topic, strategy))
+                .as("compaction whose acknowledgment was not persisted")
+                .failsWithin(15, TimeUnit.SECONDS);
+
+        // The cursor still holds the reference to the new ledger and stores it when the topic is closed.
+        admin.topics().unload(topic);
+        Set<String> keys = new HashSet<>();
+        try (Reader<byte[]> reader = pulsarClient.newReader().topic(topic).readCompacted(true)
+                .startMessageId(MessageId.earliest).create()) {
+            while (reader.hasMessageAvailable()) {
+                keys.add(reader.readNext(5, TimeUnit.SECONDS).getKey());
+            }
+        }
+        assertThat(keys).as("compacted data after the topic was reloaded").containsExactlyInAnyOrder("key1", "key2");
     }
 }

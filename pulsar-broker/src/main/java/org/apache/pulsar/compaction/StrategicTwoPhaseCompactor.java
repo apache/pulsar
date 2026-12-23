@@ -28,6 +28,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
@@ -366,6 +367,7 @@ public class StrategicTwoPhaseCompactor extends PublishingOrderCompactor {
         CompletableFuture<Long> promise = new CompletableFuture<>();
         Semaphore outstanding = new Semaphore(MAX_OUTSTANDING);
         CompletableFuture<Void> loopPromise = new CompletableFuture<>();
+        AtomicBoolean ackSent = new AtomicBoolean();
         phaseTwoLoop(phaseOneResult.topic, phaseOneResult.cache.values().iterator(), ledger,
                 outstanding, loopPromise, batchMessageContainer);
         loopPromise.thenCompose((v) -> {
@@ -385,13 +387,26 @@ public class StrategicTwoPhaseCompactor extends PublishingOrderCompactor {
                 .thenCompose(v -> closeLedger(ledger))
                 .thenCompose(v -> {
                     log.info().attr("lastId", phaseOneResult.lastId).log("Acking ledger");
+                    ackSent.set(true);
                     return ((CompactionReaderImpl<T>) reader)
                             .acknowledgeCumulativeAsync(
                                     phaseOneResult.lastId, Map.of(COMPACTED_TOPIC_LEDGER_PROPERTY,
                                             ledger.getId()));
                 })
                 .whenComplete((v, exception) -> {
-                    if (exception != null) {
+                    if (exception != null && ackSent.get()) {
+                        // A failed acknowledgment does not prove that the broker dropped the reference to this
+                        // ledger. The response can be lost or late, and after a failed write the cursor keeps the
+                        // ledger ID and stores it with a later flush. Deleting the ledger could then lose the
+                        // compacted data.
+                        log.warn()
+                                .attr("topic", phaseOneResult.topic)
+                                .attr("ledgerId", ledger.getId())
+                                .exception(exception)
+                                .log("Failed to acknowledge the compacted ledger, keeping it because the broker"
+                                        + " may still reference it");
+                        promise.completeExceptionally(exception);
+                    } else if (exception != null) {
                         deleteLedger(bk, ledger).whenComplete((res2, exception2) -> {
                             if (exception2 != null) {
                                 log.error()
