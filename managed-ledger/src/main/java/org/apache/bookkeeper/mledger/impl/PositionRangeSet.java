@@ -445,9 +445,10 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         long lowerEntryIdOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(lowerEndpoint) - 1
                 : getSafeEntry(lowerEndpoint);
+        // an open upper bound excludes its own entry id; -1 means that no entry id of the upper ledger is in the range
         long upperEntryIdClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) + 1;
+                : Math.max(getSafeEntry(upperEndpoint) - 1, -1);
 
         rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
                 .add(lowerEntryIdOpen + 1);

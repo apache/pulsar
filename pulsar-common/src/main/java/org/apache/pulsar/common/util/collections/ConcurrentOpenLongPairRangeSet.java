@@ -375,9 +375,10 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
         long lowerValueOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(lowerEndpoint) - 1
                 : getSafeEntry(lowerEndpoint);
+        // an open upper bound excludes its own value; -1 means that no value of the upper key is in the range
         long upperValueClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) + 1;
+                : Math.max(getSafeEntry(upperEndpoint) - 1, -1);
 
         // #addOpenClosed doesn't create bitSet for lower-key because it avoids setting up values for non-exist items
         // into the key-ledger. so, create bitSet and initialize so, it can't be ignored at #addOpenClosed

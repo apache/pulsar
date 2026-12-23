@@ -33,6 +33,7 @@ import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPair;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPairConsumer;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.RangeBoundConsumer;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class OpenLongPairRangeSetTest {
@@ -49,6 +50,32 @@ public class OpenLongPairRangeSetTest {
         assertTrue(set.isEmpty());
         set.addOpenClosed(1, 1, 1, 5);
         assertFalse(set.isEmpty());
+    }
+
+    @DataProvider
+    public static Object[][] rangesWithOpenUpperBound() {
+        return new Object[][] {
+                {Range.open(new LongPair(1, 5), new LongPair(1, 10)), "[(1:5..1:9]]"},
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(1, 10)), "[(1:4..1:9]]"},
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(2, 3)), "[(1:4..1:5],(2:-1..2:2]]"},
+                // no value of the upper key is in the range
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(2, 0)), "[(1:4..1:5]]"},
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(2, -1)), "[(1:4..1:5]]"},
+        };
+    }
+
+    @Test(dataProvider = "rangesWithOpenUpperBound")
+    public void testAddOpenUpperBoundExcludesUpperEndpoint(Range<LongPair> range, String expected) {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @Test(dataProvider = "rangesWithOpenUpperBound")
+    public void testConcurrentAddOpenUpperBoundExcludesUpperEndpoint(Range<LongPair> range, String expected) {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertEquals(set.toString(), expected);
     }
 
     @Test

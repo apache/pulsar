@@ -159,6 +159,25 @@ public class PositionRangeSetTest {
         }
     }
 
+    @DataProvider
+    public static Object[][] rangesWithOpenUpperBound() {
+        return new Object[][] {
+                {Range.open(pos(1, 5), pos(1, 10)), "[(1:5..1:9]]"},
+                {Range.closedOpen(pos(1, 5), pos(1, 10)), "[(1:4..1:9]]"},
+                {Range.closedOpen(pos(1, 5), pos(2, 3)), "[(1:4..1:5],(2:-1..2:2]]"},
+                // no entry of the upper ledger is in the range
+                {Range.closedOpen(pos(1, 5), pos(2, 0)), "[(1:4..1:5]]"},
+                {Range.closedOpen(pos(1, 5), pos(2, -1)), "[(1:4..1:5]]"},
+        };
+    }
+
+    @Test(dataProvider = "rangesWithOpenUpperBound")
+    public void testAddOpenUpperBoundExcludesUpperEndpoint(Range<Position> range, String expected) {
+        PositionRangeSet set = newSet();
+        set.add(range);
+        assertEquals(set.toString(), expected);
+    }
+
     @Test
     public void testAddForSameKey() {
         PositionRangeSet set = newSet();
