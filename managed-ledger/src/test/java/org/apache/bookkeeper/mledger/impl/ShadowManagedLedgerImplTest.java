@@ -20,14 +20,21 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Answers.RETURNS_SELF;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
@@ -37,6 +44,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +53,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.PulsarMockBookKeeper;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -55,9 +66,11 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -69,6 +82,12 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     private ShadowManagedLedgerImpl openShadowManagedLedger(String name, String sourceName, ManagedLedgerConfig config)
+            throws ManagedLedgerException, InterruptedException {
+        return openShadowManagedLedger(factory, name, sourceName, config);
+    }
+
+    private static ShadowManagedLedgerImpl openShadowManagedLedger(ManagedLedgerFactoryImpl factory, String name,
+                                                                   String sourceName, ManagedLedgerConfig config)
             throws ManagedLedgerException, InterruptedException {
         config.setShadowSourceName(sourceName);
         Map<String, String> properties = new HashMap<>();
@@ -632,5 +651,159 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    private ManagedLedgerImpl openRollingSourceManagedLedger(String name) throws Exception {
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open(name, defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        source.addEntry(new byte[10]);
+        return source;
+    }
+
+    private static void rollOverToNewLedger(ManagedLedgerImpl source) throws Exception {
+        long ledgerId = source.currentLedger.getId();
+        while (source.currentLedger.getId() == ledgerId) {
+            source.addEntry(new byte[10]);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDeletedShadowStopsFollowingSource() throws Exception {
+        ManagedLedgerImpl source = openRollingSourceManagedLedger("source_deleted_shadow");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_deleted", "source_deleted_shadow");
+        long ledgerId = shadow.currentLedger.getId();
+
+        shadow.delete();
+        Set<Long> ledgerIdsAfterDelete = ledgerIds(shadow);
+        rollOverToNewLedger(source);
+
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertEquals(shadow.getState(), ManagedLedgerImpl.State.FencedForDeletion);
+            assertEquals(shadow.currentLedger.getId(), ledgerId);
+            assertEquals(ledgerIds(shadow), ledgerIdsAfterDelete, "The deleted shadow still watches the source");
+        });
+    }
+
+    @DataProvider
+    public Object[][] closeOrDelete() {
+        return new Object[][]{
+                {"close", ManagedLedgerImpl.State.Closed},
+                {"delete", ManagedLedgerImpl.State.FencedForDeletion}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closeOrDelete")
+    public void testSourceLedgerOpenedAfterShadowIsClosedOrDeleted(String operation, ManagedLedgerImpl.State state)
+            throws Exception {
+        ManagedLedgerImpl source = openRollingSourceManagedLedger("source_late_open");
+        PulsarMockBookKeeper shadowBk = spy(bkc);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory =
+                new ManagedLedgerFactoryImpl(metadataStore, shadowBk);
+        ManagedLedgerConfig config = defaultConfig();
+        ShadowManagedLedgerImpl shadow =
+                openShadowManagedLedger(shadowFactory, "shadow_late_open", source.getName(), config);
+        LedgerHandle ledgerBefore = shadow.currentLedger;
+
+        // Hold the open of the new source ledger until the shadow is closed or deleted
+        CompletableFuture<Void> openRequested = new CompletableFuture<>();
+        CompletableFuture<ReadHandle> open = new CompletableFuture<>();
+        OpenBuilder heldOpen = mock(OpenBuilder.class, RETURNS_SELF);
+        doAnswer(invocation -> {
+            openRequested.complete(null);
+            return open;
+        }).when(heldOpen).execute();
+        doReturn(heldOpen).when(shadowBk).newOpenLedgerOp();
+        rollOverToNewLedger(source);
+        openRequested.get(5, TimeUnit.SECONDS);
+        if (operation.equals("close")) {
+            shadow.close();
+        } else {
+            shadow.delete();
+        }
+
+        LedgerHandle lateLedger = spy((LedgerHandle) bkc.newOpenLedgerOp()
+                .withLedgerId(source.currentLedger.getId())
+                .withRecovery(false)
+                .withDigestType(config.getDigestType())
+                .withPassword(config.getPassword())
+                .execute().get(5, TimeUnit.SECONDS));
+        open.complete(lateLedger);
+
+        verify(lateLedger, timeout(5000)).closeAsync();
+        awaitExecutorTasks(shadow);
+        assertEquals(shadow.getState(), state);
+        assertSame(shadow.currentLedger, ledgerBefore);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSourceUpdateReadAfterShadowIsClosed() throws Exception {
+        ManagedLedgerImpl source = openRollingSourceManagedLedger("source_late_update");
+        String sourcePath = "/managed-ledgers/" + source.getName();
+        var store = spy(metadataStore);
+        PulsarMockBookKeeper shadowBk = spy(bkc);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(store, shadowBk);
+        ShadowManagedLedgerImpl shadow =
+                openShadowManagedLedger(shadowFactory, "shadow_late_update", source.getName(), defaultConfig());
+        Set<Long> ledgerIdsBefore = ledgerIds(shadow);
+
+        // Hold the read of the source's new ledger list until the shadow is closed
+        CompletableFuture<Void> readRequested = new CompletableFuture<>();
+        CompletableFuture<Optional<GetResult>> read = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            readRequested.complete(null);
+            return read;
+        }).when(store).get(sourcePath);
+        rollOverToNewLedger(source);
+        readRequested.get(5, TimeUnit.SECONDS);
+        shadow.close();
+        clearInvocations(shadowBk);
+        read.complete(metadataStore.get(sourcePath).get(5, TimeUnit.SECONDS));
+
+        // The update passes through the thread of the source's name before it gets to the one of the shadow
+        CompletableFuture<Void> updateRead = new CompletableFuture<>();
+        shadow.getScheduledExecutor().executeOrdered(source.getName(), () -> updateRead.complete(null));
+        updateRead.get(5, TimeUnit.SECONDS);
+        awaitExecutorTasks(shadow);
+        verify(shadowBk, never()).newOpenLedgerOp();
+        assertEquals(ledgerIds(shadow), ledgerIdsBefore);
+        assertEquals(shadow.getState(), ManagedLedgerImpl.State.Closed);
+    }
+
+    @Test(timeOut = 30000)
+    public void testFencedShadowIsNotOpenedAgainBySourceRollover() throws Exception {
+        ManagedLedgerImpl source = openRollingSourceManagedLedger("source_fenced_shadow");
+        PulsarMockBookKeeper shadowBk = spy(bkc);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory =
+                new ManagedLedgerFactoryImpl(metadataStore, shadowBk);
+        ShadowManagedLedgerImpl shadow =
+                openShadowManagedLedger(shadowFactory, "shadow_fenced", source.getName(), defaultConfig());
+        LedgerHandle ledgerBefore = shadow.currentLedger;
+
+        shadow.setFenced();
+        clearInvocations(shadowBk);
+        rollOverToNewLedger(source);
+
+        long newLedgerId = source.currentLedger.getId();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> shadow.ledgers.containsKey(newLedgerId));
+        awaitExecutorTasks(shadow);
+        verify(shadowBk, never()).newOpenLedgerOp();
+        assertEquals(shadow.getState(), ManagedLedgerImpl.State.Fenced);
+        assertSame(shadow.currentLedger, ledgerBefore);
+        // The broker closes and reloads the topic when an add fails with this exception
+        CompletableFuture<Void> add = new CompletableFuture<>();
+        shadow.asyncAddEntry(new byte[10], new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                add.complete(null);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                add.completeExceptionally(exception);
+            }
+        }, source.getLastConfirmedEntry());
+        assertThatThrownBy(() -> add.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerFencedException.class);
     }
 }
