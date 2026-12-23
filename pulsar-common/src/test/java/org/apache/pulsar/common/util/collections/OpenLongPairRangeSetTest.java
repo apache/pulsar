@@ -73,6 +73,34 @@ public class OpenLongPairRangeSetTest {
     }
 
     @Test
+    public void testAddEmptyRangeIsNoOp() {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.add(Range.openClosed(new LongPair(1, 5), new LongPair(1, 5)));
+        set.add(Range.openClosed(new LongPair(2, -1), new LongPair(2, -1)));
+        assertEquals(set.toString(), "[]");
+        assertNull(set.span());
+
+        set.add(Range.openClosed(new LongPair(1, 0), new LongPair(1, 5)));
+        assertEquals(set.toString(), "[(1:0..1:5]]");
+        set.add(Range.openClosed(new LongPair(1, 5), new LongPair(1, 5)));
+        assertEquals(set.asRanges(), List.of(Range.openClosed(new LongPair(1, 0), new LongPair(1, 5))));
+    }
+
+    @Test
+    public void testConcurrentAddEmptyRangeIsNoOp() {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.add(Range.openClosed(new LongPair(1, 5), new LongPair(1, 5)));
+        set.add(Range.openClosed(new LongPair(2, -1), new LongPair(2, -1)));
+        assertEquals(set.toString(), "[]");
+        assertNull(set.span());
+
+        set.add(Range.openClosed(new LongPair(1, 0), new LongPair(1, 5)));
+        assertEquals(set.toString(), "[(1:0..1:5]]");
+        set.add(Range.openClosed(new LongPair(1, 5), new LongPair(1, 5)));
+        assertEquals(set.asRanges(), List.of(Range.openClosed(new LongPair(1, 0), new LongPair(1, 5))));
+    }
+
+    @Test
     public void testAddForDifferentKey() {
         OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
         // [98,100],[(1,5),(1,5)],[(1,10,1,15)],[(1,20),(1,20)],[(2,0),(2,10)]

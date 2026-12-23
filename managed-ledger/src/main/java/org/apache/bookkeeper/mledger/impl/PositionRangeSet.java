@@ -449,6 +449,11 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) + 1;
 
+        // an empty range has no entry to add, not even the first entry after the open lower bound
+        if (lowerEndpoint.getLedgerId() == upperEndpoint.getLedgerId() && lowerEntryIdOpen >= upperEntryIdClosed) {
+            return;
+        }
+
         rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
                 .add(lowerEntryIdOpen + 1);
         addOpenClosed(lowerEndpoint.getLedgerId(), lowerEntryIdOpen,

@@ -177,6 +177,20 @@ public class PositionRangeSetTest {
     }
 
     @Test
+    public void testAddEmptyRangeIsNoOp() {
+        PositionRangeSet set = newSet();
+        set.add(Range.openClosed(pos(1, 5), pos(1, 5)));
+        set.add(Range.openClosed(pos(2, -1), pos(2, -1)));
+        assertEquals(set.toString(), "[]");
+        assertNull(set.span());
+
+        set.add(Range.openClosed(pos(1, 0), pos(1, 5)));
+        assertEquals(set.toString(), "[(1:0..1:5]]");
+        set.add(Range.openClosed(pos(1, 5), pos(1, 5)));
+        assertEquals(set.asRanges(), List.of(Range.openClosed(pos(1, 0), pos(1, 5))));
+    }
+
+    @Test
     public void testAddForDifferentKey() {
         PositionRangeSet set = newSet();
         set.addOpenClosed(0, 98, 0, 99);
