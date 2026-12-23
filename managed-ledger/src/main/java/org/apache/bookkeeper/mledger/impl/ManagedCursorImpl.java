@@ -790,33 +790,27 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 boolean ownWrite = !copy.getPublication().isEmpty()
                                         && copy.getPublication().equals(current.getPublication());
                                 Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
-                                // While Closing, the closing write waits for this update and needs the version of its
-                                // committed write. The record is still this cursor's own, so adopting its version
-                                // cannot let the close overwrite another writer, even without the ownership.
-                                if (ledger.mlOwnershipChecker == null) {
-                                    // Without a checker, adopt only this cursor's own write, never
-                                    // another writer's version, and not once the cursor is closed.
-                                    if (ownWrite) {
-                                        if ((!state.isClosed() || state == State.Closing)
-                                                && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
-                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
-                                        }
-                                        updateCursorPropertiesResult.complete(null);
-                                    } else {
-                                        fail.run();
+                                if (ownWrite) {
+                                    // Nobody has changed the record since this write, so adopting its version cannot
+                                    // let a later write overwrite another writer, even without the ownership. An
+                                    // unload gives up the ownership before it closes the cursor, and the closing
+                                    // write needs this version. Once the cursor is closed, nothing is adopted.
+                                    if ((!state.isClosed() || state == State.Closing)
+                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                        deleteUnreferencedRetainedCursorLedgers(current, stat);
                                     }
+                                    updateCursorPropertiesResult.complete(null);
+                                    return;
+                                }
+                                if (ledger.mlOwnershipChecker == null) {
+                                    // Without a checker, never adopt another writer's version.
+                                    fail.run();
                                     return;
                                 }
                                 FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
-                                    if ((error == null && Boolean.TRUE.equals(owned) && !state.isClosed())
-                                            || (ownWrite && state == State.Closing)) {
-                                        if (adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
-                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
-                                        }
-                                        if (ownWrite) {
-                                            updateCursorPropertiesResult.complete(null);
-                                            return;
-                                        }
+                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()
+                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                        deleteUnreferencedRetainedCursorLedgers(current, stat);
                                     }
                                     fail.run();
                                 });

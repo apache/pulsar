@@ -134,6 +134,21 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
         assertAcksAndPropertyRecovered();
     }
 
+    @Test(timeOut = 30000)
+    public void testCloseAfterPropertyUpdateLostReplyWithoutOwnership() throws Exception {
+        openCursorWithThrottledAck(true);
+        // An unload gives up the ownership before it closes the cursor. The reply is lost in between.
+        owned.set(false);
+        nextWrite.set(write -> write.get().thenCompose(__ ->
+                CompletableFuture.failedFuture(new MetadataStoreException("injected lost reply"))));
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+        Awaitility.await().until(update::isDone);
+
+        assertThat(closeCursor()).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
+        assertAcksAndPropertyRecovered();
+    }
+
     /** Opens a cursor whose successful acknowledgment of entry 4 is only kept in memory until the cursor closes. */
     private void openCursorWithThrottledAck(boolean withOwnershipChecker) throws Exception {
         FaultInjectionMetadataStore store = spy(metadataStore);

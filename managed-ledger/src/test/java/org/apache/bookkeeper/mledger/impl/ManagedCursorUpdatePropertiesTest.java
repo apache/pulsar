@@ -65,6 +65,7 @@ import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase {
@@ -846,19 +847,25 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
         assertThat(durableRead.join()).containsEntry("k", "external2").containsEntry("hijack", "1");
     }
 
-    @Test
-    public void testCursorPropertiesSkipAdoptionWithoutCheckerAfterClose() throws Exception {
-        // Without a checker the refresh recognizes the cursor's own committed write, but the
-        // cursor has already closed: the cache is left as it was, and the committed write is
-        // still reported as success.
-        String ledgerName = "no-checker-close-refresh-ledger";
+    @DataProvider
+    public Object[][] ownershipChecker() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "ownershipChecker")
+    public void testCursorPropertiesSkipAdoptionAfterClose(boolean withOwnershipChecker) throws Exception {
+        // The refresh recognizes the cursor's own committed write, but the cursor has already
+        // closed: the cache is left as it was, and the committed write is still reported as
+        // success.
+        String ledgerName = "close-refresh-ledger";
         String cursorName = "c1";
         String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
         AtomicBoolean failNextPut = new AtomicBoolean();
         FaultInjectionMetadataStore spyStore = spy(metadataStore);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
-        ManagedLedger isolatedLedger = isolatedFactory.open(ledgerName);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                withOwnershipChecker ? () -> CompletableFuture.completedFuture(true) : null);
         ManagedCursor isolatedCursor = isolatedLedger.openCursor(cursorName);
         doAnswer(invocation -> {
             if (failNextPut.compareAndSet(true, false)) {
