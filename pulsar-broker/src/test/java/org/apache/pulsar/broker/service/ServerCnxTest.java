@@ -2011,7 +2011,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandConnected);
 
         channel.writeInbound(Commands.newScalableTopicSubscribe(400L,
-                "persistent://public/default/scalable-inflight", "sub", "c1", 7L,
+                "topic://public/default/scalable-inflight", "sub", "c1", 7L,
                 ScalableConsumerType.STREAM));
         channel.writeInbound(Commands.newScalableTopicUnsubscribe(401L, 7L));
         channel.runPendingTasks();
@@ -2088,7 +2088,7 @@ public class ServerCnxTest {
                         new org.apache.pulsar.broker.service.scalable.ConsumerAssignment(
                                 1L, Collections.emptyList())));
         channel.writeInbound(Commands.newScalableTopicSubscribe(301L,
-                "persistent://public/default/scalable-unsub", "sub", "c1", 5L,
+                "topic://public/default/scalable-unsub", "sub", "c1", 5L,
                 ScalableConsumerType.STREAM));
         assertTrue(getResponse() instanceof CommandScalableTopicSubscribeResponse);
 
@@ -2145,7 +2145,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandConnected);
 
         channel.writeInbound(Commands.newScalableTopicSubscribe(500L,
-                "persistent://public/default/scalable-order", "group", "c1", 7L,
+                "topic://public/default/scalable-order", "group", "c1", 7L,
                 ScalableConsumerType.CHECKPOINT));
         Awaitility.await().until(() -> session.get() != null);
         // A second member registers before this registration completes: c1 keeps only segment 0.
@@ -2191,7 +2191,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandConnected);
 
         channel.writeInbound(Commands.newScalableTopicSubscribe(600L,
-                "persistent://public/default/scalable-late-failure", "group", "c1", 7L,
+                "topic://public/default/scalable-late-failure", "group", "c1", 7L,
                 ScalableConsumerType.CHECKPOINT));
         Object response = getResponse();
         assertTrue(response instanceof CommandScalableTopicSubscribeResponse, String.valueOf(response));
