@@ -291,7 +291,7 @@ public class ListenerExecutorAllocationTest {
         ConsumerImpl<byte[]> consumer = createConsumer(conf);
         verify(external, never()).getExecutor();
         MessageImpl<byte[]> message = newMessage();
-        assertThat(consumer.canEnqueueMessage(message)).isFalse();
+        consumer.enqueueArrivedMessage(message, consumer.getSeekCount());
         assertThat(received.get(5, TimeUnit.SECONDS)).isSameAs(message);
         verify(external, times(1)).getExecutor();
     }
