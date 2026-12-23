@@ -760,7 +760,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     @Override
     public synchronized boolean checkIsCanDeleteConsumerPendingAck(Position position) {
-        if (!individualAckPositions.containsKey(position)) {
+        if (individualAckPositions == null || !individualAckPositions.containsKey(position)) {
             return true;
         } else {
             position = individualAckPositions.get(position).left;

@@ -21,7 +21,10 @@ package org.apache.pulsar.broker.transaction.pendingack;
 import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertMetricLongSumValue;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -85,6 +88,8 @@ import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -1050,5 +1055,81 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
         // can unload success
         admin.topics().unload(topic);
+    }
+
+    @DataProvider(name = "ownStoreFails")
+    public Object[][] ownStoreFails() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 60_000, dataProvider = "ownStoreFails")
+    public void testTransactionalAckAfterFailedTopicClose(boolean ownStoreFails) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/failed-close");
+        admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.send("pending");
+        producer.send("unacked");
+        // The first message is pending ack in a transaction that is still open when the topic is closed.
+        Transaction openTxn = newTransaction();
+        MessageId pendingId = assertReceived(consumer, "pending");
+        consumer.acknowledgeAsync(pendingId, openTxn).get();
+        MessageId unackedId = assertReceived(consumer, "unacked");
+
+        // Fail the close of the topic, at another subscription or at the pending ack store of this one. This puts the
+        // topic back into service.
+        PersistentTopic persistentTopic = getPersistentTopic(topic);
+        if (ownStoreFails) {
+            pulsarTestContexts.get(0).getMockZooKeeper().failConditional(KeeperException.Code.SESSIONEXPIRED,
+                    (op, path) -> op == MockZooKeeper.Op.SET && path.contains("failed-close")
+                            && path.endsWith("/" + MLPendingAckStore.getTransactionPendingAckStoreCursorName()));
+            assertThatThrownBy(() -> persistentTopic.close(false).get(30, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(KeeperException.SessionExpiredException.class);
+        } else {
+            PersistentSubscription failingSubscription = mock(PersistentSubscription.class);
+            when(failingSubscription.close(anyBoolean(), any()))
+                    .thenReturn(CompletableFuture.failedFuture(new RuntimeException("injected close failure")));
+            persistentTopic.getSubscriptions().put("failing-sub", failingSubscription);
+            assertThatThrownBy(() -> persistentTopic.close(false).get(30, TimeUnit.SECONDS))
+                    .hasRootCauseMessage("injected close failure");
+            persistentTopic.getSubscriptions().remove("failing-sub");
+        }
+
+        // The consumer reconnects to the same subscription, which has recovered its pending acks.
+        PersistentSubscription subscription = persistentTopic.getSubscription("sub");
+        Awaitility.await().untilAsserted(() -> assertThat(subscription.getConsumers()).hasSize(1));
+        Transaction conflictingTxn = newTransaction();
+        assertThatThrownBy(() -> consumer.acknowledgeAsync(pendingId, conflictingTxn).get())
+                .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+        Transaction txn = newTransaction();
+        consumer.acknowledgeAsync(unackedId, txn).get();
+        txn.commit().get();
+        openTxn.commit().get();
+        assertThat(getPersistentTopic(topic)).as("topic in service").isSameAs(persistentTopic);
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog").isZero();
+
+        // The next close succeeds, and the acks are still there after the topic is loaded again.
+        admin.topics().unload(topic);
+        assertThat(admin.topics().getStats(topic, true).getSubscriptions().get("sub").getMsgBacklog())
+                .as("backlog after unload").isZero();
+        assertThat(getPersistentTopic(topic)).as("topic in service after unload").isNotSameAs(persistentTopic);
+    }
+
+    private Transaction newTransaction() throws Exception {
+        return pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+    }
+
+    private PersistentTopic getPersistentTopic(String topic) {
+        return (PersistentTopic) pulsarServiceList.get(0).getBrokerService().getTopicReference(topic).orElseThrow();
+    }
+
+    private static MessageId assertReceived(Consumer<String> consumer, String expected) throws PulsarClientException {
+        Message<String> message = consumer.receive(15, TimeUnit.SECONDS);
+        assertThat(message).as("message '%s'", expected).isNotNull();
+        assertThat(message.getValue()).isEqualTo(expected);
+        return message.getMessageId();
     }
 }

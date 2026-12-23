@@ -136,7 +136,7 @@ public class PersistentSubscription extends AbstractSubscription {
 
     private volatile ReplicatedSubscriptionSnapshotCache replicatedSubscriptionSnapshotCache;
     @Getter
-    private final PendingAckHandle pendingAckHandle;
+    private volatile PendingAckHandle pendingAckHandle;
     private volatile CompletableFuture<Void> fenceFuture;
     private volatile CompletableFuture<Void> inProgressResetCursorFuture;
     private volatile CompletableFuture<Void> inProgressBacklogClearFuture;
@@ -294,8 +294,13 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     private CompletableFuture<Void> addConsumerInternal(Consumer consumer) {
-        return pendingAckHandle.pendingAckHandleFuture().thenCompose(future -> {
+        PendingAckHandle recoveredHandle = pendingAckHandle;
+        return recoveredHandle.pendingAckHandleFuture().thenCompose(future -> {
             synchronized (PersistentSubscription.this) {
+                if (recoveredHandle != pendingAckHandle) {
+                    // The handle was replaced in the meantime, and the new one may still be recovering.
+                    return addConsumerInternal(consumer);
+                }
                 if (nonDurableCursorCleanupStarted) {
                     return FutureUtil.failedFuture(new SubscriptionFencedException("Subscription is fenced"));
                 }
@@ -1472,8 +1477,11 @@ public class PersistentSubscription extends AbstractSubscription {
      * Resume subscription after topic deletion or close failure.
      */
     public synchronized void resumeAfterFence() {
-        // If "fenceFuture" is null, it means that "close" has never been called.
-        if (fenceFuture != null) {
+        // If "fenceFuture" is null, it means that "close" has never been called, or that it failed and this
+        // subscription has already resumed. If the topic was closing then, the handle is still to be replaced.
+        if (fenceFuture == null) {
+            replaceClosedPendingAckHandle();
+        } else {
             fenceFuture.whenComplete((ignore, ignoreEx) -> {
                 synchronized (PersistentSubscription.this) {
                     try {
@@ -1483,6 +1491,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             }
                         }
                         fenceFuture = null;
+                        replaceClosedPendingAckHandle();
                     } catch (Exception ex) {
                         log.error()
                                 .exception(ex)
@@ -1491,6 +1500,23 @@ public class PersistentSubscription extends AbstractSubscription {
                 }
             });
         }
+    }
+
+    /**
+     * Replaces the pending ack handle if it is closed, because a closed handle can't be used again. The new handle
+     * recovers the pending acks from the store, and new consumers wait for that, as when the topic is loaded.
+     */
+    private synchronized void replaceClosedPendingAckHandle() {
+        if (!(pendingAckHandle instanceof PendingAckHandleImpl handle) || !handle.checkIfClose()) {
+            return;
+        }
+        // Don't open the store again if this subscription isn't going back into service: nothing would close it, and it
+        // could fence the store of the broker that takes over the topic. After a failed transfer, the topic still
+        // rejects acks, and the close that completes the transfer doesn't close the subscriptions again.
+        if (nonDurableCursorCleanupStarted || topic.isClosingOrDeleting() || topic.isTransferring()) {
+            return;
+        }
+        pendingAckHandle = new PendingAckHandleImpl(this);
     }
 
     /**
