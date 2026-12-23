@@ -20,19 +20,28 @@ package org.apache.bookkeeper.mledger.impl;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.Range;
+import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 
 public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     private final boolean readCompacted;
+
+    // Number of entries, by ledger id, of the ledgers that were trimmed before this cursor acknowledged them. The
+    // managed ledger can't count these entries anymore, but they are part of the backlog until the mark-delete position
+    // moves past them. Only used when reading compacted data, and guarded by the write lock of the cursor.
+    private final NavigableMap<Long, Long> trimmedLedgers = new TreeMap<>();
 
     NonDurableCursorImpl(BookKeeper bookkeeper, ManagedLedgerImpl ledger, String cursorName,
                          Position startCursorPosition, CommandSubscribe.InitialPosition initialPosition,
@@ -114,6 +123,10 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
                     alignAcknowledgeStatusAfterPersisted);
             lastMarkDeleteEntry = mdEntry;
             mdEntry.alignAcknowledgeStatus();
+            if (alignAcknowledgeStatusAfterPersisted != null) {
+                // A cursor reset has just moved the mark-delete position
+                updateConsumedCounterAfterTrim();
+            }
         } finally {
             lock.writeLock().unlock();
         }
@@ -121,6 +134,65 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
         ledger.onCursorMarkDeletePositionUpdated(NonDurableCursorImpl.this, mdEntry.newPosition);
 
         callback.markDeleteComplete(ctx);
+    }
+
+    @Override
+    Position setAcknowledgedPosition(Position newMarkDeletePosition) {
+        Position acknowledgedPosition = super.setAcknowledgedPosition(newMarkDeletePosition);
+        updateConsumedCounterAfterTrim();
+        return acknowledgedPosition;
+    }
+
+    /**
+     * Remembers the entries of the ledgers that are about to be trimmed while this cursor stays before them. The
+     * backlog keeps including them, since the reader may still have to read them from the compacted data.
+     */
+    void onLedgersTrimmed(List<LedgerInfo> ledgersToDelete) {
+        lock.writeLock().lock();
+        try {
+            for (LedgerInfo ls : ledgersToDelete) {
+                if (ls.getLedgerId() >= markDeletePosition.getLedgerId() && ls.hasEntries() && ls.getEntries() > 0) {
+                    trimmedLedgers.put(ls.getLedgerId(), ls.getEntries());
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * Moving the mark-delete position only counts the entries of the retained ledgers as consumed. When ledgers were
+     * trimmed ahead of this cursor, set the counter from the entries that are left after the new position instead.
+     */
+    private void updateConsumedCounterAfterTrim() {
+        if (trimmedLedgers.isEmpty()) {
+            return;
+        }
+        trimmedLedgers.headMap(markDeletePosition.getLedgerId(), false).clear();
+
+        Pair<Position, Long> lastPositionAndCounter = ledger.getLastPositionAndCounter();
+        Position lastPosition = lastPositionAndCounter.getLeft();
+        long backlog = 0;
+        if (markDeletePosition.compareTo(lastPosition) < 0) {
+            Position countedPosition = markDeletePosition;
+            for (Map.Entry<Long, Long> trimmed : trimmedLedgers.entrySet()) {
+                Position lastTrimmedEntry = PositionFactory.create(trimmed.getKey(), trimmed.getValue() - 1);
+                if (lastTrimmedEntry.compareTo(countedPosition) > 0) {
+                    backlog += countedPosition.getLedgerId() == trimmed.getKey()
+                            ? lastTrimmedEntry.getEntryId() - countedPosition.getEntryId() : trimmed.getValue();
+                    countedPosition = lastTrimmedEntry;
+                }
+            }
+            // Trimmed ledgers precede the retained ones. Counting from the last trimmed entry gives the same result
+            // whether or not the managed ledger has already removed these ledgers.
+            if (countedPosition.compareTo(lastPosition) < 0) {
+                backlog += ledger.getNumberOfEntries(Range.openClosed(countedPosition, lastPosition));
+            }
+            backlog -= individualDeletedMessages.cardinality(
+                    markDeletePosition.getLedgerId(), markDeletePosition.getEntryId(),
+                    lastPosition.getLedgerId(), lastPosition.getEntryId());
+        }
+        messagesConsumedCounter = lastPositionAndCounter.getRight() - backlog;
     }
 
     @Override

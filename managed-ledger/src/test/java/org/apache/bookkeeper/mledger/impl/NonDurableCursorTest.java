@@ -726,6 +726,76 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testBacklogOfReadCompactedCursorWhenDroppingData() throws Exception {
+        // Retain all the ledgers except while trimming explicitly, since a ledger rollover also trims in the background
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testBacklogOfReadCompactedCursorWhenDroppingData",
+                config);
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(UTF_8)));
+        }
+        // Wait for the empty third ledger, so that the first two ledgers can be trimmed
+        Awaitility.await().until(() -> ledger.getLedgersInfo().size() == 3);
+
+        ManagedCursor cursor = newReadCompactedCursor(ledger, "cursor");
+        ManagedCursor skippingCursor = newReadCompactedCursor(ledger, "skipping-cursor");
+        ManagedCursor resetCursor = newReadCompactedCursor(ledger, "reset-cursor");
+        Position markDeletedPosition = cursor.getMarkDeletedPosition();
+
+        config.setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        CompletableFuture<Void> promise = new CompletableFuture<>();
+        ledger.internalTrimConsumedLedgers(promise);
+        promise.join();
+        assertEquals(ledger.getLedgersInfo().size(), 1);
+        config.setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1);
+
+        // The cursor didn't move, and the entries that it can still read from the compacted data are in the backlog
+        assertEquals(cursor.getMarkDeletedPosition(), markDeletedPosition);
+        assertEquals(cursor.getReadPosition(), positions.get(0));
+        assertEstimatedBacklog(cursor, 4);
+
+        // Acknowledge the trimmed entries. The compacted data doesn't have all of them.
+        cursor.markDelete(positions.get(1));
+        assertEstimatedBacklog(cursor, 2);
+        cursor.markDelete(positions.get(2));
+        assertEstimatedBacklog(cursor, 1);
+        cursor.markDelete(positions.get(3));
+        assertEstimatedBacklog(cursor, 0);
+
+        for (int i = 4; i < 6; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(UTF_8)));
+        }
+        assertEstimatedBacklog(cursor, 2);
+        cursor.markDelete(positions.get(5));
+        assertEstimatedBacklog(cursor, 0);
+
+        // Move past all the trimmed entries at once
+        assertEstimatedBacklog(skippingCursor, 6);
+        skippingCursor.markDelete(positions.get(4));
+        assertEstimatedBacklog(skippingCursor, 1);
+        skippingCursor.markDelete(positions.get(5));
+        assertEstimatedBacklog(skippingCursor, 0);
+
+        assertEstimatedBacklog(resetCursor, 6);
+        resetCursor.resetCursor(positions.get(5));
+        assertEstimatedBacklog(resetCursor, 1);
+
+        ledger.close();
+    }
+
+    private static ManagedCursor newReadCompactedCursor(ManagedLedger ledger, String name) throws Exception {
+        return ledger.newNonDurableCursor(PositionFactory.EARLIEST, name,
+                CommandSubscribe.InitialPosition.Earliest, true);
+    }
+
+    private static void assertEstimatedBacklog(ManagedCursor cursor, long expected) {
+        assertEquals(cursor.getNumberOfEntriesInBacklog(false), expected);
+        assertEquals(cursor.hasBacklog(false), expected > 0);
+    }
+
+    @Test
     public void testInvalidateReadHandleWithSlowNonDurableCursor() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testInvalidateReadHandleWithSlowNonDurableCursor",
                 defaultConfig().setMaxEntriesPerLedger(1).setRetentionTime(-1, TimeUnit.SECONDS)

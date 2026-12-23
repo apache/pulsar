@@ -5450,6 +5450,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      * Non-durable cursors have to be moved forward when data is trimmed since they are not retain that data.
      * This is to make sure that the `consumedEntries` counter is correctly updated with the number of skipped
      * entries and the stats are reported correctly.
+     * Non-durable cursors that read compacted data keep their position, because the trimmed entries can still be in the
+     * compacted data. They only take note of the trimmed ledgers, to count their entries as consumed later.
      */
     @VisibleForTesting
     void advanceCursorsIfNecessary(List<LedgerInfo> ledgersToDelete) throws LedgerNotExistException {
@@ -5472,8 +5474,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // larger than the last add confirmed
             if (highestPositionToDelete.compareTo(cursor.getMarkDeletedPosition()) > 0
                     && highestPositionToDelete.compareTo(cursor.getManagedLedger()
-                    .getLastConfirmedEntry()) <= 0 && !(!cursor.isDurable() && cursor instanceof NonDurableCursorImpl
-                    && ((NonDurableCursorImpl) cursor).isReadCompacted())) {
+                    .getLastConfirmedEntry()) <= 0) {
+                if (cursor instanceof NonDurableCursorImpl nonDurableCursor && nonDurableCursor.isReadCompacted()) {
+                    nonDurableCursor.onLedgersTrimmed(ledgersToDelete);
+                    return;
+                }
                 cursor.asyncMarkDelete(highestPositionToDelete, null, new MarkDeleteCallback() {
                     @Override
                     public void markDeleteComplete(Object ctx) {
