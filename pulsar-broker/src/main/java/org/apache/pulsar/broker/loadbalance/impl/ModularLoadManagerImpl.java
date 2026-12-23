@@ -330,11 +330,15 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                         reapDeadBrokerPreallocations(brokers);
                     });
 
-            try {
-                executors.execute(ModularLoadManagerImpl.this::updateAll);
-            } catch (RejectedExecutionException e) {
-                // Executor is shutting down
-            }
+            // The list from getAvailableBrokers() omits the local broker if read before registration.
+            // Cleaning up with that stale list can remove the entry after start() adds it.
+            pulsar.runWhenReadyForIncomingRequests(() -> {
+                try {
+                    executors.execute(this::updateAll);
+                } catch (RejectedExecutionException e) {
+                    // Executor is shutting down
+                }
+            });
         }
     }
 
@@ -604,7 +608,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 String key = String.format("%s/%s", LoadManager.LOADBALANCE_BROKERS_ROOT, broker);
                 Optional<LocalBrokerData> localData = brokersData.readLock(key).get();
                 if (!localData.isPresent()) {
-                    brokerDataMap.remove(broker);
+                    removeBrokerData(broker);
                     log.info().attr("broker", broker).log("Broker load report is not present");
                     continue;
                 }
@@ -625,9 +629,26 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         // Remove obsolete brokers.
         for (final String broker : brokerDataMap.keySet()) {
             if (!activeBrokers.contains(broker)) {
-                brokerDataMap.remove(broker);
+                removeBrokerData(broker);
             }
         }
+    }
+
+    private void removeBrokerData(String broker) {
+        // Placement strategies and preallocation look up the same report several times. Only serialize
+        // its removal with selection, never the metadata reads that precede it.
+        synchronized (brokerCandidateCache) {
+            BrokerData removed = loadData.getBrokerData().remove(broker);
+            if (removed != null) {
+                removed.getPreallocatedBundleData().keySet().forEach(bundle ->
+                        preallocatedBundleToBroker.remove(bundle, broker));
+            }
+        }
+    }
+
+    private boolean hasBrokerData(String broker) {
+        BrokerData data = loadData.getBrokerData().get(broker);
+        return data != null && data.getLocalData() != null;
     }
 
     // As the leader broker, use the local broker data saved on metadata store to update the bundle stats so that better
@@ -838,12 +859,13 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     public boolean shouldNamespacePoliciesUnload(String namespace, String bundle, String currentBroker) {
+        Set<String> availableBrokers = getAvailableBrokers();
         synchronized (brokerCandidateCache) {
             brokerCandidateCache.clear();
             ServiceUnitId serviceUnit = pulsar.getNamespaceService().getNamespaceBundleFactory()
                     .getBundle(namespace, bundle);
             LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                    getAvailableBrokers(), brokerTopicLoadingPredicate);
+                    Sets.filter(availableBrokers, this::hasBrokerData), brokerTopicLoadingPredicate);
 
             // if only current broker satisfy the NamespacePolicies should not unload.
             brokerCandidateCache.remove(currentBroker);
@@ -858,12 +880,13 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 return true;
             }
 
+            Set<String> availableBrokers = getAvailableBrokers();
             synchronized (brokerCandidateCache) {
                 brokerCandidateCache.clear();
                 ServiceUnitId serviceUnit = pulsar.getNamespaceService().getNamespaceBundleFactory()
                         .getBundle(namespace, bundle);
                 LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                        getAvailableBrokers(), brokerTopicLoadingPredicate);
+                        Sets.filter(availableBrokers, this::hasBrokerData), brokerTopicLoadingPredicate);
                 return LoadManagerShared.shouldAntiAffinityNamespaceUnload(namespace, currentBroker, pulsar,
                         brokerToNamespaceToBundleRange, brokerCandidateCache);
             }
@@ -980,7 +1003,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
             if (bundleBrokerAffinityMap.containsKey(bundle)) {
                 return Optional.empty();
             }
-            final Optional<String> broker = Optional.ofNullable(preallocatedBundleToBroker.get(bundle));
+            final Optional<String> broker = Optional.ofNullable(preallocatedBundleToBroker.get(bundle))
+                    .filter(this::hasBrokerData);
             if (broker.isPresent()) {
                 selectBrokerForAssignment.observe(System.nanoTime() - startTime, TimeUnit.NANOSECONDS);
             }
@@ -1052,8 +1076,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 // until the bundle is owned resolves to the same broker, not only the first one.
                 final String affinityBroker = bundleBrokerAffinityMap.remove(bundle);
                 if (affinityBroker != null) {
-                    if (loadData.getBrokerData().containsKey(affinityBroker)
-                            && availableBrokers.contains(affinityBroker)) {
+                    if (availableBrokers.contains(affinityBroker) && hasBrokerData(affinityBroker)) {
                         preallocateBundle(bundle, affinityBroker, fetchedBundleData);
                         return Optional.of(affinityBroker);
                     }
@@ -1062,9 +1085,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                             .attr("broker", affinityBroker)
                             .log("Ignoring bundle affinity to unavailable broker");
                 }
-                if (preallocatedBundleToBroker.containsKey(bundle)) {
-                    // If the given bundle is already in preallocated, return the selected broker.
-                    return Optional.of(preallocatedBundleToBroker.get(bundle));
+                String preallocated = preallocatedBundleToBroker.get(bundle);
+                if (preallocated != null && availableBrokers.contains(preallocated) && hasBrokerData(preallocated)) {
+                    return Optional.of(preallocated);
                 }
 
                 Optional<String> broker = selectBroker(serviceUnit, availableBrokers, fetchedBundleData);
@@ -1103,9 +1126,12 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 getBundleDataOrDefaultAsync(bundle).join());
     }
 
-    private Optional<String> selectBroker(final ServiceUnitId serviceUnit, final Set<String> availableBrokers,
+    private Optional<String> selectBroker(final ServiceUnitId serviceUnit, final Set<String> registeredBrokers,
                                           final BundleData fetchedBundleData) {
         synchronized (brokerCandidateCache) {
+            // A registration can be visible before its report. Count only usable primaries when deciding
+            // whether to include secondaries, including when rebuilding candidates after filtering or overload.
+            final Set<String> availableBrokers = Sets.filter(registeredBrokers, this::hasBrokerData);
             final String bundle = serviceUnit.toString();
             final BundleData data = putIfAbsentBundleData(bundle, fetchedBundleData);
             brokerCandidateCache.clear();
@@ -1201,6 +1227,11 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     @VisibleForTesting
+    ExecutorService getUpdateExecutor() {
+        return executors;
+    }
+
+    @VisibleForTesting
     void setPlacementStrategy(ModularLoadManagerStrategy placementStrategy) {
         this.placementStrategy = placementStrategy;
     }
@@ -1235,16 +1266,17 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
             localData.setNonPersistentTopicsEnabled(pulsar.getConfiguration().isEnableNonPersistentTopics());
             localData.setLoadManagerClassName(conf.getLoadManagerClassName());
 
+            updateLocalBrokerData();
+            updateAll();
             String brokerId = pulsar.getBrokerId();
             brokerZnodePath = LoadManager.LOADBALANCE_BROKERS_ROOT + "/" + brokerId;
-            updateLocalBrokerData();
-
             brokerDataLock = brokersData.acquireLock(brokerZnodePath, localData).join();
+            // The initial refresh ran before registration. Include this broker for the first lookup.
+            loadData.getBrokerData().computeIfAbsent(brokerId, k -> new BrokerData(localData));
             pulsarResources.getLoadBalanceResources()
                     .getBrokerTimeAverageDataResources()
                     .updateTimeAverageBrokerData(brokerId, new TimeAverageBrokerData())
                     .join();
-            updateAll();
         } catch (Exception e) {
             log.error().attr("broker", brokerZnodePath).exception(e).log("Unable to acquire lock for broker");
             throw new PulsarServerException(e);

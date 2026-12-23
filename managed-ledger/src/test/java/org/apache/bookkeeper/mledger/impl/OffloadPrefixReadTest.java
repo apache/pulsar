@@ -929,6 +929,30 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testAsyncFindPositionFailsWhenOffloadedLedgerCannotBeOpened() throws Exception {
+        AtomicLong failingLedgerId = new AtomicLong(-1);
+        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            @Override
+            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                               Map<String, String> offloadDriverMetadata) {
+                if (ledgerId == failingLedgerId.get()) {
+                    return CompletableFuture.failedFuture(new BKException.BKNoSuchLedgerExistsException());
+                }
+                return super.readOffloaded(ledgerId, uuid, offloadDriverMetadata);
+            }
+        };
+        ManagedLedgerImpl ledger = openLedgerWithOffloadedEntries(offloader, 250);
+        failingLedgerId.set(ledger.getLedgersInfoAsList().get(1).getLedgerId());
+
+        // A failed probe read must fail the future, not complete it with null:
+        // admin callers map null to "not found" or dereference it.
+        CompletableFuture<Position> future = ledger.asyncFindPosition(
+                entry -> Integer.parseInt(new String(entry.getDataAndRelease())) < 150);
+        assertThatThrownBy(future::get).hasCauseInstanceOf(ManagedLedgerException.class);
+        ledger.close();
+    }
+
+    @Test
     public void testFindNewestMatchingFailsWhenProbeFailsAfterHandleOpenedAsynchronously() throws Exception {
         ManagedLedgerImpl ledger = spy(openLedgerWithOffloadedEntries(new MockLedgerOffloader(), 250));
         CompletableFuture<long[]> indexedEntryIds = new CompletableFuture<>();
@@ -1060,14 +1084,13 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         public CompletableFuture<Void> offload(ReadHandle ledger,
                                                UUID uuid,
                                                Map<String, String> extraMetadata) {
-            CompletableFuture<Void> promise = new CompletableFuture<>();
-            try {
-                offloads.put(uuid, new MockOffloadReadHandle(ledger));
-                promise.complete(null);
-            } catch (Exception e) {
-                promise.completeExceptionally(e);
-            }
-            return promise;
+            // Read asynchronously: offload runs on a thread of the mock BookKeeper's executor, which also completes
+            // the reads, so a blocking read here would wait for its own thread
+            return ledger.readAsync(0, ledger.getLastAddConfirmed()).thenAccept(entries -> {
+                try (entries) {
+                    offloads.put(uuid, new MockOffloadReadHandle(ledger, entries));
+                }
+            });
         }
 
         @SneakyThrows
@@ -1119,12 +1142,20 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         long lastAccessTimestamp = System.currentTimeMillis();
 
         MockOffloadReadHandle(ReadHandle toCopy) throws Exception {
+            this(toCopy, toCopy.read(0, toCopy.getLastAddConfirmed()), true);
+        }
+
+        MockOffloadReadHandle(ReadHandle toCopy, LedgerEntries entries) {
+            this(toCopy, entries, false);
+        }
+
+        private MockOffloadReadHandle(ReadHandle toCopy, LedgerEntries entries, boolean closeEntries) {
             id = toCopy.getId();
-            long lac = toCopy.getLastAddConfirmed();
-            try (LedgerEntries entries = toCopy.read(0, lac)) {
-                for (LedgerEntry e : entries) {
-                    this.entries.add(e.getEntryBuffer().retainedSlice());
-                }
+            for (LedgerEntry e : entries) {
+                this.entries.add(e.getEntryBuffer().retainedSlice());
+            }
+            if (closeEntries) {
+                entries.close();
             }
             metadata = new MockMetadata(toCopy.getLedgerMetadata());
         }

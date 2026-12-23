@@ -29,6 +29,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -306,12 +308,15 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
             // The delivery time has passed, but bucket recovery is still pending.
             Assert.assertNull(consumer.receive(1, TimeUnit.SECONDS));
             Assert.assertEquals(dispatcher0.getNumberOfDelayedMessages(), 1);
-            // The recovery doesn't hold the dispatcher lock
+            // The recovery doesn't hold the dispatcher lock. Taking the lock can block, so it doesn't run on the
+            // common pool.
+            @Cleanup("shutdownNow")
+            ExecutorService lockExecutor = Executors.newSingleThreadExecutor();
             CompletableFuture.runAsync(() -> {
                 synchronized (dispatcher0) {
                     dispatcher0.getNumberOfMessagesInReplay();
                 }
-            }).get(10, TimeUnit.SECONDS);
+            }, lockExecutor).get(10, TimeUnit.SECONDS);
 
             // Finish bucket recovery; dispatcher should replay the elapsed delayed message.
             metadataFuture.complete(new SnapshotMetadata());

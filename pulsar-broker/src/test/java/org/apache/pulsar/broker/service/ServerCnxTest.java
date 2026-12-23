@@ -34,6 +34,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.matches;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -66,6 +67,7 @@ import jakarta.ws.rs.core.Response;
 import java.io.Closeable;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -81,6 +83,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -101,6 +104,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.UpdatePropertiesCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -136,6 +140,8 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.resources.ClusterResources;
 import org.apache.pulsar.broker.resources.ClusterResources.ClusterPoliciesResources;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicListener;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
@@ -2005,7 +2011,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandConnected);
 
         channel.writeInbound(Commands.newScalableTopicSubscribe(400L,
-                "persistent://public/default/scalable-inflight", "sub", "c1", 7L,
+                "topic://public/default/scalable-inflight", "sub", "c1", 7L,
                 ScalableConsumerType.STREAM));
         channel.writeInbound(Commands.newScalableTopicUnsubscribe(401L, 7L));
         channel.runPendingTasks();
@@ -2082,7 +2088,7 @@ public class ServerCnxTest {
                         new org.apache.pulsar.broker.service.scalable.ConsumerAssignment(
                                 1L, Collections.emptyList())));
         channel.writeInbound(Commands.newScalableTopicSubscribe(301L,
-                "persistent://public/default/scalable-unsub", "sub", "c1", 5L,
+                "topic://public/default/scalable-unsub", "sub", "c1", 5L,
                 ScalableConsumerType.STREAM));
         assertTrue(getResponse() instanceof CommandScalableTopicSubscribeResponse);
 
@@ -2139,7 +2145,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandConnected);
 
         channel.writeInbound(Commands.newScalableTopicSubscribe(500L,
-                "persistent://public/default/scalable-order", "group", "c1", 7L,
+                "topic://public/default/scalable-order", "group", "c1", 7L,
                 ScalableConsumerType.CHECKPOINT));
         Awaitility.await().until(() -> session.get() != null);
         // A second member registers before this registration completes: c1 keeps only segment 0.
@@ -2185,7 +2191,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandConnected);
 
         channel.writeInbound(Commands.newScalableTopicSubscribe(600L,
-                "persistent://public/default/scalable-late-failure", "group", "c1", 7L,
+                "topic://public/default/scalable-late-failure", "group", "c1", 7L,
                 ScalableConsumerType.CHECKPOINT));
         Object response = getResponse();
         assertTrue(response instanceof CommandScalableTopicSubscribeResponse, String.valueOf(response));
@@ -2513,6 +2519,146 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    // The pending publish bytes of each send stay counted until the managed ledger addEntry callback completes,
+    // like messages that wait for bookies in a real broker. The held completions are released in a finally block
+    // so the shared per-thread tracker returns to zero even when the test fails.
+    private final List<Object[]> heldPublishCompletions = new ArrayList<>();
+
+    private void holdPublishCompletions() {
+        heldPublishCompletions.clear();
+        doAnswer(invocation -> {
+            heldPublishCompletions.add(new Object[] { invocation.getArgument(2), invocation.getArgument(3) });
+            return null;
+        }).when(ledgerMock).asyncAddEntry(any(ByteBuf.class), anyInt(), any(AddEntryCallback.class), any());
+    }
+
+    private void completeHeldPublishes() {
+        completeHeldPublishes(Integer.MAX_VALUE);
+    }
+
+    private void completeHeldPublishes(int maxCompletions) {
+        List<Object[]> held = new ArrayList<>(heldPublishCompletions);
+        held = held.subList(0, Math.min(maxCompletions, held.size()));
+        heldPublishCompletions.removeAll(held);
+        for (Object[] completion : held) {
+            ((AddEntryCallback) completion[0]).addComplete(PositionFactory.create(-1, -1), null, completion[1]);
+        }
+        channel.runPendingTasks();
+    }
+
+    private void sendPublishBytes(long sequenceId, int payloadSize) {
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setPublishTime(System.currentTimeMillis())
+                .setProducerName("prod-name")
+                .setSequenceId(sequenceId);
+        ByteBuf data = Unpooled.buffer(payloadSize);
+        data.writeZero(payloadSize);
+        ByteBuf clientCommand = ByteBufPair.coalesce(Commands.newSend(1 /* producer id */, sequenceId,
+                1 /* num messages */, ChecksumType.None, messageMetadata, data));
+        channel.writeInbound(Unpooled.copiedBuffer(clientCommand));
+        clientCommand.release();
+    }
+
+    private void updateMaxMessagePublishBufferSizeInMB(String value) throws Exception {
+        // The runtime effect of `pulsar-admin brokers update-dynamic-config`: BrokerService#configValueChanged
+        // sets the field on the live ServiceConfiguration and notifies the registered listener.
+        Method method = BrokerService.class.getDeclaredMethod("configValueChanged", String.class, String.class);
+        method.setAccessible(true);
+        method.invoke(brokerService, "maxMessagePublishBufferSizeInMB", value);
+    }
+
+    @Test(timeOut = 30000)
+    public void testPublishBytesOverPerThreadLimitThrottlesConnection() throws Exception {
+        // 4 MB across the 4 IO threads: 1 MB of pending publish bytes per IO thread.
+        svcConfig.setNumIOThreads(4);
+        svcConfig.setMaxMessagePublishBufferSizeInMB(4);
+        resetChannel();
+        setChannelConnected();
+        holdPublishCompletions();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        try {
+            sendPublishBytes(0, 600 * 1024);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "600 KB of pending publish bytes must stay under the 1 MB per-IO-thread limit");
+
+            sendPublishBytes(1, 600 * 1024);
+            assertTrue(serverCnx.getThrottleTracker().hasThrottled(),
+                    "About 1.2 MB of pending publish bytes must exceed the 1 MB per-IO-thread limit");
+        } finally {
+            completeHeldPublishes();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDynamicMaxMessagePublishBufferSizeUpdateAppliesToExistingConnection() throws Exception {
+        // 4 MB across the 4 IO threads: 1 MB of pending publish bytes per IO thread.
+        svcConfig.setNumIOThreads(4);
+        svcConfig.setMaxMessagePublishBufferSizeInMB(4);
+        resetChannel();
+        setChannelConnected();
+        holdPublishCompletions();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        try {
+            sendPublishBytes(0, 600 * 1024);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "600 KB of pending publish bytes must stay under the 1 MB per-IO-thread limit");
+
+            // Simulate `pulsar-admin brokers update-dynamic-config --config
+            // maxMessagePublishBufferSizeInMB --value 16` while the connection is already open.
+            updateMaxMessagePublishBufferSizeInMB("16");
+
+            // 600 KB more brings the pending publish bytes to about 1.2 MB: over the old 1 MB per-IO-thread
+            // limit, but well under the new 4 MB per-IO-thread limit. The setting is dynamic, so the new limit
+            // must apply to connections that are already open.
+            sendPublishBytes(1, 600 * 1024);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "maxMessagePublishBufferSizeInMB was updated from 4 to 16 while the connection was open, "
+                            + "but the connection is throttled by the stale 1 MB per-IO-thread limit");
+        } finally {
+            completeHeldPublishes();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDisablingMaxMessagePublishBufferSizeResumesThrottledConnection() throws Exception {
+        svcConfig.setNumIOThreads(4);
+        svcConfig.setMaxMessagePublishBufferSizeInMB(4);
+        resetChannel();
+        setChannelConnected();
+        holdPublishCompletions();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        try {
+            sendPublishBytes(0, 600 * 1024);
+            sendPublishBytes(1, 600 * 1024);
+            assertTrue(serverCnx.getThrottleTracker().hasThrottled(),
+                    "About 1.2 MB of pending publish bytes must exceed the 1 MB per-IO-thread limit");
+
+            // Disabling the limit while the connection is throttled must let it resume once a publish completes.
+            updateMaxMessagePublishBufferSizeInMB("-1");
+
+            // Complete only one of the two publishes: about 600 KB stay pending, which is still above the 512 KB
+            // resume threshold of the original 1 MB limit, so only a connection that sees the disabled limit resumes.
+            completeHeldPublishes(1);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "maxMessagePublishBufferSizeInMB was disabled while the connection was throttled, "
+                            + "but the connection did not resume after a publish completed");
+        } finally {
+            completeHeldPublishes();
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testSendCommandBeforeCreatingProducer() throws Exception {
         resetChannel();
@@ -2768,6 +2914,75 @@ public class ServerCnxTest {
 
         // cleanup.
         backGroundExecutor.close();
+        channel.finish();
+    }
+
+    @Test
+    public void testCloseNotificationsNotScheduledWithoutInterceptor() throws Exception {
+        assertNull(brokerService.getInterceptor());
+        resetChannel();
+        ServerCnx cnx = spy(serverCnx);
+
+        cnx.scheduleNotifyProducerClosed(mock(Producer.class));
+        cnx.scheduleNotifyConsumerClosed(mock(Consumer.class));
+
+        verify(cnx, never()).execute(any());
+    }
+
+    @Test
+    public void testScheduledCloseNotificationsRunInlineWhenEventLoopRejects() {
+        TransportCnx cnx = mock(TransportCnx.class, CALLS_REAL_METHODS);
+        doThrow(new RejectedExecutionException("event loop shut down")).when(cnx).execute(any());
+        Producer producer = mock(Producer.class);
+        Consumer consumer = mock(Consumer.class);
+
+        cnx.scheduleNotifyProducerClosed(producer);
+        cnx.scheduleNotifyConsumerClosed(consumer);
+
+        verify(cnx).notifyProducerClosed(producer);
+        verify(cnx).notifyConsumerClosed(consumer);
+    }
+
+    @Test(timeOut = 30000)
+    public void testExclusiveProducerDisconnectedDuringEpochWriteReleasesOwnership() throws Exception {
+        resetChannel();
+        setChannelConnected();
+
+        // Pause the topic epoch write so the connection closes while exclusive admission is in flight
+        CompletableFuture<Runnable> epochWrite = new CompletableFuture<>();
+        doAnswer(invocationOnMock -> {
+            UpdatePropertiesCallback callback = invocationOnMock.getArgument(2);
+            Object ctx = invocationOnMock.getArgument(3);
+            epochWrite.complete(() -> callback.updatePropertiesComplete(Collections.emptyMap(), ctx));
+            return null;
+        }).when(ledgerMock).asyncSetProperty(anyString(), anyString(), any(UpdatePropertiesCallback.class), any());
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "exclusive-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Exclusive, Optional.empty(), false));
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(epochWrite.isDone());
+        });
+
+        PersistentTopic topicRef = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        channel.close().get();
+
+        // Admission completes after the disconnect; its completion path must remove the producer
+        epochWrite.get().run();
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(topicRef.getProducers().isEmpty());
+        });
+
+        // Exclusive ownership was released: a new producer can join
+        resetChannel();
+        setChannelConnected();
+        channel.writeInbound(Commands.newProducer(successTopicName, 2 /* producer id */, 2 /* request id */,
+                "shared-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Shared, Optional.empty(), false));
+        assertEquals(getResponse().getClass(), CommandProducerSuccess.class);
+
         channel.finish();
     }
 
@@ -3250,6 +3465,50 @@ public class ServerCnxTest {
         assertTrue(serverCnx.toString().startsWith("[channel: null]"), serverCnx.toString());
     }
 
+    @DataProvider(name = "consumerMetadataBudgets")
+    public Object[][] consumerMetadataBudgets() {
+        int instanceIdLength = Commands.MAX_CONSUMER_INSTANCE_ID_LENGTH;
+        return new Object[][]{
+                {SubType.Failover, 1024, instanceIdLength, true},
+                {SubType.Failover, 1025, instanceIdLength, false},
+                {SubType.Failover, 0, instanceIdLength + 1, false},
+                {SubType.Failover, 1024, -1, true},
+                {SubType.Exclusive, 1024, instanceIdLength, true},
+                {SubType.Shared, 1024, instanceIdLength, true},
+                {SubType.Key_Shared, 1024, instanceIdLength, true},
+                {SubType.Shared, 0, instanceIdLength + 1, false}
+        };
+    }
+
+    @Test(dataProvider = "consumerMetadataBudgets", timeOut = 30000)
+    public void testConsumerMetadataBudget(SubType subType, int applicationSize, int instanceIdLength,
+                                          boolean accepted) throws Exception {
+        resetChannel();
+        setChannelConnected();
+        svcConfig.setAuthenticationEnabled(false);
+        svcConfig.setAuthorizationEnabled(false);
+        svcConfig.setMaxConsumerMetadataSize(1024);
+        Map<String, String> metadata = new HashMap<>();
+        if (applicationSize > 0) {
+            metadata.put("k", "x".repeat(applicationSize - 1));
+        }
+        String instanceId = instanceIdLength >= 0 ? "i".repeat(instanceIdLength) : null;
+        try {
+            channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, 1, 1, subType, 0,
+                    "test", true, null, metadata, false, false, InitialPosition.Latest, 0, null, true,
+                    null, Map.of(), Commands.DEFAULT_CONSUMER_EPOCH, false, instanceId));
+            Object response = getResponse();
+            if (accepted) {
+                assertThat(response).isInstanceOf(CommandSuccess.class);
+            } else {
+                assertThat(response).isInstanceOfSatisfying(CommandError.class,
+                        error -> assertThat(error.getError()).isEqualTo(ServerError.MetadataError));
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testSubscribeCommand() throws Exception {
         final String failSubName = "failSub";
@@ -3412,9 +3671,21 @@ public class ServerCnxTest {
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
 
+            // Topic creation ends with a call to the brokerService spy on a broker thread, after the topic future
+            // completes. Wait for it before stubbing the spy, otherwise the two can race and Mockito loses the stub.
+            var topicName = TopicName.get(successTopicName);
+            var statsMapsUpdated = new CompletableFuture<Void>();
+            doAnswer(invocation -> {
+                try {
+                    return invocation.callRealMethod();
+                } finally {
+                    statsMapsUpdated.complete(null);
+                }
+            }).when(brokerService).invalidateOfflineTopicStatCache(eq(topicName));
             Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+            statsMapsUpdated.get(10, TimeUnit.SECONDS);
             doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
-                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(topicName), any());
             var migrationError = new TopicMigratedException("topic already migrated");
             doReturn(CompletableFuture.failedFuture(migrationError)).when(topic).addProducer(any(), any());
             var clusterPolicies = failMigrationUrlLookup();
@@ -4534,6 +4805,22 @@ public class ServerCnxTest {
     }
 
     @Test
+    public void testGetTopicsOfNamespaceInvalidPattern() throws Exception {
+        resetChannel();
+        setChannelConnected();
+        for (var implementation : TopicsPattern.RegexImplementation.values()) {
+            svcConfig.setTopicsPatternRegexImplementation(implementation);
+            channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                    "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, "use/ns-abc/[", null, null));
+            CommandError error = (CommandError) getResponse();
+            assertThat(error.getError()).as("Invalid pattern with %s", implementation)
+                    .isEqualTo(ServerError.InvalidTopicName);
+            assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        }
+        channel.finish();
+    }
+
+    @Test
     public void testGetTopicsOfNamespaceFiltering() throws Exception {
         svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
         resetChannel();
@@ -4568,6 +4855,50 @@ public class ServerCnxTest {
         assertFalse(response.isChanged());
         assertTrue(response.isFiltered());
 
+        channel.finish();
+    }
+
+    @DataProvider(name = "unsupportedTopicDomainPatterns")
+    public Object[][] unsupportedTopicDomainPatterns() {
+        return new Object[][]{{"foo://public/default/.*"}, {"://public/default/.*"}, {"persistent://"}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsupportedTopicDomainPatterns")
+    public void testGetTopicsOfNamespaceWithUnsupportedTopicDomainPatternReturnsInvalidTopicName(String pattern)
+            throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        resetChannel();
+        setChannelConnected();
+        // The pattern is invalid. It must be rejected with the non-retriable InvalidTopicName error, like a pattern
+        // with a regex syntax error, and not with the retriable MetadataError of the generic failure branch: a
+        // client that retries retriable errors would retry this request that can never succeed.
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandError, "expected a CommandError but got " + response);
+        CommandError error = (CommandError) response;
+        assertEquals(error.getRequestId(), 1);
+        assertEquals(error.getError(), ServerError.InvalidTopicName);
+        assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsupportedTopicDomainPatterns")
+    public void testWatchTopicListWithUnsupportedTopicDomainPatternReturnsInvalidTopicName(String pattern)
+            throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        resetChannel();
+        setChannelConnected();
+        // The error must be InvalidTopicName, like for a pattern with a regex syntax error, and not the
+        // AuthorizationError of the generic failure branch.
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(1, 2, "use/ns-abc", pattern, null)));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandError, "expected a CommandError but got " + response);
+        CommandError error = (CommandError) response;
+        assertEquals(error.getRequestId(), 1);
+        assertEquals(error.getError(), ServerError.InvalidTopicName);
+        assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
         channel.finish();
     }
 
@@ -4706,7 +5037,11 @@ public class ServerCnxTest {
 
         channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
                 "use/ns-abc", 14, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null, null));
-        assertThat(getResponse()).isInstanceOf(CommandError.class);
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertThat(err.getRequestId()).isEqualTo(14);
+            assertThat(err.getError()).isEqualTo(ServerError.InvalidTopicName);
+            assertThat(err.getMessage()).startsWith("Invalid topics pattern: ");
+        });
 
         svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.JDK);
         channel.writeInbound(Commands.serializeWithSize(
@@ -4745,6 +5080,117 @@ public class ServerCnxTest {
             assertTrue(connected.getFeatureFlags().isSupportsTopicWatchers());
             assertTrue(connected.getFeatureFlags().isSupportsTopicWatcherReconcile());
         });
+        channel.finish();
+    }
+
+    @Test
+    public void testSubscriptionPatternNamespacePolicyOverrides() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        resetChannel();
+        @Cleanup
+        BackGroundExecutor backGroundExecutor = startBackgroundExecutorForEmbeddedChannel(channel);
+        setChannelConnected();
+
+        NamespaceName ns = NamespaceName.get("use/ns-abc");
+        String pattern = "use/ns-abc/topic-.*";
+
+        // 1. Namespace policy disables evaluation
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        pulsarTestContext.getPulsarResources().getNamespaceResources().createPolicies(ns, disabledPolicies);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(2, 10, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 2);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        // 2. Namespace policy re-enables evaluation but lowers max length below pattern length
+        pulsarTestContext.getPulsarResources().getNamespaceResources().setPolicies(ns, p -> {
+            p.enableBrokerSideSubscriptionPatternEvaluation = true;
+            p.subscriptionPatternMaxLength = 10;
+            return p;
+        });
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 3, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(4, 11, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 4);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        // 3. Namespace policy raises max length -> filtering and watcher both succeed
+        pulsarTestContext.getPulsarResources().getNamespaceResources().setPolicies(ns, p -> {
+            p.subscriptionPatternMaxLength = 100;
+            return p;
+        });
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 5, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(6, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(12, 7)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        channel.finish();
+    }
+
+    @Test
+    public void testGetTopicsOfNamespaceResolvesPoliciesBeforeFetchingTopics() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        resetChannel();
+        setChannelConnected();
+
+        NamespaceName ns = NamespaceName.get("use/ns-abc");
+        String pattern = "use/ns-abc/topic-.*";
+        NamespaceResources mockNamespaceResources = ownMock(mock(NamespaceResources.class));
+        PulsarResources mockPulsarResources = ownMock(mock(PulsarResources.class));
+        doReturn(mockNamespaceResources).when(mockPulsarResources).getNamespaceResources();
+        doReturn(pulsarTestContext.getPulsarResources().getTopicResources())
+                .when(mockPulsarResources).getTopicResources();
+        doReturn(mockPulsarResources).when(pulsar).getPulsarResources();
+
+        CompletableFuture<Optional<Policies>> pendingPolicies = new CompletableFuture<>();
+        doReturn(pendingPolicies).when(mockNamespaceResources).getPoliciesAsync(ns);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+
+        // While policy metadata is still pending, topics must not be fetched and no response sent
+        verify(namespaceService, never()).getListOfUserTopicsByProperties(eq(ns), any(), any());
+        assertNull(channel.readOutbound());
+
+        // Completing the policy future triggers topic listing and applies the namespace override
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        pendingPolicies.complete(Optional.of(disabledPolicies));
+
+        verify(namespaceService).getListOfUserTopicsByProperties(eq(ns), any(), any());
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
         channel.finish();
     }
 
@@ -5003,7 +5449,9 @@ public class ServerCnxTest {
                 Commands.newWatchTopicList(1, 3, "use/ns-abc", "use/ns-abc/topic-.*", null)));
         channel.close().sync();
         authorizationResult.complete(true);
-        assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits);
+        // the permit is returned after the namespace policies have been read asynchronously
+        Awaitility.await().untilAsserted(
+                () -> assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits));
         verify(resources, never()).registerPersistentTopicListener(any(TopicListener.class));
     }
 
