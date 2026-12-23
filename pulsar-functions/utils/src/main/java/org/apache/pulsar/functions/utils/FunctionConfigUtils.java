@@ -1076,8 +1076,8 @@ public class FunctionConfigUtils {
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, schemaType) ->
-                    inputSpecs.merge(topicName, ConsumerConfig.builder().schemaType(schemaType).build(),
+            newConfig.getCustomSchemaInputs().forEach((topicName, conf) ->
+                    inputSpecs.merge(topicName, parseCustomSchemaInput(topicName, conf),
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (!inputSpecs.isEmpty()) {
@@ -1178,6 +1178,39 @@ public class FunctionConfigUtils {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    /**
+     * Parses a custom schema input of an update: either the JSON-encoded {@link ConsumerConfig} that registration
+     * takes, or a plain schema type or class name.
+     */
+    private static ConsumerConfig parseCustomSchemaInput(String topicName, String conf) {
+        String value = StringUtils.trimToEmpty(conf);
+        if (!value.startsWith("{") && !value.startsWith("\"")) {
+            return ConsumerConfig.builder().schemaType(conf).isRegexPattern(false).build();
+        }
+        ConsumerConfig parsed;
+        try {
+            parsed = OBJECT_MAPPER.readValue(value, ConsumerConfig.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info", topicName), e);
+        }
+        // Registration rejects a missing schema type too, but accepts an empty one
+        if (parsed.getSchemaType() == null) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info: schemaType is missing", topicName));
+        }
+        // Keep only the settings that registration takes from a custom schema input
+        ConsumerConfig consumerConfig =
+                ConsumerConfig.builder().schemaType(parsed.getSchemaType()).isRegexPattern(false).build();
+        if (parsed.getSchemaProperties() != null) {
+            consumerConfig.setSchemaProperties(parsed.getSchemaProperties());
+        }
+        if (parsed.getConsumerProperties() != null) {
+            consumerConfig.setConsumerProperties(parsed.getConsumerProperties());
+        }
+        return consumerConfig;
     }
 
     private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {
