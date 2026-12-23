@@ -1174,10 +1174,25 @@ public class FunctionConfigUtils {
         if (newConfig.getProducerConfig() != null) {
             mergedConfig.setProducerConfig(newConfig.getProducerConfig());
         }
+        if (!StringUtils.isEmpty(newConfig.getBatchBuilder()) && !newConfig.getBatchBuilder()
+                .equals(getBatchBuilder(mergedConfig.getBatchBuilder(), mergedConfig.getProducerConfig()))) {
+            mergedConfig.setBatchBuilder(newConfig.getBatchBuilder());
+        }
         if (newConfig.getPulsarClientMemoryLimit() != null) {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    /**
+     * Get the batch builder that a function or source config resolves to. The top-level value takes precedence, but
+     * convertFromDetails only restores the one in the producer config.
+     */
+    static String getBatchBuilder(String batchBuilder, ProducerConfig producerConfig) {
+        if (batchBuilder != null) {
+            return batchBuilder;
+        }
+        return producerConfig != null ? producerConfig.getBatchBuilder() : null;
     }
 
     private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {

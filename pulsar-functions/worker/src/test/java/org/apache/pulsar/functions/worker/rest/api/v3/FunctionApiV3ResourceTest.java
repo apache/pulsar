@@ -50,6 +50,7 @@ import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
@@ -472,13 +473,29 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
     }
 
+    @Test
+    public void testUpdateFunctionWithOnlyBatchBuilderChange() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
+                .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        FunctionConfig update = new FunctionConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+    }
+
     private SourceSpec updateAndGetSource(FunctionConfig update) {
+        return updateAndGetDetails(update).getSource();
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
         updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
-        return metadata.getValue().getFunctionDetails().getSource();
+        return metadata.getValue().getFunctionDetails();
     }
 
     @Test
