@@ -39,12 +39,14 @@ import java.io.OutputStream;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
@@ -344,6 +346,150 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         functionConfig.setOutputSerdeClassName(OUTPUT_SERDE_CLASS_NAME);
         registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, filePackageUrl, functionConfig);
 
+    }
+
+    @DataProvider
+    public Object[][] receiverQueueSizes() {
+        return new Object[][] {{20}, {0}};
+    }
+
+    @Test(dataProvider = "receiverQueueSizes")
+    public void testUpdateFunctionWithOnlyReceiverQueueSizeChange(int queueSize) {
+        String topic = "test_src";
+        String otherTopic = "persistent://public/default/test_src";
+        updateExistingInputSpec(topic, spec -> spec.setPoolMessages(true).getReceiverQueueSizeBuilder().setValue(10));
+        updateExistingInputSpec(otherTopic, spec -> spec.getReceiverQueueSizeBuilder().setValue(30));
+        Function.SourceSpec existing = mockedFunctionMetadata.getFunctionDetails().getSource();
+
+        FunctionConfig update = new FunctionConfig();
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(queueSize).build()));
+
+        Function.SourceSpec source = updateAndGetSource(update);
+        assertThat(source.getInputSpecsOrThrow(topic).hasReceiverQueueSize()).isTrue();
+        assertThat(source.getInputSpecsOrThrow(topic).getReceiverQueueSize().getValue()).isEqualTo(queueSize);
+        assertThat(source.getInputSpecsOrThrow(topic).getPoolMessages()).isTrue();
+        assertThat(source.getInputSpecsOrThrow(topic).getSerdeClassName()).isEqualTo(TopicSchema.DEFAULT_SERDE);
+        assertThat(source.getInputSpecsOrThrow(otherTopic)).isEqualTo(existing.getInputSpecsOrThrow(otherTopic));
+    }
+
+    @Test
+    public void testUpdateFunctionEnablesMessagePooling() {
+        String topic = "test_src";
+        FunctionConfig update = new FunctionConfig();
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().poolMessages(true).build()));
+
+        assertThat(updateAndGetSource(update).getInputSpecsOrThrow(topic).getPoolMessages()).isTrue();
+    }
+
+    @Test
+    public void testUpdateFunctionSwitchesFromSerdeToSchema() {
+        String topic = "test_src";
+        FunctionConfig update = new FunctionConfig();
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().schemaType("STRING").build()));
+
+        Function.ConsumerSpec spec = updateAndGetSource(update).getInputSpecsOrThrow(topic);
+        assertThat(spec.getSchemaType()).isEqualTo("STRING");
+        assertThat(spec.getSerdeClassName()).isEmpty();
+    }
+
+    @DataProvider
+    public Object[][] switchFromSchema() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "switchFromSchema")
+    public void testUpdateFunctionPreservesInputSpecWithCustomSerde(boolean switchFromSchema) {
+        String topic = "test_src";
+        updateExistingInputSpec(topic, existing -> {
+            if (switchFromSchema) {
+                existing.clearSerdeClassName().setSchemaType("STRING");
+            }
+            existing.getReceiverQueueSizeBuilder().setValue(10);
+        });
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSerdeInputs(Map.of(topic, TopicSchema.DEFAULT_SERDE));
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(20).build()));
+        update.setParallelism(PARALLELISM + 1);
+
+        Function.ConsumerSpec result = updateAndGetSource(update).getInputSpecsOrThrow(topic);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(result.getSerdeClassName()).isEqualTo(TopicSchema.DEFAULT_SERDE);
+        assertThat(result.getSchemaType()).isEmpty();
+    }
+
+    @Test
+    public void testUpdateFunctionPreservesInputSpecWithCustomSchema() {
+        String topic = "test_src";
+        updateExistingInputSpec(topic, existing -> existing.getReceiverQueueSizeBuilder().setValue(10));
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSchemaInputs(Map.of(topic, "STRING"));
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(20).build()));
+
+        Function.ConsumerSpec result = updateAndGetSource(update).getInputSpecsOrThrow(topic);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(result.getSchemaType()).isEqualTo("STRING");
+        assertThat(result.getSerdeClassName()).isEmpty();
+    }
+
+    @Test
+    public void testUpdateFunctionPreservesInputSpecWhenRepeatingInput() {
+        String topic = "test_src";
+        updateExistingInputSpec(topic, existing -> existing.getReceiverQueueSizeBuilder().setValue(10));
+        FunctionConfig update = new FunctionConfig();
+        update.setInputs(List.of(topic));
+        update.setInputSpecs(Map.of(topic, ConsumerConfig.builder().receiverQueueSize(20).build()));
+
+        Function.ConsumerSpec result = updateAndGetSource(update).getInputSpecsOrThrow(topic);
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(20);
+    }
+
+    @DataProvider
+    public Object[][] repeatedTopicsPatternSpecs() {
+        return new Object[][] {
+                {ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(20).build(), 20},
+                {ConsumerConfig.builder().receiverQueueSize(20).build(), 20},
+                {new ConsumerConfig(), 10}
+        };
+    }
+
+    @Test(dataProvider = "repeatedTopicsPatternSpecs")
+    public void testUpdateFunctionPreservesInputSpecWhenRepeatingTopicsPattern(ConsumerConfig spec, int expectedSize) {
+        String pattern = "test_src";
+        updateExistingInputSpec(pattern, existing -> existing.setIsRegexPattern(true).setPoolMessages(true)
+                .getReceiverQueueSizeBuilder().setValue(10));
+        FunctionConfig update = new FunctionConfig();
+        update.setTopicsPattern(pattern);
+        update.setInputSpecs(Map.of(pattern, spec));
+        update.setParallelism(PARALLELISM + 1);
+
+        Function.ConsumerSpec result = updateAndGetSource(update).getInputSpecsOrThrow(pattern);
+        assertThat(result.getIsRegexPattern()).isTrue();
+        assertThat(result.getPoolMessages()).isTrue();
+        assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(expectedSize);
+    }
+
+    @Test
+    public void testUpdateFunctionKeepsTopicsPatternWhenAlsoListedInInputs() {
+        String pattern = "test_src";
+        updateExistingInputSpec(pattern, existing -> existing.setIsRegexPattern(true));
+        FunctionConfig update = new FunctionConfig();
+        update.setInputs(List.of(pattern));
+        update.setTopicsPattern(pattern);
+        update.setParallelism(PARALLELISM + 1);
+
+        assertThat(updateAndGetSource(update).getInputSpecsOrThrow(pattern).getIsRegexPattern()).isTrue();
+    }
+
+    private void updateExistingInputSpec(String topic, Consumer<Function.ConsumerSpec.Builder> change) {
+        Function.FunctionDetails.Builder details = mockedFunctionMetadata.getFunctionDetails().toBuilder();
+        Function.ConsumerSpec.Builder spec = details.getSource().getInputSpecsOrThrow(topic).toBuilder();
+        change.accept(spec);
+        details.getSourceBuilder().putInputSpecs(topic, spec.build());
+        setExistingMetadata(mockedFunctionMetadata.toBuilder().setFunctionDetails(details).build());
+    }
+
+    private Function.SourceSpec updateAndGetSource(FunctionConfig update) {
+        return updateAndGetDetails(update).getSource();
     }
 
     @Test
