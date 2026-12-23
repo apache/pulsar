@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -39,14 +40,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -204,6 +212,127 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                     .log("Last confirmed entries after write to future ledger");
             assertEquals(sourceML.lastConfirmedEntry, shadowML.lastConfirmedEntry);
         }
+    }
+
+    @Test
+    public void testSourceTerminatedBeforeItsLastLedgerIsOpened() throws Exception {
+        ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_ML_terminated", defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        byte[] data = new byte[10];
+        Position firstPosition = sourceML.addEntry(data);
+
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        ManagedLedgerConfig shadowConfig = defaultConfig();
+        shadowConfig.setShadowSourceName("source_ML_terminated");
+        shadowConfig.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        // A read that finds no entries starts to wait right away
+        shadowConfig.setNewEntriesCheckDelayInMillis(0);
+        ShadowManagedLedgerImpl shadowML =
+                (ShadowManagedLedgerImpl) shadowFactory.open("shadow_ML_terminated", shadowConfig);
+
+        // Fill the first ledger of the source. The shadow starts to open the second one while it is still empty
+        BlockingQueue<Runnable> heldOpens = holdOpensOfNewLedgers(shadowBookKeeper, firstPosition.getLedgerId());
+        Position secondPosition = sourceML.addEntry(data);
+        assertEquals(secondPosition.getLedgerId(), firstPosition.getLedgerId());
+        Runnable openBeforeTermination = heldOpens.poll(10, TimeUnit.SECONDS);
+        assertThat(openBeforeTermination).isNotNull();
+
+        replicate(shadowML, data, secondPosition);
+        ManagedCursor cursor = shadowML.newNonDurableCursor(PositionFactory.EARLIEST);
+        assertThat(readEntries(cursor)).succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(firstPosition, secondPosition));
+
+        Position lastPosition = sourceML.addEntry(data);
+        assertNotEquals(lastPosition.getLedgerId(), firstPosition.getLedgerId());
+        assertEquals(sourceML.terminate(), lastPosition);
+        // The source stores the number of entries of its last ledger with the termination
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(shadowML.ledgers.get(lastPosition.getLedgerId()).getEntries(), 1));
+
+        assertThat(readEntries(cursor))
+                .as("a read must not be repeated until the last ledger is open")
+                .succeedsWithin(Duration.ofSeconds(5)).isEqualTo(List.of());
+        assertEquals(shadowML.getLastConfirmedEntry(), secondPosition);
+
+        // Once the ledger is open, a waiting read gets its entries without another add to the shadow
+        CompletableFuture<List<Position>> waitingRead = new CompletableFuture<>();
+        cursor.asyncReadEntriesOrWait(10, completeWithPositions(waitingRead), null, PositionFactory.LATEST);
+        openBeforeTermination.run();
+        assertThat(waitingRead).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of(lastPosition));
+        assertEquals(shadowML.getLastConfirmedEntry(), lastPosition);
+
+        Runnable openAfterTermination = heldOpens.poll(10, TimeUnit.SECONDS);
+        assertThat(openAfterTermination).isNotNull();
+        openAfterTermination.run();
+        awaitExecutorTasks(shadowML);
+        assertEquals(shadowML.getLastConfirmedEntry(), lastPosition);
+    }
+
+    /**
+     * Holds back the opens of the ledgers after {@code lastLedgerId} by a spied client. Each one adds a task that
+     * completes it to the returned queue.
+     */
+    @SuppressWarnings("unchecked")
+    private static BlockingQueue<Runnable> holdOpensOfNewLedgers(BookKeeper spiedBookKeeper, long lastLedgerId) {
+        BlockingQueue<Runnable> heldOpens = new LinkedBlockingQueue<>();
+        doAnswer(newOpen -> {
+            OpenBuilder builder = spy((OpenBuilder) newOpen.callRealMethod());
+            doAnswer(execute -> ((CompletableFuture<ReadHandle>) execute.callRealMethod()).thenCompose(handle -> {
+                if (handle.getId() <= lastLedgerId) {
+                    return CompletableFuture.completedFuture(handle);
+                }
+                // Unlike the handle of the mock, a real one doesn't see the entries added after it was opened
+                LedgerHandle openedHandle = spy((LedgerHandle) handle);
+                doReturn(handle.getLastAddConfirmed()).when(openedHandle).getLastAddConfirmed();
+                CompletableFuture<ReadHandle> heldOpen = new CompletableFuture<>();
+                heldOpens.add(() -> heldOpen.complete(openedHandle));
+                return heldOpen;
+            })).when(builder).execute();
+            return builder;
+        }).when(spiedBookKeeper).newOpenLedgerOp();
+        return heldOpens;
+    }
+
+    private static void replicate(ShadowManagedLedgerImpl shadowML, byte[] data, Position position) throws Exception {
+        CompletableFuture<Position> future = new CompletableFuture<>();
+        shadowML.asyncAddEntry(data, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                future.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, position);
+        assertEquals(future.get(10, TimeUnit.SECONDS), position);
+    }
+
+    private static CompletableFuture<List<Position>> readEntries(ManagedCursor cursor) {
+        CompletableFuture<List<Position>> future = new CompletableFuture<>();
+        cursor.asyncReadEntries(10, completeWithPositions(future), null, PositionFactory.LATEST);
+        return future;
+    }
+
+    private static AsyncCallbacks.ReadEntriesCallback completeWithPositions(CompletableFuture<List<Position>> future) {
+        return new AsyncCallbacks.ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                List<Position> positions = entries.stream().map(Entry::getPosition).toList();
+                entries.forEach(Entry::release);
+                future.complete(positions);
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        };
     }
 
     private ManagedLedgerImpl openSourceManagedLedgerWithClosedLedgers(String name) throws Exception {
