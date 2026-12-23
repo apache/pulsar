@@ -23,6 +23,7 @@ import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import org.apache.pulsar.docs.tools.CmdGenerateDocs;
 import org.apache.pulsar.metadata.api.GetResult;
@@ -30,6 +31,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
+import org.apache.pulsar.metadata.api.Option.PartitionKey;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Model.CommandSpec;
@@ -49,6 +51,8 @@ import picocli.CommandLine.Spec;
                 MetadataTool.Scan.class, MetadataTool.GenDoc.class})
 public class MetadataTool {
 
+    static final String WORKING_DIR_PROPERTY = "pulsar.metadata.working.dir";
+
     @Option(names = {"-md", "--metadata-store"}, description = "Metadata Store service url. eg: zk:my-zk:2181",
             required = true, scope = ScopeType.INHERIT)
     private String metadataStoreUrl;
@@ -57,6 +61,11 @@ public class MetadataTool {
             scope = ScopeType.INHERIT)
     private String metadataStoreConfigPath;
 
+    @Option(names = "--partition-key", description = "The partition key that the records were written with, used"
+            + " for every path that the command reads or writes. Oxia keeps such records on the shard of the"
+            + " partition key and needs it to find them. The other stores ignore it", scope = ScopeType.INHERIT)
+    private String partitionKey;
+
     @Option(names = {"-h", "--help"}, usageHelp = true, description = "Show this help message",
             scope = ScopeType.INHERIT)
     private boolean help;
@@ -64,6 +73,10 @@ public class MetadataTool {
     private MetadataStore createStore() throws MetadataStoreException {
         return MetadataStoreFactory.create(metadataStoreUrl,
                 MetadataStoreConfig.builder().configFilePath(metadataStoreConfigPath).build());
+    }
+
+    private Set<org.apache.pulsar.metadata.api.Option> storeOptions() {
+        return partitionKey == null ? Set.of() : Set.of(new PartitionKey(partitionKey));
     }
 
     @Command(name = "get", description = "Print the value stored at a path")
@@ -80,7 +93,7 @@ public class MetadataTool {
         @Override
         public Integer call() throws Exception {
             try (MetadataStore store = tool.createStore()) {
-                GetResult result = store.get(path).get()
+                GetResult result = store.get(path, tool.storeOptions()).get()
                         .orElseThrow(() -> new MetadataStoreException.NotFoundException(path));
                 spec.commandLine().getOut().println(new String(result.getValue(), UTF_8));
             }
@@ -88,7 +101,8 @@ public class MetadataTool {
         }
     }
 
-    @Command(name = "put", description = "Store a value at a path")
+    @Command(name = "put", description = "Store a value at a path. The secondary indexes of an existing record are"
+            + " not kept")
     static class Put implements Callable<Integer> {
         @ParentCommand
         private MetadataTool tool;
@@ -110,9 +124,10 @@ public class MetadataTool {
             if ((value == null) == (file == null)) {
                 throw new ParameterException(spec.commandLine(), "Specify either a value or --file");
             }
-            byte[] data = value != null ? value.getBytes(UTF_8) : Files.readAllBytes(file);
+            byte[] data = value != null ? value.getBytes(UTF_8)
+                    : Files.readAllBytes(Path.of(System.getProperty(WORKING_DIR_PROPERTY, "")).resolve(file));
             try (MetadataStore store = tool.createStore()) {
-                store.put(path, data, Optional.empty()).get();
+                store.put(path, data, Optional.empty(), tool.storeOptions()).get();
             }
             return 0;
         }
@@ -123,6 +138,9 @@ public class MetadataTool {
         @ParentCommand
         private MetadataTool tool;
 
+        @Spec
+        private CommandSpec spec;
+
         @Parameters(description = "The path to delete")
         private String path;
 
@@ -131,11 +149,20 @@ public class MetadataTool {
 
         @Override
         public Integer call() throws Exception {
+            // The store builds the child paths of / as //child, so it would delete nothing
+            if (recursive && "/".equals(path)) {
+                throw new ParameterException(spec.commandLine(),
+                        "Can't delete / recursively, delete the paths below it instead");
+            }
             try (MetadataStore store = tool.createStore()) {
                 if (recursive) {
-                    store.deleteRecursive(path).get();
+                    store.deleteRecursive(path, tool.storeOptions()).get();
+                    // The store writes the parents of a record without its partition key
+                    if (tool.partitionKey != null) {
+                        store.deleteRecursive(path).get();
+                    }
                 } else {
-                    store.delete(path, Optional.empty()).get();
+                    store.delete(path, Optional.empty(), tool.storeOptions()).get();
                 }
             }
             return 0;
@@ -153,12 +180,16 @@ public class MetadataTool {
         @Parameters(description = "The path to scan")
         private String path;
 
-        @Option(names = "--values", description = "Print the value of each path")
+        @Option(names = "--values", description = "Print the value of each path, followed by an empty line")
         private boolean values;
 
         @Override
         public Integer call() throws Exception {
             try (MetadataStore store = tool.createStore()) {
+                if (store.get(path, tool.storeOptions()).get().isEmpty()
+                        && store.getChildren(path, tool.storeOptions()).get().isEmpty()) {
+                    throw new MetadataStoreException.NotFoundException(path);
+                }
                 scan(store, path, spec.commandLine().getOut());
             }
             return 0;
@@ -167,15 +198,18 @@ public class MetadataTool {
         private void scan(MetadataStore store, String path, PrintWriter out) throws Exception {
             out.println(path);
             if (values) {
-                out.println(store.get(path).get().map(result -> new String(result.getValue(), UTF_8)).orElse(""));
+                out.println(store.get(path, tool.storeOptions()).get()
+                        .map(result -> new String(result.getValue(), UTF_8)).orElse(""));
+                out.println();
             }
-            for (String child : store.getChildren(path).get()) {
+            for (String child : store.getChildren(path, tool.storeOptions()).get()) {
                 scan(store, "/".equals(path) ? "/" + child : path + "/" + child, out);
             }
         }
     }
 
-    @Command(name = "gen-doc", description = "Generate documents of metadata")
+    // A help command, so that picocli doesn't require --metadata-store, which gen-doc doesn't use
+    @Command(name = "gen-doc", description = "Generate documents of metadata", helpCommand = true)
     static class GenDoc implements Callable<Integer> {
         @Spec
         private CommandSpec spec;
@@ -189,7 +223,11 @@ public class MetadataTool {
         }
     }
 
+    static CommandLine newCommandLine() {
+        return new CommandLine(new MetadataTool()).setExpandAtFiles(false);
+    }
+
     public static void main(String[] args) {
-        System.exit(new CommandLine(new MetadataTool()).execute(args));
+        System.exit(newCommandLine().execute(args));
     }
 }

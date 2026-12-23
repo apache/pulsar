@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.tools;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import io.oxia.testcontainers.OxiaContainer;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
@@ -27,19 +28,21 @@ import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.pulsar.metadata.BaseMetadataStoreTest;
+import org.apache.pulsar.metadata.OxiaTestServer;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
+import org.apache.pulsar.metadata.api.Option;
 import org.testng.annotations.Test;
-import picocli.CommandLine;
 
 public class MetadataToolTest extends BaseMetadataStoreTest {
 
     private static int run(StringWriter out, String... args) {
-        return new CommandLine(new MetadataTool()).setOut(new PrintWriter(out, true)).execute(args);
+        return MetadataTool.newCommandLine().setOut(new PrintWriter(out, true)).execute(args);
     }
 
     @Test(dataProvider = "impl")
@@ -76,6 +79,44 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
         }
     }
 
+    @Test(dataProvider = "impl")
+    public void testPutFromRelativeFile(String provider, Supplier<String> urlSupplier) throws Exception {
+        String url = urlSupplier.get();
+        Path dir = Files.createTempDirectory("metadata-tool");
+        Path file = Files.writeString(dir.resolve("value.txt"), "value");
+        System.setProperty(MetadataTool.WORKING_DIR_PROPERTY, dir.toString());
+        try (MetadataStore store = MetadataStoreFactory.create(url, MetadataStoreConfig.builder().build())) {
+            String key = newKey();
+
+            assertThat(run(new StringWriter(), "-md", url, "put", key, "-f", "value.txt"))
+                    .as(provider + ": put exit code").isZero();
+            assertThat(store.get(key).get(10, TimeUnit.SECONDS).orElseThrow().getValue())
+                    .as(provider + ": stored value").containsExactly("value".getBytes(UTF_8));
+        } finally {
+            System.clearProperty(MetadataTool.WORKING_DIR_PROPERTY);
+            Files.delete(file);
+            Files.delete(dir);
+        }
+    }
+
+    @Test(dataProvider = "impl")
+    public void testPutValueStartingWithAt(String provider, Supplier<String> urlSupplier) throws Exception {
+        String url = urlSupplier.get();
+        Path file = Files.createTempFile("metadata-tool", ".txt");
+        try (MetadataStore store = MetadataStoreFactory.create(url, MetadataStoreConfig.builder().build())) {
+            Files.writeString(file, "content");
+            String key = newKey();
+            String value = "@" + file;
+
+            assertThat(run(new StringWriter(), "-md", url, "put", key, value))
+                    .as(provider + ": put exit code").isZero();
+            assertThat(store.get(key).get(10, TimeUnit.SECONDS).orElseThrow().getValue())
+                    .as(provider + ": stored value").containsExactly(value.getBytes(UTF_8));
+        } finally {
+            Files.delete(file);
+        }
+    }
+
     @Test
     public void testPutRequiresValueOrFile() {
         assertThat(run(new StringWriter(), "-md", "memory:local", "put", newKey()))
@@ -91,6 +132,7 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
 
         assertThat(run(new StringWriter(), "-md", url, "get", key)).as(provider + ": get exit code").isEqualTo(1);
         assertThat(run(new StringWriter(), "-md", url, "delete", key)).as(provider + ": delete exit code").isEqualTo(1);
+        assertThat(run(new StringWriter(), "-md", url, "scan", key)).as(provider + ": scan exit code").isEqualTo(1);
     }
 
     @Test(dataProvider = "impl")
@@ -121,6 +163,12 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
         }
     }
 
+    @Test
+    public void testDeleteRecursiveRoot() {
+        assertThat(run(new StringWriter(), "-md", "memory:local", "delete", "-r", "/"))
+                .as("delete exit code").isEqualTo(2);
+    }
+
     @Test(dataProvider = "impl")
     public void testScan(String provider, Supplier<String> urlSupplier) throws Exception {
         String url = urlSupplier.get();
@@ -149,7 +197,8 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
             StringWriter out = new StringWriter();
             assertThat(run(out, "-md", url, "scan", "--values", key)).as(provider + ": scan exit code").isZero();
             assertThat(out.toString().lines()).as(provider + ": scan output")
-                    .containsExactly(key, "", key + "/1", "v1", key + "/2", "v2", key + "/3", "", key + "/3/1", "v31");
+                    .containsExactly(key, "", "", key + "/1", "v1", "", key + "/2", "v2", "", key + "/3", "", "",
+                            key + "/3/1", "v31", "");
         }
     }
 
@@ -174,11 +223,61 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
             ByteArrayOutputStream baoStream = new ByteArrayOutputStream();
             System.setOut(new PrintStream(baoStream));
 
-            assertThat(run(new StringWriter(), "-md", "memory:local", "gen-doc")).as("gen-doc exit code").isZero();
+            assertThat(run(new StringWriter(), "gen-doc")).as("gen-doc exit code").isZero();
             assertThat(baoStream.toString()).contains("## get", "## put", "## delete", "## scan",
                     "-md, --metadata-store", "-r, --recursive", "-f, --file", "--values");
+            assertThat(run(new StringWriter(), "get", newKey())).as("get exit code without --metadata-store")
+                    .isEqualTo(2);
         } finally {
             System.setOut(oldStream);
+        }
+    }
+
+    @Test
+    public void testPartitionKey() throws Exception {
+        try (OxiaContainer oxiaServer = OxiaTestServer.start(3)) {
+            String url = "oxia://" + oxiaServer.getServiceAddress();
+            try (MetadataStore store = MetadataStoreFactory.create(url, MetadataStoreConfig.builder().build())) {
+                String partitionKey = "pk";
+                Set<Option> options = Set.of(new Option.PartitionKey(partitionKey));
+                String key;
+                String path;
+                // Until neither the path nor its parent hashes to the shard of the partition key: only the key
+                // finds the record, and a delete with the key misses the parent, which the store writes without it
+                do {
+                    key = newKey();
+                    path = key + "/record";
+                    store.put(path, "value".getBytes(UTF_8), Optional.empty(), options).get(10, TimeUnit.SECONDS);
+                } while (store.get(path).get(10, TimeUnit.SECONDS).isPresent()
+                        || store.get(key, options).get(10, TimeUnit.SECONDS).isPresent());
+
+                StringWriter out = new StringWriter();
+                assertThat(run(out, "-md", url, "get", "--partition-key", partitionKey, path))
+                        .as("get exit code").isZero();
+                assertThat(out.toString()).as("get output").isEqualTo("value" + System.lineSeparator());
+
+                out = new StringWriter();
+                assertThat(run(out, "-md", url, "scan", "--values", "--partition-key", partitionKey, key))
+                        .as("scan exit code").isZero();
+                assertThat(out.toString().lines()).as("scan output").containsExactly(key, "", "", path, "value", "");
+
+                assertThat(run(new StringWriter(), "-md", url, "put", "--partition-key", partitionKey, path, "new"))
+                        .as("put exit code").isZero();
+                assertThat(store.get(path, options).get(10, TimeUnit.SECONDS).orElseThrow().getValue())
+                        .as("stored value").containsExactly("new".getBytes(UTF_8));
+                assertThat(store.get(path).get(10, TimeUnit.SECONDS)).as("record on the shard of the path").isEmpty();
+
+                assertThat(run(new StringWriter(), "-md", url, "delete", "--partition-key", partitionKey, path))
+                        .as("delete exit code").isZero();
+                assertThat(store.get(path, options).get(10, TimeUnit.SECONDS)).as("deleted value").isEmpty();
+
+                store.put(path, "value".getBytes(UTF_8), Optional.empty(), options).get(10, TimeUnit.SECONDS);
+                assertThat(run(new StringWriter(), "-md", url, "delete", "-r", "--partition-key", partitionKey, key))
+                        .as("recursive delete exit code").isZero();
+                assertThat(store.get(path, options).get(10, TimeUnit.SECONDS)).as("recursively deleted value")
+                        .isEmpty();
+                assertThat(store.get(key).get(10, TimeUnit.SECONDS)).as("recursively deleted parent").isEmpty();
+            }
         }
     }
 }
