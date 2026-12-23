@@ -1922,4 +1922,59 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
             resumeBookie.countDown();
         }
     }
+
+    @Test(timeOut = 60000)
+    public void testOpeningShadowLedgerDoesNotFenceSourceLedger() throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerConfig config = defaultConfig().setEnsembleSize(2).setWriteQuorumSize(2).setAckQuorumSize(2);
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open("shadow-fence-source", config);
+        source.addEntry("entry-0".getBytes());
+        source.addEntry("entry-1".getBytes());
+        long activeLedgerId = source.currentLedger.getId();
+
+        ManagedLedgerConfig shadowConfig =
+                defaultConfig().setEnsembleSize(2).setWriteQuorumSize(2).setAckQuorumSize(2);
+        shadowConfig.setShadowSourceName("shadow-fence-source");
+        shadowConfig.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ManagedLedger shadow = factory.open("shadow-fence-shadow", shadowConfig);
+        assertLedgerNotClosed(activeLedgerId);
+        Position position = source.addEntry("entry-2".getBytes());
+        assertThat(position).as("The source keeps writing to its active ledger")
+                .isEqualTo(PositionFactory.create(activeLedgerId, 2));
+
+        // The shadow follows the source within the ledger that was active when the shadow was opened
+        CompletableFuture<Position> shadowAdd = new CompletableFuture<>();
+        shadow.asyncAddEntry("entry-2".getBytes(), new AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                shadowAdd.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                shadowAdd.completeExceptionally(exception);
+            }
+        }, position);
+        assertThat(shadowAdd.get(10, TimeUnit.SECONDS)).isEqualTo(position);
+        ManagedCursor cursor = shadow.openCursor("cursor", InitialPosition.Earliest);
+        List<String> shadowEntries = new ArrayList<>();
+        while (cursor.hasMoreEntries()) {
+            for (Entry entry : cursor.readEntries(10)) {
+                shadowEntries.add(new String(entry.getDataAndRelease()));
+            }
+        }
+        assertThat(shadowEntries).containsExactly("entry-0", "entry-1", "entry-2");
+
+        // The stored metadata of the shadow lists the ledgers of the source also without the shadow source config
+        shadow.close();
+        factory.open("shadow-fence-shadow", config);
+        assertLedgerNotClosed(activeLedgerId);
+        assertThat(source.addEntry("entry-3".getBytes())).isEqualTo(PositionFactory.create(activeLedgerId, 3));
+    }
+
+    private void assertLedgerNotClosed(long ledgerId) throws Exception {
+        assertThat(bkc.getLedgerManager().readLedgerMetadata(ledgerId).get(10, TimeUnit.SECONDS).getValue().isClosed())
+                .as("Ledger %s is closed in BookKeeper", ledgerId).isFalse();
+    }
 }

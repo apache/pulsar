@@ -678,8 +678,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
                     log.debug().attr("ledgerId", id).log("Opening ledger");
                     mbean.startDataLedgerOpenOp();
+                    // Recovery fences the ledger and closes it in the metadata. The last ledger of a managed ledger
+                    // that doesn't own its ledgers can be the one that the source managed ledger is writing to.
                     bookKeeper.newOpenLedgerOp()
-                            .withRecovery(true)
+                            .withRecovery(ownsLedgerData())
                             .withLedgerId(id)
                             .withDigestType(config.getDigestType())
                             .withPassword(config.getPassword())
