@@ -350,7 +350,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                     try {
                         T existingValue = serde.deserialize(path, res.getValue(), res.getStat());
                         // Not all lock values implement equals(). Without comparing the content, our own lock would be
-                        // recreated each time, and the notification of its deletion would revalidate it again.
+                        // written again each time, even if nothing changed.
                         sameValue = newValue.equals(existingValue) || (res.getStat().isCreatedBySelf()
                                 && Arrays.equals(serde.serialize(path, newValue), res.getValue()));
                     } catch (Throwable t) {
@@ -397,14 +397,12 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                         }
 
                         // At this point our session holds the lock with a value different to what we
-                        // expect, so we can recreate it.
-                        return store.delete(path, Optional.of(res.getStat().getVersion()))
-                                .thenRun(() ->
-                                    // Reset the expectation that the key is not there anymore
-                                    setVersion(-1L)
-                                )
-                                .thenCompose(__ -> acquireWithNoRevalidation(newValue))
-                                .thenRun(() -> log.info().attr("path", path).log("Successfully re-acquired lock"));
+                        // expect. Write our value in place: if the node was deleted and created again, others
+                        // would see the lock disappear. If the node changes before the write, it's checked again.
+                        version = res.getStat().getVersion();
+                        return acquire(newValue)
+                                .thenRun(() -> log.info().attr("path", path)
+                                        .log("Successfully updated the value of the lock"));
                     }
                 });
     }

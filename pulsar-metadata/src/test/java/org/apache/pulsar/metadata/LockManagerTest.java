@@ -494,6 +494,63 @@ public class LockManagerTest extends BaseMetadataStoreTest {
         assertFalse(lock.getLockExpiredFuture().isDone());
     }
 
+    @Test
+    public void changedValueIsWrittenWithoutRecreatingTheLockAfterReconnection() throws Exception {
+        AtomicBoolean revalidating = new AtomicBoolean();
+        AtomicBoolean deleteBeforeNextPut = new AtomicBoolean();
+        @Cleanup
+        FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(new ZKMetadataStore(
+                zks.getConnectionString(), MetadataStoreConfig.builder().build(), true)) {
+            @Override
+            public CompletableFuture<Void> sync(String path) {
+                revalidating.set(true);
+                return super.sync(path);
+            }
+
+            @Override
+            public CompletableFuture<Stat> put(String path, byte[] value, Optional<Long> expectedVersion,
+                                               Set<Option> opts) {
+                if (deleteBeforeNextPut.compareAndSet(true, false)) {
+                    return delete(path, Optional.empty())
+                            .thenCompose(__ -> super.put(path, value, expectedVersion, opts));
+                }
+                return super.put(path, value, expectedVersion, opts);
+            }
+        };
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(store);
+        @Cleanup
+        LockManager<ValueWithoutEquals> lockManager = coordinationService.getLockManager(ValueWithoutEquals.class);
+
+        String key = newKey();
+        ValueWithoutEquals value = new ValueWithoutEquals();
+        ResourceLock<ValueWithoutEquals> lock = lockManager.acquireLock(key, value).join();
+        Stat stat = store.get(key).join().orElseThrow().getStat();
+
+        // The simple load manager changes parts of the load report that its lock still holds
+        value.broker = "changed";
+        store.triggerSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().untilTrue(revalidating);
+        // Runs after the revalidation that the reconnection started
+        lock.validate().join();
+
+        GetResult updated = store.get(key).join().orElseThrow();
+        assertEquals(new String(updated.getValue(), StandardCharsets.UTF_8), "{\"broker\":\"changed\"}");
+        // A recreated node would start at the first version again
+        assertEquals(updated.getStat().getVersion(), stat.getVersion() + 1);
+        assertEquals(updated.getStat().getCreationTimestamp(), stat.getCreationTimestamp());
+        assertFalse(lock.getLockExpiredFuture().isDone());
+
+        // If the node disappears between the read and the write, the lock is acquired again
+        value.broker = "changed again";
+        deleteBeforeNextPut.set(true);
+        lock.validate().join();
+        GetResult reacquired = store.get(key).join().orElseThrow();
+        assertEquals(new String(reacquired.getValue(), StandardCharsets.UTF_8), "{\"broker\":\"changed again\"}");
+        assertTrue(reacquired.getStat().isCreatedBySelf());
+        assertFalse(lock.getLockExpiredFuture().isDone());
+    }
+
     @Test(dataProvider = "impl")
     public void releaseWaitsForUpdateInFlight(String provider, Supplier<String> urlSupplier) throws Exception {
         if (provider.equals("ZooKeeper")) {
