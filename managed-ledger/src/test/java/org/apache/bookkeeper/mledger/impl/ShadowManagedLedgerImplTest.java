@@ -334,6 +334,13 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         }
         assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
         assertEquals(ledgerIds(shadow), ledgerIds(source));
+
+        // The shadow stops following the source also when its deletion fails
+        Set<Long> ledgerIdsAfterFailure = ledgerIds(shadow);
+        rollOverToNewLedger(source);
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIdsAfterFailure,
+                        "The shadow still watches the source after its deletion failed"));
     }
 
     @Test
