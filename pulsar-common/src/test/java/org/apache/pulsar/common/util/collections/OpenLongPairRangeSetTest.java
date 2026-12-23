@@ -589,4 +589,38 @@ public class OpenLongPairRangeSetTest {
         assertNull(set.rangeContaining(1, -2));
         assertEquals(set.rangeContaining(1, 0), Range.closed(new LongPair(1, 0), new LongPair(1, 5)));
     }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddEmptyRangeIsNoOp(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 5, 1, 5);
+        assertTrue(set.isEmpty());
+        assertEquals(set.size(), 0);
+        assertNull(set.firstRange());
+        assertNull(set.lastRange());
+        assertNull(set.span());
+
+        Range<LongPair> expected = Range.openClosed(new LongPair(2, -1), new LongPair(2, 0));
+        set.addOpenClosed(2, -1, 2, 0);
+        assertOnlyRange(set, expected);
+
+        // empty ranges on a new key after the existing range, and on the key of the existing range
+        set.addOpenClosed(3, 5, 3, 5);
+        set.addOpenClosed(2, 7, 2, 7);
+        assertOnlyRange(set, expected);
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddRangeWithLowerValueAboveUpperValueIsNoOp(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 10, 1, 5);
+        assertTrue(set.isEmpty());
+        assertNull(set.firstRange());
+        assertNull(set.lastRange());
+        assertNull(set.span());
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddRangeWithEqualValuesOfDifferentKeys(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 5, 2, 5);
+        assertOnlyRange(set, Range.openClosed(new LongPair(2, -1), new LongPair(2, 5)));
+    }
 }
