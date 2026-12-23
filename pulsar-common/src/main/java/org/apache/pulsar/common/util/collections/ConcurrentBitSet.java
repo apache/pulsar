@@ -278,21 +278,20 @@ public class ConcurrentBitSet extends BitSet {
 
     @Override
     public void set(int bitIndex, boolean value) {
-        long stamp = rwLock.writeLock();
-        try {
-            super.set(bitIndex, value);
-        } finally {
-            rwLock.unlockWrite(stamp);
+        // Both boolean overloads delegate to methods that already acquire the non-reentrant write lock.
+        if (value) {
+            set(bitIndex);
+        } else {
+            clear(bitIndex);
         }
     }
 
     @Override
     public void set(int fromIndex, int toIndex, boolean value) {
-        long stamp = rwLock.writeLock();
-        try {
-            super.set(fromIndex, toIndex, value);
-        } finally {
-            rwLock.unlockWrite(stamp);
+        if (value) {
+            set(fromIndex, toIndex);
+        } else {
+            clear(fromIndex, toIndex);
         }
     }
 
