@@ -654,6 +654,29 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         assertThat(store.getTxnMetaMap().values()).allSatisfy(txn -> assertThat(txn.getRight()).hasSize(1));
     }
 
+    @Test
+    public void testRecoveryFailsWhenLogIsClosedWhileWaitingToRetryRead() throws Exception {
+        ManagedLedgerFactoryConfig factoryConf = new ManagedLedgerFactoryConfig();
+        factoryConf.setMaxCacheSize(0);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConf);
+        writeTransactionInNewLedger(factory);
+
+        MLTransactionMetadataStore store = openStore(factory);
+        AtomicInteger failedReads = failReadsOfLedger(ledgerIdAt(store, 0), Integer.MAX_VALUE,
+                BKException.create(BKException.Code.BookieHandleNotAvailableException));
+        CompletableFuture<TransactionMetadataStore> init = store.init(new TransactionRecoverTrackerImpl());
+        // The replay waits for about 400 ms after the third failure.
+        Awaitility.await().until(() -> failedReads.get() >= 3);
+        // The managed ledger factory does this when the broker shuts down.
+        store.getManagedLedger().close();
+
+        assertThat(init).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(ManagedLedgerException.class);
+        assertThat(store.getState()).isEqualTo(TransactionMetadataStoreState.State.Close);
+    }
+
     private MLTransactionMetadataStore openStore(ManagedLedgerFactory factory) throws Exception {
         TransactionCoordinatorID transactionCoordinatorID = new TransactionCoordinatorID(1);
         ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();

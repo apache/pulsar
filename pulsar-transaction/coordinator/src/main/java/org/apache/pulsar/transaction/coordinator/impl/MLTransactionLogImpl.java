@@ -252,7 +252,9 @@ public class MLTransactionLogImpl implements TransactionLog {
         public void start() {
             ManagedLedgerException readFailure;
             while ((readFailure = replayUntilReadFailure()) != null) {
-                if (!canRetryRead(readFailure) || !waitBeforeReadRetry()) {
+                // The cursor is closed after the wait if the broker shut down meanwhile. Another read would then end
+                // the replay as complete, and nobody would close the store.
+                if (!canRetryRead(readFailure) || !waitBeforeReadRetry() || cursor.isClosed()) {
                     transactionLogReplayCallback.replayFailed(readFailure);
                     return;
                 }
