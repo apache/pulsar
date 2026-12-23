@@ -418,6 +418,13 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                                     .setSize(lh.getLength())
                                     .setTimestamp(clock.millis());
                             synchronized (ShadowManagedLedgerImpl.this) {
+                                // Source updates that arrive before a new ledger is opened open it again. Don't switch
+                                // to a handle that has no more entries than already counted: it can be behind them.
+                                if (currentLedger != null && currentLedger.getId() == lastLedgerId
+                                        && info.getEntries() <= currentLedgerEntries) {
+                                    lh.closeAsync();
+                                    return;
+                                }
                                 currentLedger = lh;
                                 putLedgerInfo(info);
                             }

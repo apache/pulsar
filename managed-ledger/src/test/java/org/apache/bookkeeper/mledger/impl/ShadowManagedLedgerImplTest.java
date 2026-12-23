@@ -30,6 +30,8 @@ import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
@@ -41,13 +43,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.PulsarMockBookKeeper;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -842,6 +848,10 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         trim.get(5, TimeUnit.SECONDS);
         assertCounters(shadow, 1, 10, 1, 10);
 
+        // A lagging replicator sends an entry of a ledger that the shadow has trimmed
+        replicate(shadow, PositionFactory.create(source.ledgers.firstKey(), 0), 10);
+        assertCounters(shadow, 1, 10, 1, 10);
+
         // The next source update still lists the ledgers that only the shadow has trimmed
         source.addEntry(new byte[10]);
         source.addEntry(new byte[10]);
@@ -849,5 +859,87 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             assertEquals(ledgerIds(shadow), ledgerIds(source));
             assertCounters(shadow, 1, 10, 7, 70);
         });
+    }
+
+    /**
+     * An open of a source ledger by the shadow. It stays in progress until the test completes it.
+     */
+    private record HeldOpen(LedgerHandle handle, CompletableFuture<ReadHandle> result) {
+        /**
+         * Completes the open with a handle that reports the given number of 10-byte entries. The last add confirmed of
+         * a handle that is opened without recovery can be behind the entries of the ledger.
+         */
+        void complete(int entries) {
+            doReturn(entries - 1L).when(handle).getLastAddConfirmed();
+            doReturn(entries * 10L).when(handle).getLength();
+            result.complete(handle);
+        }
+    }
+
+    private static BlockingQueue<HeldOpen> holdLedgerOpens(PulsarMockBookKeeper spiedBookKeeper) {
+        BlockingQueue<HeldOpen> opens = new LinkedBlockingQueue<>();
+        doAnswer(newOpen -> {
+            OpenBuilder builder = spy((OpenBuilder) newOpen.callRealMethod());
+            doAnswer(execute -> ((CompletableFuture<?>) execute.callRealMethod()).thenCompose(handle -> {
+                HeldOpen open = new HeldOpen(spy((LedgerHandle) handle), new CompletableFuture<>());
+                opens.add(open);
+                return open.result();
+            })).when(builder).execute();
+            return builder;
+        }).when(spiedBookKeeper).newOpenLedgerOp();
+        return opens;
+    }
+
+    private static HeldOpen nextOpen(BlockingQueue<HeldOpen> opens, long ledgerId) throws Exception {
+        HeldOpen open = opens.poll(5, TimeUnit.SECONDS);
+        assertNotNull(open);
+        assertEquals(open.handle().getId(), ledgerId);
+        return open;
+    }
+
+    @Test(timeOut = 30000)
+    public void testShadowCountsSourceLedgerOpenedSeveralTimes() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithOneEntry("source_opened_again");
+        PulsarMockBookKeeper shadowBk = spy(bkc);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory =
+                new ManagedLedgerFactoryImpl(metadataStore, shadowBk);
+        ShadowManagedLedgerImpl shadow = (ShadowManagedLedgerImpl)
+                shadowFactory.open("shadow_opened_again", shadowConfig(source.getName()));
+        BlockingQueue<HeldOpen> opens = holdLedgerOpens(shadowBk);
+
+        // Every source update that the shadow gets before it has opened the new ledger opens that ledger again
+        source.addEntry(new byte[10]);
+        source.addEntry(new byte[10]);
+        Position firstOfNewLedger = source.addEntry(new byte[10]);
+        assertEquals(firstOfNewLedger.getEntryId(), 0);
+        HeldOpen firstOpen = nextOpen(opens, firstOfNewLedger.getLedgerId());
+        source.setProperty("update", "1");
+        HeldOpen secondOpen = nextOpen(opens, firstOfNewLedger.getLedgerId());
+        source.setProperty("update", "2");
+        HeldOpen thirdOpen = nextOpen(opens, firstOfNewLedger.getLedgerId());
+
+        firstOpen.complete(0);
+        awaitExecutorTasks(shadow);
+        assertSame(shadow.currentLedger, firstOpen.handle());
+        assertCounters(shadow, 0, 0, 3, 30);
+        replicate(shadow, firstOfNewLedger, 10);
+        assertCounters(shadow, 1, 10, 4, 40);
+
+        // This handle doesn't include the replicated entry yet
+        secondOpen.complete(0);
+        awaitExecutorTasks(shadow);
+        assertCounters(shadow, 1, 10, 4, 40);
+        assertEquals(shadow.getLastConfirmedEntry(), firstOfNewLedger);
+        assertSame(shadow.currentLedger, firstOpen.handle());
+        verify(secondOpen.handle()).closeAsync();
+
+        // This handle includes an entry that is not replicated yet
+        Position secondOfNewLedger = source.addEntry(new byte[10]);
+        thirdOpen.complete(2);
+        awaitExecutorTasks(shadow);
+        assertCounters(shadow, 2, 20, 5, 50);
+        assertEquals(shadow.getLastConfirmedEntry(), secondOfNewLedger);
+        replicate(shadow, secondOfNewLedger, 10);
+        assertCounters(shadow, 2, 20, 5, 50);
     }
 }
