@@ -27,11 +27,13 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -39,6 +41,8 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option.VerifyPublication;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.CreateOption;
+import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.zookeeper.AsyncCallback.DataCallback;
 import org.apache.zookeeper.AsyncCallback.MultiCallback;
 import org.apache.zookeeper.AsyncCallback.StatCallback;
@@ -47,6 +51,7 @@ import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.KeeperException.Code;
 import org.apache.zookeeper.MockZooKeeper;
 import org.apache.zookeeper.Op;
+import org.apache.zookeeper.ZooDefs.OpCode;
 import org.apache.zookeeper.ZooKeeper;
 import org.testng.annotations.Test;
 
@@ -74,6 +79,126 @@ public class ZKMetadataStoreTest {
                     callback.processResult(Code.CONNECTIONLOSS.intValue(), path, ctx, null), invocation.getArgument(2));
             return null;
         }).doAnswer(delegatesTo(server)).when(client).multi(any(), any(MultiCallback.class), any());
+    }
+
+    /** Runs an action once the server has applied the next delete, and then reports a connection loss for it. */
+    private static void loseNextDeleteResponse(ZooKeeper client, ZooKeeper server, Runnable beforeLoss) {
+        var lose = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            Iterable<Op> ops = invocation.getArgument(0);
+            MultiCallback callback = invocation.getArgument(1);
+            boolean lost = ops.iterator().next().getType() == OpCode.delete && lose.compareAndSet(true, false);
+            server.multi(ops, !lost ? callback : (rc, path, ctx, results) -> {
+                beforeLoss.run();
+                callback.processResult(Code.CONNECTIONLOSS.intValue(), path, ctx, null);
+            }, invocation.getArgument(2));
+            return null;
+        }).when(client).multi(any(), any(MultiCallback.class), any());
+    }
+
+    @Test(timeOut = 30_000)
+    public void lockReleaseRetriedAfterConnectionLossKeepsTheLockOfTheNewOwner() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        try (var server = new TestZKServer();
+             var newOwner = new ZKMetadataStore(server.getConnectionString(), config, false);
+             var connected = new ZKMetadataStore(server.getConnectionString(), config, false)) {
+            var zk = (PulsarZooKeeperClient) connected.getZkClient();
+            PulsarZooKeeperClient client = mock(PulsarZooKeeperClient.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client, config);
+                 var service = new CoordinationServiceImpl(store)) {
+                String path = "/lock";
+                byte[] value = "\"new-owner\"".getBytes(StandardCharsets.UTF_8);
+                var lock = service.getLockManager(String.class).acquireLock(path, "old-owner").join();
+                loseNextDeleteResponse(client, zk, () -> newOwner.put(path, value, Optional.of(-1L),
+                        EnumSet.of(CreateOption.Ephemeral)).join());
+
+                lock.release().join();
+
+                assertThat(lock.getLockExpiredFuture()).isCompleted();
+                var node = newOwner.get(path).join();
+                assertThat(node).as("lock of the new owner").isPresent();
+                assertThat(node.get().getValue()).isEqualTo(value);
+                assertThat(node.get().getStat().isCreatedBySelf()).isTrue();
+            }
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void deleteRetriedAfterConnectionLossRemovesOnlyTheNodeItWasSentFor() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        try (var server = new TestZKServer();
+             var other = new ZKMetadataStore(server.getConnectionString(), config, false);
+             var connected = new ZKMetadataStore(server.getConnectionString(), config, false)) {
+            var zk = (PulsarZooKeeperClient) connected.getZkClient();
+            PulsarZooKeeperClient client = mock(PulsarZooKeeperClient.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client, config)) {
+                byte[] value = "value".getBytes(StandardCharsets.UTF_8);
+
+                // The delete was applied, and another session created the node again and updated it to the same version
+                String replaced = "/replaced";
+                store.put(replaced, value, Optional.of(-1L)).join();
+                store.put(replaced, value, Optional.of(0L)).join();
+                loseNextDeleteResponse(client, zk, () -> other.put(replaced, value, Optional.of(-1L))
+                        .thenCompose(__ -> other.put(replaced, value, Optional.of(0L))).join());
+                assertThatThrownBy(() -> store.delete(replaced, Optional.of(1L)).join())
+                        .hasCauseInstanceOf(MetadataStoreException.NotFoundException.class);
+                assertThat(other.get(replaced).join()).isPresent();
+
+                // The delete was applied, and nobody created the node again
+                String deleted = "/deleted";
+                store.put(deleted, value, Optional.of(-1L)).join();
+                loseNextDeleteResponse(client, zk, () -> { });
+                assertThatThrownBy(() -> store.delete(deleted, Optional.of(0L)).join())
+                        .hasCauseInstanceOf(MetadataStoreException.NotFoundException.class);
+
+                // The delete was not applied, and another session updated the node. The first delete expects a version
+                // that the node doesn't have, so that it leaves the node as it is.
+                String updated = "/updated";
+                store.put(updated, value, Optional.of(-1L)).join();
+                other.put(updated, value, Optional.of(0L)).join();
+                loseNextDeleteResponse(client, zk, () -> { });
+                assertThatThrownBy(() -> store.delete(updated, Optional.of(0L)).join())
+                        .hasCauseInstanceOf(MetadataStoreException.BadVersionException.class);
+                assertThat(other.get(updated).join()).isPresent();
+            }
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void deleteThatDidNotReachTheServerIsRetriedUntilItIsApplied() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        try (var server = new TestZKServer();
+             var other = new ZKMetadataStore(server.getConnectionString(), config, false);
+             var connected = new ZKMetadataStore(server.getConnectionString(), config, false)) {
+            var zk = (PulsarZooKeeperClient) connected.getZkClient();
+            PulsarZooKeeperClient client = mock(PulsarZooKeeperClient.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client, config)) {
+                // Such as a lock of an earlier session, which its owner deletes after a restart
+                String path = "/node-of-another-session";
+                other.put(path, new byte[0], Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral)).join();
+                long version = store.get(path).join().orElseThrow().getStat().getVersion();
+                var lostRequests = new AtomicInteger();
+                // The connection drops for the delete, for the check that follows it, and for the read after the check
+                doAnswer(invocation -> {
+                    if (lostRequests.incrementAndGet() > 2) {
+                        return delegatesTo(zk).answer(invocation);
+                    }
+                    MultiCallback callback = invocation.getArgument(1);
+                    callback.processResult(Code.CONNECTIONLOSS.intValue(), path, invocation.getArgument(2), null);
+                    return null;
+                }).when(client).multi(any(), any(MultiCallback.class), any());
+                doAnswer(invocation -> {
+                    StatCallback callback = invocation.getArgument(2);
+                    callback.processResult(Code.CONNECTIONLOSS.intValue(), path, invocation.getArgument(3), null);
+                    lostRequests.incrementAndGet();
+                    return null;
+                }).doAnswer(delegatesTo(zk)).when(client).exists(eq(path), eq(false), any(StatCallback.class), any());
+
+                store.delete(path, Optional.of(version)).join();
+
+                assertThat(other.getZkClient().exists(path, false)).isNull();
+            }
+        }
     }
 
     @Test(timeOut = 30_000)
