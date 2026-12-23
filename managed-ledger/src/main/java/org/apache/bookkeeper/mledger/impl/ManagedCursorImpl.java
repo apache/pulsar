@@ -4138,55 +4138,82 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         ledger.getStore().asyncUpdateCursorInfo(ledger.getName(), name, cursorInfo, lastCursorLedgerStat,
                 new MetaStoreCallback<Void>() {
+                    private volatile boolean confirmed;
+
                     @Override
                     public void operationComplete(Void result, Stat stat) {
+                        confirmed = true;
                         updateCursorLedgerStat(cursorInfo, stat);
                         updateIdlePersisted(lastActiveToPersist);
                         callback.operationComplete(result, stat);
                     }
 
                     @Override
-                    public void operationFailed(MetaStoreException topLevelException) {
-                        if (topLevelException instanceof MetaStoreException.BadVersionException) {
-                            log.warn()
-                                    .exceptionMessage(topLevelException)
-                                    .log("Failed to update cursor metadata due to version conflict");
-                            // it means previous owner of the ml might have updated the version incorrectly. So, check
-                            // the ownership and refresh the version again.
-                            if (ledger.mlOwnershipChecker != null) {
-                                ledger.mlOwnershipChecker.get().whenComplete((hasOwnership, t) -> {
-                                    if (t == null && hasOwnership) {
-                                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name,
-                                                new MetaStoreCallback<>() {
-                                                    @Override
-                                                    public void operationComplete(ManagedCursorInfo info, Stat stat) {
-                                                        updateCursorLedgerStat(info, stat);
-                                                        // fail the top level call so that the caller can retry
-                                                        callback.operationFailed(topLevelException);
-                                                    }
-
-                                                    @Override
-                                                    public void operationFailed(MetaStoreException e) {
-                                                        log.debug()
-                                                                .attr("errorMessage", e.getMessage())
-                                                                .log("Failed to refresh cursor metadata-version");
-                                                        // fail the top level call so that the caller can retry
-                                                        callback.operationFailed(topLevelException);
-                                                    }
-                                                });
-                                    } else {
-                                        // fail the top level call so that the caller can retry
-                                        callback.operationFailed(topLevelException);
-                                    }
-                                });
-                            } else {
-                                callback.operationFailed(topLevelException);
-                            }
-                        } else {
-                            callback.operationFailed(topLevelException);
+                    public void operationFailed(MetaStoreException e) {
+                        if (confirmed) {
+                            // The store also reports an exception thrown by operationComplete here. Reading the write
+                            // back would complete the callback a second time.
+                            callback.operationFailed(e);
+                            return;
                         }
+                        // A failed response does not prove that the store did not commit the write.
+                        reconcilePositionWrite(cursorInfo, lastCursorLedgerStat, lastActiveToPersist, e, callback);
                     }
                 });
+    }
+
+    /**
+     * Completes a position write to the cursor z-node that the store reported as failed. If the z-node holds this
+     * write, it is durable and the next recovery starts from it, so the write succeeded. Otherwise, it fails with the
+     * original error.
+     */
+    private void reconcilePositionWrite(ManagedCursorInfo attempted, Stat expectedStat, long lastActiveToPersist,
+                                        MetaStoreException originalError, MetaStoreCallback<Void> callback) {
+        // Read first: the ownership may move between the check and the read.
+        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+            @Override
+            public void operationComplete(ManagedCursorInfo current, Stat stat) {
+                // MetaStoreImpl stamps a publication ID on every cursor write, which identifies this attempt.
+                boolean committed = !attempted.getPublication().isEmpty()
+                        && attempted.getPublication().equals(current.getPublication());
+                if (committed) {
+                    // Like a successful response, this doesn't depend on the ownership: the write is already durable.
+                    if (adoptCursorInfoIfNotOlder(current, stat, expectedStat)) {
+                        deleteUnreferencedRetainedCursorLedgers(current, stat);
+                        updateIdlePersisted(lastActiveToPersist);
+                    }
+                    callback.operationComplete(null, stat);
+                    return;
+                }
+                if (!(originalError instanceof MetaStoreException.BadVersionException)) {
+                    callback.operationFailed(originalError);
+                    return;
+                }
+                log.warn()
+                        .exceptionMessage(originalError)
+                        .log("Failed to update cursor metadata due to version conflict");
+                if (ledger.mlOwnershipChecker == null) {
+                    callback.operationFailed(originalError);
+                    return;
+                }
+                // it means previous owner of the ml might have updated the version incorrectly. So, check
+                // the ownership and refresh the version again.
+                FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((hasOwnership, t) -> {
+                    if (t == null && Boolean.TRUE.equals(hasOwnership)
+                            && adoptCursorInfoIfNotOlder(current, stat, expectedStat)) {
+                        deleteUnreferencedRetainedCursorLedgers(current, stat);
+                    }
+                    // fail the top level call so that the caller can retry
+                    callback.operationFailed(originalError);
+                });
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException readError) {
+                log.debug().exceptionMessage(readError).log("Could not read back the cursor metadata");
+                callback.operationFailed(originalError);
+            }
+        });
     }
 
     @Override

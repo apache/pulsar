@@ -21,11 +21,19 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
@@ -46,8 +54,11 @@ import org.apache.bookkeeper.mledger.proto.PositionInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
+import org.mockito.ArgumentMatchers;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -63,6 +74,14 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
     @DataProvider(name = "batchIndexPersistenceSettings")
     public Object[][] batchIndexPersistenceSettings() {
         return new Object[][] {{true, 0}, {false, 10000}};
+    }
+
+    @DataProvider(name = "errorsOfCommittedWrites")
+    public Object[][] errorsOfCommittedWrites() {
+        return new Object[][] {
+                {new MetadataStoreException("reply lost")},
+                // A client that retries after a lost reply conflicts with its own write.
+                {new MetadataStoreException.BadVersionException("retried after the reply was lost")}};
     }
 
     @Test(dataProvider = "successfulResetCases")
@@ -261,6 +280,75 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
         assertThat(seed.getBatchedEntryDeletionIndexInfosCount()).isEqualTo(2);
         assertBatchAck(seed.getBatchedEntryDeletionIndexInfoAt(0), resetPosition, 4L);
         assertBatchAck(seed.getBatchedEntryDeletionIndexInfoAt(1), laterBatch, 2L);
+    }
+
+    @Test(dataProvider = "errorsOfCommittedWrites")
+    public void testResetSucceedsWhenCommittedMetadataStoreFallbackReportsError(MetadataStoreException error)
+            throws Exception {
+        String ledgerName = "reset-committed-fallback-" + error.getClass().getSimpleName();
+        AtomicBoolean loseReply = new AtomicBoolean();
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doAnswer(invocation -> {
+            CompletableFuture<Stat> write = metadataStore.put(invocation.getArgument(0),
+                    invocation.getArgument(1), invocation.<Optional<Long>>getArgument(2),
+                    invocation.<Set<Option>>getArgument(3));
+            // The write commits either way.
+            return loseReply.getAndSet(false)
+                    ? write.thenCompose(stat -> CompletableFuture.failedFuture(error)) : write;
+        }).when(store).put(eq("/managed-ledgers/" + ledgerName + "/sub"), any(byte[].class), any(),
+                ArgumentMatchers.<Set<Option>>any());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl resettingFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) resettingFactory.open(ledgerName,
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 10);
+        cursor.markDelete(positions.get(0));
+
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        loseReply.set(true);
+        cursor.resetCursor(positions.get(6));
+
+        assertThat(loseReply).as("the reset used the metadata-store fallback").isFalse();
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(5));
+        assertThat(cursor.getReadPosition()).isEqualTo(positions.get(6));
+        // Recover from the stored snapshot before the cursor writes again.
+        ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(ledgerName).openCursor("sub");
+        assertThat(recovered.getReadPosition()).as("read position after recovery").isEqualTo(positions.get(6));
+        // The closing write succeeds only if the cursor knows the version of its committed write.
+        cursor.close();
+    }
+
+    @Test
+    public void testMetadataStoreFallbackCompletesOnceWhenCallbackThrows() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("fallback-throwing-callback",
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 3);
+        cursor.markDelete(positions.get(0));
+        AtomicInteger completions = new AtomicInteger();
+        CompletableFuture<Void> failed = new CompletableFuture<>();
+
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        cursor.asyncMarkDelete(positions.get(1), new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                completions.incrementAndGet();
+                throw new IllegalStateException("injected callback failure");
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                failed.complete(null);
+            }
+        }, null);
+
+        // The metadata store reports the exception of the callback as a failure of the write.
+        failed.get(5, TimeUnit.SECONDS);
+        assertThat(completions).hasValue(1);
+        assertThat(storedCursorInfo(ledger).getMarkDeleteEntryId()).as("the mark-delete used the fallback")
+                .isEqualTo(positions.get(1).getEntryId());
     }
 
     @Test(dataProvider = "batchIndexPersistenceSettings")
