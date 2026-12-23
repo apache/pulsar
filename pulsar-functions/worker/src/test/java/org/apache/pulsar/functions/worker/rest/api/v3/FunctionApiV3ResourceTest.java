@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -50,6 +51,7 @@ import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.SinkSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
@@ -472,13 +474,57 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
     }
 
+    @Test
+    public void testUpdateFunctionWithOnlyCustomSchemaOutputsChange() {
+        SinkSpec existing = mockedFunctionMetadata.getFunctionDetails().getSink();
+        existing.putSchemaProperties("a", "1");
+        existing.putSchemaProperties("b", "1");
+        existing.putConsumerProperties("c", "1");
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSchemaOutputs(Map.of(OUTPUT_TOPIC,
+                "{\"schemaProperties\":{\"a\":\"2\"},\"consumerProperties\":{\"c\":\"2\"}}"));
+
+        SinkSpec sink = updateAndGetDetails(update).getSink();
+        assertThat(sink.getSchemaPropertiesCount()).isEqualTo(2);
+        assertThat(sink.getSchemaProperties("a")).isEqualTo("2");
+        assertThat(sink.getSchemaProperties("b")).isEqualTo("1");
+        assertThat(sink.getConsumerPropertiesCount()).isEqualTo(1);
+        assertThat(sink.getConsumerProperties("c")).isEqualTo("2");
+    }
+
+    @Test
+    public void testUpdateFunctionWithUnchangedCustomSchemaOutputs() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().putSchemaProperties("a", "1");
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSchemaOutputs(Map.of(OUTPUT_TOPIC, "{\"schemaProperties\":{\"a\":\"1\"}}"));
+
+        assertThatThrownBy(() -> updateAndGetDetails(update))
+                .isInstanceOf(RestException.class)
+                .hasMessageContaining("Update contains no change");
+    }
+
+    @Test
+    public void testUpdateFunctionRejectsNullCustomSchemaOutputProperty() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().putSchemaProperties("a", "1");
+        FunctionConfig update = new FunctionConfig();
+        update.setCustomSchemaOutputs(Map.of(OUTPUT_TOPIC, "{\"schemaProperties\":{\"a\":null}}"));
+
+        assertThatThrownBy(() -> updateAndGetDetails(update))
+                .isInstanceOfSatisfying(RestException.class, e -> assertThat(e.getResponse().getStatus())
+                        .isEqualTo(Response.Status.BAD_REQUEST.getStatusCode()));
+    }
+
     private SourceSpec updateAndGetSource(FunctionConfig update) {
+        return updateAndGetDetails(update).getSource();
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
         updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
-        return metadata.getValue().getFunctionDetails().getSource();
+        return metadata.getValue().getFunctionDetails();
     }
 
     @Test

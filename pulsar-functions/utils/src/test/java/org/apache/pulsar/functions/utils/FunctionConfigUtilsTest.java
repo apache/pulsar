@@ -1045,4 +1045,80 @@ public class FunctionConfigUtilsTest {
         mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, createFunctionConfig());
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
     }
+
+    @DataProvider
+    public Object[][] customSchemaOutputUpdates() {
+        return new Object[][] {
+                {"test-output", "{\"schemaType\":\"AVRO\",\"schemaProperties\":{\"a\":\"2\"},"
+                        + "\"consumerProperties\":{\"c\":\"2\"}}", Map.of("a", "2", "b", "1"), Map.of("c", "2")},
+                {"test-output", "{\"schemaProperties\":{\"d\":\"2\"}}",
+                        Map.of("a", "1", "b", "1", "d", "2"), Map.of("c", "1")},
+                // A changed output topic keeps the existing properties
+                {"other-output", null, Map.of("a", "1", "b", "1"), Map.of("c", "1")},
+                {"other-output", "{\"schemaProperties\":{\"a\":\"2\"}}",
+                        Map.of("a", "2", "b", "1"), Map.of("c", "1")},
+        };
+    }
+
+    @Test(dataProvider = "customSchemaOutputUpdates")
+    public void testMergeCustomSchemaOutputs(String output, String customSchemaOutput,
+                                             Map<String, String> expectedSchemaProperties,
+                                             Map<String, String> expectedConsumerProperties) {
+        FunctionConfig existingConfig = createRegisteredConfigWithCustomSchemaOutput();
+        FunctionConfig update = createFunctionConfig();
+        update.setOutput(output);
+        if (customSchemaOutput != null) {
+            update.setCustomSchemaOutputs(Map.of(output, customSchemaOutput));
+        }
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        SinkSpec sinkSpec = FunctionConfigUtils.convert(mergedConfig).getSink();
+        Map<String, String> schemaProperties = new HashMap<>();
+        sinkSpec.forEachSchemaProperties(schemaProperties::put);
+        assertThat(schemaProperties).isEqualTo(expectedSchemaProperties);
+        Map<String, String> consumerProperties = new HashMap<>();
+        sinkSpec.forEachConsumerProperties(consumerProperties::put);
+        assertThat(consumerProperties).isEqualTo(expectedConsumerProperties);
+    }
+
+    @DataProvider
+    public Object[][] unchangedCustomSchemaOutputs() {
+        return new Object[][] {
+                {null},
+                {Map.of("test-output", "")},
+                {Map.of("test-output", "{\"schemaType\":\"AVRO\"}")},
+                {Map.of("test-output", "{\"consumerProperties\":{\"c\":\"1\"},"
+                        + "\"schemaProperties\":{\"b\":\"1\",\"a\":\"1\"}}")},
+        };
+    }
+
+    @Test(dataProvider = "unchangedCustomSchemaOutputs")
+    public void testMergeUnchangedCustomSchemaOutputs(Map<String, String> customSchemaOutputs) {
+        FunctionConfig existingConfig = createRegisteredConfigWithCustomSchemaOutput();
+        FunctionConfig update = new FunctionConfig();
+        update.setTenant(existingConfig.getTenant());
+        update.setNamespace(existingConfig.getNamespace());
+        update.setName(existingConfig.getName());
+        update.setCustomSchemaOutputs(customSchemaOutputs);
+
+        assertThat(FunctionConfigUtils.validateUpdate(existingConfig, update)).isEqualTo(existingConfig);
+    }
+
+    @Test(expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Incorrect custom schema outputs,Topic test-output ")
+    public void testMergeRejectsMalformedCustomSchemaOutput() {
+        FunctionConfig update = createFunctionConfig();
+        update.setCustomSchemaOutputs(Map.of("test-output", "{\"schemaProperties\":"));
+
+        FunctionConfigUtils.validateUpdate(createRegisteredConfigWithCustomSchemaOutput(), update);
+    }
+
+    private FunctionConfig createRegisteredConfigWithCustomSchemaOutput() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setCustomSchemaOutputs(Map.of("test-output",
+                "{\"schemaProperties\":{\"b\":\"1\",\"a\":\"1\"},\"consumerProperties\":{\"c\":\"1\"}}"));
+        return FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+    }
 }
