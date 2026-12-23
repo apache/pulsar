@@ -1080,9 +1080,20 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug("[{}][{}] Successfully reset subscription to position {}", topicName, subName,
                                     finalPosition);
                         }
-                        if (dispatcher != null) {
-                            dispatcher.cursorIsReset();
-                            dispatcher.afterAckMessages(null, finalPosition);
+                        try {
+                            pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
+                            if (dispatcher != null) {
+                                dispatcher.cursorIsReset();
+                                dispatcher.afterAckMessages(null, finalPosition);
+                            }
+                        } catch (RuntimeException e) {
+                            // The cursor has already persisted the reset. Release the fence even if
+                            // rebuilding pending acks or resuming the dispatcher fails.
+                            log.error("[{}][{}] Error while resetting cursor", topicName, subName, e);
+                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                            inProgressResetCursorFuture = null;
+                            future.completeExceptionally(new BrokerServiceException(e));
+                            return;
                         }
                         IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                         inProgressResetCursorFuture = null;
