@@ -150,6 +150,9 @@ public interface AsyncCallbacks {
         void deleteComplete(Object ctx);
 
         void deleteFailed(ManagedLedgerException exception, Object ctx);
+
+        default void deleteBatchComplete(Position position, Object ctx) {
+        }
     }
 
     interface TerminateCallback {

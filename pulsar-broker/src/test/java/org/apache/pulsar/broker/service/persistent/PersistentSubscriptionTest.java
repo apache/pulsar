@@ -48,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -55,6 +56,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainerImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -69,6 +71,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFence
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.GetStatsOptions;
+import org.apache.pulsar.broker.service.InMemoryRedeliveryTracker;
 import org.apache.pulsar.broker.service.PendingAcksMap;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -622,6 +625,121 @@ public class PersistentSubscriptionTest {
         positionsPair.add(new MutablePair(PositionFactory.create(2, 1), 0));
 
         persistentSubscription.transactionIndividualAcknowledge(txnID2, positionsPair);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRedeliveryCountCleanupRequiresSuccessfulWholeEntryAck() throws Exception {
+        InMemoryRedeliveryTracker tracker = new InMemoryRedeliveryTracker();
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(tracker).when(testDispatcher).getRedeliveryTracker();
+        persistentSubscription.dispatcher = testDispatcher;
+        Position partialAck = AckSetStateUtil.createPositionWithAckSet(2, 1, new long[] {6L});
+        Position wholeEntryAck = PositionFactory.create(2, 2);
+        tracker.incrementAndGetRedeliveryCount(partialAck);
+        tracker.incrementAndGetRedeliveryCount(wholeEntryAck);
+        List<AsyncCallbacks.DeleteCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(1));
+            return null;
+        }).when(cursorMock).asyncDelete(any(List.class), any(AsyncCallbacks.DeleteCallback.class), any());
+
+        CompletableFuture<Void> firstAck = persistentSubscription.acknowledgeMessageAsync(
+                List.of(partialAck, wholeEntryAck), AckType.Individual, Map.of());
+        assertThat(firstAck).isNotDone();
+        assertThat(tracker.getRedeliveryCount(2, 2)).isEqualTo(1);
+        callbacks.get(0).deleteComplete(null);
+        firstAck.get(5, TimeUnit.SECONDS);
+        assertThat(tracker.getRedeliveryCount(2, 1)).isEqualTo(1);
+        assertThat(tracker.getRedeliveryCount(2, 2)).isZero();
+
+        // A failed ACK must retain the count even if the cursor has already updated its in-memory state.
+        CompletableFuture<Void> failedAck = persistentSubscription.acknowledgeMessageAsync(
+                List.of(partialAck), AckType.Individual, Map.of());
+        doReturn(true).when(cursorMock).isMessageDeleted(partialAck);
+        callbacks.get(1).deleteFailed(new ManagedLedgerException("ACK failed"), null);
+        assertThat(failedAck).isCompletedExceptionally();
+        assertThat(tracker.getRedeliveryCount(2, 1)).isEqualTo(1);
+
+        // A whole-entry ACK clears the remaining tracker state.
+        CompletableFuture<Void> finalAck = persistentSubscription.acknowledgeMessageAsync(
+                List.of(PositionFactory.create(2, 1)), AckType.Individual, Map.of());
+        callbacks.get(2).deleteComplete(null);
+        finalAck.get(5, TimeUnit.SECONDS);
+        assertThat(tracker.getRedeliveryCount(2, 1)).isZero();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRedeliveryCountCleanupDoesNotUseLaterAckStateAfterFailure() throws Exception {
+        InMemoryRedeliveryTracker tracker = new InMemoryRedeliveryTracker();
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(tracker).when(testDispatcher).getRedeliveryTracker();
+        persistentSubscription.dispatcher = testDispatcher;
+        Position firstPartialAck = AckSetStateUtil.createPositionWithAckSet(2, 1, new long[] {6L});
+        Position laterFinalAck = AckSetStateUtil.createPositionWithAckSet(2, 1, new long[] {1L});
+        tracker.incrementAndGetRedeliveryCount(firstPartialAck);
+        List<AsyncCallbacks.DeleteCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(1));
+            return null;
+        }).when(cursorMock).asyncDelete(any(List.class), any(AsyncCallbacks.DeleteCallback.class), any());
+
+        persistentSubscription.acknowledgeMessageAsync(
+                List.of(firstPartialAck), AckType.Individual, Map.of());
+        persistentSubscription.acknowledgeMessageAsync(
+                List.of(laterFinalAck), AckType.Individual, Map.of());
+        assertThat(callbacks).hasSize(2);
+
+        // The later ACK has completed the entry in cursor memory, but its persistence will fail.
+        doReturn(true).when(cursorMock).isMessageDeleted(any(Position.class));
+        callbacks.get(1).deleteFailed(new ManagedLedgerException("later ACK failed"), null);
+        callbacks.get(0).deleteComplete(null);
+
+        assertThat(tracker.getRedeliveryCount(2, 1)).isEqualTo(1);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testAckBeforeCursorResetCannotClearPostResetRedeliveryCount() throws Exception {
+        InMemoryRedeliveryTracker tracker = new InMemoryRedeliveryTracker();
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(tracker).when(testDispatcher).getRedeliveryTracker();
+        doReturn(true).when(testDispatcher).isConsumerConnected();
+        doAnswer(invocation -> {
+            tracker.clear();
+            return CompletableFuture.completedFuture(null);
+        }).when(testDispatcher).disconnectActiveConsumers(true);
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher)
+                .clearDelayedMessagesAfterCursorReset();
+        persistentSubscription.dispatcher = testDispatcher;
+
+        Position ackedPosition = PositionFactory.create(1, 51);
+        tracker.incrementAndGetRedeliveryCount(ackedPosition);
+        AtomicReference<AsyncCallbacks.DeleteCallback> callback = new AtomicReference<>();
+        AtomicReference<Object> context = new AtomicReference<>();
+        doAnswer(invocation -> {
+            callback.set(invocation.getArgument(1));
+            context.set(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncDelete(any(List.class), any(AsyncCallbacks.DeleteCallback.class), any());
+
+        CompletableFuture<Void> ack = persistentSubscription.acknowledgeMessageAsync(
+                List.of(ackedPosition), AckType.Individual, Map.of());
+        assertThat(ack).isNotDone();
+
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback resetCallback = invocation.getArgument(2);
+            resetCallback.resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        persistentSubscription.resetCursor(PositionFactory.create(1, 20)).get(5, TimeUnit.SECONDS);
+
+        tracker.incrementAndGetRedeliveryCount(ackedPosition);
+        callback.get().deleteComplete(context.get());
+        ack.get(5, TimeUnit.SECONDS);
+
+        assertThat(tracker.getRedeliveryCount(1, 51)).isEqualTo(1);
     }
 
     @Test

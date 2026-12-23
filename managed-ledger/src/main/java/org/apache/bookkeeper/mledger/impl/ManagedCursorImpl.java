@@ -3293,6 +3293,22 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
 
+        // Keep an operation-specific completion list. The cursor state can be advanced by a concurrent ACK before
+        // this operation's callback runs, so the callback must not infer completion from the shared cursor state.
+        List<Position> completedBatchPositions = new ArrayList<>();
+        AsyncCallbacks.DeleteCallback completionCallback = new AsyncCallbacks.DeleteCallback() {
+            @Override
+            public void deleteComplete(Object context) {
+                completedBatchPositions.forEach(position -> callback.deleteBatchComplete(position, context));
+                callback.deleteComplete(context);
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object context) {
+                callback.deleteFailed(exception, context);
+            }
+        };
+
         Position newMarkDeletePosition = null;
 
         lock.writeLock().lock();
@@ -3312,7 +3328,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                             .attr("position", position)
                             .attr("ledger_getLastConfirmedEntry", ledger.getLastConfirmedEntry())
                             .log("Failed mark delete: position is ahead of last confirmed entry");
-                    callback.deleteFailed(new ManagedLedgerException("Invalid mark deleted position"), ctx);
+                    completionCallback.deleteFailed(new ManagedLedgerException("Invalid mark deleted position"), ctx);
                     return;
                 }
 
@@ -3334,6 +3350,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                     if (batchDeletedIndexes != null) {
                         batchDeletedIndexes.remove(position);
                     }
+                    // A retry can reach this path after the completing ACK failed. Capture the completion under
+                    // the write lock so only this operation's successful callback receives the marker.
+                    completedBatchPositions.add(position);
                     log.debug().attr("position", position).log("Position was already deleted");
                     continue;
                 }
@@ -3357,6 +3376,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         batchAckChanged |= !previousBitSet.equals(bitSet);
                     }
                     if (bitSet.isEmpty()) {
+                        completedBatchPositions.add(position);
                         Position previousPosition = ledger.getPreviousPosition(position);
                         individualDeletedMessages.addOpenClosed(previousPosition.getLedgerId(),
                             previousPosition.getEntryId(),
@@ -3410,7 +3430,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .attr("errorMessage", e.getMessage())
                     .exception(e)
                     .log("Error while updating individualDeletedMessages");
-            callback.deleteFailed(getManagedLedgerException(e), ctx);
+            completionCallback.deleteFailed(getManagedLedgerException(e), ctx);
             return;
         } finally {
             lock.writeLock().unlock();
@@ -3421,7 +3441,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     updateLastMarkDeleteEntryToLatest(markDeletePosition, null);
                     isDirty = true;
                 }
-                callback.deleteComplete(ctx);
+                completionCallback.deleteComplete(ctx);
             }
         }
 
@@ -3429,7 +3449,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
             updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
             isDirty = true;
-            callback.deleteComplete(ctx);
+            completionCallback.deleteComplete(ctx);
             return;
         }
 
@@ -3437,12 +3457,12 @@ public class ManagedCursorImpl implements ManagedCursor {
             internalAsyncMarkDelete(newMarkDeletePosition, null, new MarkDeleteCallback() {
                 @Override
                 public void markDeleteComplete(Object ctx) {
-                    callback.deleteComplete(ctx);
+                    completionCallback.deleteComplete(ctx);
                 }
 
                 @Override
                 public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                    callback.deleteFailed(exception, ctx);
+                    completionCallback.deleteFailed(exception, ctx);
                 }
 
             }, ctx, null);
@@ -3454,7 +3474,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .attr("markDeletePosition", markDeletePosition)
                     .attr("readPosition", readPosition)
                     .log("Cursor asyncDelete error");
-            callback.deleteFailed(new ManagedLedgerException(e), ctx);
+            completionCallback.deleteFailed(new ManagedLedgerException(e), ctx);
         }
     }
 

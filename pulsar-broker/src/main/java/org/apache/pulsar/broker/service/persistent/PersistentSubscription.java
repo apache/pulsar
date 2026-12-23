@@ -54,6 +54,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursor
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -73,6 +74,8 @@ import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
 import org.apache.pulsar.broker.service.GetStatsOptions;
+import org.apache.pulsar.broker.service.RedeliveryTracker;
+import org.apache.pulsar.broker.service.RedeliveryTrackerDisabled;
 import org.apache.pulsar.broker.service.StickyKeyDispatcher;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.Topic;
@@ -580,18 +583,23 @@ public class PersistentSubscription extends AbstractSubscription {
             log.debug()
                     .attr("positions", positions)
                     .log("Individual acks on");
-            AckCallback callback = new AckCallback(previousMarkDeletePosition, future);
-            cursor.asyncDelete(positions, callback, callback);
+            List<Position> cursorPositions = copyPositionsWithAckSets(positions);
+            Dispatcher currentDispatcher = dispatcher;
+            RedeliveryTracker redeliveryTracker = currentDispatcher == null
+                    ? null : currentDispatcher.getRedeliveryTracker();
+            CompletableFuture<Void> cursorResetFuture;
+            synchronized (this) {
+                cursorResetFuture = lastCursorResetFuture;
+            }
+            AckCallback callback = new AckCallback(previousMarkDeletePosition, future,
+                    cursorPositions, redeliveryTracker, cursorResetFuture);
+            cursor.asyncDelete(cursorPositions, callback, callback);
             if (config.isTransactionCoordinatorEnabled()) {
                 positions.forEach(position -> {
                     if ((cursor.isMessageDeleted(position))) {
                         pendingAckHandle.clearIndividualPosition(position);
                     }
                 });
-            }
-
-            if (dispatcher != null) {
-                dispatcher.getRedeliveryTracker().removeBatch(positions);
             }
         }
 
@@ -603,6 +611,23 @@ public class PersistentSubscription extends AbstractSubscription {
         }
 
         return future;
+    }
+
+    private static List<Position> copyPositionsWithAckSets(List<Position> positions) {
+        // Capture the ACK bitmap for the asynchronous callback and keep it independent from caller-owned arrays.
+        List<Position> copies = null;
+        for (int i = 0; i < positions.size(); i++) {
+            Position position = positions.get(i);
+            long[] ackSet = AckSetStateUtil.getAckSetArrayOrNull(position);
+            if (ackSet != null) {
+                if (copies == null) {
+                    copies = new ArrayList<>(positions);
+                }
+                copies.set(i, AckSetStateUtil.createPositionWithAckSet(
+                        position.getLedgerId(), position.getEntryId(), ackSet.clone()));
+            }
+        }
+        return copies == null ? positions : copies;
     }
 
     public CompletableFuture<Void> transactionIndividualAcknowledge(
@@ -618,10 +643,23 @@ public class PersistentSubscription extends AbstractSubscription {
     private final class AckCallback implements MarkDeleteCallback, DeleteCallback {
         private final Position previousMarkDeletePosition;
         private final CompletableFuture<Void> completionFuture;
+        private final List<Position> individualAckPositions;
+        private final RedeliveryTracker redeliveryTracker;
+        private final CompletableFuture<Void> cursorResetFuture;
+        private final List<Position> completedBatchPositions = new ArrayList<>();
 
         private AckCallback(Position previousMarkDeletePosition, CompletableFuture<Void> completionFuture) {
+            this(previousMarkDeletePosition, completionFuture, null, null, null);
+        }
+
+        private AckCallback(Position previousMarkDeletePosition, CompletableFuture<Void> completionFuture,
+                            List<Position> individualAckPositions, RedeliveryTracker redeliveryTracker,
+                            CompletableFuture<Void> cursorResetFuture) {
             this.previousMarkDeletePosition = previousMarkDeletePosition;
             this.completionFuture = completionFuture;
+            this.individualAckPositions = individualAckPositions;
+            this.redeliveryTracker = redeliveryTracker;
+            this.cursorResetFuture = cursorResetFuture;
         }
 
         @Override
@@ -645,10 +683,36 @@ public class PersistentSubscription extends AbstractSubscription {
         }
 
         @Override
+        public void deleteBatchComplete(Position position, Object ctx) {
+            completedBatchPositions.add(position);
+        }
+
+        @Override
         public void deleteComplete(Object context) {
             log.debug()
                     .attr("oldMD", previousMarkDeletePosition)
                     .log("Deleted message");
+            if (redeliveryTracker != null
+                    && redeliveryTracker != RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED) {
+                // The tracker is entry-scoped, so keep the count while any batch index remains unacknowledged.
+                List<Position> fullyAckedPositions = null;
+                for (Position position : individualAckPositions) {
+                    long[] ackSet = AckSetStateUtil.getAckSetArrayOrNull(position);
+                    if (ackSet == null || ackSet.length == 0 || completedBatchPositions.contains(position)) {
+                        if (fullyAckedPositions == null) {
+                            fullyAckedPositions = new ArrayList<>();
+                        }
+                        fullyAckedPositions.add(position);
+                    }
+                }
+                if (fullyAckedPositions != null) {
+                    synchronized (PersistentSubscription.this) {
+                        if (cursorResetFuture == lastCursorResetFuture) {
+                            redeliveryTracker.removeBatch(fullyAckedPositions);
+                        }
+                    }
+                }
+            }
             completeAck();
         }
 
