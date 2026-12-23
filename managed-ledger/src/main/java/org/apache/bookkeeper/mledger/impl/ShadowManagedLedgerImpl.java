@@ -437,10 +437,9 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     }
 
     private synchronized void switchToSourceLedger(LedgerHandle lh, Stat sourceStat) {
-        // An open can complete after the one that a newer version of the source's metadata started
-        boolean replaced = sourceLedgersStat != sourceStat
-                && currentLedger != null && currentLedger.getId() >= lh.getId();
-        if (replaced || state == State.Closed) {
+        // A newer version of the source's metadata opens its last ledger itself. It can also have the final number of
+        // entries of this ledger, while this handle only knows the entries that were there when it was opened.
+        if (sourceLedgersStat != sourceStat || state == State.Closed) {
             log.debug().attr("name", name).attr("ledgerId", lh.getId()).attr("state", state)
                     .log("Source ledger is no longer needed, closing its handle");
             lh.closeAsync();
