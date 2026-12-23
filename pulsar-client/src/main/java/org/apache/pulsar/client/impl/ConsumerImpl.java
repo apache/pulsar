@@ -1567,7 +1567,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             if (singleMessageMetadata != null && singleMessageMetadata.isCompactedOut()) {
-                // message has been compacted out, so don't send to the user
+                // message has been compacted out, so don't send to the user. The user can't acknowledge it either, so
+                // clear it: the batch is acknowledged completely once the other messages are
+                synchronized (ackSetInMessageId) {
+                    ackSetInMessageId.clear(index);
+                }
                 return null;
             }
 
@@ -1657,10 +1661,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final MessagePayloadContextImpl entryContext = MessagePayloadContextImpl.get(
                 brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
         final AtomicInteger skippedMessages = new AtomicInteger(0);
+        final List<MessageImpl<T>> pendingCompactedDeliveries = newPendingCompactedDeliveries();
         try {
             conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
                 if (message != null) {
-                    executeNotifyCallback((MessageImpl<T>) message);
+                    if (pendingCompactedDeliveries != null) {
+                        pendingCompactedDeliveries.add((MessageImpl<T>) message);
+                    } else {
+                        executeNotifyCallback((MessageImpl<T>) message);
+                    }
                 } else {
                     skippedMessages.incrementAndGet();
                 }
@@ -1672,6 +1681,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } finally {
             entryContext.recycle();
             payload.release(); // byteBuf.release() is called in this method
+            if (pendingCompactedDeliveries != null) {
+                pendingCompactedDeliveries.forEach(this::executeNotifyCallback);
+            }
         }
 
         if (skippedMessages.get() > 0) {
@@ -2178,6 +2190,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         Deque<MessageImpl<T>> pendingDeadLetterDeliveries = possibleToDeadLetter != null
                 && redeliveryCount == deadLetterPolicy.getMaxRedeliverCount() ? new ArrayDeque<>() : null;
+        List<MessageImpl<T>> pendingCompactedDeliveries = newPendingCompactedDeliveries();
 
         BitSet ackSetInMessageId = BatchMessageIdImpl.newAckSet(batchSize);
         BitSetRecyclable ackBitSet = null;
@@ -2225,6 +2238,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 if (pendingDeadLetterDeliveries != null) {
                     pendingDeadLetterDeliveries.add(message);
+                } else if (pendingCompactedDeliveries != null) {
+                    pendingCompactedDeliveries.add(message);
                 } else {
                     executeNotifyCallback(message);
                 }
@@ -2257,6 +2272,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (ackBitSet != null) {
                 ackBitSet.recycle();
             }
+            if (pendingCompactedDeliveries != null) {
+                pendingCompactedDeliveries.forEach(this::executeNotifyCallback);
+            }
         }
 
         log.debug().attr("size", incomingMessages.size())
@@ -2266,6 +2284,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
         }
+    }
+
+    /**
+     * With compacted reads, the messages of a batch are held back until the whole batch is parsed. Only then are all
+     * the messages that compaction dropped cleared from the ack set that the batch shares. Otherwise the application
+     * could acknowledge the last delivered message while a dropped one still counts as unacknowledged.
+     *
+     * @return the list that holds the messages back, or null to deliver each message right away
+     */
+    private List<MessageImpl<T>> newPendingCompactedDeliveries() {
+        return readCompacted ? new ArrayList<>() : null;
     }
 
     private boolean isPriorEntryIndex(long idx) {

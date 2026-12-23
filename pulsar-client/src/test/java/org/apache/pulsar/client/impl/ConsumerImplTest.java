@@ -38,6 +38,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertTrue;
+import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
@@ -100,6 +101,7 @@ import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Backoff;
@@ -144,9 +146,16 @@ public class ConsumerImplTest {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private void createConsumer(ConsumerConfigurationData consumerConf, String topicName,
                                 ConsumerInterceptor<byte[]> interceptor, Schema<byte[]> schema) {
+        createConsumer(consumerConf, topicName, interceptor, schema, Executors.newSingleThreadScheduledExecutor());
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private void createConsumer(ConsumerConfigurationData consumerConf, String topicName,
+                                ConsumerInterceptor<byte[]> interceptor, Schema<byte[]> schema,
+                                ExecutorService internalExecutor) {
         cleanup();
         executorProvider = new ExecutorProvider(1, "ConsumerImplTest");
-        internalExecutor = Executors.newSingleThreadScheduledExecutor();
+        this.internalExecutor = internalExecutor;
 
         PulsarClientImpl client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
         ClientConfigurationData clientConf = client.getConfiguration();
@@ -1541,6 +1550,49 @@ public class ConsumerImplTest {
             payload1.release();
             context.recycle();
         }
+    }
+
+    @DataProvider
+    public static Object[][] payloadProcessors() {
+        return new Object[][] {{null}, {MessagePayloadProcessor.DEFAULT}};
+    }
+
+    @Test(dataProvider = "payloadProcessors")
+    public void testCompactedOutMessagesAreClearedFromAckSetBeforeDelivery(MessagePayloadProcessor payloadProcessor) {
+        // The application may acknowledge a message as soon as it arrives. If a message of the batch that compaction
+        // dropped still counted as unacknowledged then, the batch would never be acknowledged completely.
+        List<BitSet> ackSetsOnArrival = new ArrayList<>();
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        when(interceptor.onArrival(any(), any())).thenAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            ackSetsOnArrival.add((BitSet) ((MessageIdAdv) message.getMessageId()).getAckSet().clone());
+            return message;
+        });
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReadCompacted(true);
+        conf.setPayloadProcessor(payloadProcessor);
+        // Deliver in the receiving thread, so that each message arrives as early as it can
+        createConsumer(conf, PERSISTENT_TOPIC, interceptor, null, MoreExecutors.newDirectExecutorService());
+
+        ByteBuf batch = Unpooled.buffer();
+        for (boolean compactedOut : new boolean[] {false, true, false, true}) {
+            Commands.serializeSingleMessageInBatchWithPayload(new SingleMessageMetadata().setCompactedOut(compactedOut),
+                    compactedOut ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(new byte[] {1}), batch);
+        }
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                .setNumMessagesInBatch(4).setUncompressedSize(batch.readableBytes());
+        ByteBuf headersAndPayload =
+                Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, messageMetadata, batch);
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, ClientTestFixtures.mockClientCnx());
+        } finally {
+            headersAndPayload.release();
+            batch.release();
+        }
+
+        BitSet deliveredMessages = BitSet.valueOf(new long[] {0b0101});
+        assertThat(ackSetsOnArrival).containsExactly(deliveredMessages, deliveredMessages);
     }
 
     /**

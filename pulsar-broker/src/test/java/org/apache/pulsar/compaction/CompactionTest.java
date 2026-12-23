@@ -725,6 +725,85 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(messages.get(2).getKey(), "key5");
     }
 
+    @Test(timeOut = 60000)
+    public void testReaderReachesEndOfTopicWhenLastMessageOfBatchIsCompactedOut() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/last-message-of-batch-compacted-out-reader");
+        String subscription = "reader";
+        publishBatch(topic, "value-0", "value-1", null);
+        triggerAndWaitCompaction(topic);
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName(subscription)
+                .readCompacted(true).startMessageId(MessageId.earliest).create();
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "key-0");
+        Message<String> lastMessage = reader.readNext(10, TimeUnit.SECONDS);
+        assertEquals(lastMessage.getKey(), "key-1");
+        assertEquals(((MessageIdAdv) lastMessage.getMessageId()).getBatchSize(), 3);
+        assertFalse(reader.hasMessageAvailable());
+
+        Awaitility.await().untilAsserted(() -> assertEquals(getMsgBacklog(topic, subscription), 0));
+        Awaitility.await().until(reader::hasReachedEndOfTopic);
+    }
+
+    @DataProvider(name = "cumulativeAckAndBatchIndexAck")
+    public Object[][] cumulativeAckAndBatchIndexAck() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "cumulativeAckAndBatchIndexAck")
+    public void testBatchIsAcknowledgedWhenSomeOfItsMessagesAreCompactedOut(boolean cumulativeAck,
+                                                                            boolean batchIndexAck) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/messages-of-batch-compacted-out-consumer");
+        String subscription = "sub";
+        publishBatch(topic, "value-0", null, "value-2", null);
+        triggerAndWaitCompaction(topic);
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subscription)
+                .readCompacted(true).subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .enableBatchIndexAcknowledgment(batchIndexAck).isAckReceiptEnabled(true).subscribe();
+        Message<String> message1 = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(message1.getKey(), "key-0");
+        Message<String> message2 = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(message2.getKey(), "key-2");
+
+        // the batch stays in the backlog until both of the messages that compaction kept are acknowledged
+        if (cumulativeAck) {
+            consumer.acknowledgeCumulative(message1);
+        } else {
+            consumer.acknowledge(message1);
+        }
+        assertEquals(getMsgBacklog(topic, subscription), 1);
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        if (cumulativeAck) {
+            consumer.acknowledgeCumulative(message2);
+        } else {
+            consumer.acknowledge(message2);
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(getMsgBacklog(topic, subscription), 0));
+        Awaitility.await().until(consumer::hasReachedEndOfTopic);
+    }
+
+    /**
+     * Publishes the values in one batch, with the keys key-0, key-1 and so on. A null value is a tombstone.
+     */
+    private void publishBatch(String topic, String... values) throws PulsarClientException {
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(true)
+                .batchingMaxMessages(values.length).batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
+            for (int i = 0; i < values.length; i++) {
+                producer.newMessage().key("key-" + i).value(values[i]).sendAsync();
+            }
+            producer.flush();
+        }
+    }
+
+    private long getMsgBacklog(String topic, String subscription) throws Exception {
+        return admin.topics().getStats(topic, true).getSubscriptions().get(subscription).getMsgBacklog();
+    }
+
     /**
      * Write raw non-batch entries directly to the managed ledger without
      * uncompressedSize, as seen with some non-Java clients. Verifies that
