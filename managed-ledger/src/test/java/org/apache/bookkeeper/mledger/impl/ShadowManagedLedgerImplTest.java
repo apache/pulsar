@@ -24,7 +24,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -45,6 +48,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -57,6 +61,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -315,6 +320,51 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         }
         assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
         assertEquals(ledgerIds(shadow), ledgerIds(source));
+    }
+
+    private static LedgerHandle spyCurrentLedger(ShadowManagedLedgerImpl shadow) {
+        LedgerHandle handle = spy(shadow.currentLedger);
+        shadow.currentLedger = handle;
+        return handle;
+    }
+
+    @Test(timeOut = 20000)
+    public void testShadowDeletionClosesCurrentLedgerHandle() throws Exception {
+        openSourceManagedLedgerWithClosedLedgers("source_delete_handle");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_delete_handle", "source_delete_handle");
+        LedgerHandle handle = spyCurrentLedger(shadow);
+
+        shadow.delete();
+
+        verify(handle, timeout(5000)).closeAsync();
+    }
+
+    @Test(timeOut = 20000)
+    public void testFailedShadowDeletionClosesCurrentLedgerHandle() throws Exception {
+        openSourceManagedLedgerWithClosedLedgers("source_failed_delete_handle");
+        ShadowManagedLedgerImpl shadow =
+                openShadowManagedLedger("shadow_failed_delete_handle", "source_failed_delete_handle");
+        LedgerHandle handle = spyCurrentLedger(shadow);
+        metadataStore.failConditional(new MetadataStoreException("injected metadata failure"), (op, path) ->
+                op == FaultInjectionMetadataStore.OperationType.DELETE
+                        && path.equals("/managed-ledgers/shadow_failed_delete_handle"));
+
+        assertThatThrownBy(shadow::delete).isInstanceOf(ManagedLedgerException.MetaStoreException.class);
+
+        verify(handle, timeout(5000)).closeAsync();
+    }
+
+    @Test(timeOut = 20000)
+    public void testCloseOfFencedShadowClosesCurrentLedgerHandle() throws Exception {
+        openSourceManagedLedgerWithClosedLedgers("source_fenced_handle");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_fenced_handle", "source_fenced_handle");
+        LedgerHandle handle = spyCurrentLedger(shadow);
+
+        shadow.setFenced();
+        verify(handle, never()).closeAsync();
+        assertThatThrownBy(shadow::close).isInstanceOf(ManagedLedgerException.ManagedLedgerFencedException.class);
+
+        verify(handle, timeout(5000)).closeAsync();
     }
 
     @Test

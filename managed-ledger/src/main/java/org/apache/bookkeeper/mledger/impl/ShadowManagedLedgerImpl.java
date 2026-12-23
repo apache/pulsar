@@ -418,7 +418,44 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     @Override
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
         store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+        if (state.isFenced()) {
+            // Closing a fenced managed ledger doesn't close its current ledger
+            closeCurrentLedgerHandle();
+        }
         super.asyncClose(callback, ctx);
+    }
+
+    /**
+     * Deleting a managed ledger doesn't close its current ledger. Close the handle once the deletion is over, because
+     * an update of the source can still replace it before that. The managed ledger stays fenced when the deletion
+     * fails, so it doesn't need the handle then either.
+     */
+    @Override
+    public void asyncDelete(AsyncCallbacks.DeleteLedgerCallback callback, Object ctx) {
+        super.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                closeCurrentLedgerHandle();
+                callback.deleteLedgerComplete(ctx);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                closeCurrentLedgerHandle();
+                callback.deleteLedgerFailed(exception, ctx);
+            }
+        }, ctx);
+    }
+
+    /**
+     * The current ledger of a shadow is opened without recovery, so closing its handle only removes the handle's
+     * listener for the metadata of the source's ledger. It doesn't affect that ledger.
+     */
+    private void closeCurrentLedgerHandle() {
+        LedgerHandle lh = currentLedger;
+        if (lh != null) {
+            closeReadHandleAsync(lh, log);
+        }
     }
 
     @Override
