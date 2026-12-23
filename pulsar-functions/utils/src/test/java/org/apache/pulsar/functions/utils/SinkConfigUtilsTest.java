@@ -421,6 +421,22 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testSchemaTypeTakesPrecedenceWhenTopicIsInBothEncodingMaps() {
+        ConsumerConfig settings = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        SinkConfig existing = createSinkConfig();
+        existing.setInputSpecs(Map.of("explicit", new ConsumerConfig(), "stored", settings));
+        SinkConfig update = createSinkConfig();
+        update.setInputSpecs(new HashMap<>(Map.of("explicit", settings)));
+        update.setTopicToSerdeClassName(Map.of("explicit", "test-serde", "stored", "test-serde"));
+        update.setTopicToSchemaType(Map.of("explicit", "STRING", "stored", "STRING"));
+
+        ConsumerConfig expected = ConsumerConfig.builder()
+                .schemaType("STRING").receiverQueueSize(20).poolMessages(true).build();
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getInputSpecs())
+                .isEqualTo(Map.of("explicit", expected, "stored", expected));
+    }
+
+    @Test
     public void testTopicEncodingCannotTurnRegexIntoLiteralInput() {
         SinkConfig existing = createSinkConfig();
         SinkConfig update = createSinkConfig();
