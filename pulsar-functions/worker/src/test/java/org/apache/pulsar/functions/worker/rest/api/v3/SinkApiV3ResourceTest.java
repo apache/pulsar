@@ -48,6 +48,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SinkConfig;
@@ -895,6 +896,49 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
         updateDefaultSink();
+    }
+
+    @Test
+    public void testUpdateSinkAppliesReceiverQueueSizeWhenTopicsPatternIsRepeated() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockExistingRegexInput("test_src", 10);
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicsPattern("test_src");
+        update.setInputSpecs(new HashMap<>(Map.of("test_src",
+                ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(20).build())));
+        update.setParallelism(PARALLELISM + 1);
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var input = metadata.getValue().getFunctionDetails().getSource().getInputSpecsOrThrow("test_src");
+        assertTrue(input.getIsRegexPattern());
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 20);
+    }
+
+    @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateSinkWithOnlyAnExistingTopicsPattern() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockExistingRegexInput("test_src", 20);
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicsPattern("test_src");
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+    }
+
+    private void mockExistingRegexInput(String topic, int receiverQueueSize) {
+        var metaData = mockedFunctionMetaData.toBuilder();
+        var source = metaData.getFunctionDetailsBuilder().getSourceBuilder();
+        source.putInputSpecs(topic, source.getInputSpecsOrThrow(topic).toBuilder()
+                .setIsRegexPattern(true)
+                .setReceiverQueueSize(Function.ConsumerSpec.ReceiverQueueSize.newBuilder()
+                        .setValue(receiverQueueSize))
+                .build());
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(metaData.build());
     }
 
     @Test
