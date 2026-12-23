@@ -596,7 +596,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
                 for (int i = 0; i < mlInfo.getLedgerInfosCount(); i++) {
                     LedgerInfo ls = mlInfo.getLedgerInfoAt(i);
-                    ledgers.put(ls.getLedgerId(), ls);
+                    // A shadow managed ledger has already loaded the ledgers of its source. Keep those, because its own
+                    // stored copy can still have the entry count from before the source closed the ledger.
+                    ledgers.putIfAbsent(ls.getLedgerId(), ls);
                 }
 
                 Map<String, String> loadedProperties = new ConcurrentHashMap<>();
