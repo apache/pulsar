@@ -1053,4 +1053,25 @@ public class PulsarClientBuilderV5Test {
         assertTrue(builder.getConfForTesting().isUseTls(),
                 "a CLIENT_DEFAULT policy configures the broker transport and must enable TLS");
     }
+
+    @Test
+    public void testNonPositiveOperationTimeoutIsRejected() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+
+        for (Duration timeout : new Duration[] {Duration.ZERO, Duration.ofNanos(-1), Duration.ofSeconds(-1)}) {
+            assertThatThrownBy(() -> builder.operationTimeout(timeout))
+                    .as("operation timeout of %s", timeout)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("operationTimeout needs to be > 0");
+        }
+    }
+
+    @Test
+    public void testPositiveSubMillisecondOperationTimeoutIsNotStoredAsZero() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+
+        builder.operationTimeout(Duration.ofNanos(500_000));
+
+        assertThat(builder.getConfForTesting().getOperationTimeoutMs()).isEqualTo(1);
+    }
 }

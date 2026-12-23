@@ -94,7 +94,7 @@ public interface PulsarClientBuilder {
     /**
      * Timeout for client operations (e.g., creating producers/consumers).
      *
-     * @param timeout the maximum duration to wait for an operation to complete
+     * @param timeout the maximum duration to wait for an operation to complete, must be greater than 0
      * @return this builder instance for chaining
      */
     PulsarClientBuilder operationTimeout(Duration timeout);

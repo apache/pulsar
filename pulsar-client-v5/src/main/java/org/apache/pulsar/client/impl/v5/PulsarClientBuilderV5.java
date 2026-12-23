@@ -359,7 +359,11 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
 
     @Override
     public PulsarClientBuilder operationTimeout(Duration timeout) {
-        conf.setOperationTimeoutMs(timeout.toMillis());
+        if (timeout.compareTo(Duration.ZERO) <= 0) {
+            throw new IllegalArgumentException("operationTimeout needs to be > 0");
+        }
+        // No connection can be set up with a timeout of 0, so don't truncate a value below one millisecond to it
+        conf.setOperationTimeoutMs(Math.max(1L, timeout.toMillis()));
         return this;
     }
 

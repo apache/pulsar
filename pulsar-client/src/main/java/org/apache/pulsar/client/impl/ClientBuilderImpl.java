@@ -221,8 +221,9 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder operationTimeout(int operationTimeout, TimeUnit unit) {
-        checkArgument(operationTimeout >= 0, "operationTimeout needs to be >= 0");
-        conf.setOperationTimeoutMs(unit.toMillis(operationTimeout));
+        checkArgument(operationTimeout > 0, "operationTimeout needs to be > 0");
+        // No connection can be set up with a timeout of 0, so don't truncate a value below one millisecond to it
+        conf.setOperationTimeoutMs(Math.max(1L, unit.toMillis(operationTimeout)));
         return this;
     }
 
