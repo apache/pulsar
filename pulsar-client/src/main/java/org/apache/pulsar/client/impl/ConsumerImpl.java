@@ -1442,6 +1442,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             deregisterFromClientCnx();
             client.cleanupConsumer(this);
             failPendingReceive().whenComplete((r, t) -> {
+                // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection,
+                // which a closed consumer never makes.
+                CompletableFuture<Void> seekFuture = this.seekFuture;
+                if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
+                    seekFuture.complete(null);
+                }
                 closeInterceptors();
                 closeFuture.complete(null);
             });
@@ -3360,7 +3366,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             CompletableFuture<Void> future = null;
             synchronized (this) {
-                if (!hasParentConsumer && cnx() == null) {
+                if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
                     // It's during reconnection, complete the seek future after connection is established
                     seekStatus.set(SeekStatus.COMPLETED);
                 } else {
