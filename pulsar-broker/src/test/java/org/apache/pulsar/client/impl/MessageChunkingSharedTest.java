@@ -95,20 +95,26 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
 
     @DataProvider(name = "interleavedChunksReconnects")
     public Object[][] interleavedChunksReconnects() {
-        return new Object[][] {{true, 1}, {true, 2}, {false, 1}, {false, 2}};
+        return new Object[][] {
+                {SubscriptionType.Exclusive, true, 1}, {SubscriptionType.Exclusive, true, 2},
+                {SubscriptionType.Exclusive, false, 1}, {SubscriptionType.Exclusive, false, 2},
+                {SubscriptionType.Failover, true, 1}, {SubscriptionType.Failover, true, 2},
+                {SubscriptionType.Failover, false, 2}, {SubscriptionType.Shared, false, 2}};
     }
 
     /**
-     * The first chunk of an unread message can be before messages that were already read. They must not be received
-     * again, and a cumulative acknowledgment, which a reader sends for each message, must not filter out that chunk.
+     * The first chunk of an unread message can be before messages that were already read. A cumulative acknowledgment,
+     * which a reader sends for each message, must not filter out that chunk. The messages that were already read must
+     * not be received again, unless they were acknowledged individually on a subscription that isn't exclusive.
      */
     @Test(dataProvider = "interleavedChunksReconnects")
-    public void testUnreadInterleavedChunkedMessageIsReceivedAfterReconnect(boolean cumulativeAck, int reconnects)
-            throws Exception {
+    public void testUnreadInterleavedChunkedMessageIsReceivedAfterReconnect(
+            SubscriptionType subscriptionType, boolean cumulativeAck, int reconnects) throws Exception {
         final String topic = newTopicName();
         @Cleanup final ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
                 .topic(topic)
                 .subscriptionName("sub")
+                .subscriptionType(subscriptionType)
                 .subscriptionMode(SubscriptionMode.NonDurable)
                 .ackTimeout(1, TimeUnit.MINUTES)
                 .subscribe();
@@ -144,9 +150,60 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         }
         consumer.resume();
 
-        assertReceived(consumer, MessageChunkingSharedTest::getUuid, List.of("C-2", "B-0", "C-3"));
+        final List<String> unread = List.of("C-2", "B-0", "C-3");
+        if (subscriptionType != SubscriptionType.Exclusive && !cumulativeAck) {
+            final List<String> received = new ArrayList<>();
+            while (!received.containsAll(unread)) {
+                final Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertNotNull(message, "Received only " + received);
+                received.add(getUuid(message));
+            }
+            return;
+        }
+        assertReceived(consumer, MessageChunkingSharedTest::getUuid, unread);
         // The last chunk of D-0 was received again without the first one. It must not wait for an acknowledgment.
         assertTrue(consumer.getUnAckedMessageTracker().isEmpty());
+    }
+
+    /**
+     * The chunks of a message that is not complete yet can be received again on the way to an unread message. They must
+     * not count twice, or an older message that is not complete yet is removed.
+     */
+    @Test
+    public void testIncompleteChunkedMessagesAreKeptWhenUnreadOneIsReceivedAgain() throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .maxPendingChunkedMessage(2)
+                .subscribe();
+        PersistentTopic persistentTopic = (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        assertNotNull(persistentTopic);
+        sendChunk(persistentTopic, "A", 0, 0, 2);
+        sendNonChunk(persistentTopic, "C", 0);
+        sendChunk(persistentTopic, "B", 0, 0, 2); // the unread chunked message starts here
+        sendChunk(persistentTopic, "B", 0, 1, 2);
+        sendChunk(persistentTopic, "D", 0, 0, 2);
+        final Message<byte[]> first = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(first);
+        assertEquals(getUuid(first), "C-0");
+        consumer.acknowledge(first);
+        Awaitility.await().until(() -> consumer.chunkedMessagesMap.keySet().equals(Set.of("A-0", "D-0"))
+                && consumer.numMessagesInQueue() == 1);
+
+        // No message is received between the reconnects
+        consumer.pause();
+        unloadAndWaitForReconnect(topic);
+        unloadAndWaitForReconnect(topic);
+        consumer.resume();
+        persistentTopic = (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        assertNotNull(persistentTopic);
+        sendChunk(persistentTopic, "A", 0, 1, 2);
+        sendChunk(persistentTopic, "D", 0, 1, 2);
+
+        assertReceived(consumer, MessageChunkingSharedTest::getUuid, List.of("B-0", "A-0", "D-0"));
+        assertEquals(consumer.pendingChunkedMessageCount, 0);
     }
 
     @Test
