@@ -63,6 +63,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Transactions;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -71,7 +72,10 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
+import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
@@ -86,6 +90,7 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
 
     private static final String PROCESSOR_TOPIC = "persistent://" + NAMESPACE1 + "/abortedTxnProcessor";
     private static final int SEGMENT_SIZE = 5;
+    private static final int SNAPSHOT_TOPIC_PARTITIONS = 3;
     private PulsarService pulsarService = null;
 
     @Override
@@ -653,6 +658,101 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
 
         // Destroy the namespace after the test
         admin.namespaces().deleteNamespace(namespaceName, true);
+    }
+
+    @DataProvider
+    public Object[][] sealedSegments() {
+        return new Object[][] {{0}, {2}};
+    }
+
+    @Test(dataProvider = "sealedSegments", timeOut = 60_000)
+    public void testRecoverFromPartitionedSegmentsTopic(int segments) throws Exception {
+        pulsarService = getPulsarServiceList().get(0);
+        pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        String namespace = TENANT + "/partitionedSegments" + segments;
+        String topicName = "persistent://" + namespace + "/topic";
+        createTopicWithPartitionedAutoCreation(namespace, topicName);
+        AbortedTxnProcessor processor = getSnapshotAbortedTxnProcessor(topicName);
+        int segmentCapacity = (int) processor.generateSnapshotStats(false).segmentsStats.currentSegmentCapacity;
+        assertThat(segmentCapacity).isGreaterThan(1);
+        int abortedTxns = segments * segmentCapacity + 1;
+        sendNormalAndAbortedMessages(topicName, abortedTxns);
+
+        // Wait until the segments and an index that contains all of them are stored.
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(processor.generateSnapshotStats(false).segmentsStats.segmentsSize).isEqualTo(segments);
+            assertThat(processor.takeAbortedTxnsSnapshot(getPersistentTopic(topicName).getMaxReadPosition())
+                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isNull();
+        });
+        PartitionedTopicStats segmentsTopicStats = admin.topics().getPartitionedStats("persistent://" + namespace + "/"
+                + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT_SEGMENTS, true);
+        assertThat(segmentsTopicStats.getPartitions()).hasSize(SNAPSHOT_TOPIC_PARTITIONS);
+        // The segments are stored in different partitions.
+        assertThat(segmentsTopicStats.getPartitions().values()).filteredOn(stats -> stats.getMsgInCounter() > 0)
+                .hasSize(segments);
+
+        admin.topics().unload(topicName);
+        assertOnlyNormalMessageIsReceived(topicName);
+        TransactionBufferStats stats = getSnapshotAbortedTxnProcessor(topicName).generateSnapshotStats(false);
+        assertThat(stats.totalAbortedTransactions).isEqualTo(abortedTxns);
+        assertThat(stats.segmentsStats.segmentsSize).isEqualTo(segments);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSnapshotProcessorUpgradeWithPartitionedSnapshotTopic() throws Exception {
+        pulsarService = getPulsarServiceList().get(0);
+        pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        String namespace = TENANT + "/partitionedOldSnapshot";
+        String topicName = "persistent://" + namespace + "/topic";
+        createTopicWithPartitionedAutoCreation(namespace, topicName);
+        AbortedTxnProcessor processor = getSnapshotAbortedTxnProcessor(topicName);
+        assertThat(processor).isInstanceOf(SingleSnapshotAbortedTxnProcessorImpl.class);
+        sendNormalAndAbortedMessages(topicName, 1);
+
+        // Wait until a snapshot is stored.
+        Awaitility.await().untilAsserted(() ->
+                assertThat(processor.generateSnapshotStats(false).lastSnapshotTimestamps).isPositive());
+        assertThat(admin.topics().getPartitionedTopicMetadata("persistent://" + namespace + "/"
+                + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT).partitions).isEqualTo(SNAPSHOT_TOPIC_PARTITIONS);
+
+        pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        admin.topics().unload(topicName);
+        assertOnlyNormalMessageIsReceived(topicName);
+        assertThat(getSnapshotAbortedTxnProcessor(topicName))
+                .isInstanceOf(SnapshotSegmentAbortedTxnProcessorImpl.class);
+    }
+
+    private void createTopicWithPartitionedAutoCreation(String namespace, String topicName) throws Exception {
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().setAutoTopicCreation(namespace, AutoTopicCreationOverride.builder()
+                .allowAutoTopicCreation(true)
+                .topicType(TopicType.PARTITIONED.toString())
+                .defaultNumPartitions(SNAPSHOT_TOPIC_PARTITIONS)
+                .build());
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, "sub", MessageId.earliest);
+    }
+
+    private void sendNormalAndAbortedMessages(String topicName, int abortedTxns) throws Exception {
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
+        producer.send("normal".getBytes());
+        for (int i = 0; i < abortedTxns; i++) {
+            Transaction txn = pulsarClient.newTransaction()
+                    .withTransactionTimeout(30, TimeUnit.SECONDS)
+                    .build().get();
+            producer.newMessage(txn).value(("aborted-" + i).getBytes()).send();
+            txn.abort().get();
+        }
+    }
+
+    private void assertOnlyNormalMessageIsReceived(String topicName) throws Exception {
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName("sub").subscribe();
+        Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(new String(message.getData())).isEqualTo("normal");
+        assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
     }
 
     private AbortedTxnProcessor getSnapshotAbortedTxnProcessor(String topicName) {
