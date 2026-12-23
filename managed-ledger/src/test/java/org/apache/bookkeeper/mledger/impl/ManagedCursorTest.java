@@ -126,9 +126,11 @@ import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
+import org.apache.bookkeeper.mledger.NonRecoverableDataMetricsCallback;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
@@ -5308,6 +5310,115 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         } catch (ManagedLedgerException e) {
             fail("Should have not failed");
         }
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesSkipsLostLedger() throws Exception {
+        NonRecoverableDataMetricsCallback skipped = mock(NonRecoverableDataMetricsCallback.class);
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3);
+        config.setAutoSkipNonRecoverableData(true);
+        config.setNonRecoverableDataMetricsCallback(skipped);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_ledger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 6);
+        List<Position> lost = positions.subList(0, 3);
+        List<Position> remaining = positions.subList(3, 6);
+        long lostLedgerId = lost.get(0).getLedgerId();
+        assertNotEquals(remaining.get(0).getLedgerId(), lostLedgerId);
+        bkc.deleteLedger(lostLedgerId);
+
+        assertEquals(replayPositions(cursor, positions), remaining);
+        lost.forEach(position -> assertTrue(cursor.isMessageDeleted(position)));
+        remaining.forEach(position -> assertFalse(cursor.isMessageDeleted(position)));
+        verify(skipped).onSkipNonRecoverableLedger(lostLedgerId);
+
+        // the lost positions are acknowledged now: the next replay leaves them out without reading them
+        assertEquals(replayPositions(cursor, lost), List.of());
+        verify(skipped).onSkipNonRecoverableLedger(lostLedgerId);
+        verify(skipped, never()).onSkipNonRecoverableEntries(anyLong());
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesSkipsOnlyLostEntries() throws Exception {
+        NonRecoverableDataMetricsCallback skipped = mock(NonRecoverableDataMetricsCallback.class);
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        config.setNonRecoverableDataMetricsCallback(skipped);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_entry", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 5);
+        Position lost = positions.get(2);
+        failReadsOf(lost, BKException.Code.NoSuchEntryException);
+
+        // one range read takes all the positions: it fails, but the entries that aren't lost are still returned
+        List<Position> remaining = new ArrayList<>(positions);
+        remaining.remove(lost);
+        assertEquals(replayPositions(cursor, positions), remaining);
+        assertTrue(cursor.isMessageDeleted(lost));
+        remaining.forEach(position -> assertFalse(cursor.isMessageDeleted(position)));
+        verify(skipped).onSkipNonRecoverableEntries(1);
+        verify(skipped, never()).onSkipNonRecoverableLedger(anyLong());
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesSkipsLostPositionsOfTheCurrentLedger() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_current_ledger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 3);
+        failReadsOf(positions.get(1), BKException.Code.NoSuchLedgerExistsException);
+
+        // the entry count of the current ledger isn't known, so that skipping the ledger alone skips nothing
+        assertEquals(replayPositions(cursor, positions.subList(0, 2)), List.of());
+        assertTrue(cursor.isMessageDeleted(positions.get(0)));
+        assertTrue(cursor.isMessageDeleted(positions.get(1)));
+        assertFalse(cursor.isMessageDeleted(positions.get(2)));
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesFailsOnLostLedgerWithoutAutoSkip() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_ledger_no_skip", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 6);
+        bkc.deleteLedger(positions.get(0).getLedgerId());
+
+        expectThrows(LedgerNotExistException.class, () -> replayPositions(cursor, positions));
+        positions.forEach(position -> assertFalse(cursor.isMessageDeleted(position)));
+    }
+
+    private static List<Position> addEntries(ManagedLedger ledger, int count) throws Exception {
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        return positions;
+    }
+
+    // Replays the positions and returns those whose entries were read, in order
+    private static List<Position> replayPositions(ManagedCursorImpl cursor, List<Position> positions)
+            throws Exception {
+        List<Entry> entries = cursor.replayEntries(new TreeSet<>(positions));
+        List<Position> replayed = entries.stream().map(Entry::getPosition).sorted().toList();
+        entries.forEach(Entry::release);
+        return replayed;
+    }
+
+    // Fails every storage read that includes the entry
+    private void failReadsOf(Position position, int errorCode) {
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (ledgerId == position.getLedgerId() && firstEntry <= position.getEntryId()
+                    && position.getEntryId() <= lastEntry) {
+                entries.close();
+                return CompletableFuture.failedFuture(BKException.create(errorCode));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
     }
 
     @Test(timeOut = 20000)

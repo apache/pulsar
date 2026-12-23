@@ -96,8 +96,10 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -2274,6 +2276,8 @@ public class ManagedCursorImpl implements ManagedCursor {
      * async and gives it to given ReadEntriesCallback c. returns all already-acked messages which are not replayed so,
      * those messages can be removed by caller(Dispatcher)'s replay-list and it won't try to replay it again
      *
+     * <p>With "autoSkipNonRecoverableData" enabled, a position whose data is lost doesn't fail the replay: it's
+     * acknowledged, as a normal read does, and the callback gets the entries that could be read.
      */
     @Override
     public Set<? extends Position> asyncReplayEntries(final Set<? extends Position> positions,
@@ -2307,8 +2311,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             return alreadyAcknowledgedPositions;
         }
         final AtomicReference<ManagedLedgerException> exception = new AtomicReference<>();
-        ReadEntryCallback cb = new ReadEntryCallback() {
+        ReplayEntryCallback cb = new ReplayEntryCallback() {
             int pendingCallbacks = totalValidPositions;
+            // the positions to skip because their data is lost, with the failures of their reads
+            final Map<Position, ManagedLedgerException> lostPositions = new HashMap<>();
 
             @Override
             public synchronized void readEntryComplete(Entry entry, Object ctx) {
@@ -2316,30 +2322,45 @@ public class ManagedCursorImpl implements ManagedCursor {
                     // if there is already a failure for a different position, we should release the entry straight away
                     // and not add it to the list
                     entry.release();
-                    if (--pendingCallbacks == 0) {
-                        callback.readEntriesFailed(exception.get(), ctx);
-                    }
                 } else {
                     entries.add(entry);
-                    if (--pendingCallbacks == 0) {
-                        if (sortEntries) {
-                            entries.sort(ENTRY_COMPARATOR);
-                        }
-                        callback.readEntriesComplete(entries, ctx);
-                    }
+                }
+                if (--pendingCallbacks == 0) {
+                    completeReplay(ctx);
                 }
             }
 
             @Override
-            public synchronized void readEntryFailed(ManagedLedgerException mle, Object ctx) {
-                log.warn().exception(mle).log("Error while replaying entries");
-                if (exception.compareAndSet(null, mle)) {
+            public synchronized void readEntryFailed(Position position, ManagedLedgerException mle, Object ctx) {
+                log.warn().attr("position", position).exception(mle).log("Error while replaying entries");
+                if (shouldSkipNonRecoverableData(mle)) {
+                    lostPositions.put(position, mle);
+                } else if (exception.compareAndSet(null, mle)) {
                     // release the entries just once, any further read success will release the entry straight away
                     entries.forEach(Entry::release);
                 }
                 if (--pendingCallbacks == 0) {
-                    callback.readEntriesFailed(exception.get(), ctx);
+                    completeReplay(ctx);
                 }
+            }
+
+            private void completeReplay(Object ctx) {
+                if (!lostPositions.isEmpty()) {
+                    ManagedLedgerException notSkipped = skipLostReplayPositions(lostPositions);
+                    if (notSkipped != null && entries.isEmpty()) {
+                        // Nothing was read, and the next replay would fail on the same positions again: fail this
+                        // one, so that the caller backs off
+                        exception.compareAndSet(null, notSkipped);
+                    }
+                }
+                if (exception.get() != null) {
+                    callback.readEntriesFailed(exception.get(), ctx);
+                    return;
+                }
+                if (sortEntries) {
+                    entries.sort(ENTRY_COMPARATOR);
+                }
+                callback.readEntriesComplete(entries, ctx);
             }
 
             @Override
@@ -2373,12 +2394,56 @@ public class ManagedCursorImpl implements ManagedCursor {
             // never complete
             ManagedLedgerException replayException = ManagedLedgerException.getManagedLedgerException(t);
             positions.stream().filter(position -> !alreadyAcknowledgedPositions.contains(position))
-                    .forEach(p -> cb.readEntryFailed(replayException, ctx));
+                    .forEach(p -> cb.readEntryFailed(p, replayException, ctx));
             return alreadyAcknowledgedPositions;
         }
         readReplayPositions(validPositions, cb, ctx);
 
         return alreadyAcknowledgedPositions;
+    }
+
+    /**
+     * Gets the entry of each replay position, or the failure to read it.
+     */
+    private interface ReplayEntryCallback {
+        void readEntryComplete(Entry entry, Object ctx);
+
+        void readEntryFailed(Position position, ManagedLedgerException exception, Object ctx);
+    }
+
+    private boolean shouldSkipNonRecoverableData(ManagedLedgerException exception) {
+        return exception instanceof NonRecoverableLedgerException && !isClosed()
+                && getConfig().isAutoSkipNonRecoverableData();
+    }
+
+    /**
+     * Acknowledges the replay positions whose data is lost, like a normal read that fails on them does: the whole
+     * ledger when it doesn't exist anymore, otherwise only the given positions.
+     *
+     * @return the read failure of a position that couldn't be acknowledged, or null if all of them are
+     */
+    private ManagedLedgerException skipLostReplayPositions(Map<Position, ManagedLedgerException> lostPositions) {
+        try {
+            Set<Long> lostLedgers = new HashSet<>();
+            lostPositions.forEach((position, exception) -> {
+                if (exception instanceof LedgerNotExistException && lostLedgers.add(position.getLedgerId())) {
+                    ledger.skipNonRecoverableLedger(position.getLedgerId());
+                }
+                // Also for a lost ledger that is still the current one: its entry count isn't known yet, so that
+                // skipping the ledger acknowledges nothing
+                if (!isMessageDeleted(position)) {
+                    skipNonRecoverableEntries(position, position.getNext());
+                }
+            });
+        } catch (Throwable t) {
+            log.warn().exception(t).log("Failed to skip the lost positions of a replay");
+        }
+        for (Map.Entry<Position, ManagedLedgerException> lost : lostPositions.entrySet()) {
+            if (!isMessageDeleted(lost.getKey())) {
+                return lost.getValue();
+            }
+        }
+        return null;
     }
 
     // Replay positions at most this many entries apart are read with one storage read of the range between them, when
@@ -2419,19 +2484,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      * submitting the read must report the failure itself rather than throwing, or the position will be
      * failed twice and the aggregate callback's count will be wrong.
      */
-    private void readReplayPositions(List<Position> replayPositions, ReadEntryCallback cb, Object ctx) {
-        ReadEntryCallback singleReadCallback = new ReadEntryCallback() {
-            @Override
-            public void readEntryComplete(Entry entry, Object readCtx) {
-                expectReplayRead(entry);
-                cb.readEntryComplete(entry, readCtx);
-            }
-
-            @Override
-            public void readEntryFailed(ManagedLedgerException exception, Object readCtx) {
-                cb.readEntryFailed(exception, readCtx);
-            }
-        };
+    private void readReplayPositions(List<Position> replayPositions, ReplayEntryCallback cb, Object ctx) {
         // The positions whose read was not issued yet: on a failure to issue the reads, they are
         // failed through the callback so the aggregate - which counts every position - completes.
         Set<Position> pending = new HashSet<>(replayPositions);
@@ -2443,7 +2496,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     continue;
                 }
                 if (ledger.entryCache.hasEntry(position)) {
-                    ledger.asyncReadEntry(position, REPLAYED_ENTRY_EXPECTED_READ_COUNT, singleReadCallback, ctx);
+                    readReplayPosition(position, cb, ctx);
                     pending.remove(position);
                 } else {
                     positions.add(position);
@@ -2474,7 +2527,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             for (List<Position> run : replayRuns(positions, averageEntrySize, ledger::getEstimatedReadEntrySize,
                     maxGapBytes)) {
                 if (run.size() == 1) {
-                    ledger.asyncReadEntry(run.get(0), REPLAYED_ENTRY_EXPECTED_READ_COUNT, singleReadCallback, ctx);
+                    readReplayPosition(run.get(0), cb, ctx);
                 } else {
                     readReplayRange(run, cb, ctx);
                 }
@@ -2485,7 +2538,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             ManagedLedgerException exception = ManagedLedgerException.getManagedLedgerException(t);
             for (Position position : pending) {
                 try {
-                    cb.readEntryFailed(exception, ctx);
+                    cb.readEntryFailed(position, exception, ctx);
                 } catch (Throwable notifyFailure) {
                     // Notify the remaining positions even if one notification throws, or the aggregate
                     // would never complete
@@ -2548,7 +2601,22 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    private void readReplayRange(List<Position> wanted, ReadEntryCallback cb, Object ctx) {
+    private void readReplayPosition(Position position, ReplayEntryCallback cb, Object ctx) {
+        ledger.asyncReadEntry(position, REPLAYED_ENTRY_EXPECTED_READ_COUNT, new ReadEntryCallback() {
+            @Override
+            public void readEntryComplete(Entry entry, Object readCtx) {
+                expectReplayRead(entry);
+                cb.readEntryComplete(entry, readCtx);
+            }
+
+            @Override
+            public void readEntryFailed(ManagedLedgerException exception, Object readCtx) {
+                cb.readEntryFailed(position, exception, readCtx);
+            }
+        }, ctx);
+    }
+
+    private void readReplayRange(List<Position> wanted, ReplayEntryCallback cb, Object ctx) {
         long ledgerId = wanted.get(0).getLedgerId();
         long firstEntry = wanted.get(0).getEntryId();
         long lastEntry = wanted.get(wanted.size() - 1).getEntryId();
@@ -2579,17 +2647,29 @@ public class ManagedCursorImpl implements ManagedCursor {
                     }
                 }
                 // a wanted entry that the read didn't return fails as its own read would
-                for (int i = 0; i < wantedEntries.size(); i++) {
-                    cb.readEntryFailed(new ManagedLedgerException("Entry not found in the replay read of ledger "
-                            + ledgerId + " entries " + firstEntry + " to " + lastEntry), ctx);
-                }
+                wantedEntries.forEach((long entryId) -> cb.readEntryFailed(PositionFactory.create(ledgerId, entryId),
+                        new ManagedLedgerException("Entry not found in the replay read of ledger "
+                                + ledgerId + " entries " + firstEntry + " to " + lastEntry), ctx));
             }
 
             @Override
             public void readEntriesFailed(ManagedLedgerException exception, Object readCtx) {
-                for (int i = 0; i < wantedEntries.size(); i++) {
-                    cb.readEntryFailed(exception, ctx);
-                }
+                // An entry of an existing ledger is lost, and the failure doesn't tell which one: read the wanted
+                // entries one by one, so that only the lost ones are skipped
+                boolean readOneByOne = shouldSkipNonRecoverableData(exception)
+                        && !(exception instanceof LedgerNotExistException);
+                wantedEntries.forEach((long entryId) -> {
+                    Position position = PositionFactory.create(ledgerId, entryId);
+                    if (!readOneByOne) {
+                        cb.readEntryFailed(position, exception, ctx);
+                        return;
+                    }
+                    try {
+                        readReplayPosition(position, cb, ctx);
+                    } catch (Throwable t) {
+                        cb.readEntryFailed(position, ManagedLedgerException.getManagedLedgerException(t), ctx);
+                    }
+                });
             }
         };
         ledger.asyncReadEntries(ledgerId, firstEntry, lastEntry, wanted.size(), REPLAYED_ENTRY_EXPECTED_READ_COUNT,

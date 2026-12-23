@@ -21,18 +21,24 @@ package org.apache.pulsar.broker;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.AllArgsConstructor;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -123,6 +129,55 @@ public class LedgerLostAndSkipNonRecoverableTest extends SharedPulsarBaseTest {
 
         // cleanup
         consumerAndReceivedMessages2.consumer.close();
+    }
+
+    @DataProvider(name = "sharedSubscriptionTypes")
+    public Object[][] sharedSubscriptionTypes() {
+        return new Object[][]{
+                {SubscriptionType.Shared},
+                {SubscriptionType.Key_Shared}
+        };
+    }
+
+    @Test(timeOut = 60000, dataProvider = "sharedSubscriptionTypes")
+    public void testRedeliverUnackedMessagesAfterTopicLedgerLost(SubscriptionType subscriptionType) throws Exception {
+        String topicName = newTopicName();
+        String subName = "sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.JSON(String.class))
+                .topic(topicName)
+                .subscriptionName(subName)
+                .subscriptionType(subscriptionType)
+                .subscribe();
+
+        // Two ledgers with 5 unacknowledged messages each
+        List<MessageIdImpl>[] sentMessages = sendManyMessages(topicName, 2, 5, 1);
+        receiveMessageIds(consumer, 10);
+
+        // Lose the first ledger, and drop its read handle and the cached entries, so that reads go to storage
+        long lostLedgerId = sentMessages[0].get(0).getLedgerId();
+        ManagedLedgerImpl managedLedger = (ManagedLedgerImpl) getCursor(topicName, subName).getManagedLedger();
+        getPulsar().getBookKeeperClient().deleteLedger(lostLedgerId);
+        Assert.assertThrows(ExecutionException.class, () -> managedLedger.reopenReadHandle(lostLedgerId).get());
+        ((ManagedLedgerFactoryImpl) getPulsar().getDefaultManagedLedgerFactory()).getEntryCacheManager().clear();
+
+        consumer.redeliverUnacknowledgedMessages();
+        Assert.assertEquals(receiveMessageIds(consumer, 5), new HashSet<>(sentMessages[1]));
+
+        // New messages are delivered too
+        Set<MessageId> newMessages = new HashSet<>(sendManyMessages(topicName, 5));
+        Assert.assertEquals(receiveMessageIds(consumer, 5), newMessages);
+    }
+
+    private static Set<MessageId> receiveMessageIds(Consumer<?> consumer, int count) throws Exception {
+        Set<MessageId> messageIds = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            Message<?> message = consumer.receive(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message, "Received " + i + " of " + count + " messages");
+            messageIds.add(message.getMessageId());
+        }
+        return messageIds;
     }
 
     private ManagedCursorImpl getCursor(String topicName, String subName) throws Exception {
