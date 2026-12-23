@@ -280,6 +280,19 @@ public class ProducerBuilderImplTest {
                 .create();
     }
 
+    @Test
+    public void testPositiveSubMillisecondSendTimeoutStaysEnabled() {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(null, Schema.BYTES);
+
+        builder.sendTimeout(500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getSendTimeoutMs())
+                .as("a positive send timeout must not become 0, which disables it")
+                .isEqualTo(1);
+
+        builder.sendTimeout(0, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getSendTimeoutMs()).as("explicitly disabled").isZero();
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testProducerBuilderImplWhenMaxPendingMessagesIsNegative() throws PulsarClientException {
         producerBuilderImpl = new ProducerBuilderImpl<>(client, Schema.BYTES);

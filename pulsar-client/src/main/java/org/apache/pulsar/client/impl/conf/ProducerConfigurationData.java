@@ -314,7 +314,9 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
 
     public void setSendTimeoutMs(int sendTimeout, TimeUnit timeUnit) {
         checkArgument(sendTimeout >= 0, "sendTimeout needs to be >= 0");
-        this.sendTimeoutMs = timeUnit.toMillis(sendTimeout);
+        long timeoutMs = timeUnit.toMillis(sendTimeout);
+        // 0 disables the timeout, so keep a positive timeout below one millisecond enabled
+        this.sendTimeoutMs = sendTimeout > 0 ? Math.max(1L, timeoutMs) : timeoutMs;
     }
 
     public void setBatchingMaxPublishDelayMicros(long batchDelay, TimeUnit timeUnit) {
