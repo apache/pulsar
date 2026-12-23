@@ -6594,6 +6594,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
+     * Adds a completed add to the number of entries and the size of the managed ledger.
+     */
+    void countAddedEntry(Position position, int size) {
+        NUMBER_OF_ENTRIES_UPDATER.incrementAndGet(this);
+        TOTAL_SIZE_UPDATER.addAndGet(this, size);
+    }
+
+    /**
      * Counts an added entry and makes it the last confirmed entry, as one update for
      * {@link #getLastPositionAndCounter()}. The other updates of {@code lastConfirmedEntry} leave the counter
      * unchanged, so they don't take the lock.

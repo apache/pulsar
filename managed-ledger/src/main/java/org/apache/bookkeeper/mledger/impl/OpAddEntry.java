@@ -311,12 +311,10 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             return;
         }
 
-        ManagedLedgerImpl.NUMBER_OF_ENTRIES_UPDATER.incrementAndGet(ml);
-        ManagedLedgerImpl.TOTAL_SIZE_UPDATER.addAndGet(ml, dataLength);
-
         // ctx will contain a Position instance only in the case of ShadowManagedLedgerImpl
         long ledgerId = ledger != null ? ledger.getId() : ((Position) ctx).getLedgerId();
         Position lastEntry = PositionFactory.create(ledgerId, entryId);
+        ml.countAddedEntry(lastEntry, dataLength);
 
         // Handle caching for tailing reads
         if (ml.shouldCacheAddedEntry()) {

@@ -197,7 +197,9 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
         log.debug().attr("name", name).attr("ledgers", ledgers).log("Initializing bookkeeper for shadowManagedLedger");
 
-        // Calculate total entries and size
+        // Calculate total entries and size, from zero: a source update may have been counted before this point
+        NUMBER_OF_ENTRIES_UPDATER.set(this, 0);
+        TOTAL_SIZE_UPDATER.set(this, 0);
         Iterator<LedgerInfo> iterator = ledgers.values().iterator();
         while (iterator.hasNext()) {
             LedgerInfo li = iterator.next();
@@ -208,6 +210,11 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 //do not remove the last empty ledger.
                 iterator.remove();
             }
+        }
+        LedgerInfo currentLedgerInfo = currentLedger != null ? ledgers.get(currentLedger.getId()) : null;
+        if (currentLedgerInfo != null) {
+            currentLedgerEntries = currentLedgerInfo.getEntries();
+            currentLedgerSize = currentLedgerInfo.getSize();
         }
 
         initLastConfirmedEntry();
@@ -249,6 +256,45 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * Stores the info of a source ledger, and updates the total entries and size, and the counters of the current
+     * ledger, to match it.
+     *
+     * @return the previous info of the ledger, or null if there was none
+     */
+    private synchronized LedgerInfo putLedgerInfo(LedgerInfo info) {
+        LedgerInfo previous = ledgers.put(info.getLedgerId(), info);
+        NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, info.getEntries() - (previous != null ? previous.getEntries() : 0));
+        TOTAL_SIZE_UPDATER.addAndGet(this, info.getSize() - (previous != null ? previous.getSize() : 0));
+        if (currentLedger != null && currentLedger.getId() == info.getLedgerId()) {
+            currentLedgerEntries = info.getEntries();
+            currentLedgerSize = info.getSize();
+        }
+        return previous;
+    }
+
+    private synchronized void removeLedgerInfo(long ledgerId) {
+        LedgerInfo removed = ledgers.remove(ledgerId);
+        if (removed != null) {
+            NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, -removed.getEntries());
+            TOTAL_SIZE_UPDATER.addAndGet(this, -removed.getSize());
+        }
+    }
+
+    /**
+     * Counts a replicated entry only if the info of its ledger doesn't include it yet: replication can lag behind what
+     * the source's ledger infos and handles already reported.
+     */
+    @Override
+    synchronized void countAddedEntry(Position position, int size) {
+        LedgerInfo info = ledgers.get(position.getLedgerId());
+        if (info != null && position.getEntryId() >= info.getEntries()) {
+            putLedgerInfo(new LedgerInfo().copyFrom(info)
+                    .setEntries(position.getEntryId() + 1)
+                    .setSize(info.getSize() + size));
+        }
+    }
+
     @Override
     protected synchronized void internalAsyncAddEntry(OpAddEntry addOperation) {
         if (!beforeAddEntry(addOperation)) {
@@ -276,8 +322,6 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             if (position.getLedgerId() == currentLedger.getId()) {
                 addOperation.setLedger(currentLedger);
             }
-            currentLedgerEntries = position.getEntryId();
-            currentLedgerSize += addOperation.data.readableBytes();
             addOperation.initiateShadowWrite();
         } // for addOperation with ledgerId > currentLedger, will be processed in `updateLedgersIdsComplete`
         lastAddEntryTimeMs = System.currentTimeMillis();
@@ -336,7 +380,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             Long ledgerId = ledgerInfoEntry.getKey();
             LedgerInfo ledgerInfo = ledgerInfoEntry.getValue();
             if (ledgerInfo.getEntries() > 0) {
-                LedgerInfo oldLedgerInfo = ledgers.put(ledgerId, ledgerInfo);
+                LedgerInfo oldLedgerInfo = putLedgerInfo(ledgerInfo);
                 if (oldLedgerInfo == null) {
                     log.info().attr("name", name).attr("ledgerId", ledgerId).log("Read new ledger info from source");
                 } else {
@@ -362,7 +406,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         Long lastLedgerId = newLedgerInfos.lastKey();
         // open the last ledger.
         if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {
-            ledgers.put(lastLedgerId, newLedgerInfos.get(lastLedgerId));
+            putLedgerInfo(newLedgerInfos.get(lastLedgerId));
             mbean.startDataLedgerOpenOp();
             AsyncCallback.OpenCallback opencb = (rc, lh, ctx1) -> executor.execute(() -> {
                         mbean.endDataLedgerOpenOp();
@@ -373,16 +417,16 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                                     .setEntries(lh.getLastAddConfirmed() + 1)
                                     .setSize(lh.getLength())
                                     .setTimestamp(clock.millis());
-                            ledgers.put(lastLedgerId, info);
-                            currentLedger = lh;
-                            currentLedgerEntries = 0;
-                            currentLedgerSize = 0;
+                            synchronized (ShadowManagedLedgerImpl.this) {
+                                currentLedger = lh;
+                                putLedgerInfo(info);
+                            }
                             initLastConfirmedEntry();
                             updateLedgersIdsComplete(null);
                             maybeUpdateCursorBeforeTrimmingConsumedLedger();
                         } else if (isNoSuchLedgerExistsException(rc)) {
                             log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
-                            ledgers.remove(lastLedgerId);
+                            removeLedgerInfo(lastLedgerId);
                         } else {
                             log.error().attr("name", name)
                                     .attr("ledgerId", lastLedgerId)
@@ -441,8 +485,6 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 } else {
                     op.setLedger(null);
                 }
-                currentLedgerEntries = position.getEntryId();
-                currentLedgerSize += op.data.readableBytes();
                 op.initiateShadowWrite();
             } else {
                 break;
