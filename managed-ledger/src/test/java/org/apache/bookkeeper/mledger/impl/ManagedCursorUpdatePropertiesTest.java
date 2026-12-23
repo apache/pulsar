@@ -19,7 +19,6 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
@@ -850,13 +849,12 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
     @Test
     public void testCursorPropertiesSkipAdoptionWithoutCheckerAfterClose() throws Exception {
         // Without a checker the refresh recognizes the cursor's own committed write, but the
-        // cursor has closed by the time the re-read is served: the cache is left as it was,
-        // and the committed write is still reported as success.
+        // cursor has already closed: the cache is left as it was, and the committed write is
+        // still reported as success.
         String ledgerName = "no-checker-close-refresh-ledger";
         String cursorName = "c1";
         String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
         AtomicBoolean failNextPut = new AtomicBoolean();
-        CompletableFuture<Void> releaseFirstRead = new CompletableFuture<>();
         FaultInjectionMetadataStore spyStore = spy(metadataStore);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
@@ -871,30 +869,13 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
             }
             return invocation.callRealMethod();
         }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
-        AtomicInteger reads = new AtomicInteger();
-        doAnswer(invocation -> {
-            @SuppressWarnings("unchecked")
-            CompletableFuture<Optional<GetResult>> real =
-                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
-            if (reads.getAndIncrement() == 0) {
-                return real.thenCompose(value -> releaseFirstRead.thenApply(__ -> value));
-            }
-            return real;
-        }).when(spyStore).get(eq(path), any());
 
-        // The write commits, but its response is lost, and the conflict's re-read is held
-        // until the cursor has closed.
+        isolatedCursor.close();
+        // The write commits, but its response is lost.
         failNextPut.set(true);
         CompletableFuture<Void> write = isolatedCursor.putCursorProperty("k", "local");
         CompletableFuture<Map<String, String>> observedOnCompletion =
                 write.handle((__, ex) -> isolatedCursor.getCursorProperties());
-        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> reads.get() == 1);
-        // The close persist CASes with the pre-write version the cache still holds, while the
-        // held write has already advanced the store: the close fails, and the state stays in
-        // Closing, which counts as closed.
-        assertThatThrownBy(isolatedCursor::close)
-                .isInstanceOf(ManagedLedgerException.BadVersionException.class);
-        releaseFirstRead.complete(null);
 
         assertThat(write).succeedsWithin(5, TimeUnit.SECONDS);
         assertThat(observedOnCompletion.join()).doesNotContainKey("k");

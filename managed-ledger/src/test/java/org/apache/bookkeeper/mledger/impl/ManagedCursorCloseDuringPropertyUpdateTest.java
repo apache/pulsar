@@ -1,0 +1,206 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.bookkeeper.mledger.impl;
+
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Option;
+import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.awaitility.Awaitility;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+/**
+ * A close that overlaps a cursor property update must still save the acknowledgments that were reported as successful.
+ */
+public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeperTestCase {
+    private static final String LEDGER_NAME = "close-during-property-update";
+    private static final String CURSOR_NAME = "c";
+
+    /** Intercepts the next write of the cursor z-node. */
+    private final AtomicReference<Function<Supplier<CompletableFuture<Stat>>, CompletableFuture<Stat>>> nextWrite =
+            new AtomicReference<>();
+    /** Like the checker of a topic, it returns false once the unload of the topic has started. */
+    private final AtomicBoolean owned = new AtomicBoolean();
+    private ManagedLedgerFactoryImpl ownerFactory;
+    private ManagedLedger ledger;
+    private ManagedCursorImpl cursor;
+
+    @DataProvider
+    public Object[][] ownershipChecker() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @AfterMethod(alwaysRun = true)
+    public void shutdownOwner() throws Exception {
+        nextWrite.set(null);
+        if (ownerFactory != null) {
+            ownerFactory.shutdown();
+            ownerFactory = null;
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseWaitsForPropertyUpdateInProgress() throws Exception {
+        openCursorWithThrottledAck(true);
+        // The update commits, but its reply has not arrived when the cursor closes.
+        CompletableFuture<Void> releaseReply = new CompletableFuture<>();
+        nextWrite.set(write -> write.get().thenCompose(stat -> releaseReply.thenApply(__ -> stat)));
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+
+        owned.set(false);
+        CompletableFuture<Void> closed = closeCursor();
+        releaseReply.complete(null);
+
+        assertThat(closed).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
+        assertAcksAndPropertyRecovered();
+    }
+
+    @Test(timeOut = 30000)
+    public void testPropertyUpdateWaitsForClosingWrite() throws Exception {
+        openCursorWithThrottledAck(true);
+        // The closing write is on its way to the metadata store when the update starts.
+        CompletableFuture<Void> releaseWrite = new CompletableFuture<>();
+        nextWrite.set(write -> releaseWrite.thenCompose(__ -> write.get()));
+
+        owned.set(false);
+        CompletableFuture<Void> closed = closeCursor();
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+        releaseWrite.complete(null);
+
+        assertThat(closed).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
+        assertAcksAndPropertyRecovered();
+    }
+
+    @Test(timeOut = 30000, dataProvider = "ownershipChecker")
+    public void testCloseAfterPropertyUpdateWithLostReply(boolean withOwnershipChecker) throws Exception {
+        openCursorWithThrottledAck(withOwnershipChecker);
+        // The update commits, but its reply is lost after the cursor has started to close.
+        CompletableFuture<Void> loseReply = new CompletableFuture<>();
+        nextWrite.set(write -> write.get().thenCompose(stat -> loseReply.thenCompose(__ ->
+                CompletableFuture.failedFuture(new MetadataStoreException("injected lost reply")))));
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+
+        owned.set(false);
+        CompletableFuture<Void> closed = closeCursor();
+        loseReply.complete(null);
+
+        assertThat(closed).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
+        assertAcksAndPropertyRecovered();
+    }
+
+    /** Opens a cursor whose successful acknowledgment of entry 4 is only kept in memory until the cursor closes. */
+    private void openCursorWithThrottledAck(boolean withOwnershipChecker) throws Exception {
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doAnswer(invocation -> {
+            Supplier<CompletableFuture<Stat>> write = () -> metadataStore.put(invocation.getArgument(0),
+                    invocation.getArgument(1), invocation.<Optional<Long>>getArgument(2),
+                    invocation.<Set<Option>>getArgument(3));
+            Function<Supplier<CompletableFuture<Stat>>, CompletableFuture<Stat>> intercept = nextWrite.getAndSet(null);
+            return intercept == null ? write.get() : intercept.apply(write);
+        }).when(store).put(eq("/managed-ledgers/" + LEDGER_NAME + "/" + CURSOR_NAME), any(byte[].class), any(),
+                anySet());
+        ownerFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        owned.set(true);
+        CompletableFuture<ManagedLedger> opened = new CompletableFuture<>();
+        ownerFactory.asyncOpen(LEDGER_NAME, defaultConfig(), new OpenLedgerCallback() {
+            @Override
+            public void openLedgerComplete(ManagedLedger result, Object ctx) {
+                opened.complete(result);
+            }
+
+            @Override
+            public void openLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                opened.completeExceptionally(exception);
+            }
+        }, withOwnershipChecker ? () -> CompletableFuture.completedFuture(owned.get()) : null, null);
+        ledger = opened.get(10, TimeUnit.SECONDS);
+        cursor = (ManagedCursorImpl) ledger.openCursor(CURSOR_NAME);
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            positions.add(ledger.addEntry(new byte[1]));
+        }
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+
+        cursor.setThrottleMarkDelete(0.001);
+        cursor.delete(positions.get(2));
+        cursor.delete(positions.get(4));
+    }
+
+    private CompletableFuture<Void> closeCursor() {
+        CompletableFuture<Void> closed = new CompletableFuture<>();
+        cursor.asyncClose(new CloseCallback() {
+            @Override
+            public void closeComplete(Object ctx) {
+                closed.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException exception, Object ctx) {
+                closed.completeExceptionally(exception);
+            }
+        }, null);
+        return closed;
+    }
+
+    /** Recovers the cursor like the next owner of the topic does. */
+    private void assertAcksAndPropertyRecovered() throws Exception {
+        ledger.close();
+        ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(LEDGER_NAME).openCursor(CURSOR_NAME);
+        List<Long> delivered = new ArrayList<>();
+        while (recovered.hasMoreEntries()) {
+            for (Entry entry : recovered.readEntries(10)) {
+                delivered.add(entry.getEntryId());
+                entry.release();
+            }
+        }
+        assertThat(delivered).as("entries delivered after the recovery").containsExactly(1L, 3L, 5L);
+        assertThat(recovered.getCursorProperties()).isEqualTo(Map.of("k", "v"));
+    }
+}

@@ -220,6 +220,13 @@ public class ManagedCursorImpl implements ManagedCursor {
     // please use updateCursorLedgerStat method to update cursorLedgerStat and managedCursorInfo at the same time.
     private volatile Stat cursorLedgerStat;
     private final Object cursorPropertiesLock = new Object();
+    // A cursor property update and the closing write both replace the cursor z-node under a version check, so they must
+    // not overlap: the closing write waits for the updates in progress, and later updates wait for the closing write.
+    // Guarded by cursorPropertiesLock.
+    private int cursorPropertyUpdatesInProgress;
+    // Guarded by cursorPropertiesLock. Null until the closing write is ready to wait for the updates in progress.
+    private CompletableFuture<Void> cursorPropertyUpdatesFinished;
+    private final CompletableFuture<Void> closingWriteFinished = new CompletableFuture<>();
     private volatile ManagedCursorInfo managedCursorInfo;
 
     // Cursor ledgers whose publication in the cursor z-node may have committed, by ledger ID. Each is deleted once
@@ -680,6 +687,54 @@ public class ManagedCursorImpl implements ManagedCursor {
             return updateCursorPropertiesResult;
         }
 
+        final boolean waitForClosingWrite;
+        synchronized (cursorPropertiesLock) {
+            waitForClosingWrite = cursorPropertyUpdatesFinished != null;
+            if (!waitForClosingWrite) {
+                cursorPropertyUpdatesInProgress++;
+            }
+        }
+        if (waitForClosingWrite) {
+            return closingWriteFinished.thenCompose(__ -> persistCursorProperties(updateFunction));
+        }
+        FutureUtil.supplySafely(() -> persistCursorProperties(updateFunction)).whenComplete((__, e) -> {
+            // Do this before notifying the caller, whose callback may close the cursor and wait for the result.
+            cursorPropertyUpdateFinished();
+            if (e == null) {
+                updateCursorPropertiesResult.complete(null);
+            } else {
+                updateCursorPropertiesResult.completeExceptionally(e);
+            }
+        });
+        return updateCursorPropertiesResult;
+    }
+
+    private void cursorPropertyUpdateFinished() {
+        final CompletableFuture<Void> finished;
+        synchronized (cursorPropertiesLock) {
+            finished = --cursorPropertyUpdatesInProgress == 0 ? cursorPropertyUpdatesFinished : null;
+        }
+        if (finished != null) {
+            finished.complete(null);
+        }
+    }
+
+    /**
+     * Makes the cursor property updates that start from now on wait for the closing write.
+     *
+     * @return a future that completes once the updates already in progress have finished, successfully or not
+     */
+    private CompletableFuture<Void> holdCursorPropertyUpdates() {
+        synchronized (cursorPropertiesLock) {
+            cursorPropertyUpdatesFinished = cursorPropertyUpdatesInProgress == 0
+                    ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
+            return cursorPropertyUpdatesFinished;
+        }
+    }
+
+    private CompletableFuture<Void> persistCursorProperties(
+            final Function<Map<String, String>, Map<String, String>> updateFunction) {
+        CompletableFuture<Void> updateCursorPropertiesResult = new CompletableFuture<>();
         final Stat lastCursorLedgerStat;
         final Map<String, String> currentProperties;
         synchronized (cursorPropertiesLock) {
@@ -735,11 +790,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 boolean ownWrite = !copy.getPublication().isEmpty()
                                         && copy.getPublication().equals(current.getPublication());
                                 Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
+                                // While Closing, the closing write waits for this update and needs the version of its
+                                // committed write. The record is still this cursor's own, so adopting its version
+                                // cannot let the close overwrite another writer, even without the ownership.
                                 if (ledger.mlOwnershipChecker == null) {
                                     // Without a checker, adopt only this cursor's own write, never
                                     // another writer's version, and not once the cursor is closed.
                                     if (ownWrite) {
-                                        if (!state.isClosed()
+                                        if ((!state.isClosed() || state == State.Closing)
                                                 && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
                                             deleteUnreferencedRetainedCursorLedgers(current, stat);
                                         }
@@ -750,7 +808,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     return;
                                 }
                                 FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
-                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()) {
+                                    if ((error == null && Boolean.TRUE.equals(owned) && !state.isClosed())
+                                            || (ownWrite && state == State.Closing)) {
                                         if (adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
                                             deleteUnreferencedRetainedCursorLedgers(current, stat);
                                         }
@@ -4208,7 +4267,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         closeWaitingCursor();
         setInactive();
-        switchFuture.thenRun(() -> persistPositionAndCompleteClose(callback, ctx));
+        switchFuture.thenCompose(__ -> holdCursorPropertyUpdates())
+                .thenRun(() -> persistPositionAndCompleteClose(callback, ctx));
     }
 
     private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
@@ -4222,6 +4282,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                             log.warn().attr("state", state).log("State was modified from closing while closing");
                             state = State.Closed;
                         }
+                        closingWriteFinished.complete(null);
                         callback.closeComplete(ctx);
                     }
 
@@ -4230,6 +4291,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         log.warn("Persistent position failure when closing,"
                                 + " the state will remain in state-closing"
                                 + " and will no longer work");
+                        closingWriteFinished.complete(null);
                         callback.closeFailed(exception, ctx);
                     }
                 }, ctx);
