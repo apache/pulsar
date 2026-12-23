@@ -735,7 +735,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             log.error().attr("ledgerId", ledgerId).exception(error)
                     .log("Failed to read the last entry of the last ledger, skipping it because force recovery is"
                             + " enabled. The interceptor continues from the managed ledger properties, so broker entry"
-                            + " indexes or transaction IDs recorded only in this ledger can be issued again");
+                            + " indexes or transaction IDs recorded only in this ledger can be issued again."
+                            + " Messages of a committed transaction may never be delivered if its ID was used before by"
+                            + " an aborted transaction");
             return Optional.empty();
         });
     }
