@@ -44,6 +44,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
@@ -1246,6 +1247,13 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             this, System.nanoTime(), PositionFactory.LATEST);
                 } else {
                     if (entryQueue.size() == 0) {
+                        // Deleting the managed ledger moves its cursors past the entries left to replay. The replay is
+                        // incomplete then, which matters because the deletion can still fail.
+                        if (recover.topic.getManagedLedger() instanceof ManagedLedgerImpl ledger
+                                && ledger.getState().isFenced()) {
+                            terminalReadError = new ManagedLedgerFencedException(
+                                    "ManagedLedger " + ledger.getName() + " was fenced during the replay");
+                        }
                         isReadable = false;
                     }
                 }
