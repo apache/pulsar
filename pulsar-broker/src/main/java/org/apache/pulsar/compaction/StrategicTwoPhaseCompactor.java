@@ -386,6 +386,11 @@ public class StrategicTwoPhaseCompactor extends PublishingOrderCompactor {
                 // already referenced by the compaction subscription.
                 .thenCompose(v -> closeLedger(ledger))
                 .thenCompose(v -> {
+                    if (!reader.isConnected()) {
+                        // The acknowledgment would fail without being sent, so the ledger is safe to delete.
+                        return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException(
+                                "Reader is not connected, cannot acknowledge the compacted ledger"));
+                    }
                     log.info().attr("lastId", phaseOneResult.lastId).log("Acking ledger");
                     ackSent.set(true);
                     return ((CompactionReaderImpl<T>) reader)

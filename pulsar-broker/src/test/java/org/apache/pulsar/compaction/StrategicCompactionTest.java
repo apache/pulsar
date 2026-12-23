@@ -20,6 +20,7 @@ package org.apache.pulsar.compaction;
 
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateTableViewImpl.MSG_COMPRESSION_TYPE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -37,6 +38,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
@@ -44,6 +46,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
@@ -290,5 +293,43 @@ public class StrategicCompactionTest extends MockedPulsarServiceBaseTest {
             }
         }
         assertThat(keys).as("compacted data after the topic was reloaded").containsExactlyInAnyOrder("key1", "key2");
+    }
+
+    @Test(timeOut = 60000)
+    public void testCompactionDeletesLedgerWhenReaderIsDisconnectedBeforeAcknowledgment() throws Exception {
+        String topic = "persistent://my-property/my-ns/reader-disconnected-" + UUID.randomUUID();
+        TopicCompactionStrategy<byte[]> strategy = new TopicCompactionStrategyTest.DummyTopicCompactionStrategy();
+        admin.topics().createNonPartitionedTopic(topic);
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("key1").value(new byte[]{1}).send();
+        }
+
+        AtomicReference<Reader<?>> compactionReader = new AtomicReference<>();
+        AtomicReference<LedgerHandle> compactedLedger = new AtomicReference<>();
+        StrategicTwoPhaseCompactor disconnectingCompactor =
+                new StrategicTwoPhaseCompactor(conf, pulsarClient, bk, compactionScheduler) {
+                    @Override
+                    <T> CompletableFuture<Long> compactAndCloseReader(Reader<T> reader,
+                                                                      TopicCompactionStrategy strategy,
+                                                                      CryptoKeyReader cryptoKeyReader) {
+                        compactionReader.set(reader);
+                        return super.compactAndCloseReader(reader, strategy, cryptoKeyReader);
+                    }
+
+                    @Override
+                    protected CompletableFuture<Void> closeLedger(LedgerHandle ledger) {
+                        // The acknowledgment comes next. Close the reader so that it cannot reconnect before that.
+                        compactedLedger.set(ledger);
+                        return super.closeLedger(ledger).thenCompose(__ -> compactionReader.get().closeAsync());
+                    }
+                };
+        assertThat(disconnectingCompactor.compact(topic, strategy))
+                .as("compaction whose acknowledgment was not sent")
+                .failsWithin(15, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> bk.openLedger(compactedLedger.get().getId(),
+                Compactor.COMPACTED_TOPIC_LEDGER_DIGEST_TYPE, Compactor.COMPACTED_TOPIC_LEDGER_PASSWORD))
+                .as("compacted ledger that the broker never saw")
+                .isInstanceOf(BKException.BKNoSuchLedgerExistsException.class);
     }
 }
