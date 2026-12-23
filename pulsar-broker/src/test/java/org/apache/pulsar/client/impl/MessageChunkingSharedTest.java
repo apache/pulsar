@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
@@ -45,11 +47,14 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -57,6 +62,150 @@ import org.testng.annotations.Test;
 public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
 
     private static final int MAX_MESSAGE_SIZE = 100;
+
+    @DataProvider(name = "nonDurableSubscriptionTypes")
+    public Object[][] nonDurableSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Exclusive}, {SubscriptionType.Shared}};
+    }
+
+    // Issue #28512
+    @Test(dataProvider = "nonDurableSubscriptionTypes")
+    public void testUnreadChunkedMessageIsReceivedAfterReconnect(SubscriptionType subscriptionType) throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final Producer<String> producer = createProducer(topic);
+        @Cleanup final ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(subscriptionType)
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .subscribe();
+        final String chunkedMessage = createChunkedMessage(4);
+        producer.send("first");
+        producer.send(chunkedMessage);
+        producer.send("last");
+        final Message<String> first = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(first);
+        assertEquals(first.getValue(), "first");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 2);
+
+        unloadAndWaitForReconnect(topic);
+
+        assertReceived(consumer, Message::getValue, List.of(chunkedMessage, "last"));
+    }
+
+    @DataProvider(name = "interleavedChunksReconnects")
+    public Object[][] interleavedChunksReconnects() {
+        return new Object[][] {{true, 1}, {true, 2}, {false, 1}, {false, 2}};
+    }
+
+    /**
+     * The first chunk of an unread message can be before messages that were already read. They must not be received
+     * again, and a cumulative acknowledgment, which a reader sends for each message, must not filter out that chunk.
+     */
+    @Test(dataProvider = "interleavedChunksReconnects")
+    public void testUnreadInterleavedChunkedMessageIsReceivedAfterReconnect(boolean cumulativeAck, int reconnects)
+            throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .ackTimeout(1, TimeUnit.MINUTES)
+                .subscribe();
+        final PersistentTopic persistentTopic = (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        assertNotNull(persistentTopic);
+        sendChunk(persistentTopic, "D", 0, 0, 2);
+        sendNonChunk(persistentTopic, "C", 0);
+        sendChunk(persistentTopic, "B", 0, 0, 3); // the unread chunked message starts here
+        sendChunk(persistentTopic, "D", 0, 1, 2);
+        sendChunk(persistentTopic, "A", 0, 0, 2);
+        sendNonChunk(persistentTopic, "C", 1);
+        sendChunk(persistentTopic, "A", 0, 1, 2);
+        sendNonChunk(persistentTopic, "C", 2);
+        sendChunk(persistentTopic, "B", 0, 1, 3);
+        sendChunk(persistentTopic, "B", 0, 2, 3);
+        sendNonChunk(persistentTopic, "C", 3);
+        for (String expected : List.of("C-0", "D-0", "C-1", "A-0")) {
+            final Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(getUuid(message), expected);
+            if (cumulativeAck) {
+                consumer.acknowledgeCumulative(message);
+            } else {
+                consumer.acknowledge(message);
+            }
+        }
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 3);
+
+        // No message is received between two reconnects
+        consumer.pause();
+        for (int i = 0; i < reconnects; i++) {
+            unloadAndWaitForReconnect(topic);
+        }
+        consumer.resume();
+
+        assertReceived(consumer, MessageChunkingSharedTest::getUuid, List.of("C-2", "B-0", "C-3"));
+        // The last chunk of D-0 was received again without the first one. It must not wait for an acknowledgment.
+        assertTrue(consumer.getUnAckedMessageTracker().isEmpty());
+    }
+
+    @Test
+    public void testUnreadChunkedMessageStartingBeforePartiallyReadBatchIsReceivedAfterReconnect() throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final Reader<byte[]> reader = pulsarClient.newReader()
+                .topic(topic)
+                .startMessageId(MessageId.earliest)
+                .create();
+        final ConsumerImpl<byte[]> consumer = ((ReaderImpl<byte[]>) reader).getConsumer();
+        @Cleanup final Producer<byte[]> batchProducer = pulsarClient.newProducer()
+                .topic(topic)
+                .producerName("batch")
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create();
+        final PersistentTopic persistentTopic = (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        assertNotNull(persistentTopic);
+        sendChunk(persistentTopic, "A", 0, 0, 2);
+        for (int i = 0; i < 3; i++) {
+            batchProducer.sendAsync(new byte[] {(byte) i});
+        }
+        batchProducer.flush();
+        sendChunk(persistentTopic, "A", 0, 1, 2);
+        final Message<byte[]> first = reader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(first);
+        assertEquals(getUuid(first), "batch-0");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 3);
+
+        consumer.pause();
+        unloadAndWaitForReconnect(topic);
+        unloadAndWaitForReconnect(topic);
+        consumer.resume();
+
+        assertReceived(consumer, MessageChunkingSharedTest::getUuid, List.of("batch-1", "batch-2", "A-0"));
+    }
+
+    @Test
+    public void testInclusiveSeekToChunkedMessageIsKeptAfterReconnect() throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final Producer<String> producer = createProducer(topic);
+        @Cleanup final Reader<String> reader = pulsarClient.newReader(Schema.STRING)
+                .topic(topic)
+                .startMessageId(MessageId.earliest)
+                .startMessageIdInclusive()
+                .create();
+        final ConsumerImpl<String> consumer = ((ReaderImpl<String>) reader).getConsumer();
+        final String chunkedMessage = createChunkedMessage(4);
+        producer.send("first");
+        final MessageId chunkedMessageId = producer.send(chunkedMessage);
+        producer.send("last");
+
+        // No message is received between the seek and the reconnect
+        consumer.pause();
+        reader.seek(chunkedMessageId);
+        unloadAndWaitForReconnect(topic);
+        consumer.resume();
+
+        assertReceived(consumer, Message::getValue, List.of(chunkedMessage, "last"));
+    }
 
     @Test
     public void testSingleConsumer() throws Exception {
@@ -211,6 +360,27 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         // now 2s has passed, the first message should be redelivered 1s later.
         Message<String> msg1 = consumer.receive(2, TimeUnit.SECONDS);
         assertNotNull(msg1);
+    }
+
+    private void unloadAndWaitForReconnect(String topic) throws Exception {
+        admin.topics().unload(topic);
+        Awaitility.await().ignoreExceptions().until(() -> admin.topics().getStats(topic).getSubscriptions().values()
+                .stream().anyMatch(subscription -> !subscription.getConsumers().isEmpty()));
+    }
+
+    private static <T> void assertReceived(Consumer<T> consumer, Function<Message<T>, String> toString,
+                                           List<String> expected) throws PulsarClientException {
+        for (String expectedMessage : expected) {
+            final Message<T> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(toString.apply(message), expectedMessage);
+            consumer.acknowledge(message);
+        }
+        assertNull(consumer.receive(500, TimeUnit.MILLISECONDS));
+    }
+
+    private static String getUuid(Message<?> message) {
+        return message.getProducerName() + "-" + message.getSequenceId();
     }
 
     private Producer<String> createProducer(String topic) throws PulsarClientException {

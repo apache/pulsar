@@ -131,6 +131,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.EncryptionKeys;
 import org.apache.pulsar.common.api.proto.KeyValue;
@@ -206,6 +207,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final int priorityLevel;
     private final SubscriptionMode subscriptionMode;
     private volatile MessageIdAdv startMessageId;
+    // Set when the subscription restarts before startMessageId to receive all the chunks of an unread message
+    private volatile ChunkReplay chunkReplay;
 
     private volatile MessageIdAdv seekMessageId;
     @VisibleForTesting
@@ -1100,11 +1103,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // For regular durable subscriptions, the message id from where to restart will be determined by the broker.
         // For non-durable we are going to restart from the next entry.
-        if (!isDurable && startMessageId != null) {
+        ChunkReplay replay = chunkReplay;
+        MessageIdAdv restartMessageId = replay != null ? replay.restartMessageId() : startMessageId;
+        if (!isDurable && restartMessageId != null) {
             startMessageIdData = new MessageIdData()
-                    .setLedgerId(startMessageId.getLedgerId())
-                    .setEntryId(startMessageId.getEntryId())
-                    .setBatchIndex(startMessageId.getBatchIndex());
+                    .setLedgerId(restartMessageId.getLedgerId())
+                    .setEntryId(restartMessageId.getEntryId())
+                    .setBatchIndex(restartMessageId.getBatchIndex());
         } else {
             startMessageIdData = null;
         }
@@ -1324,6 +1329,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         incomingMessages.drainTo(currentMessageQueue);
         MessageIdAdv nextMessageInQueue =
                 currentMessageQueue.isEmpty() ? null : (MessageIdAdv) currentMessageQueue.get(0).getMessageId();
+        MessageIdAdv firstUnreadEntry = findFirstUnreadEntry(currentMessageQueue, nextMessageInQueue);
         // release messages if they are pooled messages
         currentMessageQueue.forEach(this::discardIncomingMessage);
 
@@ -1333,6 +1339,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (seekStatus.get() != SeekStatus.NOT_STARTED) {
             if (updateStartMessageId) {
                 startMessageId = seekMessageId;
+                chunkReplay = null;
             }
             if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
                 internalPinnedExecutor.execute(() -> seekFuture.complete(null));
@@ -1354,13 +1361,60 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 previousMessage = MessageIdAdvUtils.prevMessageId(nextMessageInQueue);
             }
             if (updateStartMessageId) {
+                ChunkReplay replay = null;
+                if (firstUnreadEntry != nextMessageInQueue) {
+                    MessageIdAdv beforeFirstChunk = MessageIdAdvUtils.prevMessageId(firstUnreadEntry);
+                    if (getSubType() == SubType.Exclusive) {
+                        replay = new ChunkReplay(beforeFirstChunk, MessageIdAdvUtils.prevMessageId(nextMessageInQueue));
+                    } else {
+                        // Other consumers can keep the subscription alive, and the broker then redelivers what they or
+                        // this consumer did not acknowledge. Don't filter out any message before the queued ones.
+                        previousMessage = beforeFirstChunk;
+                    }
+                }
                 startMessageId = previousMessage;
+                chunkReplay = replay;
             }
         } else if (updateStartMessageId && !lastDequeuedMessageId.equals(MessageId.earliest)) {
+            // Once a message after startMessageId is dequeued, all the first chunks have been received again. Until
+            // then, the next connection has to replay them too.
+            if (chunkReplay != null && MessageIdAdvUtils.discardBatch(lastDequeuedMessageId)
+                    .compareTo(MessageIdAdvUtils.discardBatch(startMessageId)) > 0) {
+                chunkReplay = null;
+            }
             // If the queue was empty we need to restart from the message just after the last one that has been dequeued
             // in the past
             startMessageId = new BatchMessageIdImpl((MessageIdImpl) lastDequeuedMessageId);
         } // else: No message was received or dequeued by this consumer. Next message would still be the startMessageId
+    }
+
+    /**
+     * Returns the first chunk of a queued message if it is before the next message in the queue, which is returned
+     * otherwise. The message id of a chunked message is the one of its last chunk, and the chunks of several producers
+     * can be interleaved, so any message in the queue can have the first one.
+     */
+    private static MessageIdAdv findFirstUnreadEntry(List<Message<?>> messageQueue, MessageIdAdv nextMessage) {
+        MessageIdAdv firstUnreadEntry = nextMessage;
+        for (Message<?> message : messageQueue) {
+            MessageIdAdv messageId = (MessageIdAdv) message.getMessageId();
+            MessageIdAdv firstChunk = messageId.getFirstChunkMessageId();
+            // A message before the next one is an earlier message that was redelivered
+            if (firstChunk != null && messageId.compareTo(nextMessage) >= 0
+                    && firstChunk.compareTo(firstUnreadEntry) < 0) {
+                firstUnreadEntry = firstChunk;
+            }
+        }
+        return firstUnreadEntry;
+    }
+
+    /**
+     * A restart before {@code startMessageId}, to receive all the chunks of a chunked message that was in the receiver
+     * queue. The application has already read the messages it receives again on the way.
+     *
+     * @param restartMessageId the position to subscribe from
+     * @param lastReadEntry the last entry before the first message that was in the queue
+     */
+    private record ChunkReplay(MessageIdAdv restartMessageId, MessageIdAdv lastReadEntry) {
     }
 
     /**
@@ -1719,7 +1773,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final int numChunks = msgMetadata.hasNumChunksFromMsg() ? msgMetadata.getNumChunksFromMsg() : 0;
         final boolean isChunkedMessage = numChunks > 1;
         MessageIdImpl msgId = new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(), getPartitionIndex());
-        if (numMessages == 1 && !msgMetadata.hasNumMessagesInBatch()
+        final ChunkReplay replay = chunkReplay;
+        final boolean isReplayed = replay != null && msgId.compareTo(replay.lastReadEntry()) <= 0;
+        if (isReplayed) {
+            // Keep only the chunks that can belong to an unread message. A cumulative acknowledgment of a message
+            // between them does not make them duplicates.
+            if (!isChunkedMessage || (msgMetadata.getChunkId() > 0
+                    && !chunkedMessagesMap.containsKey(msgMetadata.getUuid()))) {
+                log.debug().attr("messageId", msgId).log("Ignoring message that was read before the reconnection");
+                increaseAvailablePermits(cnx,
+                        ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages);
+                return;
+            }
+        } else if (numMessages == 1 && !msgMetadata.hasNumMessagesInBatch()
                 && acknowledgmentsGroupingTracker.isDuplicate(msgId)) {
             log.debug().attr("messageId", msgId)
                     .log("Ignoring message as it was already being acked earlier by same consumer");
@@ -1831,7 +1897,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
+            if (isReplayed || (this.topicName.isPersistent() && isSameEntry(msgId)
+                    && isPriorEntryIndex(messageId.getEntryId()))) {
                 // We need to discard entries that were prior to startMessageId
                 log.debug().attr("startMessageId", startMessageId)
                         .log("Ignoring message from before the startMessageId");
@@ -3366,6 +3433,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 } else {
                     future = seekFuture;
                     startMessageId = seekMessageId;
+                    chunkReplay = null;
                     seekStatus.set(SeekStatus.NOT_STARTED);
                 }
             }
@@ -3425,7 +3493,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } else {
             ackSetArr = EMPTY_ACK_SET;
         }
-        return startSeek(seekId, false, seekBy,
+        // An inclusive seek that restarts the subscription needs all the chunks of the message, see the constructor
+        return startSeek(resetIncludeHead ? commandMessageId : seekId, false, seekBy,
                 requestId -> Commands.newSeek(consumerId, requestId, ledgerId, entryId, ackSetArr));
     }
 
