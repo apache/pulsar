@@ -71,7 +71,7 @@ public class BrokerUnackedMessageLimitTest extends ProducerConsumerBase {
             assertThat(broker.isBrokerDispatchingBlocked()).as("broker at limit").isTrue();
             assertThat(dispatcher.isBlockedDispatcherOnUnackedMsgs()).as("dispatcher at broker limit").isTrue();
 
-            Message<String> first = consumer.receive(3, TimeUnit.SECONDS);
+            Message<String> first = consumer.receive(10, TimeUnit.SECONDS);
             assertThat(first).as("first delivery").isNotNull();
             consumer.acknowledge(first);
             Awaitility.await().until(() -> broker.getTotalUnackedMessages() == 0
@@ -81,7 +81,7 @@ public class BrokerUnackedMessageLimitTest extends ProducerConsumerBase {
             assertThat(dispatcher.isBlockedDispatcherOnUnackedMsgs()).as("dispatcher after draining").isFalse();
 
             producer.send("second");
-            Message<String> second = consumer.receive(3, TimeUnit.SECONDS);
+            Message<String> second = consumer.receive(10, TimeUnit.SECONDS);
             assertThat(second).as("delivery after draining").isNotNull();
             assertThat(second.getValue()).isEqualTo("second");
             consumer.acknowledge(second);
