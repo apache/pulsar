@@ -6717,6 +6717,94 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testNewCursorWithoutOwnershipCheckerDoesNotAdoptAnotherWriterBeforeItsFirstPublication()
+            throws Exception {
+        String ledgerName = "new_cursor_foreign_write_not_adopted";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        // Another owner opens the ledger and writes the cursor node before this cursor publishes its first ledger.
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl otherFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor otherCursor = otherFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(otherCursor.setCursorProperties(Map.of("owner", "other"))).succeedsWithin(5, TimeUnit.SECONDS);
+        ManagedCursorInfo storedByOther = readCursorInfo(ledger, cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        // Without the node's creation timestamp, the cursor reads the node before publishing.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                    .isInstanceOf(MetaStoreException.BadVersionException.class);
+        }
+
+        assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(storedByOther.toByteArray());
+        assertThat(cursor.getCursorProperties()).isEmpty();
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore)).isEmpty());
+    }
+
+    @Test(timeOut = 20000)
+    public void testNewCursorWithoutOwnershipCheckerDeletesItsFirstLedgerWhenClosedBeforePublishingIt()
+            throws Exception {
+        String ledgerName = "new_cursor_closed_before_first_publication";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        // The cursor wrote the stored record, but it does not know that the write has committed.
+        failNextRead.set(true);
+        failNextPut.set(true);
+        assertThat(cursor.setCursorProperties(Map.of("key", "value"))).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(committed.get()).as("the properties update committed before its response failed").isNotNull();
+        ManagedCursorInfo stored = readCursorInfo(ledger, cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        // The cursor closes while it reads the node before its first publication.
+        CountDownLatch readStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            readStarted.countDown();
+            return releaseRead.thenCompose(ignored -> real);
+        }).when(spyStore).get(eq(path));
+        cursor.startCreatingNewMetadataLedger();
+        assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the cursor must read the node before publishing");
+        assertThat(ledgersCreatedSince(ledgersBefore)).as("the first ledger is ready to be published").hasSize(1);
+        CompletableFuture<Void> closing = new CompletableFuture<>();
+        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object context) {
+                closing.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException error, Object context) {
+                closing.completeExceptionally(error);
+            }
+        }, null);
+        releaseRead.complete(null);
+        closing.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+
+        assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(stored.toByteArray());
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("no node references the ledger that the closing cursor did not publish").isEmpty());
+    }
+
+    @Test(timeOut = 20000)
     public void testCursorLedgerPublicationRequiresTheCompleteAttemptedInfo() throws Exception {
         String ledgerName = "cursor_ledger_publication_changed_info";
         String cursorName = "c1";

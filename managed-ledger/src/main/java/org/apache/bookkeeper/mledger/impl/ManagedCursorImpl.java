@@ -4954,8 +4954,16 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     "Cursor metadata changed since this cursor last wrote it"));
                             return;
                         }
-                        if (cursorLedgerStat == localStat && !state.isClosed()) {
-                            updateCursorLedgerStat(info, stat);
+                        if (cursorLedgerStat == localStat) {
+                            if (!state.isClosed()) {
+                                updateCursorLedgerStat(info, stat);
+                            } else if (!sameVersion) {
+                                // A closing cursor does not refresh its version, so the publication would conflict.
+                                // Without an ownership checker, nothing would then delete the retained ledger.
+                                publication.rejected(new MetaStoreException.BadVersionException(
+                                        "Cursor closed before it refreshed its metadata version"));
+                                return;
+                            }
                         }
                         publish.run();
                     };
