@@ -1084,13 +1084,8 @@ public class FunctionConfigUtils {
             });
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, schemaClassname) -> {
-                newConfig.getInputSpecs().put(topicName,
-                        ConsumerConfig.builder()
-                                .schemaType(schemaClassname)
-                                .isRegexPattern(false)
-                                .build());
-            });
+            newConfig.getCustomSchemaInputs().forEach((topicName, conf) ->
+                    newConfig.getInputSpecs().put(topicName, parseCustomSchemaInput(topicName, conf)));
         }
         if (!newConfig.getInputSpecs().isEmpty()) {
             newConfig.getInputSpecs().forEach((topicName, consumerConfig) -> {
@@ -1187,5 +1182,33 @@ public class FunctionConfigUtils {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    /**
+     * Parses a custom schema input of an update: either the JSON-encoded {@link ConsumerConfig} that registration
+     * takes, or a plain schema type or class name.
+     */
+    private static ConsumerConfig parseCustomSchemaInput(String topicName, String conf) {
+        String value = StringUtils.trimToEmpty(conf);
+        if (!value.startsWith("{") && !value.startsWith("\"")) {
+            return ConsumerConfig.builder().schemaType(conf).isRegexPattern(false).build();
+        }
+        ConsumerConfig parsed;
+        try {
+            parsed = OBJECT_MAPPER.readValue(value, ConsumerConfig.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info", topicName), e);
+        }
+        // Keep only the settings that registration takes from a custom schema input
+        ConsumerConfig consumerConfig =
+                ConsumerConfig.builder().schemaType(parsed.getSchemaType()).isRegexPattern(false).build();
+        if (parsed.getSchemaProperties() != null) {
+            consumerConfig.setSchemaProperties(parsed.getSchemaProperties());
+        }
+        if (parsed.getConsumerProperties() != null) {
+            consumerConfig.setConsumerProperties(parsed.getConsumerProperties());
+        }
+        return consumerConfig;
     }
 }

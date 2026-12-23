@@ -23,6 +23,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -44,6 +46,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
@@ -54,7 +57,9 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.FunctionsImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
@@ -332,6 +337,39 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         functionConfig.setOutputSerdeClassName(OUTPUT_SERDE_CLASS_NAME);
         registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, filePackageUrl, functionConfig);
 
+    }
+
+    @DataProvider
+    public Object[][] updatedSchemaProperties() {
+        return new Object[][] {{"registered"}, {"updated"}};
+    }
+
+    @Test(dataProvider = "updatedSchemaProperties")
+    public void testUpdateFunctionWithCustomSchemaInputsJson(String updatedProperty) {
+        String topic = "test_src";
+        String customSchemaInput = "{\"schemaType\":\"STRING\",\"schemaProperties\":{\"key\":\"%s\"}}";
+        FunctionConfig registration = createDefaultFunctionConfig();
+        registration.setCustomSerdeInputs(null);
+        registration.setCustomSchemaInputs(Map.of(topic, String.format(customSchemaInput, "registered")));
+        registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, getPulsarApiExamplesNar().toURI().toString(),
+                registration);
+        ArgumentCaptor<FunctionMetaData> registered = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(registered.capture(), eq(false));
+
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, FUNCTION)).thenReturn(registered.getValue());
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+        update.setCustomSchemaInputs(Map.of(topic, String.format(customSchemaInput, updatedProperty)));
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> updated = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager, times(2)).updateFunctionOnLeader(updated.capture(), eq(false));
+        FunctionDetails details = updated.getValue().getFunctionDetails();
+        assertThat(details.getParallelism()).isEqualTo(PARALLELISM + 1);
+        ConsumerSpec inputSpec = details.getSource().getInputSpecs(topic);
+        assertThat(inputSpec.getSchemaType()).isEqualTo("STRING");
+        assertThat(inputSpec.getSchemaProperties("key")).isEqualTo(updatedProperty);
     }
 
     @Test
