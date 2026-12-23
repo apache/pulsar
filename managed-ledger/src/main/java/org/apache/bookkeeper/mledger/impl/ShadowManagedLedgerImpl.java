@@ -41,6 +41,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.proto.NestedPositionInfo;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 
 /**
@@ -63,6 +64,16 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         this.sourceMLName = config.getShadowSourceName();
         // ShadowManagedLedgerImpl does not implement add entry timeout yet, so this variable will always be false.
         this.currentLedgerTimeoutTriggered = new AtomicBoolean(false);
+    }
+
+    /**
+     * An abandoned instance is closed only once its initialization ends, which may never happen, so this already stops
+     * watching the source. Otherwise, it would follow the source next to the instance of a retried open.
+     */
+    @Override
+    void abandonInitialization() {
+        super.abandonInitialization();
+        store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
     }
 
     /**
@@ -422,7 +433,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     }
 
     /**
-     * Deleting a managed ledger doesn't close it, so this also stops watching the source, once it is deleted.
+     * Deleting a managed ledger doesn't close it, so this also stops watching the source, once it is deleted. It counts
+     * as deleted too when the deletion fails because the metadata is already gone.
      */
     @Override
     public void asyncDelete(AsyncCallbacks.DeleteLedgerCallback callback, Object ctx) {
@@ -435,6 +447,9 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
 
             @Override
             public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                if (exception.getCause() instanceof MetadataStoreException.NotFoundException) {
+                    store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+                }
                 callback.deleteLedgerFailed(exception, ctx);
             }
         }, ctx);

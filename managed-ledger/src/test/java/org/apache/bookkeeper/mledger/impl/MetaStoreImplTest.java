@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -54,8 +56,11 @@ import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.bookkeeper.test.ZooKeeperUtil;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
@@ -518,6 +523,26 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
         ManagedLedgerInfo first = notified.get(0).get(10, TimeUnit.SECONDS);
         ManagedLedgerInfo second = notified.get(1).get(10, TimeUnit.SECONDS);
         assertNotSame(first, second);
+    }
+
+    @Test(timeOut = 20000)
+    void callbackAddedDuringReadIsNotNotified() throws Exception {
+        String path = "/managed-ledgers/my_test";
+        metadataStore.put(path, "".getBytes(), Optional.empty()).join();
+        CompletableFuture<Optional<GetResult>> read = new CompletableFuture<>();
+        var spiedStore = spy(metadataStore);
+        doReturn(read).when(spiedStore).get(path);
+        MetaStoreImpl store = new MetaStoreImpl(spiedStore, executor);
+        List<String> notified = new CopyOnWriteArrayList<>();
+        store.watchManagedLedgerInfo("my_test", (mlInfo, stat) -> notified.add("added before the read"));
+
+        store.accept(new Notification(NotificationType.Modified, path));
+        store.watchManagedLedgerInfo("my_test", (mlInfo, stat) -> notified.add("added during the read"));
+        read.complete(metadataStore.get(path).join());
+
+        // The callbacks are called by a task of this thread
+        executor.chooseThread("my_test").submit(() -> { }).get();
+        assertEquals(notified, List.of("added before the read"));
     }
 
     @Test

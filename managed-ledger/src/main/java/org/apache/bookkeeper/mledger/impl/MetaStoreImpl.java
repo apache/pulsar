@@ -390,10 +390,13 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         if (callbacks == null) {
             return;
         }
+        // Copied before the read, so that a callback added in the meantime isn't notified: its managed ledger is just
+        // being opened and reads the info itself
+        List<UpdateCallback<ManagedLedgerInfo>> callbacksToNotify = List.copyOf(callbacks);
         String ledgerName = notification.getPath().substring(PREFIX.length());
         store.get(notification.getPath()).thenAcceptAsync(optResult -> {
             if (optResult.isPresent()) {
-                for (UpdateCallback<ManagedLedgerInfo> callback : callbacks) {
+                for (UpdateCallback<ManagedLedgerInfo> callback : callbacksToNotify) {
                     // Parse the info for each callback: it is mutable, and the managed ledgers keep parts of it
                     ManagedLedgerInfo info;
                     try {
