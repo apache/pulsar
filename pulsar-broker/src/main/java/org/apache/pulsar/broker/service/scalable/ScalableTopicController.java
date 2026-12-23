@@ -320,6 +320,12 @@ public class ScalableTopicController {
                 .thenCompose(optMd -> {
                     if (closed || optMd.isEmpty() || optMd.get().isDeleted()) {
                         log.debug().log("Controller lock released for a deleted topic, not re-electing");
+                        if (isFollowing()) {
+                            // A re-election that failed before left the election open: it would be
+                            // retried, and take the lock. If a retry already made this controller
+                            // the leader, the lock is released with the controller instead.
+                            leaderElection.asyncClose();
+                        }
                         return CompletableFuture.completedFuture(null);
                     }
                     return initialize();

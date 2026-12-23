@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.scalable;
 import static org.apache.pulsar.broker.service.scalable.PrometheusSamples.getSampleValue;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -70,6 +71,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
@@ -615,6 +617,39 @@ public class ScalableTopicControllerFailoverTest {
         Awaitility.await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5))
                 .until(() -> !broker2.store.exists(lockPath).get());
         assertThat(follower.isLeader()).as("broker 2's controller").isFalse();
+    }
+
+    /**
+     * A follower whose re-election failed, and that then finds the topic marked deleted, gives up: its
+     * election must not be retried, which would take the lock of the topic being deleted.
+     */
+    @Test
+    public void testFollowerLeavesTheLockOfATopicMarkedDeletedAfterAFailedReElection() throws Exception {
+        ScalableTopicController leader = broker1.newController();
+        leader.initialize().get();
+        String lockPath = broker2.resources.controllerLockPath(topic);
+        MetadataStoreExtended failingStore = mock(MetadataStoreExtended.class, delegatesTo(broker2.store));
+        try (CoordinationService coordinationService = new CoordinationServiceImpl(failingStore)) {
+            ScalableTopicController follower = new ScalableTopicController(topic, broker2.resources,
+                    broker2.brokerService, coordinationService);
+            broker2.controllers.add(follower);
+            follower.initialize().get();
+            assertThat(follower.getLeaderState()).isEqualTo(LeaderElectionState.Following);
+            // The re-election fails to read the lock, once, and the topic is marked deleted meanwhile
+            CompletableFuture<Void> reElectionFailed = new CompletableFuture<>();
+            doAnswer(__ -> broker1.resources.markScalableTopicDeletedAsync(topic).thenCompose(___ -> {
+                reElectionFailed.complete(null);
+                return CompletableFuture.failedFuture(new MetadataStoreException("request timed out"));
+            })).doAnswer(delegatesTo(broker2.store)).when(failingStore).get(lockPath);
+
+            leader.close().get();
+
+            reElectionFailed.get(10, TimeUnit.SECONDS);
+            // Waits for the election to settle or to be closed
+            assertThat(follower.getLeaderBrokerId().get(10, TimeUnit.SECONDS))
+                    .as("leader known to the election of the follower").isEmpty();
+            assertThat(broker2.store.exists(lockPath).get()).as("controller lock").isFalse();
+        }
     }
 
     /** A broker of the test: its own metadata session, coordination service and controllers. */
