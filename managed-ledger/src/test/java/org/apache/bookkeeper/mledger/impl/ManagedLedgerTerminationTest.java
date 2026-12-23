@@ -203,6 +203,39 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         reopened.close();
     }
 
+    @Test(timeOut = 20000)
+    public void resetPastEndOfReopenedTerminatedLedgerDoesNotReplayLastLedger() throws Exception {
+        String name = "terminated-reset-past-end";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        ManagedLedger ledger = factory.open(name, config);
+        Position last;
+        try {
+            for (int i = 0; i < 5; i++) {
+                ledger.addEntry(new byte[] {(byte) i});
+            }
+            last = ledger.terminate();
+        } finally {
+            ledger.close();
+        }
+
+        @Cleanup
+        ManagedLedger reopened = factory.open(name, config);
+        @Cleanup
+        ManagedCursor cursor = reopened.openCursor("cursor", InitialPosition.Earliest);
+        // LAC + 1 is already a valid read position. Go further to exercise the end-of-ledger fallback.
+        cursor.resetCursor(last.getPositionAfterEntries(2));
+
+        assertThat(cursor.getReadPosition()).isEqualTo(last.getNext());
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(last);
+        List<Entry> entries = cursor.readEntries(5);
+        try {
+            assertThat(entries).isEmpty();
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
     @DataProvider(name = "cursorDurability")
     public Object[][] cursorDurability() {
         return new Object[][] {{true}, {false}};
