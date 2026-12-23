@@ -83,9 +83,7 @@ public class FunctionConfigUtils {
     static final Boolean FORWARD_SOURCE_MESSAGE_PROPERTY_DEFAULT = Boolean.TRUE;
 
     private static final ObjectMapper OBJECT_MAPPER = ObjectMapperFactory.create();
-    // Keeps null property values, so that they are rejected like at registration instead of being dropped
-    private static final Gson CUSTOM_SCHEMA_OUTPUT_GSON =
-            new GsonBuilder().serializeNulls().disableHtmlEscaping().create();
+    private static final Gson CUSTOM_SCHEMA_OUTPUT_GSON = new GsonBuilder().disableHtmlEscaping().create();
 
     public static FunctionDetails convert(FunctionConfig functionConfig) {
         return convert(functionConfig, (ValidatableFunctionPackage) null);
@@ -1237,7 +1235,24 @@ public class FunctionConfigUtils {
                         String.format("Incorrect custom schema outputs,Topic %s ", output));
             }
         }
-        return decoded == null ? new ConsumerConfig() : decoded;
+        if (decoded == null) {
+            return new ConsumerConfig();
+        }
+        rejectNullProperties(output, decoded.getSchemaProperties());
+        rejectNullProperties(output, decoded.getConsumerProperties());
+        return decoded;
+    }
+
+    private static void rejectNullProperties(String output, Map<String, String> properties) {
+        if (properties == null) {
+            return;
+        }
+        properties.forEach((key, value) -> {
+            if (value == null) {
+                throw new IllegalArgumentException(String.format(
+                        "Incorrect custom schema outputs,Topic %s : property %s must not be null", output, key));
+            }
+        });
     }
 
     /**

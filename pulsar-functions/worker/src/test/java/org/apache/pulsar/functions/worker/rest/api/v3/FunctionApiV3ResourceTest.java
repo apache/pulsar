@@ -545,7 +545,8 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
 
         assertThatThrownBy(() -> updateAndGetDetails(update))
                 .isInstanceOfSatisfying(RestException.class, e -> assertThat(e.getResponse().getStatus())
-                        .isEqualTo(Response.Status.BAD_REQUEST.getStatusCode()));
+                        .isEqualTo(Response.Status.BAD_REQUEST.getStatusCode()))
+                .hasMessageContaining("Topic " + OUTPUT_TOPIC + " : property a must not be null");
     }
 
     private SourceSpec updateAndGetSource(FunctionConfig update) {

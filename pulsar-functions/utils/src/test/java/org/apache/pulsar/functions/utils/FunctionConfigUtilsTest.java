@@ -1167,6 +1167,29 @@ public class FunctionConfigUtilsTest {
         FunctionConfigUtils.validateUpdate(createRegisteredConfigWithCustomSchemaOutput(), update);
     }
 
+    @DataProvider
+    public Object[][] customSchemaOutputsWithNullProperty() {
+        return new Object[][] {
+                {"{\"schemaProperties\":{\"a\":null}}"},
+                {"{\"consumerProperties\":{\"a\":null}}"},
+        };
+    }
+
+    @Test(dataProvider = "customSchemaOutputsWithNullProperty")
+    public void testCustomSchemaOutputRejectsNullProperty(String customSchemaOutput) {
+        String expectedMessage = "Incorrect custom schema outputs,Topic test-output : property a must not be null";
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setCustomSchemaOutputs(Map.of("test-output", customSchemaOutput));
+
+        assertThatThrownBy(() -> FunctionConfigUtils.convert(functionConfig))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(expectedMessage);
+        assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(
+                createRegisteredConfigWithCustomSchemaOutput(), functionConfig))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(expectedMessage);
+    }
+
     private FunctionConfig createRegisteredConfigWithCustomSchemaOutput() {
         FunctionConfig functionConfig = createFunctionConfig();
         functionConfig.setCustomSchemaOutputs(Map.of("test-output",
