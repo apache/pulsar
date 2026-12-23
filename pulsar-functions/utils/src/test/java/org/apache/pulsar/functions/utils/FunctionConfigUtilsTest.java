@@ -261,6 +261,16 @@ public class FunctionConfigUtilsTest {
     }
 
     @Test
+    public void testConvertSkipToLatest() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setSkipToLatest(true);
+
+        FunctionDetails functionDetails = FunctionConfigUtils.convert(functionConfig);
+        assertThat(functionDetails.getSource().isSkipToLatest()).isTrue();
+        assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getSkipToLatest()).isTrue();
+    }
+
+    @Test
     public void testMergeEqual() {
         FunctionConfig functionConfig = createFunctionConfig();
         FunctionConfig newFunctionConfig = createFunctionConfig();
