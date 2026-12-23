@@ -4165,35 +4165,47 @@ public class ManagedCursorImpl implements ManagedCursor {
     /**
      * Completes a position write to the cursor z-node that the store reported as failed. If the z-node holds this
      * write, it is durable and the next recovery starts from it, so the write succeeded. Otherwise, it fails with the
-     * original error.
+     * original error. The callback is completed once, even if it throws.
      */
     private void reconcilePositionWrite(ManagedCursorInfo attempted, Stat expectedStat, long lastActiveToPersist,
                                         MetaStoreException originalError, MetaStoreCallback<Void> callback) {
         // Read first: the ownership may move between the check and the read.
         ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+            private volatile boolean completed;
+
             @Override
             public void operationComplete(ManagedCursorInfo current, Stat stat) {
                 // MetaStoreImpl stamps a publication ID on every cursor write, which identifies this attempt.
-                boolean committed = !attempted.getPublication().isEmpty()
+                boolean ownWrite = !attempted.getPublication().isEmpty()
                         && attempted.getPublication().equals(current.getPublication());
-                if (committed) {
+                if (ownWrite) {
                     // Like a successful response, this doesn't depend on the ownership: the write is already durable.
                     if (adoptCursorInfoIfNotOlder(current, stat, expectedStat)) {
                         deleteUnreferencedRetainedCursorLedgers(current, stat);
                         updateIdlePersisted(lastActiveToPersist);
                     }
-                    callback.operationComplete(null, stat);
+                    succeed(stat);
+                    return;
+                }
+                // A property update that followed this write replaced the publication ID but kept the position. This
+                // write could only commit as the next version, so another publication there shows that it did not.
+                if (expectedStat != null && stat.getVersion() > expectedStat.getVersion() + 1
+                        && equalsIgnoringCursorProperties(attempted, current)) {
+                    // Don't adopt the version, because the update may be from another owner. An update by this cursor
+                    // adopts its own version.
+                    updateIdlePersisted(lastActiveToPersist);
+                    succeed(stat);
                     return;
                 }
                 if (!(originalError instanceof MetaStoreException.BadVersionException)) {
-                    callback.operationFailed(originalError);
+                    fail();
                     return;
                 }
                 log.warn()
                         .exceptionMessage(originalError)
                         .log("Failed to update cursor metadata due to version conflict");
                 if (ledger.mlOwnershipChecker == null) {
-                    callback.operationFailed(originalError);
+                    fail();
                     return;
                 }
                 // it means previous owner of the ml might have updated the version incorrectly. So, check
@@ -4204,16 +4216,46 @@ public class ManagedCursorImpl implements ManagedCursor {
                         deleteUnreferencedRetainedCursorLedgers(current, stat);
                     }
                     // fail the top level call so that the caller can retry
-                    callback.operationFailed(originalError);
+                    fail();
                 });
             }
 
             @Override
-            public void operationFailed(MetaStoreException readError) {
-                log.debug().exceptionMessage(readError).log("Could not read back the cursor metadata");
+            public void operationFailed(MetaStoreException e) {
+                if (completed) {
+                    // The store also reports an exception thrown by operationComplete here.
+                    log.warn().exception(e).log("Failed to complete a cursor position write callback");
+                    return;
+                }
+                log.debug().exceptionMessage(e).log("Could not read back the cursor metadata");
+                fail();
+            }
+
+            private void succeed(Stat stat) {
+                completed = true;
+                callback.operationComplete(null, stat);
+            }
+
+            private void fail() {
+                completed = true;
                 callback.operationFailed(originalError);
             }
         });
+    }
+
+    /**
+     * Compares two cursor z-node records except for the fields that a cursor property update replaces.
+     */
+    private static boolean equalsIgnoringCursorProperties(ManagedCursorInfo a, ManagedCursorInfo b) {
+        return Arrays.equals(serializeWithoutCursorProperties(a), serializeWithoutCursorProperties(b));
+    }
+
+    private static byte[] serializeWithoutCursorProperties(ManagedCursorInfo info) {
+        ManagedCursorInfo copy = new ManagedCursorInfo();
+        copy.copyFrom(info);
+        copy.clearPublication();
+        copy.clearCursorProperties();
+        return copy.toByteArray();
     }
 
     @Override
