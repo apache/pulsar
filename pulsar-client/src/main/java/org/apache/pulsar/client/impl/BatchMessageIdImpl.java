@@ -148,13 +148,14 @@ public class BatchMessageIdImpl extends MessageIdImpl {
     }
 
     /**
-     * Tracks unacknowledged batch indexes discarded on decode failure when client batch-index ACK is disabled.
+     * Tracks broker-unacked discarded indexes and deferred ordinary ACKs when client batch-index ACK is disabled.
      * Shared across delivered {@link BatchMessageIdImpl} instances of the batch; callers must synchronize on the
      * batch's shared {@link #getAckSet()}.
      */
     static final class DiscardedBatchIndexes {
         private BitSet discarded;
         private boolean pendingClaimed;
+        private boolean deferredOrdinaryAck;
 
         void record(BitSet indexes) {
             discarded = indexes;
@@ -174,6 +175,19 @@ public class BatchMessageIdImpl extends MessageIdImpl {
 
         void releasePending() {
             pendingClaimed = false;
+        }
+
+        void markDeferredOrdinaryAck() {
+            deferredOrdinaryAck = true;
+        }
+
+        boolean hasDeferredOrdinaryAck() {
+            return deferredOrdinaryAck;
+        }
+
+        void markEntryAcknowledged() {
+            deferredOrdinaryAck = false;
+            discarded = null;
         }
     }
 }

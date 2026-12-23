@@ -41,6 +41,7 @@ import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.util.Timeout;
@@ -119,6 +120,7 @@ import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -2440,7 +2442,9 @@ public class ConsumerImplTest {
     private List<BaseCommand> captureWrittenCommands() {
         List<BaseCommand> writtenCommands = new ArrayList<>();
         ChannelHandlerContext ctx = consumer.getClientCnx().ctx();
-        doAnswer(invocation -> {
+        ChannelFuture succeededFuture = mock(ChannelFuture.class);
+        when(succeededFuture.isSuccess()).thenReturn(true);
+        Answer<ChannelFuture> capture = invocation -> {
             ByteBuf buf = invocation.getArgument(0);
             try {
                 buf.skipBytes(Integer.BYTES);
@@ -2451,8 +2455,10 @@ public class ConsumerImplTest {
             } finally {
                 buf.release();
             }
-            return null;
-        }).when(ctx).writeAndFlush(any(ByteBuf.class), any());
+            return succeededFuture;
+        };
+        doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class), any());
+        doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class));
         return writtenCommands;
     }
 
@@ -3354,7 +3360,7 @@ public class ConsumerImplTest {
     }
 
     @Test(dataProvider = "transactionalAckModes", timeOut = 10000)
-    public void testDiscardedTailClaimRestoresOnTransactionAbortAndReceiptFailure(
+    public void testDiscardedTailClaimLifecycleOnAbortReceiptFailureAndDisconnect(
             String description, MessagePayloadProcessor payloadProcessor, boolean listApi) throws Exception {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setReceiverQueueSize(100);
@@ -3389,7 +3395,8 @@ public class ConsumerImplTest {
         assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 23L, 130L, 0x02L);
         assertTransactionAckEntry(txnAcks.get(1).getMessageIdAt(0), 23L, 130L, 0x01L);
 
-        // Case 2: ACK receipt failure -> discarded tail 2-9 is restored immediately for the next transaction ACK.
+        // Case 2: ACK receipt failure keeps the claim held until transaction termination (abort/timeout/failed commit)
+        // because PendingAckHandleImpl still retains the pending ACK when appending to the pending-ACK log fails.
         txnAcks.clear();
         deliverBatchFrameAndAssertReleased(cnx, 23L, 131L, 10, twoValid, description);
         Message<byte[]> first2 = receiveAndAssertPayload("first", description);
@@ -3402,17 +3409,27 @@ public class ConsumerImplTest {
                     .get(5, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
 
+            // While txn3 is still open, sibling txn4 must not re-claim tail 2-9 (avoids broker overlap conflict).
             receiptBehavior.set(() -> CompletableFuture.completedFuture(null));
             TransactionImpl txn4 = newTransaction(coordinator, 33L);
             acknowledgeIndividualWithTxn(second2.getMessageId(), txn4, listApi).get(5, TimeUnit.SECONDS);
             txn4.commit().get(5, TimeUnit.SECONDS);
+
+            // Attempting to commit txn3 internally aborts it and runs registerAbortAction, returning the claim.
+            assertThatThrownBy(() -> txn3.commit().get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.TransactionHasOperationFailedException.class);
+
+            TransactionImpl txn5 = newTransaction(coordinator, 34L);
+            acknowledgeIndividualWithTxn(first2.getMessageId(), txn5, listApi).get(5, TimeUnit.SECONDS);
+            txn5.commit().get(5, TimeUnit.SECONDS);
         } finally {
             first2.release();
             second2.release();
         }
-        assertThat(txnAcks).hasSize(2);
+        assertThat(txnAcks).hasSize(3);
         assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 23L, 131L, 0x02L);
-        assertTransactionAckEntry(txnAcks.get(1).getMessageIdAt(0), 23L, 131L, 0x01L);
+        assertTransactionAckEntry(txnAcks.get(1).getMessageIdAt(0), 23L, 131L, 0x3FDL);
+        assertTransactionAckEntry(txnAcks.get(2).getMessageIdAt(0), 23L, 131L, 0x02L);
 
         // Case 3: disconnected consumer (cnx == null) -> fails with ConnectException and restores discarded tail claim.
         txnAcks.clear();
@@ -3420,22 +3437,97 @@ public class ConsumerImplTest {
         Message<byte[]> first3 = receiveAndAssertPayload("first", description);
         Message<byte[]> second3 = receiveAndAssertPayload("second", description);
         try {
-            TransactionImpl txn5 = newTransaction(coordinator, 34L);
+            TransactionImpl txn6 = newTransaction(coordinator, 35L);
             consumer.getConnectionHandler().setClientCnx(null);
-            assertThatThrownBy(() -> acknowledgeIndividualWithTxn(first3.getMessageId(), txn5, listApi)
+            assertThatThrownBy(() -> acknowledgeIndividualWithTxn(first3.getMessageId(), txn6, listApi)
                     .get(5, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(PulsarClientException.ConnectException.class);
 
             consumer.getConnectionHandler().setClientCnx(cnx);
-            TransactionImpl txn6 = newTransaction(coordinator, 35L);
-            acknowledgeIndividualWithTxn(second3.getMessageId(), txn6, listApi).get(5, TimeUnit.SECONDS);
-            txn6.commit().get(5, TimeUnit.SECONDS);
+            TransactionImpl txn7 = newTransaction(coordinator, 36L);
+            acknowledgeIndividualWithTxn(second3.getMessageId(), txn7, listApi).get(5, TimeUnit.SECONDS);
+            txn7.commit().get(5, TimeUnit.SECONDS);
         } finally {
             first3.release();
             second3.release();
         }
         assertThat(txnAcks).hasSize(1);
         assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 23L, 132L, 0x01L);
+
+        // Case 4: if all valid prefix messages commit while a failed txn still holds the claim, aborting the failed
+        // txn emits the deferred whole-entry BatchDeSerializeError ACK so the discarded tail is not left behind.
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        txnAcks.clear();
+        TransactionImpl preTruncationTxn = newTransaction(coordinator, 37L);
+        consumer.receiveAsync().thenAccept(msg -> {
+            try {
+                consumer.acknowledgeAsync(msg.getMessageId(), preTruncationTxn).join();
+            } finally {
+                msg.release();
+            }
+        });
+        deliverBatchFrameAndAssertReleased(cnx, 23L, 133L, 10, twoValid, description);
+        Message<byte[]> second4 = receiveAndAssertPayload("second", description);
+        try {
+            // Failed txn claims discarded tail 2-9 while preTruncationTxn already holds index 0.
+            TransactionImpl failedTxn = newTransaction(coordinator, 38L);
+            receiptBehavior.set(() -> CompletableFuture.failedFuture(
+                    new PulsarClientException.TransactionConflictException("simulated duplicate conflict")));
+            assertThatThrownBy(() -> acknowledgeIndividualWithTxn(second4.getMessageId(), failedTxn, listApi)
+                    .get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+
+            // Both valid messages commit while failedTxn is still open: no discard ACK can be sent yet.
+            receiptBehavior.set(() -> CompletableFuture.completedFuture(null));
+            preTruncationTxn.commit().get(5, TimeUnit.SECONDS);
+            TransactionImpl secondTxn = newTransaction(coordinator, 39L);
+            acknowledgeIndividualWithTxn(second4.getMessageId(), secondTxn, listApi).get(5, TimeUnit.SECONDS);
+            secondTxn.commit().get(5, TimeUnit.SECONDS);
+            assertThat(writtenCommands).isEmpty();
+
+            // Aborting failedTxn releases the claim on an already-empty ackSet and emits the deferred discard ACK.
+            failedTxn.abort().get(5, TimeUnit.SECONDS);
+        } finally {
+            second4.release();
+        }
+        assertThat(writtenCommands)
+                .as("aborting the last claim holder on an empty ackSet emits deferred discard ack (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 23L, 133L);
+
+        // Case 5: if ordinary ACKs empty ackSet and emit the normal whole-entry ACK while a failed txn still holds
+        // the claim, aborting that failed txn must not emit a redundant BatchDeSerializeError ACK.
+        writtenCommands.clear();
+        txnAcks.clear();
+        deliverBatchFrameAndAssertReleased(cnx, 23L, 134L, 10, twoValid, description);
+        Message<byte[]> first5 = receiveAndAssertPayload("first", description);
+        Message<byte[]> second5 = receiveAndAssertPayload("second", description);
+        try {
+            TransactionImpl failedTxn2 = newTransaction(coordinator, 40L);
+            receiptBehavior.set(() -> CompletableFuture.failedFuture(
+                    new PulsarClientException.TransactionConflictException("simulated append failure")));
+            assertThatThrownBy(() -> acknowledgeIndividualWithTxn(first5.getMessageId(), failedTxn2, listApi)
+                    .get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+
+            writtenCommands.clear();
+            consumer.acknowledgeAsync(first5.getMessageId()).get(5, TimeUnit.SECONDS);
+            consumer.acknowledgeAsync(second5.getMessageId()).get(5, TimeUnit.SECONDS);
+            assertThat(writtenCommands)
+                    .extracting(BaseCommand::getType)
+                    .containsExactly(BaseCommand.Type.ACK);
+            assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 23L, 134L);
+
+            writtenCommands.clear();
+            failedTxn2.abort().get(5, TimeUnit.SECONDS);
+        } finally {
+            first5.release();
+            second5.release();
+        }
+        assertThat(writtenCommands)
+                .as("aborting failed txn after ordinary ACK emptied ackSet must not send discard ack (%s)", description)
+                .isEmpty();
     }
 
     @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
@@ -3825,5 +3917,215 @@ public class ConsumerImplTest {
                     .as("no redundant non-transactional discard ack after txn commit (%s)", description)
                     .isEmpty();
         }
+    }
+
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testDeferredOrdinaryAckSentOnHealthyBatchTransactionCommit(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setAckTimeoutMillis(TimeUnit.SECONDS.toMillis(10));
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setBatchIndexAckEnabled(false);
+        conf.setAcknowledgementsGroupTimeMicros(0);
+        TransactionCoordinatorClientImpl coordinator = setupDirectConsumer(PERSISTENT_TOPIC, conf,
+                SubscriptionType.Exclusive);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        List<CommandAck> txnAcks = captureTransactionAcks(() -> CompletableFuture.completedFuture(null));
+
+        // Case 1: healthy 2-message batch, cumulative txn ACK on index 0 + ordinary ACK on index 1, then commit.
+        byte[] twoValid = concatByteArrays(serializeSingleBatchEntry("m0"), serializeSingleBatchEntry("m1"));
+        deliverBatchFrameAndAssertReleased(cnx, 31L, 210L, 2, twoValid, description);
+        Message<byte[]> first = receiveAndAssertPayload("m0", description);
+        Message<byte[]> second = receiveAndAssertPayload("m1", description);
+        try {
+            TransactionImpl txn = newTransaction(coordinator, 81L);
+            consumer.acknowledgeCumulativeAsync(first.getMessageId(), txn).get(5, TimeUnit.SECONDS);
+            consumer.acknowledgeAsync(second.getMessageId()).get(5, TimeUnit.SECONDS);
+            assertThat(writtenCommands)
+                    .as("ordinary ACK for index 1 must stay deferred while index 0 txn is open (%s)", description)
+                    .isEmpty();
+
+            txn.commit().get(5, TimeUnit.SECONDS);
+            assertThat(((MessageIdAdv) first.getMessageId()).getAckSet().isEmpty()).isTrue();
+            assertThat(consumer.getUnAckedMessageTracker().isEmpty()).isTrue();
+        } finally {
+            first.release();
+            second.release();
+        }
+        assertThat(txnAcks).hasSize(1);
+        assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 31L, 210L, 0x02L);
+        assertThat(writtenCommands)
+                .as("commit emptying ackSet sends normal whole-entry ACK for deferred ordinary ACK (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 31L, 210L);
+
+        // Case 2: aborting the open txn preserves the deferred ordinary ACK until a later txn commits index 0.
+        writtenCommands.clear();
+        txnAcks.clear();
+        deliverBatchFrameAndAssertReleased(cnx, 31L, 211L, 2, twoValid, description);
+        Message<byte[]> first2 = receiveAndAssertPayload("m0", description);
+        Message<byte[]> second2 = receiveAndAssertPayload("m1", description);
+        try {
+            TransactionImpl abortedTxn = newTransaction(coordinator, 82L);
+            consumer.acknowledgeCumulativeAsync(first2.getMessageId(), abortedTxn).get(5, TimeUnit.SECONDS);
+            consumer.acknowledgeAsync(second2.getMessageId()).get(5, TimeUnit.SECONDS);
+            abortedTxn.abort().get(5, TimeUnit.SECONDS);
+            assertThat(writtenCommands)
+                    .as("abort must not send entry ACK while index 0 remains unacknowledged (%s)", description)
+                    .isEmpty();
+
+            TransactionImpl committedTxn = newTransaction(coordinator, 83L);
+            consumer.acknowledgeCumulativeAsync(first2.getMessageId(), committedTxn).get(5, TimeUnit.SECONDS);
+            committedTxn.commit().get(5, TimeUnit.SECONDS);
+        } finally {
+            first2.release();
+            second2.release();
+        }
+        assertThat(writtenCommands)
+                .as("subsequent commit sends normal whole-entry ACK for previously deferred ordinary ACK (%s)",
+                        description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 31L, 211L);
+
+        // Case 3: individual txn ACK on index 1 + ordinary cumulative ACK on index 0, then commit.
+        writtenCommands.clear();
+        txnAcks.clear();
+        deliverBatchFrameAndAssertReleased(cnx, 31L, 212L, 2, twoValid, description);
+        Message<byte[]> first3 = receiveAndAssertPayload("m0", description);
+        Message<byte[]> second3 = receiveAndAssertPayload("m1", description);
+        try {
+            TransactionImpl txn = newTransaction(coordinator, 84L);
+            consumer.acknowledgeAsync(second3.getMessageId(), txn).get(5, TimeUnit.SECONDS);
+            consumer.acknowledgeCumulativeAsync(first3.getMessageId()).get(5, TimeUnit.SECONDS);
+            // Deferred ordinary cumulative ACK only acknowledges the previous entry (entryId - 1).
+            assertThat(writtenCommands)
+                    .extracting(BaseCommand::getType)
+                    .containsExactly(BaseCommand.Type.ACK);
+            CommandAck prevAck = writtenCommands.get(0).getAck();
+            assertThat(prevAck.getAckType()).isEqualTo(AckType.Cumulative);
+            assertThat(prevAck.getMessageIdAt(0).getLedgerId()).isEqualTo(31L);
+            assertThat(prevAck.getMessageIdAt(0).getEntryId()).isEqualTo(211L);
+
+            writtenCommands.clear();
+            txn.commit().get(5, TimeUnit.SECONDS);
+        } finally {
+            first3.release();
+            second3.release();
+        }
+        assertThat(writtenCommands)
+                .as("commit sends normal whole-entry ACK for deferred ordinary cumulative ACK (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 31L, 212L);
+
+        // Case 4: grouped ordinary ACK (acknowledgementsGroupTimeMicros > 0) queues the entry ACK on commit and
+        // sends it on flush.
+        ConsumerConfigurationData<byte[]> groupedConf = new ConsumerConfigurationData<>();
+        groupedConf.setReceiverQueueSize(100);
+        groupedConf.setPayloadProcessor(payloadProcessor);
+        groupedConf.setBatchIndexAckEnabled(false);
+        groupedConf.setAcknowledgementsGroupTimeMicros(TimeUnit.MINUTES.toMicros(1));
+        TransactionCoordinatorClientImpl groupedCoordinator = setupDirectConsumer(PERSISTENT_TOPIC, groupedConf,
+                SubscriptionType.Exclusive);
+        ClientCnx groupedCnx = consumer.getClientCnx();
+        List<BaseCommand> groupedWritten = captureWrittenCommands();
+        captureTransactionAcks(() -> CompletableFuture.completedFuture(null));
+        deliverBatchFrameAndAssertReleased(groupedCnx, 31L, 213L, 2, twoValid, description);
+        Message<byte[]> first4 = receiveAndAssertPayload("m0", description);
+        Message<byte[]> second4 = receiveAndAssertPayload("m1", description);
+        try {
+            TransactionImpl txn = newTransaction(groupedCoordinator, 85L);
+            consumer.acknowledgeCumulativeAsync(first4.getMessageId(), txn).get(5, TimeUnit.SECONDS);
+            consumer.acknowledgeAsync(second4.getMessageId()).get(5, TimeUnit.SECONDS);
+            txn.commit().get(5, TimeUnit.SECONDS);
+            assertThat(groupedWritten).isEmpty();
+            consumer.getAcknowledgmentsGroupingTracker().flush();
+        } finally {
+            first4.release();
+            second4.release();
+        }
+        assertThat(groupedWritten)
+                .as("flushing grouped tracker after commit emits normal whole-entry ACK (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(groupedWritten.get(0).getAck(), 31L, 213L);
+    }
+
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testDeferredOrdinaryAckSentOnTruncatedBatchTransactionCommit(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setAckTimeoutMillis(TimeUnit.SECONDS.toMillis(10));
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setBatchIndexAckEnabled(false);
+        conf.setAcknowledgementsGroupTimeMicros(0);
+        TransactionCoordinatorClientImpl coordinator = setupDirectConsumer(PERSISTENT_TOPIC, conf,
+                SubscriptionType.Shared);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        List<CommandAck> txnAcks = captureTransactionAcks(() -> CompletableFuture.completedFuture(null));
+
+        // Case 1: truncated 10-message batch (2 valid records): txn on index 0 claims tail 2-9, index 1 is
+        // acknowledged normally (deferred), and committing txn sends a normal whole-entry ACK covering index 1.
+        byte[] twoValid = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(cnx, 32L, 220L, 10, twoValid, description);
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        Message<byte[]> second = receiveAndAssertPayload("second", description);
+        try {
+            TransactionImpl txn = newTransaction(coordinator, 85L);
+            consumer.acknowledgeAsync(first.getMessageId(), txn).get(5, TimeUnit.SECONDS);
+            consumer.acknowledgeAsync(second.getMessageId()).get(5, TimeUnit.SECONDS);
+            assertThat(writtenCommands).isEmpty();
+
+            txn.commit().get(5, TimeUnit.SECONDS);
+            assertThat(((MessageIdAdv) first.getMessageId()).getAckSet().isEmpty()).isTrue();
+            assertThat(consumer.getUnAckedMessageTracker().isEmpty()).isTrue();
+        } finally {
+            first.release();
+            second.release();
+        }
+        assertThat(txnAcks).hasSize(1);
+        assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 32L, 220L, 0x02L);
+        assertThat(writtenCommands)
+                .as("commit sends normal whole-entry ACK for deferred ordinary ACK on truncated batch (%s)",
+                        description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 32L, 220L);
+
+        // Case 2: pre-truncation txn on index 0 did not claim tail 2-9, index 1 is acknowledged normally after
+        // truncation, and committing txn sends exactly one normal whole-entry ACK (not a second discard ACK).
+        writtenCommands.clear();
+        txnAcks.clear();
+        TransactionImpl preTruncationTxn = newTransaction(coordinator, 86L);
+        consumer.receiveAsync().thenAccept(msg -> {
+            try {
+                consumer.acknowledgeAsync(msg.getMessageId(), preTruncationTxn).join();
+            } finally {
+                msg.release();
+            }
+        });
+        deliverBatchFrameAndAssertReleased(cnx, 32L, 221L, 10, twoValid, description);
+        Message<byte[]> second2 = receiveAndAssertPayload("second", description);
+        try {
+            consumer.acknowledgeAsync(second2.getMessageId()).get(5, TimeUnit.SECONDS);
+            assertThat(writtenCommands).isEmpty();
+            preTruncationTxn.commit().get(5, TimeUnit.SECONDS);
+            assertThat(consumer.getUnAckedMessageTracker().isEmpty()).isTrue();
+        } finally {
+            second2.release();
+        }
+        assertThat(txnAcks).hasSize(1);
+        assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 32L, 221L, 0x3FEL);
+        assertThat(writtenCommands)
+                .as("commit sends a single whole-entry ACK covering both index 1 and unclaimed tail (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 32L, 221L);
     }
 }
