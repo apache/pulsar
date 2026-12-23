@@ -431,6 +431,43 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
     }
 
     @Test(timeOut = 30000)
+    public void testCloseDeletesCursorLedgerAfterMetadataFallback() throws Exception {
+        String ledgerName = "close-after-final-cursor-ledger-write-failure";
+        // A single individually deleted range is enough for the close to use the cursor ledger.
+        ManagedLedgerConfig config = defaultConfig().setMaxUnackedRangesToPersistInMetadataStore(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position unacknowledged = ledger.addEntry("unacknowledged".getBytes());
+        Position acknowledged = ledger.addEntry("acknowledged".getBytes());
+        markDelete(cursor, first).get(10, TimeUnit.SECONDS);
+        delete(cursor, acknowledged).get(10, TimeUnit.SECONDS);
+        long cursorLedgerId = cursor.getCursorLedger();
+        assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(cursorLedgerId);
+        assertThat(bkc.getLedgers()).contains(cursorLedgerId);
+
+        // Fail the final write to the cursor ledger, so the close stores the position in the metadata store.
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        close(cursor).get(10, TimeUnit.SECONDS);
+
+        assertCursorInfoPosition(readCursorInfo(ledger, cursor), first);
+        Awaitility.await().untilAsserted(() -> assertThat(bkc.getLedgers())
+                .as("the close must delete the cursor ledger that the metadata no longer references")
+                .doesNotContain(cursorLedgerId));
+        ledger.close();
+
+        ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("cursor");
+        List<Entry> entries = reopenedCursor.readEntries(10);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(unacknowledged);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 30000)
     public void testCloseWaitsForReplacementSwitchStartedByFailureCallback() throws Exception {
         String ledgerName = "close-during-reentrant-cursor-ledger-switch";
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());

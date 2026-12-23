@@ -3879,6 +3879,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                     new VoidCallback() {
                         @Override
                         public void operationComplete() {
+                            if (managedCursorInfo.getCursorsLedgerId() != cursorLedger.getId()) {
+                                // The ledger write failed and the position was stored in the cursor z-node instead.
+                                // The z-node does not reference the ledger anymore, so delete it to prevent a leak.
+                                log.info().attr("markDeletePosition", markDeletePosition).log("Closed cursor");
+                                callback.closeComplete(ctx);
+                                asyncDeleteLedger(cursorLedger);
+                                return;
+                            }
                             log.info()
                                     .attr("markDeletePosition", markDeletePosition)
                                     .attr("ledgerId", cursorLedger.getId())
