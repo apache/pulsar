@@ -3641,7 +3641,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (skipLedger && ledger.getId() >= lastPosition.getLedgerId()) {
                 // The ledger may have rolled over after we sampled the read limit. Recheck its final
                 // entry count before advancing, so the continuation can still read a newly confirmed tail.
-                skipLedger = !isValidPosition(opReadEntry.readPosition);
+                skipLedger = !isValidReadPosition(opReadEntry.readPosition);
             }
             if (skipLedger) {
                 // Cursor was placed past the end of one ledger, move it to the
@@ -5834,11 +5834,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
         Position requestOffloadTo = pos;
-        if (!isValidPosition(requestOffloadTo)
-                // Also consider the case where the last ledger is currently
-                // empty. In this the passed position is not technically
-                // "valid", per the above check, given that it's not written
-                // yes, but it will be valid for the logic here
+        // Offload stops before this ledger, so entry zero is a valid boundary even for an empty ledger.
+        if (!isValidReadPosition(requestOffloadTo)
                 && !(currentLedger != null && requestOffloadTo.getLedgerId() == currentLedger.getId()
                         && requestOffloadTo.getEntryId() == 0)) {
             log.warn().attr("position", pos)
@@ -6270,7 +6267,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (pos1.getLedgerId() == pos2.getLedgerId()) {
             return Long.compare(pos1.getEntryId(), pos2.getEntryId());
         }
-        if (!isValidPosition(pos1) || !isValidPosition(pos2)) {
+        if (!isValidReadPosition(pos1) || !isValidReadPosition(pos2)) {
             return getNextValidPosition(pos1).compareTo(getNextValidPosition(pos2));
         }
         return pos1.compareTo(pos2);
@@ -6506,13 +6503,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Validate whether a specified position is valid for the current managed ledger.
-     *
-     * @param position
-     *            the position to validate
-     * @return true if the position is valid, false otherwise
+     * Kept for compatibility. A valid read position need not identify a confirmed entry.
      */
     public boolean isValidPosition(Position position) {
+        return isValidReadPosition(position);
+    }
+
+    /**
+     * Whether a cursor can read or wait here. Use {@link #isConfirmedEntry(Position)} for a single-entry read.
+     */
+    boolean isValidReadPosition(Position position) {
         // Only the current ledger accepts LAC + 1. A rollover between the two reads could pair the old
         // LAC with the new ledger (or vice versa) and cause the cursor to skip the old ledger's tail.
         LedgerHandle current;
@@ -6533,12 +6533,28 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // A cursor can wait at entry zero even while the new ledger handle is still being opened.
             return true;
         }
-        if (current != null && ledgerId == current.getId()) {
-            return ledgerId == lac.getLedgerId() && entryId <= lac.getEntryId() + 1;
+        // The source can publish the final count before the shadow switches handles or updates its LAC.
+        if (entryId < info.getEntries()) {
+            return true;
         }
-        // A shadow ledger can install the new handle before updating its LAC. The previous ledger's
-        // final entry count already includes the tail that the shadow has yet to observe.
-        return (ledgerId == lac.getLedgerId() && entryId <= lac.getEntryId()) || entryId < info.getEntries();
+        return ledgerId == lac.getLedgerId() && (entryId <= lac.getEntryId()
+                || (current != null && ledgerId == current.getId() && entryId == lac.getEntryId() + 1));
+    }
+
+    /**
+     * Whether the retained ledger contains this entry within the managed ledger's confirmed range.
+     * A former wait position can be below the new LAC but past the end of its own ledger.
+     */
+    public boolean isConfirmedEntry(Position position) {
+        Position lac = lastConfirmedEntry;
+        long ledgerId = position.getLedgerId();
+        long entryId = position.getEntryId();
+        if (entryId < 0 || ledgerId > lac.getLedgerId()) {
+            return false;
+        }
+        LedgerInfo info = ledgers.get(ledgerId);
+        return info != null && (ledgerId == lac.getLedgerId()
+                ? entryId <= lac.getEntryId() : entryId < info.getEntries());
     }
 
     public boolean ledgerExists(long ledgerId) {
@@ -6556,7 +6572,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     public Position getValidPositionAfterSkippedEntries(final Position position, int skippedEntryNum) {
         Position skippedPosition = position.getPositionAfterEntries(skippedEntryNum);
-        while (!isValidPosition(skippedPosition)) {
+        while (!isValidReadPosition(skippedPosition)) {
             // Sample the fallback before looking for a successor. After a failed first write the empty
             // ledger may be gone and the replacement might confirm entries just after the lookup.
             LedgerHandle current = currentLedger;

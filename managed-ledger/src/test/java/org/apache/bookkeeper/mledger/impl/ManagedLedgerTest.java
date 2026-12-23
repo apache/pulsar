@@ -4154,6 +4154,39 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 30000)
+    public void testReadPositionAndConfirmedEntryAcrossRollover() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("read-position-and-confirmed-entry",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2)
+                        .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        Position beforeFirst = ledger.getLastConfirmedEntry();
+        Position first = beforeFirst.getNext();
+        assertThat(ledger.isValidReadPosition(beforeFirst)).isFalse();
+        assertThat(ledger.isConfirmedEntry(beforeFirst)).isFalse();
+        assertThat(ledger.isValidReadPosition(first)).isTrue();
+        assertThat(ledger.isValidPosition(first)).isTrue();
+        assertThat(ledger.isConfirmedEntry(first)).isFalse();
+        assertThat(ledger.isValidReadPosition(first.getNext())).isFalse();
+
+        assertThat(ledger.addEntry(new byte[] {1})).isEqualTo(first);
+        assertThat(ledger.isConfirmedEntry(first)).isTrue();
+        Position tail = first.getNext();
+        assertThat(ledger.isValidReadPosition(tail)).isTrue();
+        assertThat(ledger.isConfirmedEntry(tail)).isFalse();
+
+        appendTailAndRollOver(ledger, tail);
+        Position next = ledger.getNextValidPosition(tail);
+        assertThat(next.getLedgerId()).isGreaterThan(tail.getLedgerId());
+        assertThat(ledger.isValidReadPosition(next)).isTrue();
+        assertThat(ledger.isConfirmedEntry(next)).isFalse();
+        assertThat(ledger.addEntry(new byte[] {3})).isEqualTo(next);
+        assertThat(ledger.isConfirmedEntry(next)).isTrue();
+        assertThat(ledger.isConfirmedEntry(tail)).isTrue();
+        assertThat(ledger.isValidReadPosition(tail.getNext())).isFalse();
+        assertThat(ledger.isConfirmedEntry(tail.getNext())).isFalse();
+    }
+
+    @Test(timeOut = 30000)
     public void testRewindDoesNotSkipTailDuringRollover() throws Exception {
         @Cleanup
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("rewind-during-rollover",

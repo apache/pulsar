@@ -1627,7 +1627,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         if (markDeletePosition.compareTo(lastPosition) > 0) {
             if (!ledger.ledgerExists(lastPosition.getLedgerId())
-                    || isMarkDeletePositionAtStartOfCurrentLedger(markDeletePosition)) {
+                    || isMarkDeletePositionAtStartOfCurrentLedger(markDeletePosition)
+                    || isShadowPositionAheadOfLac(markDeletePosition, lastPosition)) {
                 return 0;
             }
             throw new IllegalArgumentException(String.format(
@@ -1698,6 +1699,22 @@ public class ManagedCursorImpl implements ManagedCursor {
         return currentLedger != null
                 && markDeletePosition.getLedgerId() == currentLedger.getId()
                 && markDeletePosition.getEntryId() == -1;
+    }
+
+    private boolean isShadowPositionAheadOfLac(Position markDelete, Position lac) {
+        if (!(ledger instanceof ShadowManagedLedgerImpl)) {
+            return false;
+        }
+        // While the next handle opens, a cumulative ACK can move to its start, and a reset can
+        // already use the final entry count published by the source for the previous ledger.
+        if (markDelete.getEntryId() == -1) {
+            return Objects.equals(ledger.getNextValidLedger(lac.getLedgerId()), markDelete.getLedgerId());
+        }
+        if (markDelete.getEntryId() < 0 || ledger.getNextValidLedger(markDelete.getLedgerId()) == null) {
+            return false;
+        }
+        LedgerInfo info = ledger.getLedgersInfo().get(markDelete.getLedgerId());
+        return info != null && markDelete.getEntryId() < info.getEntries();
     }
 
     private long getNumberOfEntriesInBacklog() {
@@ -1773,7 +1790,12 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     public long getNumberOfEntriesInStorage() {
-        return ledger.getNumberOfEntries(Range.openClosed(markDeletePosition, ledger.getLastPosition()));
+        Position markDelete = markDeletePosition;
+        Position last = ledger.getLastPosition();
+        if (markDelete.compareTo(last) > 0 && isShadowPositionAheadOfLac(markDelete, last)) {
+            return 0;
+        }
+        return ledger.getNumberOfEntries(Range.openClosed(markDelete, last));
     }
 
     @Override
@@ -2112,7 +2134,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         ledger.getExecutor().execute(() -> {
             Position actualPosition = newPosition;
 
-            if (!ledger.isValidPosition(actualPosition)
+            if (!ledger.isValidReadPosition(actualPosition)
                     && !actualPosition.equals(PositionFactory.EARLIEST)
                     && !actualPosition.equals(PositionFactory.LATEST)
                     && !forceReset) {

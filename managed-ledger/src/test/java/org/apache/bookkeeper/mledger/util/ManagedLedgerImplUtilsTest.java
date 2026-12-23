@@ -20,10 +20,12 @@ package org.apache.bookkeeper.mledger.util;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -35,6 +37,36 @@ import org.testng.annotations.Test;
 
 @CustomLog
 public class ManagedLedgerImplUtilsTest extends MockedBookKeeperTestCase {
+
+    @Test(timeOut = 30000)
+    public void testReverseScanFromWaitingPosition() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("reverse-scan-waiting", defaultConfig());
+        Position empty = ledger.getLastConfirmedEntry();
+        assertThat(ledger.getLastDispatchablePosition(entry -> true, empty.getNext())
+                .get(5, TimeUnit.SECONDS)).isEqualTo(empty);
+
+        Position first = ledger.addEntry(new byte[] {1});
+        Position last = ledger.addEntry(new byte[] {2});
+        Predicate<Entry> matchFirst = entry -> entry.getPosition().equals(first);
+        assertThat(ledger.getLastDispatchablePosition(matchFirst, last.getNext())
+                .get(5, TimeUnit.SECONDS)).isEqualTo(first);
+        assertThat(ledger.getLastDispatchablePosition(entry -> true, first)
+                .get(5, TimeUnit.SECONDS)).isEqualTo(first);
+    }
+
+    @Test(timeOut = 30000)
+    public void testReverseScanFromPreviousLedgerEnd() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("reverse-scan-rollover", defaultConfig()
+                .setMaxEntriesPerLedger(2).setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        Position first = ledger.addEntry(new byte[] {1});
+        Position tail = ledger.addEntry(new byte[] {2});
+        Position next = ledger.addEntry(new byte[] {3});
+        assertThat(next.getLedgerId()).isGreaterThan(tail.getLedgerId());
+        assertThat(ledger.getLastDispatchablePosition(entry -> entry.getPosition().equals(first), tail.getNext())
+                .get(5, TimeUnit.SECONDS)).isEqualTo(first);
+    }
 
     @Test
     public void testGetLastValidPosition() throws Exception {
