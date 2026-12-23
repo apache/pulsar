@@ -2141,7 +2141,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             futures.add(inProgressTransferCloseTask);
         }
 
-        futures.add(transactionBuffer.closeAsync());
+        if (closeType == CloseTypes.notWaitDisconnectClients) {
+            // This close doesn't wait for the clients, so it doesn't resume the topic if they fail to close.
+            futures.add(closeTransactionBuffer());
+        }
         replicators.forEach((cluster, replicator) -> futures.add(replicator.terminate()));
         shadowReplicators.forEach((__, replicator) -> futures.add(replicator.terminate()));
         if (closeType != CloseTypes.transferring) {
@@ -2178,7 +2181,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         AtomicReference<CompletableFuture<Void>> disconnectClientsToCache = new AtomicReference<>();
         switch (closeType) {
             case transferring -> {
-                disconnectClientsInCurrentCall = FutureUtil.waitForAll(futures);
+                disconnectClientsInCurrentCall = FutureUtil.waitForAll(futures)
+                        .thenCompose(__ -> closeTransactionBuffer());
                 break;
             }
             case notWaitDisconnectClients -> {
@@ -2187,7 +2191,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 break;
             }
             case waitDisconnectClients -> {
-                disconnectClientsInCurrentCall = FutureUtil.waitForAll(futures);
+                disconnectClientsInCurrentCall = FutureUtil.waitForAll(futures)
+                        .thenCompose(__ -> closeTransactionBuffer());
                 disconnectClientsToCache.set(disconnectClientsInCurrentCall);
             }
         }
@@ -2285,6 +2290,18 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return true;
         }
         return false;
+    }
+
+    /**
+     * Closes the transaction buffer. A closed buffer can't be opened again, and the dispatchers can't read any messages
+     * with it, so only call this once the topic can't be resumed anymore. For the same reason, the topic goes on
+     * closing if this fails: the returned future always completes normally.
+     */
+    private CompletableFuture<Void> closeTransactionBuffer() {
+        return FutureUtil.supplySafely(transactionBuffer::closeAsync).exceptionally(ex -> {
+            log.error().exception(ex).log("Failed to close the transaction buffer, proceeding anyway.");
+            return null;
+        });
     }
 
     private void disposeTopic(CompletableFuture<?> closeFuture) {
