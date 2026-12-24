@@ -20,11 +20,13 @@ package org.apache.pulsar.broker.admin;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -37,6 +39,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -58,6 +61,8 @@ public class ScalableTopicMigrationRetryTest extends ProducerConsumerBase {
         private final Set<String> failNextPut = ConcurrentHashMap.newKeySet();
         /** The value is stored, but the response is lost, and the store sends the same put again. */
         private final Set<String> resendNextPut = ConcurrentHashMap.newKeySet();
+        /** The put is sent once the future completes. */
+        private final Map<String, CompletableFuture<Void>> holdNextPut = new ConcurrentHashMap<>();
 
         FaultyMetadataStore() throws MetadataStoreException {
             super("memory:local", MetadataStoreConfig.builder().build());
@@ -68,6 +73,10 @@ public class ScalableTopicMigrationRetryTest extends ProducerConsumerBase {
                                                 Set<Option> opts) {
             if (failNextPut.remove(path)) {
                 return CompletableFuture.failedFuture(new MetadataStoreException("Injected failure"));
+            }
+            CompletableFuture<Void> hold = holdNextPut.remove(path);
+            if (hold != null) {
+                return hold.thenCompose(__ -> super.storePut(path, data, optExpectedVersion, opts));
             }
             CompletableFuture<Stat> put = super.storePut(path, data, optExpectedVersion, opts);
             return resendNextPut.remove(path)
@@ -155,12 +164,80 @@ public class ScalableTopicMigrationRetryTest extends ProducerConsumerBase {
         @Cleanup
         Producer<byte[]> v4Producer = pulsarClient.newProducer().topic(topic).create();
 
-        store.resendNextPut.add(pulsar.getPulsarResources().getScalableTopicResources()
-                .topicPath(TopicName.get("topic://" + name)));
+        store.resendNextPut.add(scalableTopicPath(name));
         admin.scalableTopics().migrateToScalable(name, true);
 
         assertThat(store.resendNextPut).isEmpty();
         assertTerminated(topic, v4Producer);
+    }
+
+    @DataProvider
+    public static Object[][] terminationFails() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * A partition that is added while the migration runs is in no segment of the scalable topic. It must be terminated
+     * like the other ones, by a retry if the migration failed to do it.
+     */
+    @Test(dataProvider = "terminationFails")
+    public void testPartitionAddedDuringTheMigrationIsTerminated(boolean terminationFails) throws Exception {
+        String name = newName();
+        createRegularTopic(name, true);
+        CompletableFuture<Void> hold = new CompletableFuture<>();
+        store.holdNextPut.put(scalableTopicPath(name), hold);
+        CompletableFuture<Void> migration = admin.scalableTopics().migrateToScalableAsync(name, true);
+        Awaitility.await().until(store.holdNextPut::isEmpty);
+
+        admin.topics().updatePartitionedTopic("persistent://" + name, 3);
+        String addedTopic = "persistent://" + name + "-partition-2";
+        @Cleanup
+        Producer<byte[]> v4Producer = pulsarClient.newProducer().topic(addedTopic).create();
+        if (terminationFails) {
+            store.failNextPut.add(managedLedgerPath(addedTopic));
+        }
+        hold.complete(null);
+
+        if (terminationFails) {
+            assertThatThrownBy(() -> migration.get(30, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarAdminException.ServerSideErrorException.class);
+            assertThat(store.failNextPut).isEmpty();
+            admin.scalableTopics().migrateToScalable(name, false);
+        } else {
+            migration.get(30, TimeUnit.SECONDS);
+        }
+
+        assertThat(admin.scalableTopics().getMetadata("topic://" + name).getSegments().values())
+                .noneMatch(segment -> addedTopic.equals(segment.getLegacyTopicName()));
+        assertTerminated(addedTopic, v4Producer);
+        assertTerminated("persistent://" + name + "-partition-0", null);
+        assertThatThrownBy(() -> admin.scalableTopics().migrateToScalable(name, false))
+                .isInstanceOf(PulsarAdminException.ConflictException.class);
+    }
+
+    /** A regular topic is not the old topic of a scalable topic of the same name that was not migrated from it. */
+    @Test
+    public void testRegularTopicBesideACreatedScalableTopicStaysOpen() throws Exception {
+        String name = newName();
+        String topic = createRegularTopic(name, true);
+        @Cleanup
+        Producer<byte[]> v4Producer = pulsarClient.newProducer().topic(topic).create();
+        admin.scalableTopics().createScalableTopic("topic://" + name, 1);
+
+        assertThatThrownBy(() -> admin.scalableTopics().migrateToScalable(name, true))
+                .isInstanceOf(PulsarAdminException.ConflictException.class);
+
+        v4Producer.send(new byte[1]);
+    }
+
+    /** The path of the metadata of the scalable topic. */
+    private String scalableTopicPath(String name) {
+        return pulsar.getPulsarResources().getScalableTopicResources().topicPath(TopicName.get("topic://" + name));
+    }
+
+    /** The path of the metadata of the managed ledger of a regular topic. */
+    private static String managedLedgerPath(String topic) {
+        return "/managed-ledgers/" + TopicName.get(topic).getPersistenceNamingEncoding();
     }
 
     /** A new topic name without a domain, for the regular topic and its scalable topic. */
@@ -183,7 +260,7 @@ public class ScalableTopicMigrationRetryTest extends ProducerConsumerBase {
     private void migrateWithFailingTermination(String name, String openTopic) throws Exception {
         // Load the topic, so that the next update of its managed ledger is the termination.
         admin.topics().getStats(openTopic);
-        store.failNextPut.add("/managed-ledgers/" + TopicName.get(openTopic).getPersistenceNamingEncoding());
+        store.failNextPut.add(managedLedgerPath(openTopic));
         assertThatThrownBy(() -> admin.scalableTopics().migrateToScalable(name, true))
                 .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
         assertThat(store.failNextPut).isEmpty();

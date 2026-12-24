@@ -53,6 +53,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ManagedLedgerInfoCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -362,13 +364,14 @@ public class ScalableTopics extends AdminResource {
      *       sessions transition from the synthetic layout to the real DAG via the metadata
      *       watch), and release the lock;</li>
      *   <li>terminate the old topics so no further v4 writes can land — they become the
-     *       drainable sealed parent segments.</li>
+     *       drainable sealed parent segments (see {@link #findLegacyTopicsAsync}).</li>
      * </ol>
      */
     private CompletableFuture<Void> doMigrateToScalableAsync(TopicName scalableName,
                                                              TopicName persistentBase, boolean force) {
         return resources().runWithCreationLock(scalableName,
                         lock -> createMigratedScalableTopicAsync(scalableName, persistentBase, force, lock))
+                .thenCompose(metadata -> findLegacyTopicsAsync(persistentBase, metadata))
                 .exceptionallyCompose(ex -> {
                     if (!(FutureUtil.unwrapCompletionException(ex)
                             instanceof MetadataStoreException.AlreadyExistsException)) {
@@ -377,8 +380,8 @@ public class ScalableTopics extends AdminResource {
                     // The scalable topic exists, but its old topics may still be open: an earlier migration was
                     // interrupted after its commit, or the store retried the commit of this one after its response
                     // was lost. The migration can't be undone, so finish it, also if v4 clients are connected.
-                    return findUnterminatedLegacyTopicsAsync(scalableName).thenCompose(legacyTopics ->
-                            legacyTopics.isEmpty()
+                    return findUnterminatedLegacyTopicsAsync(scalableName, persistentBase)
+                            .thenCompose(legacyTopics -> legacyTopics.isEmpty()
                                     ? CompletableFuture.failedFuture(ex)
                                     : CompletableFuture.completedFuture(legacyTopics));
                 })
@@ -387,10 +390,10 @@ public class ScalableTopics extends AdminResource {
 
     /**
      * The steps of {@link #doMigrateToScalableAsync} that run under the creation lock of the scalable
-     * topic, up to its creation. Completes with the old topics, which are left to terminate, or fails with
-     * {@link MetadataStoreException.AlreadyExistsException} if the scalable topic exists.
+     * topic, up to its creation. Completes with the metadata of the scalable topic, whose old topics are left to
+     * terminate, or fails with {@link MetadataStoreException.AlreadyExistsException} if the scalable topic exists.
      */
-    private CompletableFuture<List<String>> createMigratedScalableTopicAsync(
+    private CompletableFuture<ScalableTopicMetadata> createMigratedScalableTopicAsync(
             TopicName scalableName, TopicName persistentBase, boolean force,
             ScalableTopicResources.CreationLock lock) {
         // Read the store, not the cache, which may miss a creation completed on another broker
@@ -431,33 +434,55 @@ public class ScalableTopics extends AdminResource {
                     .thenCompose(__ -> getAuthorizationService().copyPermissionsAsync(persistentBase, scalableName))
                     .thenCompose(__ -> lock.checkHeld())
                     .thenCompose(__ -> resources().createScalableTopicAsync(scalableName, metadata))
-                    .thenApply(__ -> legacyTopics(metadata));
+                    .thenApply(__ -> metadata);
         });
     }
 
-    /** The old topics that the sealed legacy segments of a migrated topic wrap. */
-    private static List<String> legacyTopics(ScalableTopicMetadata metadata) {
-        return metadata.getSegments().values().stream()
+    /**
+     * The old topics of a migrated topic: those that its sealed legacy segments wrap, and the partitions that the
+     * regular topic has now. A partition that was added after the migration read their number is in no segment, so
+     * consumers of the scalable topic would miss the messages written to it. Empty for a topic that was created as a
+     * scalable topic: a regular topic of the same name is not its old topic.
+     */
+    private CompletableFuture<List<String>> findLegacyTopicsAsync(TopicName persistentBase,
+                                                                  ScalableTopicMetadata metadata) {
+        List<String> segmentTopics = metadata.getSegments().values().stream()
                 .filter(SegmentInfo::isLegacy)
                 .map(SegmentInfo::legacyTopicName)
                 .toList();
+        if (segmentTopics.isEmpty()) {
+            return CompletableFuture.completedFuture(segmentTopics);
+        }
+        // Read the store, not the cache, which may miss a partition just added on another broker.
+        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(persistentBase, true)
+                .thenApply(partitionedTopic -> Stream.concat(segmentTopics.stream(),
+                                IntStream.range(0, partitionedTopic.partitions)
+                                        .mapToObj(partition -> persistentBase.getPartition(partition).toString()))
+                        .distinct()
+                        .toList());
     }
 
     /**
      * The old topics of a scalable topic that are left to terminate, because its migration was interrupted.
      * Empty if they are all terminated or gone, and for a topic that was created as a scalable topic.
      */
-    private CompletableFuture<List<String>> findUnterminatedLegacyTopicsAsync(TopicName scalableName) {
-        return resources().getScalableTopicMetadataAsync(scalableName, true).thenCompose(metadata -> {
-            Map<String, CompletableFuture<Boolean>> unterminated = new LinkedHashMap<>();
-            for (String legacyTopic : metadata.map(ScalableTopics::legacyTopics).orElse(List.of())) {
-                unterminated.put(legacyTopic, isUnterminatedAsync(TopicName.get(legacyTopic)));
-            }
-            return FutureUtil.waitForAll(unterminated.values()).thenApply(__ -> unterminated.entrySet().stream()
-                    .filter(entry -> entry.getValue().join())
-                    .map(Map.Entry::getKey)
-                    .toList());
-        });
+    private CompletableFuture<List<String>> findUnterminatedLegacyTopicsAsync(TopicName scalableName,
+                                                                              TopicName persistentBase) {
+        return resources().getScalableTopicMetadataAsync(scalableName, true)
+                .thenCompose(metadata -> metadata.isPresent()
+                        ? findLegacyTopicsAsync(persistentBase, metadata.get())
+                        : CompletableFuture.completedFuture(List.<String>of()))
+                .thenCompose(legacyTopics -> {
+                    Map<String, CompletableFuture<Boolean>> unterminated = new LinkedHashMap<>();
+                    for (String legacyTopic : legacyTopics) {
+                        unterminated.put(legacyTopic, isUnterminatedAsync(TopicName.get(legacyTopic)));
+                    }
+                    return FutureUtil.waitForAll(unterminated.values())
+                            .thenApply(__ -> unterminated.entrySet().stream()
+                                    .filter(entry -> entry.getValue().join())
+                                    .map(Map.Entry::getKey)
+                                    .toList());
+                });
     }
 
     /**
