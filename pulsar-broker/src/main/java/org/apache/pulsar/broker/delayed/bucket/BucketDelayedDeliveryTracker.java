@@ -235,7 +235,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         this.sharedBucketPriorityQueue = new TripleLongPriorityQueue();
         this.immutableBuckets = TreeRangeMap.create();
         this.ctx = new BucketContext(context.getName(), context.getCursor(), FutureUtil.Sequencer.create(),
-                bucketSnapshotStorage);
+                new TrackerSnapshotStorage(bucketSnapshotStorage));
         this.lastMutableBucket = new MutableBucket(ctx);
         this.stats = new BucketDelayedMessageIndexStats();
 
@@ -1415,6 +1415,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             completableFutures = immutableBuckets.asMapOfRanges().values().stream()
                     .map(bucket -> bucket.getSnapshotCreateFuture().orElse(NULL_LONG_PROMISE)).toList();
         }
+        ctx.bucketSnapshotStorage().close();
         return FutureUtil.waitForAll(completableFutures)
                 .exceptionally(e -> {
                     log.warn().exception(e).log("Failed wait to snapshot generate");

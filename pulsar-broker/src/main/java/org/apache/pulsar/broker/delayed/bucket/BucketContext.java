@@ -25,5 +25,5 @@ record BucketContext(
         String dispatcherName,
         ManagedCursor cursor,
         FutureUtil.Sequencer<Void> sequencer,
-        BucketSnapshotStorage bucketSnapshotStorage) {
+        TrackerSnapshotStorage bucketSnapshotStorage) {
 }

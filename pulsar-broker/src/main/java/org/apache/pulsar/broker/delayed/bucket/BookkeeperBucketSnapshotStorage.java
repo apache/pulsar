@@ -94,11 +94,16 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
 
     @Override
     public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+        releaseBucketSnapshot(bucketId);
+        return deleteLedger(bucketId);
+    }
+
+    @Override
+    public void releaseBucketSnapshot(long bucketId) {
         CompletableFuture<LedgerHandle> ledgerHandleFuture = ledgerHandleFutureCache.remove(bucketId);
         if (ledgerHandleFuture != null) {
-            ledgerHandleFuture.whenComplete((lh, ex) -> closeLedger(lh));
+            ledgerHandleFuture.thenAccept(this::closeLedger);
         }
-        return deleteLedger(bucketId);
     }
 
     @Override

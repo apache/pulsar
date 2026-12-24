@@ -4217,6 +4217,78 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         }
     }
 
+    /**
+     * Keeps a snapshot open from its first read until it is released or deleted, like the BookKeeper storage does,
+     * and holds the segment reads of a merge until {@link #mergeLoadGate} completes.
+     */
+    private static class OpenSnapshotsStorage extends MockBucketSnapshotStorage {
+        final CompletableFuture<Void> mergeLoadGate = new CompletableFuture<>();
+        final AtomicInteger mergeLoadCalls = new AtomicInteger();
+        final Set<Long> openBucketIds = ConcurrentHashMap.newKeySet();
+        final Set<Long> readBucketIds = ConcurrentHashMap.newKeySet();
+
+        private void open(long bucketId) {
+            openBucketIds.add(bucketId);
+            readBucketIds.add(bucketId);
+        }
+
+        @Override
+        public CompletableFuture<Long> getBucketSnapshotLength(long bucketId) {
+            open(bucketId);
+            return super.getBucketSnapshotLength(bucketId);
+        }
+
+        @Override
+        public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                long firstSegmentEntryId,
+                                                                                long lastSegmentEntryId) {
+            open(bucketId);
+            mergeLoadCalls.incrementAndGet();
+            return mergeLoadGate.thenCompose(__ ->
+                    super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId));
+        }
+
+        @Override
+        public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+            openBucketIds.remove(bucketId);
+            return super.deleteBucketSnapshot(bucketId);
+        }
+
+        @Override
+        public void releaseBucketSnapshot(long bucketId) {
+            openBucketIds.remove(bucketId);
+        }
+    }
+
+    @Test
+    public void testCloseReleasesSnapshotsWhileMergeIsRunning() throws Exception {
+        OpenSnapshotsStorage storage = new OpenSnapshotsStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 1, storage);
+        try {
+            // Two buckets exceed maxNumBuckets, so they are merged. The merge waits for its segment reads.
+            for (int i = 1; i <= 11; i++) {
+                assertTrue(ts.tracker.addMessage(i, i, i * 10));
+            }
+            CompletableFuture<Void> mergeFuture = ts.tracker.getTrimFuture();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(
+                    () -> assertThat(storage.mergeLoadCalls).hasValue(2));
+            assertThat(storage.openBucketIds).containsExactlyInAnyOrder(0L, 1L);
+
+            assertThat(ts.tracker.closeAsync()).succeedsWithin(Duration.ofSeconds(10));
+            assertThat(storage.openBucketIds).as("Snapshots open after the close").isEmpty();
+
+            // The merge goes on, and reads the length of the merged snapshot after the close.
+            storage.mergeLoadGate.complete(null);
+            assertThat(mergeFuture).succeedsWithin(Duration.ofSeconds(10));
+            assertThat(storage.readBucketIds).as("The merged snapshot was read").contains(2L);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(
+                    () -> assertThat(storage.openBucketIds).as("Snapshots open after the merge").isEmpty());
+        } finally {
+            storage.mergeLoadGate.complete(null);
+            ts.close();
+        }
+    }
+
     private static void assertCountersConsistent(BucketDelayedDeliveryTracker tracker) {
         int liveBucketCount = tracker.getImmutableBuckets().asMapOfRanges().size();
         long liveSnapshotLength = tracker.getImmutableBuckets().asMapOfRanges().values().stream()

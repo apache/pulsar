@@ -43,11 +43,13 @@ import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.PulsarMockLedgerHandle;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -267,9 +269,8 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
         // succeeded and the property removal did not, or the broker crashed in between. The
         // metadata-store BK driver then reports NoSuchLedgerExistsOnMetadataServerException (-25)
         // for the delete, which must be treated like NoSuchLedgerExistsException (-7): already
-        // deleted, so the cleanup and the reset succeed instead of failing on every retry. The
-        // first failure slot is consumed by the close of the cached snapshot ledger handle.
-        for (int i = 0; i <= bucketKeys.size(); i++) {
+        // deleted, so the cleanup and the reset succeed instead of failing on every retry.
+        for (int i = 0; i < bucketKeys.size(); i++) {
             pulsarTestContext.getMockBookKeeper().failAfter(i,
                     BKException.Code.NoSuchLedgerExistsOnMetadataServerException);
         }
@@ -324,11 +325,11 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
         admin.topics().getStats(topic);
 
         // The delayed state is a derived cache: a cleanup failure must not make the reset itself
-        // fail. The two failure slots cover the close of the cached snapshot ledger handle and the
-        // first snapshot delete; a failed delete aborts the sequenced cleanup, so the first reset
-        // settles with the cleanup failed and the WARN-and-continue path engaged.
-        pulsarTestContext.getMockBookKeeper().failAfter(0, BKException.Code.LedgerFencedException);
-        pulsarTestContext.getMockBookKeeper().failAfter(1, BKException.Code.LedgerFencedException);
+        // fail. The failure slot covers the first snapshot delete: the unload has released the
+        // snapshot ledger handles, so there is none to close before it. A failed delete aborts the
+        // sequenced cleanup, so the first reset settles with the cleanup failed and the
+        // WARN-and-continue path engaged.
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.LedgerFencedException);
 
         admin.topics().resetCursor(topic, "sub", MessageId.earliest);
 
@@ -1009,5 +1010,69 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
             return managedCursor;
         }
         return null;
+    }
+
+    @Test(timeOut = 60_000)
+    public void testUnloadReleasesBucketSnapshotLedgerHandles() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testUnloadReleasesHandles");
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+        for (int i = 0; i < 200; i++) {
+            producer.newMessage().value("msg").deliverAfter(1, TimeUnit.HOURS).send();
+        }
+
+        Set<Long> snapshotLedgerIds = new HashSet<>();
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe()) {
+            Awaitility.await().untilAsserted(() -> assertEquals(getNumberOfDelayedMessages(topic, "sub"), 200));
+            ManagedCursor cursor = findCursor(topic, "sub");
+            // 200 messages with a 50-entry ledger rollover seal three buckets.
+            Awaitility.await().untilAsserted(() -> {
+                snapshotLedgerIds.clear();
+                cursor.getCursorProperties().forEach((key, value) -> {
+                    if (key.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)) {
+                        snapshotLedgerIds.add(Long.parseLong(value));
+                    }
+                });
+                assertEquals(snapshotLedgerIds.size(), 3);
+            });
+        }
+        // The write of a snapshot closes its ledger once. The handle that is opened to read it stays open.
+        Map<Long, PulsarMockLedgerHandle> ledgers = pulsarTestContext.getMockBookKeeper().getLedgerMap();
+        for (long ledgerId : snapshotLedgerIds) {
+            assertEquals(ledgers.get(ledgerId).getAsyncCloseCount().get(), 1);
+        }
+
+        admin.topics().unload(topic);
+
+        Awaitility.await().untilAsserted(() -> {
+            for (long ledgerId : snapshotLedgerIds) {
+                assertEquals(ledgers.get(ledgerId).getAsyncCloseCount().get(), 2,
+                        "The unload should close the handle of snapshot ledger " + ledgerId);
+            }
+        });
+
+        // The unload only released the handles: the topic recovers from the same snapshots.
+        @Cleanup
+        Consumer<String> consumerAfterUnload = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+        Awaitility.await().untilAsserted(() -> assertEquals(getNumberOfDelayedMessages(topic, "sub"), 200));
+        assertTrue(ledgers.keySet().containsAll(snapshotLedgerIds));
+    }
+
+    private long getNumberOfDelayedMessages(String topic, String subscriptionName) {
+        return pulsar.getBrokerService().getTopicReference(topic).orElseThrow()
+                .getSubscription(subscriptionName).getDispatcher().getNumberOfDelayedMessages();
     }
 }

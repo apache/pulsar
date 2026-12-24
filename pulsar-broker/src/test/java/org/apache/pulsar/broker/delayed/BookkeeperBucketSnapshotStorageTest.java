@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerEntry;
+import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
 import org.apache.pulsar.broker.delayed.bucket.BucketNotExistException;
@@ -47,6 +48,7 @@ import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegmentMetadata;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -176,6 +178,31 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
         } catch (Exception e) {
             Assert.assertTrue(e.getCause().getMessage().contains("No such ledger exists"));
         }
+    }
+
+    @Test
+    public void testReleaseSnapshot() throws Exception {
+        PulsarMockBookKeeper mockBookKeeper = pulsarTestContext.getMockBookKeeper();
+        long bucketId = bucketSnapshotStorage.createBucketSnapshot(new SnapshotMetadata(), new ArrayList<>(),
+                UUID.randomUUID().toString(), TOPIC_NAME, CURSOR_NAME).get();
+        bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId).get();
+        // The write of the snapshot closes its ledger once. The handle that the read opened stays open.
+        AtomicInteger closeCount = mockBookKeeper.getLedgerMap().get(bucketId).getAsyncCloseCount();
+        assertEquals(closeCount.get(), 1);
+
+        bucketSnapshotStorage.releaseBucketSnapshot(bucketId);
+        Awaitility.await().untilAsserted(() -> assertEquals(closeCount.get(), 2));
+
+        // The snapshot is not deleted, and the next read opens it again.
+        assertNotNull(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId).get());
+
+        // Another broker deletes the snapshot: once it is released, a read doesn't use the stale handle.
+        mockBookKeeper.deleteLedger(bucketId);
+        bucketSnapshotStorage.releaseBucketSnapshot(bucketId);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BucketNotExistException.class);
     }
 
     @Test
