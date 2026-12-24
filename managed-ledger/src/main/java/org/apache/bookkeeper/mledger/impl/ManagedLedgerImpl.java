@@ -48,6 +48,8 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -3658,7 +3660,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         opReadEntry.readUpToLastConfirmedEntry =
                 ledger.getId() == lastPosition.getLedgerId() && lastEntry == lastPosition.getEntryId();
         Predicate<Position> skipCondition = opReadEntry.skipCondition;
-        if (skipCondition == null) {
+        boolean readOneByOne = opReadEntry.readOneByOne;
+        if (skipCondition == null && !readOneByOne) {
             readSequentially(ledger, firstEntry, lastEntry, opReadEntry);
             return;
         }
@@ -3667,14 +3670,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // The scan stops once MAX_BATCHED_READ_RANGES ranges were built; the entries beyond the cap are
         // read by this operation's continuation read (checkReadCompletion), so no entry is skipped.
         List<LongLongPair> ranges = new ArrayList<>();
-        LongPredicate shouldSkipEntry = skipEntryTester(ledger, opReadEntry);
+        LongPredicate shouldSkipEntry = skipCondition != null ? skipEntryTester(ledger, opReadEntry) : null;
         // With batch reads, one request to the bookie reads a range through a small hole - by the
         // bounds of the replay runs - and the entries read in between are released without being
         // delivered. Without batch reads, every entry of a range is a bookie read of its own, so the
         // scan splits the read at every skipped entry.
         long maxMergedHoleDistance = 0;
         long maxMergedRangeEntries = 0;
-        if (isBatchReadEnabled()) {
+        if (isBatchReadEnabled() && !readOneByOne) {
             long averageEntrySize = Math.max(1, getTotalSize() / Math.max(1, getNumberOfEntries()));
             maxMergedHoleDistance = Math.min(MAX_BATCHED_READ_MERGED_HOLE_DISTANCE,
                     1 + MAX_BATCHED_READ_MERGED_HOLE_BYTES / averageEntrySize);
@@ -3682,8 +3685,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     MAX_BATCHED_READ_MERGED_RANGE_BYTES / averageEntrySize);
         }
         List<LongLongPair> mergedHoles = new ArrayList<>();
-        boolean windowCapped = buildRanges(firstEntry, lastEntry, shouldSkipEntry, MAX_BATCHED_READ_RANGES,
-                ranges, maxMergedHoleDistance, maxMergedRangeEntries, mergedHoles) != -1;
+        boolean windowCapped = false;
+        if (readOneByOne) {
+            // Every entry is a range of its own, so that a range that can't be read tells which entry is lost
+            for (long entryId = firstEntry; entryId <= lastEntry; entryId++) {
+                if (shouldSkipEntry == null || !shouldSkipEntry.test(entryId)) {
+                    ranges.add(LongLongImmutablePair.of(entryId, entryId));
+                }
+            }
+        } else {
+            windowCapped = buildRanges(firstEntry, lastEntry, shouldSkipEntry, MAX_BATCHED_READ_RANGES,
+                    ranges, maxMergedHoleDistance, maxMergedRangeEntries, mergedHoles) != -1;
+        }
 
         if (ranges.isEmpty()) {
             // The whole scan window was skipped. If the last scanned position is individually deleted,
@@ -3695,7 +3708,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        if (mergedHoles.isEmpty() && ranges.size() == 1
+        if (!readOneByOne && mergedHoles.isEmpty() && ranges.size() == 1
                 && ranges.get(0).leftLong() == firstEntry && ranges.get(0).rightLong() == lastEntry) {
             // A single contiguous range covering the whole scan window: nothing was skipped or merged,
             // read it directly so that the read behaves exactly like a regular sequential read.
@@ -3930,7 +3943,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @VisibleForTesting
     public static class BatchReadEntriesCallback implements ReadEntriesCallback {
         private final List<LongLongPair> ranges;
-        private final long expectedCount;
         private final List<Entry> entries;
         private final OpReadEntry callback;
         private volatile boolean completed = false;
@@ -3952,6 +3964,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         private int pendingRanges;
         private boolean submissionFinished;
         private ManagedLedgerException firstFailure;
+        // The entries to deliver, without those that a read one by one found to be lost
+        private long expectedCount;
+        // Whether every range is a single entry, which is skipped when it's lost instead of failing the read
+        private final boolean readOneByOne;
+        private final SortedSet<Long> lostEntries;
 
         @VisibleForTesting
         public BatchReadEntriesCallback(List<LongLongPair> ranges, long expectedCount, OpReadEntry callback,
@@ -3970,6 +3987,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             this.readCtx = readCtx;
             this.shouldSkipEntry = shouldSkipEntry;
             this.mergedHoles = mergedHoles;
+            this.readOneByOne = callback.readOneByOne;
+            this.lostEntries = readOneByOne ? new TreeSet<>() : Collections.emptySortedSet();
         }
 
         /**
@@ -4063,17 +4082,22 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // before it may still be in flight or not all ranges have been submitted yet, and
                 // their contiguous prefix can still be delivered. Finalizing with the failure here
                 // would hand an empty prefix to OpReadEntry's failure path, which - with
-                // autoSkipNonRecoverableData enabled and a NonRecoverableLedgerException - skips the
-                // whole window from the read position, including the entries of the earlier ranges
-                // that are still being read and would have been delivered. Instead, stop submitting
-                // further ranges and wait for the in-flight ones; their prefix is delivered with the
-                // failure, and the next read starts at the failed range, so a retry that fails again
-                // skips from the failing entry, as it did before batching. Only a failure of the first
-                // range takes the immediate path: its entries start at the read position, so the skip
-                // starts where the failure is.
+                // autoSkipNonRecoverableData enabled and a NonRecoverableLedgerException - reads the
+                // whole window from the read position again, or skips its ledger, including the entries
+                // of the earlier ranges that are still being read and would have been delivered.
+                // Instead, stop submitting further ranges and wait for the in-flight ones; their prefix
+                // is delivered with the failure, and the next read starts at the failed range. Only a
+                // failure of the first range takes the immediate path: its entries start at the read
+                // position.
                 boolean waitForInflightRanges = ctx != ranges.get(0)
                         || exception instanceof TooManyRequestsException;
-                if (waitForInflightRanges && (pendingRanges > 0 || !submissionFinished)) {
+                if (readOneByOne && isEntryLost(exception)) {
+                    // Only this entry is lost: leave it out, and go on with the others
+                    lostEntries.add(((LongLongPair) ctx).leftLong());
+                    expectedCount--;
+                    action = finalizeIfDoneLocked();
+                    failure = firstFailure;
+                } else if (waitForInflightRanges && (pendingRanges > 0 || !submissionFinished)) {
                     submissionHalted = true;
                     if (firstFailure == null) {
                         firstFailure = exception;
@@ -4132,6 +4156,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
          * threads.
          */
         private void runFinalizeAction(FinalizeAction action, ManagedLedgerException failure) {
+            if (action != FinalizeAction.NONE && !lostEntries.isEmpty()) {
+                callback.skipLostEntries(lastReadPosition.getLedgerId(), lostEntries);
+            }
             switch (action) {
                 case NONE:
                     return;
@@ -4165,10 +4192,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
          * Whether an entry that a range read returns must be released without delivery: an entry of
          * a hole that the scan read through, by the scan's result and not by the skip condition's
          * current value (which may have changed while the read was in flight), or an entry that the
-         * skip condition skips now, e.g. one individually deleted while the read was in flight.
+         * skip condition skips now, e.g. one individually deleted while the read was in flight. An
+         * entry that was found to be lost never arrives, and is not missing either.
          */
         private boolean isSkippedOnArrival(long entryId) {
-            return isMergedHoleEntry(entryId) || shouldSkipEntry != null && shouldSkipEntry.test(entryId);
+            return isMergedHoleEntry(entryId) || readOneByOne && lostEntries.contains(entryId)
+                    || shouldSkipEntry != null && shouldSkipEntry.test(entryId);
         }
 
         /** Whether the entry is in one of the holes that the scan read through with a range. */
@@ -6930,6 +6959,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         default:
             return false;
         }
+    }
+
+    /**
+     * Whether a read failed because an entry is lost while its ledger still exists. The failure of a read of several
+     * entries doesn't tell which one it is.
+     */
+    public static boolean isEntryLost(ManagedLedgerException exception) {
+        return exception instanceof NonRecoverableLedgerException && !(exception instanceof LedgerNotExistException);
     }
 
     /**

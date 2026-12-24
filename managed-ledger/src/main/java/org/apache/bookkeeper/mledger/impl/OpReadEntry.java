@@ -28,6 +28,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
+import java.util.SortedSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -114,6 +115,11 @@ class OpReadEntry implements ReadEntriesCallback {
      * catches up with the tail is not extended on the managed ledger's executor.
      */
     boolean readUpToLastConfirmedEntry = false;
+    /**
+     * Whether the entries at the read position are read one by one, because a read of all of them failed on a lost
+     * entry and doesn't tell which one it is. It ends when the read position moves.
+     */
+    boolean readOneByOne = false;
 
     public static OpReadEntry create(ManagedCursorImpl cursor, Position readPositionRef, int count,
                                      long maxSizeBytes, ReadEntriesCallback callback, Object ctx, Position maxPosition,
@@ -135,6 +141,7 @@ class OpReadEntry implements ReadEntriesCallback {
         op.skipCondition = skipCondition;
         op.skipOpenLedgerFullyAcked = skipOpenLedgerFullyAcked;
         op.readUpToLastConfirmedEntry = false;
+        op.readOneByOne = false;
         op.ctx = ctx;
         op.nextReadPosition = PositionFactory.create(op.readPosition);
         return op;
@@ -187,7 +194,9 @@ class OpReadEntry implements ReadEntriesCallback {
         // Entries might be released after `filterReadEntries`, so retrieve the last position before that
         final var lastPosition = lastReadPosition != null ? lastReadPosition
                 : returnedEntries.get(entriesCount - 1).getPosition();
-        final var filteredEntries = cursor.filterReadEntries(returnedEntries);
+        // A read one by one returns no entries when all of them are lost
+        final var filteredEntries = returnedEntries.isEmpty() ? returnedEntries
+                : cursor.filterReadEntries(returnedEntries);
         entries.addAll(filteredEntries);
 
         // if entries have been filtered out then try to skip reading of already deletedMessages in that range
@@ -238,8 +247,15 @@ class OpReadEntry implements ReadEntriesCallback {
                     // try to find and move to next valid ledger
                     nexReadPosition = cursor.getNextLedgerPosition(readPosition.getLedgerId());
                     lostLedger = readPosition.getLedgerId();
+                } else if (!readOneByOne) {
+                    // The failure doesn't tell which entry is lost: read the same entries again one by one, so that
+                    // only the lost ones are skipped. It is still the same pending read.
+                    readOneByOne = true;
+                    ledger.getExecutor().execute(() -> ledger.asyncReadEntries(this));
+                    return;
                 } else {
-                    // Skip this read operation
+                    // A read one by one skips the lost entries itself, so none of the entries could be read, e.g.
+                    // because the ledger couldn't be opened: skip this read operation
                     nexReadPosition = ledger.getValidPositionAfterSkippedEntries(readPosition, count);
                 }
                 // fail callback if it couldn't find next valid ledger
@@ -326,7 +342,34 @@ class OpReadEntry implements ReadEntriesCallback {
         }
     }
 
+    /**
+     * Skips the entries of the ledger that a read one by one found to be lost.
+     */
+    void skipLostEntries(long ledgerId, SortedSet<Long> lostEntries) {
+        try {
+            long firstEntry = lostEntries.first();
+            long lastEntry = firstEntry;
+            for (long entryId : lostEntries) {
+                if (entryId > lastEntry + 1) {
+                    skipLostEntries(ledgerId, firstEntry, lastEntry);
+                    firstEntry = entryId;
+                }
+                lastEntry = entryId;
+            }
+            skipLostEntries(ledgerId, firstEntry, lastEntry);
+        } catch (Throwable t) {
+            // The entries stay unacknowledged, and are found to be lost again when they are read the next time
+            log.warn().attr("op", this).attr("ledgerId", ledgerId).exception(t).log("Failed to skip lost entries");
+        }
+    }
+
+    private void skipLostEntries(long ledgerId, long firstEntry, long lastEntry) {
+        cursor.skipNonRecoverableEntries(PositionFactory.create(ledgerId, firstEntry),
+                PositionFactory.create(ledgerId, lastEntry + 1));
+    }
+
     void updateReadPosition(Position newReadPosition) {
+        readOneByOne = false;
         nextReadPosition = newReadPosition;
         cursor.setReadPosition(nextReadPosition);
     }
@@ -406,6 +449,7 @@ class OpReadEntry implements ReadEntriesCallback {
         skipOnlyMessageDeleted = false;
         skipOpenLedgerFullyAcked = false;
         readUpToLastConfirmedEntry = false;
+        readOneByOne = false;
         recyclerHandle.recycle(this);
     }
 

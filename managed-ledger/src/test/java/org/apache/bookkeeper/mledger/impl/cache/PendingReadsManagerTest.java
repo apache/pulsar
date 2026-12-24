@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl.cache;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -50,6 +51,7 @@ import java.util.stream.Collectors;
 import lombok.CustomLog;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
@@ -57,6 +59,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -465,6 +468,64 @@ public class PendingReadsManagerTest  {
                 assertEquals(entry.refCnt(), 0, "the sparse left leg's entries must all be released");
             }
         });
+    }
+
+    @Test
+    public void readsThatJoinedReadFailedByLostEntryAreReadOnTheirOwn() throws Exception {
+        IntSupplier expectedReadCount = () -> 0;
+        PreparedReadFromStorage range = prepareReadFromStorage(lh, rangeEntryCache, 100, 199, expectedReadCount);
+        PreparedReadFromStorage single = prepareReadFromStorage(lh, rangeEntryCache, 150, 150, expectedReadCount);
+        PreparedReadFromStorage lost = prepareReadFromStorage(lh, rangeEntryCache, 120, 120, expectedReadCount);
+        PreparedReadFromStorage overlap = prepareReadFromStorage(lh, rangeEntryCache, 180, 199, expectedReadCount);
+        PreparedReadFromStorage right = prepareReadFromStorage(lh, rangeEntryCache, 200, 209, expectedReadCount);
+
+        CapturingReadEntriesCallback rangeCallback = readEntries(100, 199, expectedReadCount);
+        CapturingReadEntriesCallback sameRangeCallback = readEntries(100, 199, expectedReadCount);
+        CapturingReadEntriesCallback singleCallback = readEntries(150, 150, expectedReadCount);
+        CapturingReadEntriesCallback lostCallback = readEntries(120, 120, expectedReadCount);
+        CapturingReadEntriesCallback overlapCallback = readEntries(180, 209, expectedReadCount);
+
+        range.completeExceptionally(BKException.create(BKException.Code.NoSuchEntryException));
+        single.storageReadCompleted();
+        lost.completeExceptionally(BKException.create(BKException.Code.NoSuchEntryException));
+        overlap.storageReadCompleted();
+        right.storageReadCompleted();
+
+        // The reads that don't ask for the lost entry get their entries, each one once
+        singleCallback.get(10, TimeUnit.SECONDS);
+        verifyRange(singleCallback.entries, 150, 150);
+        overlapCallback.get(10, TimeUnit.SECONDS);
+        assertEquals(overlapCallback.entries.size(), 30);
+        verifyRange(overlapCallback.entries, 180, 209);
+        // The others fail, and those of the whole range aren't read again
+        for (CapturingReadEntriesCallback callback : List.of(rangeCallback, sameRangeCallback, lostCallback)) {
+            assertThatThrownBy(() -> callback.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(NonRecoverableLedgerException.class);
+        }
+        assertEquals(entryRangeReadCount.get(Pair.of(100L, 199L)).get(), 1);
+    }
+
+    @Test
+    public void readsThatJoinedReadFailedForAnotherReasonFail() throws Exception {
+        IntSupplier expectedReadCount = () -> 0;
+        PreparedReadFromStorage range = prepareReadFromStorage(lh, rangeEntryCache, 100, 199, expectedReadCount);
+        CapturingReadEntriesCallback rangeCallback = readEntries(100, 199, expectedReadCount);
+        CapturingReadEntriesCallback singleCallback = readEntries(150, 150, expectedReadCount);
+
+        range.completeExceptionally(BKException.create(BKException.Code.BookieHandleNotAvailableException));
+
+        for (CapturingReadEntriesCallback callback : List.of(rangeCallback, singleCallback)) {
+            assertThatThrownBy(() -> callback.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.class);
+        }
+        assertNull(entryRangeReadCount.get(Pair.of(150L, 150L)));
+    }
+
+    private CapturingReadEntriesCallback readEntries(long firstEntry, long lastEntry, IntSupplier expectedReadCount) {
+        CapturingReadEntriesCallback callback = new CapturingReadEntriesCallback();
+        pendingReadsManager.readEntries(lh, firstEntry, lastEntry, NO_MAX_SIZE_LIMIT, expectedReadCount, callback,
+                CTX);
+        return callback;
     }
 
     @Test
