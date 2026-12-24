@@ -71,6 +71,16 @@ public class ReplicationTopicGcUsingGlobalZKTest extends ReplicationTopicGcTest 
         super.testRemoteClusterStillConsumeAfterCurrentClusterGc(topicType);
     }
 
+    @Test
+    public void testNonPersistentTopicReplicatesAfterRefusedGc() throws Exception {
+        super.testNonPersistentTopicReplicatesAfterRefusedGc();
+    }
+
+    @Test
+    public void testNonPersistentTopicGC() throws Exception {
+        super.testNonPersistentTopicGC();
+    }
+
     /**
      * Both clusters GC their copy of an inactive partition at about the same time, and the partitioned topic metadata
      * they share in the configuration store is deleted by r1 between r2's check that it exists and r2's own
