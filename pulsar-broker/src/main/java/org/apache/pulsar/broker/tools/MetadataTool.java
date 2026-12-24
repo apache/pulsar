@@ -80,6 +80,11 @@ public class MetadataTool {
         return partitionKey == null ? Set.of() : Set.of(new PartitionKey(partitionKey));
     }
 
+    private boolean exists(MetadataStore store, String path) throws Exception {
+        return store.get(path, storeOptions()).get().isPresent()
+                || !store.getChildren(path, storeOptions()).get().isEmpty();
+    }
+
     @Command(name = "get", description = "Print the value stored at a path")
     static class Get implements Callable<Integer> {
         @ParentCommand
@@ -160,6 +165,9 @@ public class MetadataTool {
             try (MetadataStore store = tool.createStore()) {
                 if (!recursive) {
                     store.delete(path, Optional.empty(), tool.storeOptions()).get();
+                } else if (!tool.exists(store, path) && store.get(path).get().isEmpty()) {
+                    // The walks below also delete the record written without the key
+                    throw new MetadataStoreException.NotFoundException(path);
                 } else if (tool.partitionKey == null) {
                     store.deleteRecursive(path).get();
                 } else {
@@ -198,8 +206,7 @@ public class MetadataTool {
         @Override
         public Integer call() throws Exception {
             try (MetadataStore store = tool.createStore()) {
-                if (store.get(path, tool.storeOptions()).get().isEmpty()
-                        && store.getChildren(path, tool.storeOptions()).get().isEmpty()) {
+                if (!tool.exists(store, path)) {
                     throw new MetadataStoreException.NotFoundException(path);
                 }
                 scan(store, path, spec.commandLine().getOut());

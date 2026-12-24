@@ -132,6 +132,8 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
 
         assertThat(run(new StringWriter(), "-md", url, "get", key)).as(provider + ": get exit code").isEqualTo(1);
         assertThat(run(new StringWriter(), "-md", url, "delete", key)).as(provider + ": delete exit code").isEqualTo(1);
+        assertThat(run(new StringWriter(), "-md", url, "delete", "-r", key))
+                .as(provider + ": recursive delete exit code").isEqualTo(1);
         assertThat(run(new StringWriter(), "-md", url, "scan", key)).as(provider + ": scan exit code").isEqualTo(1);
     }
 
@@ -261,6 +263,15 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
                         .as("scan exit code").isZero();
                 assertThat(out.toString().lines()).as("scan output").containsExactly(key, "", "", path, "value", "");
 
+                // Until the record isn't on the shard of the other key, so a delete with that key can't reach it
+                String otherPartitionKey;
+                do {
+                    otherPartitionKey = newKey();
+                } while (store.get(path, Set.of(new Option.PartitionKey(otherPartitionKey))).get(10, TimeUnit.SECONDS)
+                        .isPresent());
+                assertThat(run(new StringWriter(), "-md", url, "delete", "-r", "--partition-key", otherPartitionKey,
+                        path)).as("recursive delete exit code with another key").isEqualTo(1);
+
                 assertThat(run(new StringWriter(), "-md", url, "put", "--partition-key", partitionKey, path, "new"))
                         .as("put exit code").isZero();
                 assertThat(store.get(path, options).get(10, TimeUnit.SECONDS).orElseThrow().getValue())
@@ -293,6 +304,17 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
                         .isEmpty();
                 assertThat(store.get(key + "/a/b").get(10, TimeUnit.SECONDS))
                         .as("recursively deleted child of the parent on the shard of the key").isEmpty();
+
+                // Until the record, written without the partition key, isn't on the shard of the key: a read with the
+                // key misses it
+                do {
+                    path = newKey();
+                    store.put(path, "value".getBytes(UTF_8), Optional.empty()).get(10, TimeUnit.SECONDS);
+                } while (store.get(path, options).get(10, TimeUnit.SECONDS).isPresent());
+
+                assertThat(run(new StringWriter(), "-md", url, "delete", "-r", "--partition-key", partitionKey, path))
+                        .as("recursive delete exit code with a record written without the key").isZero();
+                assertThat(store.get(path).get(10, TimeUnit.SECONDS)).as("recursively deleted record").isEmpty();
             }
         }
     }
