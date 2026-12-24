@@ -375,6 +375,13 @@ public class ScalableTopicController {
                 onControllerLockDeleted();
             }
         }
+
+        @Override
+        public void onReconnected() {
+            // The lock may have been deleted meanwhile, and another broker may have taken it since. Electing again
+            // covers both: it takes the lock if it's free, or else learns which broker holds it.
+            onControllerLockDeleted();
+        }
     }
 
     private final class TopicRecordListener implements ScalableTopicResources.MetadataPathListener {
@@ -388,6 +395,12 @@ public class ScalableTopicController {
             if (notification.getType() == NotificationType.Deleted) {
                 onTopicRecordDeleted();
             }
+        }
+
+        @Override
+        public void onReconnected() {
+            // The topic may have been deleted meanwhile: this checks whether its record is still there.
+            onTopicRecordDeleted();
         }
     }
 

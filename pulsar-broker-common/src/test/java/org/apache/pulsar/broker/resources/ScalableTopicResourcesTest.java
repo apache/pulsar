@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.resources;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -39,6 +40,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -168,6 +170,60 @@ public class ScalableTopicResourcesTest {
         fixture.resources().deregisterMetadataListener(second);
 
         verify(fixture.store(), times(1)).registerCancellableListener(any());
+    }
+
+    @DataProvider
+    public Object[][] sessionEvents() {
+        return new Object[][]{
+                {SessionEvent.Reconnected, 1}, {SessionEvent.SessionReestablished, 1},
+                {SessionEvent.ConnectionLost, 0}, {SessionEvent.SessionLost, 0}};
+    }
+
+    @Test(dataProvider = "sessionEvents")
+    public void testListenersAreToldOfTheReconnection(SessionEvent event, int calls) {
+        MetadataStoreExtended store = mock(MetadataStoreExtended.class);
+        AtomicReference<Consumer<SessionEvent>> sessionListener = new AtomicReference<>();
+        doAnswer(invocation -> {
+            sessionListener.set(invocation.getArgument(0));
+            return mock(Runnable.class);
+        }).when(store).registerCancellableSessionListener(any());
+        ScalableTopicResources resources = new ScalableTopicResources(store, 30);
+        MetadataPathListener failing = pathListener(resources.topicPath(TOPIC));
+        doThrow(new IllegalStateException("listener failed")).when(failing).onReconnected();
+        MetadataPathListener pathListener = pathListener(resources.controllerLockPath(TOPIC));
+        MetadataPathListener deregistered = pathListener(resources.topicPath(TOPIC));
+        NamespaceListener namespaceListener = mock(NamespaceListener.class);
+        when(namespaceListener.getNamespaceName()).thenReturn(NamespaceName.get("tenant/ns"));
+        List.of(failing, pathListener, deregistered).forEach(resources::registerPathListener);
+        resources.registerNamespaceListener(namespaceListener);
+        resources.deregisterPathListener(deregistered);
+
+        sessionListener.get().accept(event);
+
+        verify(failing, times(calls)).onReconnected();
+        verify(pathListener, times(calls)).onReconnected();
+        verify(namespaceListener, times(calls)).onReconnected();
+        verify(deregistered, never()).onReconnected();
+    }
+
+    @Test
+    public void testCloseUnregistersTheStoreListeners() {
+        MetadataStoreExtended store = mock(MetadataStoreExtended.class);
+        Runnable cancelListener = mock(Runnable.class);
+        Runnable cancelSessionListener = mock(Runnable.class);
+        when(store.registerCancellableListener(any())).thenReturn(cancelListener);
+        when(store.registerCancellableSessionListener(any())).thenReturn(cancelSessionListener);
+
+        new ScalableTopicResources(store, 30).close();
+
+        verify(cancelListener).run();
+        verify(cancelSessionListener).run();
+    }
+
+    private static MetadataPathListener pathListener(String path) {
+        MetadataPathListener listener = mock(MetadataPathListener.class);
+        when(listener.getMetadataPath()).thenReturn(path);
+        return listener;
     }
 
     private static Fixture fixture(boolean extended) {

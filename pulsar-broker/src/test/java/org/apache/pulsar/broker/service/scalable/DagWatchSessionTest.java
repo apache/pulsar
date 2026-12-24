@@ -22,6 +22,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -40,6 +41,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -52,6 +56,7 @@ import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.apache.pulsar.common.scalable.SegmentState;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -343,6 +348,47 @@ public class DagWatchSessionTest {
         session.onNotification(new Notification(NotificationType.Modified, TOPIC_PATH));
 
         verify(resources, times(1)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
+    // --- metadata store reconnection ---
+
+    @Test
+    public void testLayoutChangedWhileDisconnectedIsPushedAfterReconnection() throws Exception {
+        PulsarService pulsar = mock(PulsarService.class);
+        NamespaceService namespaceService = mock(NamespaceService.class);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        when(pulsar.getNamespaceService()).thenReturn(namespaceService);
+        when(namespaceService.getBrokerServiceUrlAsync(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        DisconnectableMetadataStore store = new DisconnectableMetadataStore();
+        ScalableTopicResources storeResources = new ScalableTopicResources(store, 30);
+        try {
+            storeResources.createScalableTopicAsync(TOPIC,
+                    ScalableTopicController.createInitialMetadata(1, 1, Map.of())).get(10, TimeUnit.SECONDS);
+            session = new DagWatchSession(SESSION_ID, TOPIC, cnx, storeResources, brokerService, false);
+            assertEquals(session.start().get(10, TimeUnit.SECONDS).epoch(), 0L);
+
+            store.disconnect();
+            storeResources.updateScalableTopicAsync(TOPIC, md -> md.toBuilder().epoch(1L).build())
+                    .get(10, TimeUnit.SECONDS);
+            store.reconnect(SessionEvent.Reconnected);
+
+            ArgumentCaptor<ByteBuf> captor = ArgumentCaptor.forClass(ByteBuf.class);
+            verify(ctx, timeout(10_000)).writeAndFlush(captor.capture());
+            assertEquals(parseFrame(captor.getValue()).getScalableTopicUpdate().getDag().getEpoch(), 1L);
+        } finally {
+            session.close();
+            storeResources.close();
+            store.close();
+        }
+    }
+
+    @Test
+    public void testReconnectionAfterCloseIsIgnored() {
+        session.close();
+        session.onReconnected();
+
+        verify(resources, never()).getScalableTopicMetadataAsync(any(), anyBoolean());
     }
 
     // --- pushUpdate ---
