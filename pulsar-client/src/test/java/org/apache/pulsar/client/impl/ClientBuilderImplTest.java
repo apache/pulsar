@@ -40,6 +40,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
 import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.testng.annotations.Test;
 
 public class ClientBuilderImplTest {
@@ -131,6 +132,35 @@ public class ClientBuilderImplTest {
             fail();
         } catch (IllegalArgumentException e){
         }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testPositiveDurationsBelowOneUnitStayEnabled() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        ClientConfigurationData conf = builder.getClientConfigurationData();
+
+        builder.keepAliveInterval(500, TimeUnit.MILLISECONDS)
+                .statsInterval(500, TimeUnit.MILLISECONDS)
+                .connectionTimeout(500, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineInitDuration(500, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineMaxDuration(500, TimeUnit.MICROSECONDS);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("keep-alive interval in seconds").isEqualTo(1);
+        assertThat(conf.getStatsIntervalSeconds()).as("stats interval in seconds").isEqualTo(1);
+        assertThat(conf.getConnectionTimeoutMs()).as("connection timeout in ms").isEqualTo(1);
+        assertThat(conf.getServiceUrlQuarantineInitDurationMs()).as("initial quarantine in ms").isEqualTo(1);
+        assertThat(conf.getServiceUrlQuarantineMaxDurationMs()).as("maximum quarantine in ms").isEqualTo(1);
+
+        builder.keepAliveInterval(0, TimeUnit.MILLISECONDS)
+                .statsInterval(0, TimeUnit.MILLISECONDS)
+                .connectionTimeout(0, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineInitDuration(0, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineMaxDuration(0, TimeUnit.MICROSECONDS);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("explicit zero keep-alive interval").isZero();
+        assertThat(conf.getStatsIntervalSeconds()).as("explicit zero stats interval").isZero();
+        assertThat(conf.getConnectionTimeoutMs()).as("explicit zero connection timeout").isZero();
+        assertThat(conf.getServiceUrlQuarantineInitDurationMs()).as("explicit zero initial quarantine").isZero();
+        assertThat(conf.getServiceUrlQuarantineMaxDurationMs()).as("explicit zero maximum quarantine").isZero();
     }
 
     @Test
