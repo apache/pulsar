@@ -672,6 +672,9 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         for (String cursorName : List.of("unread", "partly_acked", "new")) {
             ManagedCursor cursor = reopened.openCursor(cursorName, InitialPosition.Earliest);
             assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            // A consumer can still acknowledge a deleted entry that it received before the shadow was reopened
+            cursor.delete(PositionFactory.create(firstLedgerId, 1));
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
             List<Entry> entries = cursor.readEntries(10);
             List<Position> positions = entries.stream().map(Entry::getPosition).toList();
             entries.forEach(Entry::release);

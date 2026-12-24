@@ -1180,15 +1180,18 @@ public class ManagedCursorImpl implements ManagedCursor {
                                  Map<String, String> cursorProperties,
                                  LedgerHandle recoveredFromCursorLedger) {
         // if the position was at a ledger that didn't exist (since it will be deleted if it was previously empty),
-        // we need to move to the next existing ledger
-        if (position.getEntryId() == -1L && !ledger.ledgerExists(position.getLedgerId())) {
+        // we need to move to the next existing ledger. The source of a shadow managed ledger can also delete ledgers
+        // that the cursor has not consumed. Like the cursors of a loaded shadow, move past them, so that
+        // acknowledgments of their entries don't count for the backlog. Other cursors keep their position: the broker
+        // reads a compacted topic from the start again for a subscription whose position has the entry ID -1.
+        if ((position.getEntryId() == -1L || !ledger.ownsLedgerData())
+                && !ledger.ledgerExists(position.getLedgerId())) {
             Long nextExistingLedger = ledger.getNextValidLedger(position.getLedgerId());
             if (nextExistingLedger == null) {
                 log.info().attr("position", position).log("Couldn't find next valid ledger for recovery");
             }
             position = nextExistingLedger != null ? PositionFactory.create(nextExistingLedger, -1) : position;
         }
-        removeIndividualDeletedMessagesOfDeletedLedgers(position);
         Pair<Position, Long> lastPositionAndCounter = ledger.getLastPositionAndCounter();
         Position lastPosition = lastPositionAndCounter.getLeft();
         if (position.compareTo(lastPosition) > 0) {
@@ -1218,28 +1221,6 @@ public class ManagedCursorImpl implements ManagedCursor {
             this.isCursorLedgerReadOnly = true;
         }
         changeStateIfNotClosed(State.NoLedger);
-    }
-
-    /**
-     * Forgets the individually deleted messages of the ledgers that were deleted together with the ledger of the
-     * mark-delete position. The entries of these ledgers are no longer part of the backlog, so the deleted messages
-     * must not be subtracted from it. This happens when the source of a shadow managed ledger deletes ledgers that a
-     * cursor of the shadow has not consumed.
-     */
-    private void removeIndividualDeletedMessagesOfDeletedLedgers(Position markDeletePosition) {
-        if (ledger.ledgerExists(markDeletePosition.getLedgerId())) {
-            return;
-        }
-        Long nextExistingLedger = ledger.getNextValidLedger(markDeletePosition.getLedgerId());
-        if (nextExistingLedger == null) {
-            return;
-        }
-        lock.writeLock().lock();
-        try {
-            individualDeletedMessages.removeAtMost(nextExistingLedger, -1);
-        } finally {
-            lock.writeLock().unlock();
-        }
     }
 
     /**
