@@ -59,6 +59,7 @@ import org.apache.pulsar.common.events.ActionType;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.events.PulsarEvent;
 import org.apache.pulsar.common.events.TopicPoliciesEvent;
+import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
@@ -936,6 +937,64 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
                         + " the broker restarts")
                 .doesNotContainKey(unownedNamespace));
         Mockito.verify(leakedReader).closeAsync();
+    }
+
+    @Test(timeOut = 60_000)
+    public void testReaderIsKeptAsLongAsBrokerOwnsBundleOfNamespace() throws Exception {
+        final NamespaceName namespace = NamespaceName.get(NAMESPACE4);
+        admin.namespaces().createNamespace(NAMESPACE4, 2);
+        List<NamespaceBundle> bundles =
+                pulsar.getNamespaceService().getNamespaceBundleFactory().getBundles(namespace).getBundles();
+        // The service isn't started, so it gets only the bundle events of this test
+        @Cleanup
+        SystemTopicBasedTopicPoliciesService service =
+                Mockito.spy(new SystemTopicBasedTopicPoliciesService(pulsar));
+        SystemTopicClient.Reader<PulsarEvent> firstReader = readerOfEmptyTopic(namespace);
+        SystemTopicClient.Reader<PulsarEvent> secondReader = readerOfEmptyTopic(namespace);
+        Mockito.doReturn(CompletableFuture.completedFuture(firstReader))
+                .doReturn(CompletableFuture.completedFuture(secondReader))
+                .when(service).createSystemTopicClient(namespace);
+
+        // A bundle that is reported as unloaded twice must not count for the other bundle too
+        service.addOwnedNamespaceBundleAsync(bundles.get(0));
+        service.addOwnedNamespaceBundleAsync(bundles.get(1));
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(service.getPoliciesCacheInit(namespace))
+                .isCompleted());
+        service.removeOwnedNamespaceBundleAsync(bundles.get(0));
+        service.removeOwnedNamespaceBundleAsync(bundles.get(0));
+        Assertions.assertThat(service.getReaderCaches())
+                .describedAs("the broker still owns a bundle of the namespace")
+                .containsKey(namespace);
+        Mockito.verify(firstReader, Mockito.never()).closeAsync();
+        service.removeOwnedNamespaceBundleAsync(bundles.get(1));
+        Assertions.assertThat(service.getReaderCaches())
+                .describedAs("the broker owns no bundle of the namespace")
+                .doesNotContainKey(namespace);
+        Mockito.verify(firstReader).closeAsync();
+
+        // A bundle that is reported as loaded twice, as after an aborted transfer, is unloaded only once
+        service.addOwnedNamespaceBundleAsync(bundles.get(0));
+        service.addOwnedNamespaceBundleAsync(bundles.get(0));
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(service.getPoliciesCacheInit(namespace))
+                .isCompleted());
+        service.removeOwnedNamespaceBundleAsync(bundles.get(0));
+        Assertions.assertThat(service.getReaderCaches())
+                .describedAs("the broker owns no bundle of the namespace")
+                .doesNotContainKey(namespace);
+        Mockito.verify(secondReader).closeAsync();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static SystemTopicClient.Reader<PulsarEvent> readerOfEmptyTopic(NamespaceName namespace) {
+        SystemTopicClient<PulsarEvent> systemTopic = Mockito.mock(SystemTopicClient.class);
+        Mockito.doReturn(TopicName.get("persistent", namespace, SystemTopicNames.NAMESPACE_EVENTS_LOCAL_NAME))
+                .when(systemTopic).getTopicName();
+        SystemTopicClient.Reader<PulsarEvent> reader = Mockito.mock(SystemTopicClient.Reader.class);
+        Mockito.doReturn(systemTopic).when(reader).getSystemTopic();
+        Mockito.doReturn(CompletableFuture.completedFuture(false)).when(reader).hasMoreEventsAsync();
+        Mockito.doReturn(new CompletableFuture<>()).when(reader).readNextAsync();
+        Mockito.doReturn(CompletableFuture.completedFuture(null)).when(reader).closeAsync();
+        return reader;
     }
 
     /** A reader that fails the way a disconnect during {@code getLastMessageId} does: not with AlreadyClosed. */
