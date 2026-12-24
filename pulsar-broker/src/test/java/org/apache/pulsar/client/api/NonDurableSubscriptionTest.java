@@ -707,7 +707,9 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
 
                     @Override
                     public void onAcknowledge(Consumer<String> consumer, MessageId messageId, Throwable exception) {
-                        acks.incrementAndGet();
+                        if (exception == null) {
+                            acks.incrementAndGet();
+                        }
                     }
 
                     @Override
@@ -740,18 +742,29 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
         assertThat(acks.get()).as("acknowledgments seen by the interceptor").isEqualTo(3 + droppedEntryAcks);
     }
 
-    @Test
-    public void testReaderBacklogOnIdleTopicAfterUnload() throws Exception {
+    @DataProvider
+    public static Object[][] batchingAndInclusiveStart() {
+        return new Object[][] {{false, false}, {true, false}, {false, true}, {true, true}};
+    }
+
+    @Test(dataProvider = "batchingAndInclusiveStart")
+    public void testReaderBacklogOnIdleTopicAfterUnload(boolean batching, boolean inclusiveStart) throws Exception {
         String topicName = newTopicName();
         String subName = "non-durable-reader";
         @Cleanup
-        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create();
-        @Cleanup
-        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topicName).subscriptionName(subName)
-                .startMessageId(MessageId.earliest).create();
-        for (int i = 0; i < 5; i++) {
-            producer.send("message" + i);
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).enableBatching(batching)
+                .batchingMaxMessages(5).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        ReaderBuilder<String> readerBuilder = pulsarClient.newReader(Schema.STRING).topic(topicName)
+                .subscriptionName(subName).startMessageId(MessageId.earliest);
+        if (inclusiveStart) {
+            readerBuilder.startMessageIdInclusive();
         }
+        @Cleanup
+        Reader<String> reader = readerBuilder.create();
+        for (int i = 0; i < 5; i++) {
+            producer.sendAsync("message" + i);
+        }
+        producer.flush();
         for (int i = 0; i < 5; i++) {
             assertThat(reader.readNext(10, TimeUnit.SECONDS)).as("message %d", i).isNotNull();
         }

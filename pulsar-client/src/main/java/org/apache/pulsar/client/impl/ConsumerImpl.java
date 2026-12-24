@@ -1563,7 +1563,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // to the startMessageId
                 log.debug().attr("startMessageId", startMessageId)
                         .log("Ignoring message from before the startMessageId");
-                if (shouldAcknowledgeEntriesBeforeStart()) {
+                // The ack set is sized from the metadata, which a custom payload format may not fill in
+                if (shouldAcknowledgeEntriesBeforeStart() && numMessages == msgMetadata.getNumMessagesInBatch()) {
                     acknowledgeBatchIndexBeforeStart(messageId, index, ackSetInMessageId);
                 }
                 return null;
@@ -2217,6 +2218,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
                     message.release();
                     skippedMessages++;
+                    if (isSameEntry(batchMessage) && shouldAcknowledgeEntriesBeforeStart()) {
+                        acknowledgeBatchIndexBeforeStart(batchMessage, i, ackSetInMessageId);
+                    }
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -2282,7 +2286,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      * Whether the entries dropped for being before {@link #startMessageId} are acknowledged. A non-durable subscription
      * is recreated from the start id, and the broker steps it back one entry, which it sends again. Unless they are
      * acknowledged, the dropped entries stay in the subscription's backlog. Only an exclusive subscription is sure to
-     * have delivered them to this consumer before; a compacted read is left alone.
+     * have delivered them to this consumer before; a compacted read is left alone. Chunked and undecryptable messages
+     * are also left alone, by the callers.
      */
     private boolean shouldAcknowledgeEntriesBeforeStart() {
         return subscriptionMode == SubscriptionMode.NonDurable

@@ -35,7 +35,9 @@ import org.apache.pulsar.client.api.MessageRouter;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -196,5 +198,47 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
             Assert.assertEquals(message.getValue(), messagePrefix + i);
             consumer.acknowledge(message.getMessageId());
         }
+    }
+
+    @Test
+    public void testCustomProcessorRedeliveryAfterNonDurableSubscriptionIsRecreated() throws Exception {
+        // see testCustomProcessor for why deduplication is disabled
+        admin.namespaces().setDeduplicationStatus(getNamespace(), false);
+        final String topic = newTopicName();
+        final String subName = "non-durable-sub";
+
+        @Cleanup
+        final Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .messagePayloadProcessor(new CustomBatchPayloadProcessor())
+                .subscribe();
+
+        final PersistentTopic persistentTopic =
+                (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        Assert.assertNotNull(persistentTopic);
+        // one entry of three messages, whose metadata doesn't set num_messages_in_batch
+        final CustomBatchProducer producer = new CustomBatchProducer(persistentTopic, 3);
+        for (int i = 0; i < 3; i++) {
+            producer.sendAsync("msg-" + i);
+        }
+        Assert.assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "msg-0");
+
+        // the subscription is recreated from the first message, which the consumer drops when the entry is resent
+        admin.topics().unload(topic);
+        Awaitility.await().until(() -> consumer.isConnected()
+                && admin.topics().getStats(topic).getSubscriptions().containsKey(subName));
+        final Message<String> second = consumer.receive(10, TimeUnit.SECONDS);
+        Assert.assertEquals(second.getValue(), "msg-1");
+        Assert.assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "msg-2");
+
+        // the entry isn't acknowledged, so a negative acknowledgment delivers the rest of it again
+        consumer.negativeAcknowledge(second);
+        final Message<String> redelivered = consumer.receive(10, TimeUnit.SECONDS);
+        Assert.assertNotNull(redelivered);
+        Assert.assertEquals(redelivered.getValue(), "msg-1");
     }
 }
