@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.conf;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -580,6 +581,11 @@ public class ClientConfigurationData implements Serializable, Cloneable {
 
     public void setAuthentication(Authentication authentication) {
         this.authentication = authentication;
+    }
+
+    public void setConcurrentLookupRequest(int concurrentLookupRequest) {
+        checkArgument(concurrentLookupRequest > 0, "maxConcurrentLookupRequests needs to be > 0");
+        this.concurrentLookupRequest = concurrentLookupRequest;
     }
 
     public boolean isUseTls() {
