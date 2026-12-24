@@ -4187,8 +4187,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                     succeed(stat);
                     return;
                 }
-                // A property update that followed this write replaced the publication ID but kept the position. This
-                // write could only commit as the next version, so another publication there shows that it did not.
+                // A property update that followed this write replaced the publication ID but kept the position. If the
+                // records are equal, the position is stored, whoever wrote the last version, so success is safe. On
+                // stores that count up by one, the version check leaves a conflict with a single other write to the
+                // code below. Other stores, like Oxia, can skip versions.
                 if (expectedStat != null && stat.getVersion() > expectedStat.getVersion() + 1
                         && equalsIgnoringCursorProperties(attempted, current)) {
                     // Don't adopt the version, because the update may be from another owner. An update by this cursor
