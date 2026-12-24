@@ -57,6 +57,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -95,6 +96,8 @@ import lombok.AccessLevel;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteLedgerCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
@@ -105,8 +108,10 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
+import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.bookkeeper.mledger.impl.NonAppendableLedgerOffloader;
 import org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheManagerImpl;
+import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -125,6 +130,7 @@ import org.apache.pulsar.broker.cache.BundlesQuotas;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerLoader;
 import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.intercept.ManagedLedgerInterceptorImpl;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
@@ -2039,7 +2045,10 @@ public class BrokerService implements Closeable {
                         });
                         return config;
                     });
-            mlConfigFuture.thenAccept(config -> {
+            mlConfigFuture.thenCompose(config ->
+                    // The deletion of the managed ledger removes the cursors, and with them the IDs of these ledgers.
+                    deleteLedgersReferencedByCursors(tn, config).thenApply(__ -> config)
+            ).thenAccept(config -> {
                 getManagedLedgerFactoryForTopic(tn, config.getStorageClassName())
                         .asyncDelete(tn.getPersistenceNamingEncoding(),
                                 mlConfigFuture, new DeleteLedgerCallback() {
@@ -2055,13 +2064,89 @@ public class BrokerService implements Closeable {
                                     }
                                 }, null);
             }).exceptionally(ex1 -> {
-                log.error().attr("topic", topic).log("Failed to get managed ledger config for topic");
+                log.error().attr("topic", topic).exception(ex1)
+                        .log("Failed to delete the managed ledger of an unloaded topic");
                 future.completeExceptionally(ex1);
                 return null;
             });
          });
 
         return future;
+    }
+
+    /**
+     * Deletes the ledgers of an unloaded topic that only its cursors reference: the compacted ledger and the
+     * snapshots of the delayed messages. A cursor ledger or a property that can't be read doesn't fail the deletion,
+     * because a topic that can't be loaded must still be deletable.
+     */
+    private CompletableFuture<Void> deleteLedgersReferencedByCursors(TopicName topicName, ManagedLedgerConfig config) {
+        ManagedLedgerFactory factory = getManagedLedgerFactoryForTopic(topicName, config.getStorageClassName());
+        String managedLedgerName = topicName.getPersistenceNamingEncoding();
+        return pulsar.getPulsarResources().getTopicResources().getManagedLedgerCursorsFromStoreAsync(topicName)
+                .thenCompose(cursors -> {
+                    List<CompletableFuture<Void>> deletions = new ArrayList<>();
+                    for (String cursor : cursors.orElse(List.of())) {
+                        deletions.add(factory.getCursorPropertiesAsync(managedLedgerName, cursor)
+                                .thenCompose(properties -> deleteDelayedMessageSnapshots(topicName, properties)));
+                        if (PersistentTopic.isCompactionSubscription(cursor)) {
+                            deletions.add(factory.recoverMarkDeletePropertiesAsync(managedLedgerName, cursor, config)
+                                    .thenCompose(properties -> {
+                                        Long ledgerId = properties.get(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY);
+                                        return ledgerId == null ? CompletableFuture.completedFuture(null)
+                                                : deleteLedgerCreatedForTopic(topicName, ledgerId,
+                                                        LedgerMetadataUtils.METADATA_PROPERTY_COMPACTEDTOPIC);
+                                    }));
+                        }
+                    }
+                    return FutureUtil.waitForAll(deletions);
+                });
+    }
+
+    private CompletableFuture<Void> deleteDelayedMessageSnapshots(TopicName topicName,
+                                                                  Map<String, String> cursorProperties) {
+        List<CompletableFuture<Void>> deletions = new ArrayList<>();
+        cursorProperties.forEach((key, value) -> {
+            if (!key.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)) {
+                return;
+            }
+            long ledgerId;
+            try {
+                ledgerId = Long.parseLong(value);
+            } catch (NumberFormatException e) {
+                log.warn().attr("topic", topicName).attr("bucketKey", key).attr("bucketId", value)
+                        .log("Skipping the delayed message snapshot of a deleted topic, its ledger ID is malformed");
+                return;
+            }
+            deletions.add(deleteLedgerCreatedForTopic(topicName, ledgerId,
+                    LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_TOPIC));
+        });
+        return FutureUtil.waitForAll(deletions);
+    }
+
+    /**
+     * Deletes a ledger whose ID was read from a cursor. The deletion can't be undone, so the ledger is kept unless its
+     * own metadata says that it was created for this topic.
+     *
+     * @param topicMetadataKey the key of the topic name in the custom metadata of the ledger
+     */
+    private CompletableFuture<Void> deleteLedgerCreatedForTopic(TopicName topicName, long ledgerId,
+                                                                String topicMetadataKey) {
+        BookKeeper bookKeeper = pulsar.getBookKeeperClient();
+        return bookKeeper.getLedgerMetadata(ledgerId).thenCompose(metadata -> {
+            byte[] createdFor = metadata.getCustomMetadata().get(topicMetadataKey);
+            if (createdFor == null || !topicName.toString().equals(new String(createdFor, StandardCharsets.UTF_8))) {
+                log.warn().attr("topic", topicName).attr("ledgerId", ledgerId)
+                        .log("Not deleting a ledger referenced by a deleted topic, it was not created for the topic");
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            return bookKeeper.newDeleteLedgerOp().withLedgerId(ledgerId).execute();
+        }).exceptionally(error -> {
+            if (Errors.isNoSuchLedgerExistsException(
+                    BKException.getExceptionCode(FutureUtil.unwrapCompletionException(error)))) {
+                return null;
+            }
+            throw FutureUtil.wrapToCompletionException(error);
+        });
     }
 
     public CompletableFuture<ManagedLedgerFactory> getManagedLedgerFactoryForTopic(TopicName topicName) {

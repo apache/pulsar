@@ -115,6 +115,26 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
         baseClientConf.setUseV2WireProtocol(true);
     }
 
+    /** The last entry of a cursor ledger that a crashed broker left open is only visible after a ledger recovery. */
+    @Test(timeOut = 30000)
+    public void testRecoverMarkDeletePropertiesOfOpenCursorLedger() throws Exception {
+        String name = "recover-mark-delete-properties-" + UUID.randomUUID();
+        ManagedLedgerConfig config = defaultConfig().setEnsembleSize(1).setWriteQuorumSize(1).setAckQuorumSize(1);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory crashedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedger ledger = crashedFactory.open(name, config);
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        cursor.markDelete(ledger.addEntry("first".getBytes(StandardCharsets.UTF_8)), Map.of("id", 1L));
+        cursor.markDelete(ledger.addEntry("second".getBytes(StandardCharsets.UTF_8)), Map.of("id", 2L));
+
+        @Cleanup
+        PulsarBookKeeperTestClient client = new PulsarBookKeeperTestClient(baseClientConf);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, client);
+        assertThat(factory.recoverMarkDeletePropertiesAsync(name, "cursor", config).get(10, TimeUnit.SECONDS))
+                .isEqualTo(Map.of("id", 2L));
+    }
+
     @Test(timeOut = 30000)
     public void testInitializationMetadataConflictClosesUnpublishedWriteHandle() throws Exception {
         verifyInitializationMetadataFailureCleanup(true);

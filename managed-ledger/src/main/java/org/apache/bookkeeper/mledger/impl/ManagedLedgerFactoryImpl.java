@@ -1419,6 +1419,66 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         return future;
     }
 
+    @Override
+    public CompletableFuture<Map<String, Long>> recoverMarkDeletePropertiesAsync(String ledgerName, String cursorName,
+                                                                                 ManagedLedgerConfig config) {
+        CompletableFuture<ManagedCursorInfo> metadata = new CompletableFuture<>();
+        store.asyncGetCursorInfo(ledgerName, cursorName, new MetaStoreCallback<ManagedCursorInfo>() {
+            @Override
+            public void operationComplete(ManagedCursorInfo info, Stat stat) {
+                metadata.complete(info);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                if (e instanceof MetadataNotFoundException) {
+                    metadata.complete(new ManagedCursorInfo().setCursorsLedgerId(-1));
+                } else {
+                    metadata.completeExceptionally(e);
+                }
+            }
+        });
+        return metadata.thenCompose(info -> {
+            Map<String, Long> metadataProperties =
+                    ManagedCursorImpl.recoverProperties(info.getPropertiesCount(), info::getPropertyAt);
+            long cursorLedgerId = info.getCursorsLedgerId();
+            if (cursorLedgerId == -1) {
+                return CompletableFuture.completedFuture(metadataProperties);
+            }
+            return readMarkDeleteProperties(cursorLedgerId, config, metadataProperties).exceptionally(error -> {
+                log.warn().attr("managedLedger", ledgerName).attr("cursor", cursorName)
+                        .attr("ledgerId", cursorLedgerId).exception(error)
+                        .log("Failed to read the cursor ledger, using the properties in the cursor metadata");
+                return metadataProperties;
+            });
+        });
+    }
+
+    private CompletableFuture<Map<String, Long>> readMarkDeleteProperties(long cursorLedgerId,
+            ManagedLedgerConfig config, Map<String, Long> propertiesIfEmpty) {
+        // Without the recovery, the last entries of a cursor ledger that wasn't closed can be missed.
+        return getBookKeeper().thenCompose(bk -> bk.newOpenLedgerOp()
+                .withRecovery(true)
+                .withLedgerId(cursorLedgerId)
+                .withDigestType(config.getDigestType())
+                .withPassword(config.getPassword())
+                .execute()
+        ).thenCompose(handle -> {
+            long entryId = handle.getLastAddConfirmed();
+            CompletableFuture<Map<String, Long>> properties = entryId < 0
+                    ? CompletableFuture.completedFuture(propertiesIfEmpty)
+                    : handle.readAsync(entryId, entryId).thenApply(entries -> {
+                        try (LedgerEntries ledgerEntries = entries) {
+                            PositionInfo positionInfo = new PositionInfo();
+                            positionInfo.parseFrom(ledgerEntries.getEntry(entryId).getEntryBytes());
+                            return ManagedCursorImpl.recoverProperties(
+                                    positionInfo.getPropertiesCount(), positionInfo::getPropertyAt);
+                        }
+                    });
+            return closeLedgerAfter(properties, handle, false);
+        });
+    }
+
     public MetaStore getMetaStore() {
         return store;
     }

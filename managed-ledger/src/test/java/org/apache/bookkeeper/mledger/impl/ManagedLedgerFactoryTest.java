@@ -31,6 +31,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -160,6 +161,40 @@ public class ManagedLedgerFactoryTest extends MockedBookKeeperTestCase {
         assertThat(factory.getCursorPropertiesAsync("testGetCursorProperties", "without-properties").get())
                 .isEmpty();
         assertThat(factory.getCursorPropertiesAsync("testGetCursorProperties", "missing").get()).isEmpty();
+    }
+
+    /** The properties of the last mark-delete, read from where the closed or the lost cursor left them. */
+    @Test(timeOut = 20000)
+    public void testRecoverMarkDeleteProperties() throws Exception {
+        String name = "testRecoverMarkDeleteProperties";
+        ManagedLedgerConfig config = defaultConfig();
+        ManagedLedger ledger = factory.open(name, config);
+        ManagedCursor closedCursor = ledger.openCursor("closed");
+        ManagedCursor lostCursor = ledger.openCursor("lost");
+        ManagedCursor lostLedgerCursor = ledger.openCursor("lost-ledger");
+        Position first = ledger.addEntry("first".getBytes());
+        Position second = ledger.addEntry("second".getBytes());
+        for (ManagedCursor cursor : List.of(closedCursor, lostCursor, lostLedgerCursor)) {
+            cursor.markDelete(first, Map.of("id", 1L));
+            cursor.markDelete(second, Map.of("id", 2L));
+        }
+        closedCursor.close();
+        // The other cursors stay open, like those of a broker that crashed: their metadata is behind the cursor ledger.
+        Map<String, CursorInfo> cursors = factory.getManagedLedgerInfo(name).cursors;
+        assertThat(cursors.get("closed").cursorsLedgerId).isEqualTo(-1);
+        assertThat(cursors.get("lost").cursorsLedgerId).isNotEqualTo(-1);
+        assertThat(cursors.get("lost").properties).isNotEqualTo(Map.of("id", 2L));
+        bkc.deleteLedger(cursors.get("lost-ledger").cursorsLedgerId);
+        Map<String, Long> metadataProperties = cursors.get("lost-ledger").properties;
+
+        assertThat(factory.recoverMarkDeletePropertiesAsync(name, "closed", config).get())
+                .isEqualTo(Map.of("id", 2L));
+        assertThat(factory.recoverMarkDeletePropertiesAsync(name, "lost", config).get())
+                .isEqualTo(Map.of("id", 2L));
+        assertThat(factory.recoverMarkDeletePropertiesAsync(name, "lost-ledger", config).get())
+                .as("falls back to the cursor metadata")
+                .isEqualTo(metadataProperties == null ? Map.of() : metadataProperties);
+        assertThat(factory.recoverMarkDeletePropertiesAsync(name, "missing", config).get()).isEmpty();
     }
 
     @Test(timeOut = 30000)

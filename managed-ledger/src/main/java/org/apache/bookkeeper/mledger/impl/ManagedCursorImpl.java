@@ -1100,7 +1100,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         individualDeletedMessagesSerializedSize = serializedSize;
     }
 
-    private static Map<String, Long> recoverProperties(int count, IntFunction<LongProperty> accessor) {
+    static Map<String, Long> recoverProperties(int count, IntFunction<LongProperty> accessor) {
         Map<String, Long> properties = Collections.emptyMap();
         if (count > 0) {
             // Recover properties map
