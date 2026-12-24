@@ -18,24 +18,33 @@
  */
 package org.apache.pulsar.client.processor;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.MessageRouter;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -196,5 +205,70 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
             Assert.assertEquals(message.getValue(), messagePrefix + i);
             consumer.acknowledge(message.getMessageId());
         }
+    }
+
+    @DataProvider
+    public static Object[][] compressionTypes() {
+        return new Object[][] {
+                { CompressionType.NONE },
+                { CompressionType.LZ4 }
+        };
+    }
+
+    @Test(dataProvider = "compressionTypes")
+    public void testChunkedMessage(CompressionType compressionType) throws Exception {
+        final String topic = newTopicName();
+        final String subscription = "sub";
+        final int numMessages = 2;
+        // Random bytes, so that the message is still sent in several chunks when it is compressed
+        final byte[][] values = new byte[numMessages][1000];
+        final Random random = new Random(1);
+
+        final AtomicInteger numProcessed = new AtomicInteger();
+        final MessagePayloadProcessor processor = new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                numProcessed.incrementAndGet();
+                MessagePayloadProcessor.DEFAULT.process(payload, context, schema, messageConsumer);
+            }
+        };
+        @Cleanup
+        final Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+                .topic(topic)
+                .subscriptionName(subscription)
+                // an individual acknowledgment must cover all the chunks
+                .subscriptionType(SubscriptionType.Shared)
+                .messagePayloadProcessor(processor)
+                .subscribe();
+        @Cleanup
+        final Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
+                .topic(topic)
+                .enableChunking(true)
+                .enableBatching(false)
+                .chunkMaxMessageSize(100)
+                .compressionType(compressionType)
+                .create();
+        for (byte[] value : values) {
+            random.nextBytes(value);
+            producer.send(value);
+        }
+        assertThat(getBacklog(topic, subscription)).as("each message is sent in several chunks")
+                .isGreaterThan(numMessages);
+
+        for (byte[] value : values) {
+            final Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(message).as("chunked message").isNotNull();
+            assertThat(message.getValue()).as("value of the chunked message").isEqualTo(value);
+            assertThat(((MessageIdAdv) message.getMessageId()).getFirstChunkMessageId()).as("first chunk").isNotNull();
+            consumer.acknowledge(message);
+        }
+        assertThat(numProcessed.get()).as("payloads passed to the processor").isEqualTo(numMessages);
+        Awaitility.await().untilAsserted(() -> assertThat(getBacklog(topic, subscription))
+                .as("backlog after all messages are acknowledged").isZero());
+    }
+
+    private long getBacklog(String topic, String subscription) throws Exception {
+        return admin.topics().getStats(topic).getSubscriptions().get(subscription).getMsgBacklog();
     }
 }

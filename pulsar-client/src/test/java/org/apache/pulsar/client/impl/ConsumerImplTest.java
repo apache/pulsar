@@ -79,6 +79,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
@@ -1886,6 +1887,47 @@ public class ConsumerImplTest {
         assertThat(interceptor.acked).isEmpty();
         assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isZero();
         verify(cnx.ctx(), never()).writeAndFlush(any(), any());
+    }
+
+    /**
+     * When the payload processor fails on a chunked message, the message is discarded with all its chunks. Otherwise
+     * the chunks before the last one would stay in the subscription, although the message can't be assembled again.
+     */
+    @Test(timeOut = 30000)
+    public void testFailingPayloadProcessorDiscardsAllChunks() {
+        List<byte[]> processedPayloads = new ArrayList<>();
+        consumerConf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                processedPayloads.add(payload.copiedBuffer());
+                throw new IllegalArgumentException("unknown format");
+            }
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+
+        byte[] original = new byte[4096];
+        new Random(3).nextBytes(original);
+        byte[] compressed = zlibCompress(original);
+        int split = compressed.length / 2;
+        byte[] chunk0 = Arrays.copyOfRange(compressed, 0, split);
+        byte[] chunk1 = Arrays.copyOfRange(compressed, split, compressed.length);
+
+        deliverChunk(cnx, "uuid-processor", 0, 2, compressed.length, CompressionType.ZLIB, original.length, chunk0);
+        deliverChunk(cnx, "uuid-processor", 1, 2, compressed.length, CompressionType.ZLIB, original.length, chunk1);
+
+        assertThat(processedPayloads).as("payloads passed to the processor").containsExactly(original);
+        assertThat(writtenCommands).as("acknowledged entries")
+                .extracting(command -> command.getAck().getMessageIdAt(0).getEntryId())
+                .containsExactly(0L, 1L);
+        assertThat(consumer.getAvailablePermits()).as("one permit returned for each chunk").isEqualTo(2);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("chunk mappings").isEmpty();
+        assertThat(consumer.numMessagesInQueue()).as("delivered messages").isZero();
+        assertNoPendingChunkedMessages(consumer);
     }
 
     /**
