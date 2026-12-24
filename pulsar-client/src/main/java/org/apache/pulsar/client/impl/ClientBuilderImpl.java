@@ -62,6 +62,10 @@ public class ClientBuilderImpl implements ClientBuilder {
                 "service URL or service URL provider needs to be specified on the ClientBuilder object.");
         checkArgument(StringUtils.isBlank(conf.getServiceUrl())  || conf.getServiceUrlProvider() == null,
                 "Can only chose one way service URL or service URL provider.");
+        // Checked here and not in the setters, so that the order in which they are called doesn't matter
+        checkArgument(conf.getMaxLookupRequest() > conf.getConcurrentLookupRequest(),
+                "maxLookupRequests (%s) needs to be greater than maxConcurrentLookupRequests (%s)",
+                conf.getMaxLookupRequest(), conf.getConcurrentLookupRequest());
 
         if (conf.getServiceUrlProvider() != null) {
             checkArgument(StringUtils.isNotBlank(conf.getServiceUrlProvider().getServiceUrl()),
