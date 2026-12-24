@@ -157,7 +157,8 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 }
                                 String bundle = e.getLeft();
                                 double bundleMsgRate = e.getRight();
-                                if (bundleMsgRate <= msgRateRequiredFromUnloadedBundles.intValue()) {
+                                if (bundleMsgRate > 0
+                                        && bundleMsgRate <= msgRateRequiredFromUnloadedBundles.intValue()) {
                                     log.info().attr("bundle", bundleMsgRate).log("Found bundle to unload with msgRate");
                                     msgRateRequiredFromUnloadedBundles.add(-bundleMsgRate);
                                     selectedBundlesCache.put(msgRateOverloadedBroker.get(), bundle);
@@ -198,7 +199,8 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 }
                                 String bundle = e.getLeft();
                                 double msgThroughput = e.getRight();
-                                if (msgThroughput <= msgThroughputRequiredFromUnloadedBundles.intValue()) {
+                                if (msgThroughput > 0
+                                        && msgThroughput <= msgThroughputRequiredFromUnloadedBundles.intValue()) {
                                     log.info().attr("msgThroughput", msgThroughput)
                                             .log("Found bundle to unload with msgThroughput");
                                     msgThroughputRequiredFromUnloadedBundles.add(-msgThroughput);
