@@ -20,6 +20,8 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -34,12 +36,18 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -50,6 +58,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.apache.pulsar.common.scalable.SegmentState;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.mockito.ArgumentCaptor;
@@ -69,7 +78,10 @@ public class DagWatchSessionTest {
     private static final String TOPIC_PATH = "/admin/scalable-topics/tenant/ns/my-scalable";
     private static final TopicName TOPIC = TopicName.get("topic://tenant/ns/my-scalable");
     private static final long SESSION_ID = 42L;
+    private static final String CONTROLLER_LOCK_PATH = TOPIC_PATH + "/controller";
 
+    /** The retries the session scheduled, which run only when the test runs them. */
+    private final Queue<Runnable> scheduledRetries = new ArrayDeque<>();
     private ScalableTopicResources resources;
     private ServerCnx cnx;
     private ChannelHandlerContext ctx;
@@ -345,6 +357,110 @@ public class DagWatchSessionTest {
         verify(resources, times(1)).getScalableTopicMetadataAsync(TOPIC, true);
     }
 
+    // --- reload after a change notification ---
+
+    @Test
+    public void testLayoutIsPushedOnceTheTopicRecordCanBeRead() {
+        mockLookups();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(readFailure(), readFailure(), readFailure(), recordAtEpoch(1L));
+
+        notifyChange();
+        runScheduledRetries();
+
+        assertEquals(pushedEpochs(), List.of(1L));
+    }
+
+    @Test
+    public void testLayoutIsPushedOnceTheSegmentOwnersCanBeLookedUp() {
+        NamespaceService namespaceService = mockLookups();
+        when(namespaceService.getBrokerServiceUrlAsync(any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("lookup failed")))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        // The record changes again before the retry, which must not push the layout read before it.
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(recordAtEpoch(1L), recordAtEpoch(2L));
+
+        notifyChange();
+        runScheduledRetries();
+
+        assertEquals(pushedEpochs(), List.of(2L));
+    }
+
+    @Test
+    public void testLayoutIsPushedOnceTheControllerLockCanBeRead() {
+        mockLookups();
+        when(resources.getStore().get(CONTROLLER_LOCK_PATH))
+                .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("request timeout")))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(recordAtEpoch(1L));
+
+        notifyChange();
+        runScheduledRetries();
+
+        assertEquals(pushedEpochs(), List.of(1L));
+    }
+
+    @Test
+    public void testLaterNotificationReplacesThePendingRetry() {
+        mockLookups();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(readFailure(), recordAtEpoch(2L));
+
+        notifyChange();
+        assertEquals(scheduledRetries.size(), 1, "retries of the failed read");
+        notifyChange();
+        runScheduledRetries();
+
+        assertEquals(pushedEpochs(), List.of(2L));
+        // One read per notification, and no retry of the first one.
+        verify(resources, times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
+    @Test
+    public void testLaterNotificationReplacesTheRetryInFlight() {
+        mockLookups();
+        CompletableFuture<Optional<ScalableTopicMetadata>> retriedRead = new CompletableFuture<>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(readFailure(), retriedRead, recordAtEpoch(2L));
+
+        notifyChange();
+        assertEquals(scheduledRetries.size(), 1, "retries of the failed read");
+        runScheduledRetries();
+        notifyChange();
+        retriedRead.complete(recordAtEpoch(1L).join());
+
+        // The client applies whatever layout it gets last, so the older one must not follow the newer one.
+        assertEquals(pushedEpochs(), List.of(2L));
+    }
+
+    @Test
+    public void testCloseStopsThePendingRetry() {
+        mockLookups();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(readFailure(), recordAtEpoch(1L));
+
+        notifyChange();
+        assertEquals(scheduledRetries.size(), 1, "retries of the failed read");
+        session.close();
+        runScheduledRetries();
+
+        assertEquals(pushedEpochs(), List.of());
+        verify(resources, times(1)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
+    @Test
+    public void testCloseDuringTheReadDropsTheReload() {
+        NamespaceService namespaceService = mockLookups();
+        CompletableFuture<Optional<ScalableTopicMetadata>> read = new CompletableFuture<>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(read);
+
+        notifyChange();
+        session.close();
+        read.complete(recordAtEpoch(1L).join());
+
+        assertEquals(pushedEpochs(), List.of());
+        verify(namespaceService, never()).getBrokerServiceUrlAsync(any(), any());
+    }
+
     // --- pushUpdate ---
 
     @Test
@@ -440,19 +556,57 @@ public class DagWatchSessionTest {
         assertEquals(cmd.getScalableTopicUpdate().getDag().getSegmentBrokersCount(), 0);
     }
 
-    // --- onMetadataChanged ---
+    // ==== helpers ====
 
-    @Test
-    public void testOnMetadataChangedAfterCloseIsNoop() {
-        session.close();
-        // Build a minimal metadata object; close should short-circuit before any work runs.
-        ScalableTopicMetadata md = ScalableTopicController.createInitialMetadata(1, 4, Map.of());
-        session.onMetadataChanged(md);
-
-        verify(ctx, never()).writeAndFlush(any());
+    /** Let the session build layouts, without an owner for any segment, and schedule retries. */
+    private NamespaceService mockLookups() {
+        PulsarService pulsar = mock(PulsarService.class);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        scheduledRetries.clear();
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(executor);
+        when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            scheduledRetries.add(invocation.getArgument(0));
+            return null;
+        });
+        NamespaceService namespaceService = mock(NamespaceService.class);
+        when(pulsar.getNamespaceService()).thenReturn(namespaceService);
+        when(namespaceService.getBrokerServiceUrlAsync(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        when(resources.controllerLockPath(TOPIC)).thenReturn(CONTROLLER_LOCK_PATH);
+        when(resources.getStore().get(CONTROLLER_LOCK_PATH))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        return namespaceService;
     }
 
-    // ==== helpers ====
+    private void notifyChange() {
+        session.onNotification(new Notification(NotificationType.Modified, TOPIC_PATH));
+    }
+
+    /** Run the scheduled retries, and the ones they schedule, until none is left. */
+    private void runScheduledRetries() {
+        for (Runnable retry; (retry = scheduledRetries.poll()) != null; ) {
+            retry.run();
+        }
+    }
+
+    private static CompletableFuture<Optional<ScalableTopicMetadata>> readFailure() {
+        return CompletableFuture.failedFuture(new MetadataStoreException("request timeout"));
+    }
+
+    private static CompletableFuture<Optional<ScalableTopicMetadata>> recordAtEpoch(long epoch) {
+        return CompletableFuture.completedFuture(Optional.of(
+                ScalableTopicController.createInitialMetadata(2, 4, Map.of()).toBuilder().epoch(epoch).build()));
+    }
+
+    /** Epochs of the layouts written to the client, in order. Releases the written frames. */
+    private List<Long> pushedEpochs() {
+        ArgumentCaptor<ByteBuf> frames = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(ctx, atLeast(0)).writeAndFlush(frames.capture());
+        return frames.getAllValues().stream()
+                .map(frame -> parseFrame(frame).getScalableTopicUpdate().getDag().getEpoch())
+                .toList();
+    }
 
     private static SegmentInfo seg(long id, int start, int end, SegmentState state,
                                    long[] parents, long[] children,

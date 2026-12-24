@@ -44,8 +44,10 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -84,6 +86,10 @@ public class DagWatchSessionMetricsTest {
         store = mock(MetadataStore.class);
         BrokerService brokerService = mock(BrokerService.class);
         ServerCnx cnx = mock(ServerCnx.class);
+        // The retry of a failed reload is scheduled here, and never runs.
+        PulsarService pulsar = mock(PulsarService.class);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        when(pulsar.getExecutor()).thenReturn(mock(ScheduledExecutorService.class));
         when(brokerService.getScalableTopicMetrics()).thenReturn(metrics);
         when(cnx.ctx()).thenReturn(ctx);
         when(resources.topicPath(TOPIC)).thenReturn("/topics/tenant/ns/topic");
@@ -242,8 +248,10 @@ public class DagWatchSessionMetricsTest {
 
     @Test
     public void notificationOvertakingInitialReadCompletesFirstResponseRequest() {
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(initialRead,
+                CompletableFuture.completedFuture(Optional.of(ScalableTopicMetadata.builder().build())));
         CompletableFuture<ScalableTopicLayoutResponse> started = session.start();
-        session.onMetadataChanged(ScalableTopicMetadata.builder().build());
+        session.onNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"));
         verifyNoInteractions(request);
         writes.remove().setSuccess();
         verify(request).success();
@@ -274,7 +282,8 @@ public class DagWatchSessionMetricsTest {
         CompletableFuture<Optional<GetResult>> controllerRead =
                 new CompletableFuture<>();
         when(store.get(any())).thenReturn(controllerRead);
-        session.onMetadataChanged(ScalableTopicMetadata.builder().build());
+        initialRead.complete(Optional.of(ScalableTopicMetadata.builder().build()));
+        session.onNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"));
         verify(metrics, never()).recordWatchUpdate(false);
         controllerRead.completeExceptionally(new IllegalStateException("Controller read failed"));
         verify(metrics).recordWatchUpdate(false);
@@ -286,8 +295,8 @@ public class DagWatchSessionMetricsTest {
     public void synchronousLayoutBuildFailureCountsAsFailedUpdate() {
         ScalableTopicMetadata invalid = mock(ScalableTopicMetadata.class);
         when(invalid.getSegments()).thenThrow(new IllegalStateException("Invalid layout"));
-        assertThatThrownBy(() -> session.onMetadataChanged(invalid))
-                .isInstanceOf(IllegalStateException.class).hasMessage("Invalid layout");
+        initialRead.complete(Optional.of(invalid));
+        session.onNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"));
         verify(metrics).recordWatchUpdate(false);
         verify(ctx, never()).writeAndFlush(any());
     }
@@ -304,13 +313,13 @@ public class DagWatchSessionMetricsTest {
         initialRead.complete(Optional.of(ScalableTopicMetadata.builder().build()));
         session.pushInitialResponse(started.getNow(null));
         writes.remove().setSuccess();
-        session.onMetadataChanged(ScalableTopicMetadata.builder().build());
+        session.onNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"));
         writes.remove().setSuccess();
         session.onNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"));
         writes.remove().setSuccess();
         verify(ctx, times(3)).writeAndFlush(any());
         verify(store, times(3)).get(any());
-        verify(resources, times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+        verify(resources, times(3)).getScalableTopicMetadataAsync(TOPIC, true);
         verify(resources, never()).deregisterPathListener(any());
         verify(request).success();
         verify(request, never()).failure();
@@ -334,11 +343,10 @@ public class DagWatchSessionMetricsTest {
     }
 
     @Test
-    public void synchronousNotificationReadFailurePropagatesAfterRecording() {
-        IllegalStateException failure = new IllegalStateException("Read failed");
-        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenThrow(failure);
-        assertThatThrownBy(() -> session.onNotification(
-                new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"))).isSameAs(failure);
+    public void synchronousNotificationReadFailureCountsAsFailedUpdate() {
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenThrow(new IllegalStateException("Read failed"));
+        session.onNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/topic"));
         verify(metrics).recordWatchUpdate(false);
         verify(metrics, never()).sessionClosed(any());
         verify(resources, never()).deregisterPathListener(any());
