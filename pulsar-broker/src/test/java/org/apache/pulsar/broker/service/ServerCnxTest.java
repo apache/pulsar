@@ -4038,6 +4038,40 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    @DataProvider(name = "cachedLastPositionReset")
+    public Object[][] cachedLastPositionReset() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "cachedLastPositionReset")
+    public void testGetLastMessageIdKeepsCachedLastPositionChangedDuringSearchAfterDataLoss(boolean reset)
+            throws Exception {
+        Position lostPosition = PositionFactory.create(4, 2);
+        Position readablePosition = PositionFactory.create(3, 5);
+        Position newPosition = PositionFactory.create(5, 0);
+        AtomicBoolean dataLost = setupGetLastMessageIdMocks(true, lostPosition);
+        CompletableFuture<Position> searchAfterDataLoss = new CompletableFuture<>();
+        doReturn(CompletableFuture.completedFuture(lostPosition), searchAfterDataLoss,
+                CompletableFuture.completedFuture(newPosition))
+                .when(ledgerMock).getLastDispatchablePosition(any(), any());
+
+        assertLastMessageId(getLastMessageIdResponse(2), lostPosition);
+        dataLost.set(true);
+        channel.writeInbound(Commands.newGetLastMessageId(1 /* consumer id */, 3 /* request id */));
+        verify(ledgerMock, times(2)).getLastDispatchablePosition(any(), any());
+
+        // The end of a transaction resets the cached position, a new message replaces it
+        PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        topic.updateLastDispatchablePosition(reset ? null : newPosition);
+        searchAfterDataLoss.complete(readablePosition);
+        assertLastMessageId(getResponse(), readablePosition);
+
+        // The older result of the search isn't cached
+        assertLastMessageId(getLastMessageIdResponse(4), newPosition);
+        verify(ledgerMock, times(reset ? 3 : 2)).getLastDispatchablePosition(any(), any());
+        channel.finish();
+    }
+
     @Test(timeOut = 30000)
     public void testGetLastMessageIdRepliesWithErrorWhenSearchAfterDataLossFails() throws Exception {
         Position lostPosition = PositionFactory.create(4, 2);
@@ -4071,7 +4105,7 @@ public class ServerCnxTest {
     }
 
     /**
-     * Subscribes to a topic with entries in the ledgers 3 and 4.
+     * Subscribes to a topic with entries in the ledgers 3, 4 and 5.
      *
      * @return set it to true to lose the ledger of the given position
      */
@@ -4080,8 +4114,8 @@ public class ServerCnxTest {
         ManagedLedgerConfig config = new ManagedLedgerConfig();
         config.setAutoSkipNonRecoverableData(autoSkipNonRecoverableData);
         doReturn(config).when(ledgerMock).getConfig();
-        doReturn(new TreeMap<>(Map.of(3L, new LedgerInfo().setLedgerId(3), 4L, new LedgerInfo().setLedgerId(4))))
-                .when(ledgerMock).getLedgersInfo();
+        doReturn(new TreeMap<>(Map.of(3L, new LedgerInfo().setLedgerId(3), 4L, new LedgerInfo().setLedgerId(4),
+                5L, new LedgerInfo().setLedgerId(5)))).when(ledgerMock).getLedgersInfo();
         doReturn(PositionFactory.create(3, 0)).when(cursorMock).getMarkDeletedPosition();
         AtomicBoolean dataLost = new AtomicBoolean();
         doAnswer(invocation -> {
@@ -4095,7 +4129,9 @@ public class ServerCnxTest {
                     .setPublishTime(1).setNumMessagesInBatch(3);
             ByteBuf data = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata,
                     Unpooled.EMPTY_BUFFER);
-            callback.readEntryComplete(EntryImpl.create(position.getLedgerId(), position.getEntryId(), data), null);
+            EntryImpl entry = EntryImpl.create(position.getLedgerId(), position.getEntryId(), data);
+            data.release();
+            callback.readEntryComplete(entry, null);
             return null;
         }).when(ledgerMock).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
 

@@ -5201,8 +5201,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             synchronized (this) {
                 if (lostPosition.equals(lastDispatchablePosition)) {
                     lastDispatchablePosition = position;
-                } else {
-                    // Changed during the search, for example by a new message
+                } else if (lastDispatchablePosition != null) {
+                    // Changed during the search, for example by a new message. After a reset, for example when a
+                    // transaction ends, the result can be outdated: don't cache it, the next request searches again.
                     updateLastDispatchablePosition(position);
                 }
             }
