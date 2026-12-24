@@ -1407,7 +1407,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> closeAsync() {
-        return closeAsync(true);
+        CompletableFuture<Void> closeFuture = closeAsync(true);
+        // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection, which a
+        // closed consumer never makes. Complete it outside the consumer's lock, since this runs the application's
+        // callbacks. Closing a child consumer directly does not need this: its seek never waits for a reconnection.
+        CompletableFuture<Void> seekFuture = this.seekFuture;
+        if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
+            seekFuture.complete(null);
+        }
+        return closeFuture;
     }
 
     // A parent retaining another child with this schema owns its eventual close.
@@ -1442,12 +1450,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             deregisterFromClientCnx();
             client.cleanupConsumer(this);
             failPendingReceive().whenComplete((r, t) -> {
-                // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection,
-                // which a closed consumer never makes.
-                CompletableFuture<Void> seekFuture = this.seekFuture;
-                if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
-                    seekFuture.complete(null);
-                }
                 closeInterceptors();
                 closeFuture.complete(null);
             });
