@@ -1974,7 +1974,14 @@ public class PersistentTopicsBase extends AdminResource {
 
                         return FutureUtil.waitForAll(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = FutureUtil.unwrapCompletionException(exception);
+                                // A 404 only tells that one partition doesn't have the subscription. It must not hide
+                                // the failure of another partition, which can still have it.
+                                Throwable t = futures.stream()
+                                        .flatMap(future -> FutureUtil.getException(future).stream())
+                                        .map(FutureUtil::unwrapCompletionException)
+                                        .filter(e -> !(e instanceof NotFoundException))
+                                        .findFirst()
+                                        .orElseGet(() -> FutureUtil.unwrapCompletionException(exception));
                                 if (t instanceof NotFoundException) {
                                     throw new RestException(Status.NOT_FOUND,
                                             "Subscription not found");
