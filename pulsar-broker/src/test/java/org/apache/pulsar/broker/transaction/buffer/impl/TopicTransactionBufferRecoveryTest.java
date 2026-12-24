@@ -23,7 +23,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -123,9 +122,14 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
         TopicName parsedTopicName = TopicName.get(topicName);
         CompletableFuture<Position> recoveryFuture = new CompletableFuture<>();
         // A deletion closes the subscriptions before it closes the transaction buffer.
+        CompletableFuture<Void> subscriptionCloseStarted = new CompletableFuture<>();
         CompletableFuture<Void> subscriptionCloseFuture = new CompletableFuture<>();
         PersistentSubscription subscription = mock(PersistentSubscription.class);
-        when(subscription.close(anyBoolean(), any())).thenReturn(subscriptionCloseFuture);
+        // Waiting with verify(subscription, timeout(...)) would block the deletion, because close() is synchronized.
+        when(subscription.close(anyBoolean(), any())).thenAnswer(__ -> {
+            subscriptionCloseStarted.complete(null);
+            return subscriptionCloseFuture;
+        });
         AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
         when(processor.recoverFromSnapshot()).thenReturn(recoveryFuture);
         when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
@@ -141,7 +145,7 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
             transactionExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
             topic.getSubscriptions().put("sub", subscription);
             CompletableFuture<Void> deleteFuture = topic.delete();
-            verify(subscription, timeout(5_000)).close(anyBoolean(), any());
+            subscriptionCloseStarted.get(5, TimeUnit.SECONDS);
             assertThat(topic.isClosingOrDeleting()).isTrue();
 
             recoveryFuture.complete(snapshotExists ? PositionFactory.EARLIEST : null);
