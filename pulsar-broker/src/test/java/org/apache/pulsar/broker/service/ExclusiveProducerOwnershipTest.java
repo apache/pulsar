@@ -471,7 +471,7 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
             return CompletableFuture.completedFuture(null);
         });
 
-        topic.close().get(10, TimeUnit.SECONDS);
+        topic.close(false).get(10, TimeUnit.SECONDS);
 
         assertThat(standbyAdded)
                 .as("add of the producer that waited when the topic closed")
