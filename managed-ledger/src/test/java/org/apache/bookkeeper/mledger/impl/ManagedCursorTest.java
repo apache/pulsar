@@ -3247,8 +3247,14 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     .as(context).isEqualTo(tail);
             assertThat(ledger.getPositionAfterN(first, Long.MAX_VALUE, PositionBound.startIncluded))
                     .as(context).isEqualTo(model.positions.get(model.size() - 1));
-            assertThat(ledger.getLastDispatchablePosition(entry -> entry.getPosition().equals(first), upper)
-                    .get(5, TimeUnit.SECONDS)).as(context).isEqualTo(first);
+            // A correct result alone could hide reads past the bound or visits to an entry twice.
+            List<Position> visited = new ArrayList<>();
+            Position match = ledger.getLastDispatchablePosition(entry -> {
+                visited.add(entry.getPosition());
+                return entry.getPosition().compareTo(first) <= 0;
+            }, upper).get(5, TimeUnit.SECONDS);
+            assertThat(match).as(context).isEqualTo(first);
+            assertThat(visited).as(context).isEqualTo(model.positions.subList(start, end + 1).reversed());
 
             cursor.resetCursor(first);
             @Cleanup("release") Entry nth = cursor.getNthEntry(count, IndividualDeletedEntries.Exclude);
@@ -3325,7 +3331,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             int gap = model.size();
             appendEntries(ledger, model, 1);
             Position tail = model.positions.get(gap);
-            if (round % 2 == 1) {
+            // Each cursor should be the slow reader for both a normal rollover and a failed first write.
+            if (round % 3 != 0) {
                 bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
             }
             appendEntries(ledger, model, capacity);
@@ -3448,19 +3455,25 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("waiting-" + seed, config);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         EntryModel model = new EntryModel();
+        // Exercise the same failure points with and without an inclusive read limit.
+        int partial = capacity == 1 ? 0 : 1 + random.nextInt(capacity - 1);
+        List<CompletableFuture<List<Position>>> cancelledReads = new ArrayList<>();
         for (int round = 0; round < 4; round++) {
             int first = model.size();
             long failedLedger = ledger.getCurrentLedger().getId();
-            int failAt = round % 2 == 0 ? 0 : random.nextInt(capacity);
+            int failAt = round % 2 == 0 ? 0 : partial;
             bkc.addEntryFailAfter(failAt, BKException.Code.BookieHandleNotAvailableException);
             for (int i = 0; i < capacity + failAt; i++) {
                 String context = cursorStateContext(seed, model.size()) + ", failAt=" + failAt;
-                CompletableFuture<List<Position>> cancelled = null;
                 if (i == failAt || random.nextBoolean()) {
-                    cancelled = registerWaitingRead(cursor);
+                    cancelledReads.add(registerWaitingRead(cursor, PositionFactory.LATEST));
                     assertThat(cursor.cancelPendingReadRequest()).as(context).isTrue();
                 }
-                CompletableFuture<List<Position>> waiting = registerWaitingRead(cursor);
+                // Bound half of the failed writes at the old wait position. Only widening the bound
+                // should expose the entry retried on the replacement ledger.
+                boolean bounded = round >= 2 && i == failAt;
+                Position limit = bounded ? cursor.getReadPosition() : PositionFactory.LATEST;
+                CompletableFuture<List<Position>> waiting = registerWaitingRead(cursor, limit);
                 assertThat(cursor.hasPendingReadRequest()).as(context).isTrue();
                 appendEntries(ledger, model, 1);
                 Position written = model.positions.get(first + i);
@@ -3468,11 +3481,18 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     assertThat(written.getLedgerId()).as(context).isGreaterThan(failedLedger);
                     assertThat(written.getEntryId()).as(context).isZero();
                 }
-                assertThat(waiting.get(5, TimeUnit.SECONDS)).as(context).containsExactly(written);
-                if (cancelled != null) {
-                    assertThat(cancelled).as(context).isNotDone();
+                if (bounded) {
+                    assertThat(limit.compareTo(written)).as(context).isNegative();
+                    assertThat(waiting.get(5, TimeUnit.SECONDS)).as(context).isEmpty();
+                    assertThat(cursor.hasPendingReadRequest()).as(context).isFalse();
+                    assertThat(cursor.getPendingReadOpsCount()).as(context).isZero();
+                    assertThat(cursor.hasMoreEntries()).as(context).isTrue();
+                    assertThat(cursor.getNumberOfEntriesInBacklog(true)).as(context).isEqualTo(i + 1);
+                    waiting = registerWaitingRead(cursor, PositionFactory.LATEST);
                 }
+                assertThat(waiting.get(5, TimeUnit.SECONDS)).as(context).containsExactly(written);
                 assertThat(cursor.hasPendingReadRequest()).as(context).isFalse();
+                assertThat(cursor.getPendingReadOpsCount()).as(context).isZero();
             }
             Position tail = model.positions.get(model.size() - 1);
             Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > tail.getLedgerId());
@@ -3480,10 +3500,12 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             cursor.markDelete(tail);
             assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
         }
+        // Also check for late notifications after another wait has reused the cursor.
+        assertThat(cancelledReads).as("seed=%s", seed).allSatisfy(read -> assertThat(read).isNotDone());
     }
 
-    private static CompletableFuture<List<Position>> registerWaitingRead(ManagedCursor cursor) {
-        return ManagedLedgerUtils.readEntriesWithSkipOrWait(cursor, 2, Long.MAX_VALUE, PositionFactory.LATEST, null)
+    private static CompletableFuture<List<Position>> registerWaitingRead(ManagedCursor cursor, Position limit) {
+        return ManagedLedgerUtils.readEntriesWithSkipOrWait(cursor, 2, Long.MAX_VALUE, limit, null)
                 .thenApply(ManagedCursorTest::positionsAndRelease);
     }
 
@@ -3550,6 +3572,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
                                              String context) throws Exception {
+        // Compare the prefix of actual entries. The old tail and the start of its successor can
+        // represent the same mark-delete boundary.
+        Position markDelete = cursor.getMarkDeletedPosition();
+        long covered = model.positions.stream().filter(p -> p.compareTo(markDelete) <= 0).count();
+        assertThat(covered).as("%s: mark-delete %s", context, markDelete).isEqualTo(model.acknowledgedPrefix());
         List<Position> expected = new ArrayList<>();
         for (int i = 0; i < model.size(); i++) {
             Position position = model.positions.get(i);
@@ -7310,55 +7337,44 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         entries.forEach(Entry::release);
     }
 
-    @Test
+    @Test(timeOut = 30000)
     public void testReadEntriesOrWaitWithMaxPosition() throws Exception {
-        int readMaxNumber = 10;
-        int sendNumber = 20;
-        ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxPosition",
-                initManagedLedgerConfig(defaultConfig()));
-        ManagedCursor c = ledger.openCursor("c");
-        Position position = PositionFactory.EARLIEST;
-        Position maxCanReadPosition = PositionFactory.EARLIEST;
-        for (int i = 0; i < sendNumber; i++) {
-            if (i == readMaxNumber - 1) {
-                position = ledger.addEntry(new byte[1024]);
-            } else if (i == sendNumber - 1) {
-                maxCanReadPosition = ledger.addEntry(new byte[1024]);
-            } else {
-                ledger.addEntry(new byte[1024]);
-            }
-
+        int capacity = 7;
+        @Cleanup ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxPosition",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(capacity));
+        ManagedCursor cursor = ledger.openCursor("c");
+        List<Position> written = new ArrayList<>();
+        for (int i = 0; i < capacity + 4; i++) {
+            written.add(ledger.addEntry(new byte[1024]));
         }
-        CompletableFuture<Integer> completableFuture = new CompletableFuture<>();
-        c.asyncReadEntriesOrWait(sendNumber, new ReadEntriesCallback() {
+        Position tail = written.get(capacity - 1);
+        Position successor = written.get(capacity);
+        assertThat(successor.getLedgerId()).isGreaterThan(tail.getLedgerId());
+        // Widen the limit without rewinding between reads. A former wait position is not an entry.
+        for (Position limit : List.of(written.get(capacity - 2), tail, tail.getNext(), successor)) {
+            cursor.rewind();
+            int split = (int) written.stream().filter(p -> p.compareTo(limit) <= 0).count();
+            assertThat(readUpTo(cursor, written.size(), limit)).as("limit=%s", limit)
+                    .isEqualTo(written.subList(0, split));
+            assertThat(readUpTo(cursor, written.size(), written.getLast())).as("after limit=%s", limit)
+                    .isEqualTo(written.subList(split, written.size()));
+        }
+    }
+
+    private static List<Position> readUpTo(ManagedCursor cursor, int count, Position limit) throws Exception {
+        CompletableFuture<List<Entry>> result = new CompletableFuture<>();
+        cursor.asyncReadEntriesOrWait(count, new ReadEntriesCallback() {
             @Override
             public void readEntriesComplete(List<Entry> entries, Object ctx) {
-                completableFuture.complete(entries.size());
+                result.complete(entries);
             }
 
             @Override
             public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-                completableFuture.completeExceptionally(exception);
+                result.completeExceptionally(exception);
             }
-        }, null, position);
-
-        int number = completableFuture.get();
-        assertEquals(number, readMaxNumber);
-
-        c.asyncReadEntriesOrWait(sendNumber, new ReadEntriesCallback() {
-            @Override
-            public void readEntriesComplete(List<Entry> entries, Object ctx) {
-                completableFuture.complete(entries.size());
-            }
-
-            @Override
-            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-                completableFuture.completeExceptionally(exception);
-            }
-        }, null, maxCanReadPosition);
-
-        assertEquals(number, sendNumber - readMaxNumber);
-
+        }, null, limit);
+        return result.thenApply(ManagedCursorTest::positionsAndRelease).get(5, TimeUnit.SECONDS);
     }
 
     @Test
