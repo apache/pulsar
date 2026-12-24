@@ -672,6 +672,19 @@ public class FunctionConfigUtilsTest {
                 // a new sliding interval replaces the one of the other type
                 {createDurationWindowConfig(1000L, null).setSlidingIntervalCount(5),
                         createDurationWindowConfig(null, 200L), createDurationWindowConfig(1000L, 200L)},
+                {createCountWindowConfig(10, 5), createDurationWindowConfig(null, 1000L),
+                        createCountWindowConfig(10, null).setSlidingIntervalDurationMs(1000L)},
+                // a count window that slides by time keeps its sliding interval
+                {createCountWindowConfig(10, null).setSlidingIntervalDurationMs(1000L),
+                        createCountWindowConfig(20, null),
+                        createCountWindowConfig(20, null).setSlidingIntervalDurationMs(1000L)},
+                // a sliding interval larger than the length is kept when it was already larger, or not in use
+                {createCountWindowConfig(3, 5), createCountWindowConfig(4, null), createCountWindowConfig(4, 5)},
+                {createDurationWindowConfig(1000L, 500L).setSlidingIntervalCount(5),
+                        createDurationWindowConfig(300L, null),
+                        createDurationWindowConfig(300L, 500L).setSlidingIntervalCount(5)},
+                // and it can be set explicitly
+                {createCountWindowConfig(10, 5), createCountWindowConfig(3, 5), createCountWindowConfig(3, 5)},
                 // a tumbling window stays a tumbling window
                 {createCountWindowConfig(10, null), createCountWindowConfig(20, null),
                         createCountWindowConfig(20, 20)},
@@ -720,6 +733,23 @@ public class FunctionConfigUtilsTest {
         assertThatThrownBy(() -> WindowConfigUtils.validate(mergedConfig.getWindowConfig()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Window length for time and count are set");
+    }
+
+    // registered window config, update
+    @DataProvider
+    public Object[][] windowLengthsBelowSlidingInterval() {
+        return new Object[][] {
+                {createCountWindowConfig(10, 5), createCountWindowConfig(3, null)},
+                {createDurationWindowConfig(1000L, 500L), createDurationWindowConfig(300L, null)}
+        };
+    }
+
+    @Test(dataProvider = "windowLengthsBelowSlidingInterval")
+    public void testMergeWindowLengthBelowSlidingInterval(WindowConfig registered, WindowConfig update) {
+        FunctionConfig existingConfig = registerWindowFunction(registered);
+        assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existingConfig, createWindowConfigUpdate(update)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Please set the sliding interval too");
     }
 
     /**

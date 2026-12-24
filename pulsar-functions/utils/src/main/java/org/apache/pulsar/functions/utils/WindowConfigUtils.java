@@ -87,7 +87,9 @@ public class WindowConfigUtils {
             windowConfig.setSlidingIntervalDurationMs(windowConfig.getWindowLengthDurationMs());
         }
 
-        if (windowConfig.getWindowLengthCount() != null && windowConfig.getSlidingIntervalCount() == null) {
+        // The function uses the count interval when both are set, so it must not hide a given duration interval.
+        if (windowConfig.getWindowLengthCount() != null && windowConfig.getSlidingIntervalCount() == null
+                && windowConfig.getSlidingIntervalDurationMs() == null) {
             windowConfig.setSlidingIntervalCount(windowConfig.getWindowLengthCount());
         }
 
@@ -136,8 +138,27 @@ public class WindowConfigUtils {
                     existing.getWindowLengthCount(), merged.getWindowLengthCount()));
             merged.setSlidingIntervalDurationMs(keepSlidingInterval(existing.getSlidingIntervalDurationMs(),
                     existing.getWindowLengthDurationMs(), merged.getWindowLengthDurationMs()));
+            if (hasGaps(merged) && !hasGaps(existing)) {
+                throw new IllegalArgumentException("The new window length is smaller than the registered sliding "
+                        + "interval [" + ObjectUtils.<Number>getIfNull(merged.getSlidingIntervalCount(),
+                        merged.getSlidingIntervalDurationMs()) + "], so the function would not receive all messages. "
+                        + "Please set the sliding interval too.");
+            }
         }
         return merged;
+    }
+
+    /**
+     * Returns whether the window slides by more than its length, which leaves messages between the windows that the
+     * function never receives. The function uses the count interval when both intervals are set.
+     */
+    private static boolean hasGaps(WindowConfig config) {
+        if (config.getSlidingIntervalCount() != null) {
+            return config.getWindowLengthCount() != null
+                    && config.getSlidingIntervalCount() > config.getWindowLengthCount();
+        }
+        return config.getWindowLengthDurationMs() != null && config.getSlidingIntervalDurationMs() != null
+                && config.getSlidingIntervalDurationMs() > config.getWindowLengthDurationMs();
     }
 
     /**
