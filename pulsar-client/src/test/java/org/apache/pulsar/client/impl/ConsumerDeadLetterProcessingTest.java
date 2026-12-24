@@ -72,6 +72,9 @@ import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.DeadLetterProducerBuilderCustomizer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
+import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
@@ -666,6 +669,96 @@ public class ConsumerDeadLetterProcessingTest {
             }
             assertThat(frame.refCnt()).as("rejected and never submitted notifications release their messages")
                     .isZero();
+        }
+    }
+
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testPayloadProcessorMessagesAreDeadLetteredAtMaximum(boolean batch) throws Exception {
+        try (Fixture fixture = new Fixture(batch).withPayloadProcessor(MessagePayloadProcessor.DEFAULT)) {
+            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES);
+            assertThat(fixture.sends).isEmpty();
+            fixture.releaseApplicationMessages();
+            assertThat(frame.refCnt()).as("DLQ candidates are copies of the released messages").isZero();
+
+            fixture.forwardCachedCandidates(batch ? new int[] {0, 1} : new int[] {0});
+            assertThat(fixture.acknowledgments).hasSize(1);
+            fixture.assertLastAcknowledgmentCoversEntry();
+            assertThat(fixture.redeliveries).isZero();
+        }
+    }
+
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testPayloadProcessorMessagesAreNotDeliveredAboveMaximum(boolean batch) throws Exception {
+        try (Fixture fixture = new Fixture(batch).withPayloadProcessor(MessagePayloadProcessor.DEFAULT)) {
+            int numMessages = batch ? 2 : 1;
+            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES + 1);
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(fixture.consumer.getAvailablePermits()).as("permits of the messages that are not delivered")
+                    .isEqualTo(numMessages);
+            assertThat(frame.refCnt()).isZero();
+            assertThat(fixture.sends).hasSize(numMessages);
+            for (int index = 0; index < numMessages; index++) {
+                assertThat(fixture.acknowledgments).as("a pending send prevents acknowledgment of the entry")
+                        .isEmpty();
+                fixture.completeSend(index, SendCompletion.SUCCESS);
+            }
+            assertThat(fixture.acknowledgments).hasSize(1);
+            fixture.assertLastAcknowledgmentCoversEntry();
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testPayloadProcessorEntryIsCachedCompletelyBeforeDelivery() throws Exception {
+        try (Fixture fixture = new Fixture(true).withPayloadProcessor(MessagePayloadProcessor.DEFAULT)) {
+            CompletableFuture<Integer> cachedOnFirstDelivery = fixture.consumer.receiveAsync().thenApply(message -> {
+                message.release();
+                return fixture.consumer.getPossibleSendToDeadLetterTopicMessages().get(ORIGINAL_ID).size();
+            });
+            fixture.deliver(MAX_REDELIVERIES);
+            assertThat(cachedOnFirstDelivery.get(1, TimeUnit.SECONDS))
+                    .as("the first message can be negatively acknowledged as soon as it is delivered").isEqualTo(2);
+            Message<byte[]> second = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(second).isNotNull();
+            second.release();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testPayloadProcessorDoesNotCacheMessagesOfStaleConnection() throws Exception {
+        try (Fixture fixture = new Fixture(false).withPayloadProcessor(MessagePayloadProcessor.DEFAULT)) {
+            ClientCnx sourceConnection = fixture.consumer.getClientCnx();
+            assertThat(fixture.consumer.changeToConnecting()).isTrue();
+            fixture.consumer.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+
+            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES + 1, sourceConnection);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(fixture.sends).isEmpty();
+            assertThat(fixture.acknowledgments).isEmpty();
+            assertThat(frame.refCnt()).isZero();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testPayloadProcessorFailureDeliversEmittedMessagesWithoutCachingThem() throws Exception {
+        MessagePayloadProcessor failingProcessor = new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) {
+                messageConsumer.accept(context.getMessageAt(0, context.getNumMessages(), payload, true, schema));
+                throw new IllegalStateException("Controlled payload processor failure");
+            }
+        };
+        try (Fixture fixture = new Fixture(true).withPayloadProcessor(failingProcessor)) {
+            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).as("message emitted before the failure").isNotNull();
+            assertThat(message.getData()).isEqualTo(PAYLOAD);
+            message.release();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(fixture.acknowledgments).as("the entry is discarded").hasSize(1);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(fixture.sends).isEmpty();
         }
     }
 
@@ -1571,6 +1664,11 @@ public class ConsumerDeadLetterProcessingTest {
                     false, new CompletableFuture<>(), null, Schema.BYTES,
                     interceptors, true);
             consumer.connectionOpened(newConnection()).get(1, TimeUnit.SECONDS);
+        }
+
+        private Fixture withPayloadProcessor(MessagePayloadProcessor payloadProcessor) {
+            consumer.conf.setPayloadProcessor(payloadProcessor);
+            return this;
         }
 
         private void runScheduledTask(int index) {

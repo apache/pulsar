@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.processor;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,13 +30,16 @@ import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.MessageRouter;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -64,6 +68,16 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
                 // numMessages / batchingMaxMessages
                 { 10, 1 },
                 { 10, 4 }
+        };
+    }
+
+    @DataProvider
+    public static Object[][] deadLetterConfig() {
+        return new Object[][] {
+                // customFormat / numMessages in the entry
+                { false, 1 },
+                { false, 3 },
+                { true, 3 }
         };
     }
 
@@ -196,5 +210,78 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
             Assert.assertEquals(message.getValue(), messagePrefix + i);
             consumer.acknowledge(message.getMessageId());
         }
+    }
+
+    @Test(dataProvider = "deadLetterConfig")
+    public void testFailingEntryIsSentToDeadLetterTopic(boolean customFormat, int numMessages) throws Exception {
+        // CustomBatchProducer writes entries without a producer name, which deduplication does not support
+        admin.namespaces().setDeduplicationStatus(getNamespace(), false);
+        final String topic = newTopicName();
+        final String deadLetterTopic = topic + "-DLQ";
+        final int maxRedeliverCount = 2;
+
+        @Cleanup
+        final Consumer<String> deadLetterConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(deadLetterTopic)
+                .subscriptionName("dlq-sub")
+                .subscribe();
+        @Cleanup
+        final Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(maxRedeliverCount)
+                        .deadLetterTopic(deadLetterTopic)
+                        .build())
+                .messagePayloadProcessor(customFormat
+                        ? new CustomBatchPayloadProcessor() : MessagePayloadProcessor.DEFAULT)
+                .subscribe();
+
+        final List<String> values = new ArrayList<>();
+        for (int i = 0; i < numMessages; i++) {
+            values.add("msg-" + i);
+        }
+        if (customFormat) {
+            final CustomBatchProducer producer = new CustomBatchProducer(
+                    (PersistentTopic) getTopicIfExists(topic).get().orElseThrow(), numMessages);
+            values.forEach(producer::sendAsync);
+        } else {
+            @Cleanup
+            final Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic)
+                    .enableBatching(numMessages > 1)
+                    .batchingMaxMessages(numMessages)
+                    .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                    .create();
+            values.forEach(producer::sendAsync);
+            producer.flush();
+        }
+
+        for (int redeliveryCount = 0; redeliveryCount <= maxRedeliverCount; redeliveryCount++) {
+            Message<String> message = null;
+            for (String value : values) {
+                message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).as("%s with redelivery count %s", value, redeliveryCount).isNotNull();
+                assertThat(message.getValue()).isEqualTo(value);
+                assertThat(message.getRedeliveryCount()).as("redelivery count of %s", value)
+                        .isEqualTo(redeliveryCount);
+            }
+            // One negative acknowledgment is enough to redeliver the whole entry
+            consumer.negativeAcknowledge(message);
+        }
+
+        for (String value : values) {
+            final Message<String> deadLetter = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(deadLetter).as("%s in the dead letter topic", value).isNotNull();
+            assertThat(deadLetter.getValue()).isEqualTo(value);
+            deadLetterConsumer.acknowledge(deadLetter);
+        }
+        Awaitility.await().untilAsserted(() ->
+                assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
+                        .as("backlog after the entry is sent to the dead letter topic").isZero());
+        assertThat(consumer.receive(500, TimeUnit.MILLISECONDS))
+                .as("message delivered above the maximum redelivery count").isNull();
     }
 }
