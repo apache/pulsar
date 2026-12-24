@@ -589,16 +589,17 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         CompletableFuture<Void> oldLedgerWrite = markDelete(cursor, second);
         Awaitility.await().until(() -> second.equals(cursor.inProgressMarkDeletePersistPosition));
         cursor.startCreatingNewMetadataLedger();
-        CompletableFuture<Void> queuedMarkDelete = markDelete(cursor, third);
+        // Let the deletion fail in the callback of the queued mark-delete, before the abandoned switch is completed
+        CompletableFuture<Boolean> reopened = markDelete(cursor, third).handle((ignored, error) -> error != null
+                && cursor.reopenAfterFailedDeletion(ManagedCursorImpl.State.SwitchingLedger));
         cursor.getAndSetState(ManagedCursorImpl.State.Deleting);
         oldLedgerWriteGate.complete(null);
 
         oldLedgerWrite.get(10, TimeUnit.SECONDS);
-        assertThat(queuedMarkDelete.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
+        assertThat(reopened.get(10, TimeUnit.SECONDS)).isTrue();
         assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgersBeforeSwitch);
 
-        // The abandoned switch must not block the cursor if its deletion fails
-        assertThat(cursor.reopenAfterFailedDeletion(ManagedCursorImpl.State.SwitchingLedger)).isTrue();
+        // The abandoned switch must not block the cursor
         markDelete(cursor, third).get(10, TimeUnit.SECONDS);
         assertThat(cursor.getState()).isEqualTo("Open");
         ledger.close();

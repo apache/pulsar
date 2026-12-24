@@ -5214,8 +5214,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     /**
      * Puts the cursor back into service after its metadata could not be removed, because the cursor still exists then.
-     * A cursor that was closed before its deletion, or whose managed ledger was closed in the meantime, stays closed in
-     * {@link State#DeletingFailed}.
+     * A cursor that was closed before its deletion, or whose managed ledger was closed or fenced in the meantime, stays
+     * closed in {@link State#DeletingFailed}.
      *
      * @param stateBeforeDeletion the state of the cursor before it was moved to {@link State#Deleting}
      * @return whether the cursor is in service again
@@ -5223,8 +5223,11 @@ public class ManagedCursorImpl implements ManagedCursor {
     boolean reopenAfterFailedDeletion(State stateBeforeDeletion) {
         synchronized (pendingMarkDeleteOps) {
             // The managed ledger is marked as closed before it closes its cursors, and closing a cursor takes this
-            // lock: the close either finds the cursor in service or has already skipped it.
-            if (stateBeforeDeletion.isClosed() || ledger.getState() == ManagedLedgerImpl.State.Closed) {
+            // lock: the close either finds the cursor in service or has already skipped it. A fenced managed ledger
+            // does not serve its cursors again, and closing it does not close them.
+            ManagedLedgerImpl.State ledgerState = ledger.getState();
+            if (stateBeforeDeletion.isClosed() || ledgerState == ManagedLedgerImpl.State.Closed
+                    || ledgerState.isFenced()) {
                 state = State.DeletingFailed;
                 return false;
             }
