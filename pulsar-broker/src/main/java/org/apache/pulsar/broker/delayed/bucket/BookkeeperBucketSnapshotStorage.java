@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.delayed.bucket;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
@@ -33,6 +34,7 @@ import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.pulsar.broker.PulsarService;
@@ -99,6 +101,63 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
             ledgerHandleFuture.whenComplete((lh, ex) -> closeLedger(lh));
         }
         return deleteLedger(bucketId);
+    }
+
+    /**
+     * Deletes the snapshots that the properties of a cursor reference, for a broker that has no snapshot storage
+     * because it is configured with another delayed delivery tracker. A property without a valid ledger ID is skipped.
+     * <p>
+     * The deletion can't be undone, so a ledger is kept unless its own metadata says that it is a snapshot of this
+     * subscription.
+     */
+    public static CompletableFuture<Void> deleteBucketSnapshots(PulsarService pulsar, String topicName,
+                                                                String subscriptionName,
+                                                                Map<String, String> cursorProperties) {
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        cursorProperties.forEach((bucketKey, bucketId) -> {
+            if (!bucketKey.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)) {
+                return;
+            }
+            long ledgerId;
+            try {
+                ledgerId = Long.parseLong(bucketId);
+            } catch (NumberFormatException e) {
+                log.warn().attr("topic", topicName).attr("subscription", subscriptionName)
+                        .attr("bucketKey", bucketKey).attr("bucketId", bucketId)
+                        .log("Skipping the bucket snapshot delete, the bucket id is malformed");
+                return;
+            }
+            // getBookKeeperClient throws if there is no client: inside of thenCompose, that fails the future
+            futures.add(CompletableFuture.completedFuture(ledgerId).thenCompose(id ->
+                    deleteLedgerOfSubscription(pulsar.getBookKeeperClient(), id, topicName, subscriptionName)));
+        });
+        return FutureUtil.waitForAll(futures);
+    }
+
+    private static CompletableFuture<Void> deleteLedgerOfSubscription(BookKeeper bookKeeper, long ledgerId,
+                                                                      String topicName, String subscriptionName) {
+        return bookKeeper.getLedgerMetadata(ledgerId).thenCompose(metadata -> {
+            if (!hasCustomMetadata(metadata, LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_TOPIC, topicName)
+                    || !hasCustomMetadata(metadata, LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_CURSOR,
+                            subscriptionName)) {
+                log.warn().attr("topic", topicName).attr("subscription", subscriptionName)
+                        .attr("ledgerId", ledgerId)
+                        .log("Skipping the bucket snapshot delete, the ledger is not a snapshot of the subscription");
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            return bookKeeper.newDeleteLedgerOp().withLedgerId(ledgerId).execute();
+        }).exceptionally(error -> {
+            if (Errors.isNoSuchLedgerExistsException(
+                    BKException.getExceptionCode(FutureUtil.unwrapCompletionException(error)))) {
+                return null;
+            }
+            throw FutureUtil.wrapToCompletionException(error);
+        });
+    }
+
+    private static boolean hasCustomMetadata(LedgerMetadata metadata, String key, String expectedValue) {
+        byte[] value = metadata.getCustomMetadata().get(key);
+        return value != null && expectedValue.equals(new String(value, StandardCharsets.UTF_8));
     }
 
     @Override
