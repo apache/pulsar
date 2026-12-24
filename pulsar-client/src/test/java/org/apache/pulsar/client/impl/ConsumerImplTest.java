@@ -79,6 +79,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
@@ -2128,6 +2129,52 @@ public class ConsumerImplTest {
         assertThat(headersAndPayload.refCnt())
                 .as("the zero queue consumer should release the batch it rejects")
                 .isZero();
+    }
+
+    @DataProvider(name = "payloadProcessorFailure")
+    public Object[][] payloadProcessorFailure() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "payloadProcessorFailure")
+    public void testZeroQueueConsumerRejectsMessagesEmittedForOneEntry(boolean processorFails) {
+        consumerConf.setReceiverQueueSize(0);
+        consumerConf.setPoolMessages(true);
+        consumerConf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) {
+                messageConsumer.accept(context.getMessageAt(0, 2, payload, false, schema));
+                messageConsumer.accept(context.getMessageAt(1, 2, payload, false, schema));
+                if (processorFails) {
+                    throw new IllegalStateException("failed after emitting two messages");
+                }
+            }
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Message<byte[]>> receive = consumer.receiveAsync();
+
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis());
+        ByteBuf content = Unpooled.wrappedBuffer(new byte[] {1});
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md, content);
+        content.release();
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, cnx);
+        } finally {
+            // The connection handler releases the frame after messageReceived returns.
+            headersAndPayload.release();
+        }
+
+        assertThatThrownBy(() -> receive.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.InvalidMessageException.class);
+        assertThat(headersAndPayload.refCnt())
+                .as("the zero queue consumer should release the messages it rejects")
+                .isZero();
+        // The permit of the pending receive, but no acknowledgment of the entry
+        verify(cnx.ctx(), times(1)).writeAndFlush(any(), any());
     }
 
 

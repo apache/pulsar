@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static java.lang.String.format;
 import io.netty.buffer.ByteBuf;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +30,8 @@ import org.apache.commons.lang3.NotImplementedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
@@ -279,6 +282,40 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         } else {
             super.processPayloadByProcessor(brokerEntryMetadata, messageMetadata, byteBuf, messageId, schema,
                     redeliveryCount, ackSet, consumerEpoch);
+        }
+    }
+
+    /**
+     * The metadata of an entry in a custom format doesn't have to tell that the entry holds several messages, so hold
+     * back the messages until the processor returns, and reject the entry like a batch if there is more than one.
+     */
+    @Override
+    protected void invokePayloadProcessor(MessagePayload payload, MessagePayloadContext context,
+                                          MessageIdImpl messageId, Schema<T> schema,
+                                          java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+        final List<Message<T>> messages = new ArrayList<>(1);
+        try {
+            super.invokePayloadProcessor(payload, context, messageId, schema, message -> {
+                if (message != null) {
+                    messages.add(message);
+                } else {
+                    messageConsumer.accept(null);
+                }
+            });
+        } catch (Throwable t) {
+            if (messages.size() <= 1) {
+                messages.forEach(messageConsumer);
+                throw t;
+            }
+            // The caller would acknowledge the entry as corrupted, and the messages held back would be lost.
+            log.warn().attr("messageId", messageId).exception(t)
+                    .log("Payload processor failed on an entry with more than one message");
+        }
+        if (messages.size() <= 1) {
+            messages.forEach(messageConsumer);
+        } else {
+            messages.forEach(Message::release);
+            rejectBatchMessageByClosingConsumer(messageId);
         }
     }
 
