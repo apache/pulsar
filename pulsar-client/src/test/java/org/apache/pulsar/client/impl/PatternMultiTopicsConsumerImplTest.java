@@ -1420,7 +1420,7 @@ public class PatternMultiTopicsConsumerImplTest {
     private static @NonNull ConsumerConfigurationData<byte[]> createConsumerConfigurationData() {
         ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
         consumerConfData.setSubscriptionName("subscriptionName");
-        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(0);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(1);
         return consumerConfData;
     }
 

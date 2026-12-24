@@ -334,8 +334,12 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
         return this.batchingPartitionSwitchFrequencyByPublishDelay * batchingMaxPublishDelayMicros;
     }
 
+    public void setAutoUpdatePartitionsIntervalSeconds(long intervalSeconds) {
+        checkArgument(intervalSeconds >= 1, "Auto update partition interval needs to be >= 1 second");
+        this.autoUpdatePartitionsIntervalSeconds = intervalSeconds;
+    }
+
     public void setAutoUpdatePartitionsIntervalSeconds(int interval, TimeUnit timeUnit) {
-        checkArgument(interval > 0, "interval needs to be > 0");
-        this.autoUpdatePartitionsIntervalSeconds = timeUnit.toSeconds(interval);
+        setAutoUpdatePartitionsIntervalSeconds(timeUnit.toSeconds(interval));
     }
 }
