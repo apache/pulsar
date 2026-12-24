@@ -963,6 +963,37 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 "stateTombstoneDelayTimeInMillis", 300 * 1000, true);
     }
 
+    @DataProvider
+    public static Object[][] semiTerminalStates() {
+        return new Object[][]{{Free}, {Deleted}};
+    }
+
+    @Test(priority = 6, dataProvider = "semiTerminalStates")
+    public void testSplitOwnsChildBundleWithOldEntry(ServiceUnitState oldState) throws Exception {
+        var namespace = "my-tenant/split-old-child-entry-" + oldState;
+        admin.namespaces().createNamespace(namespace, 1);
+        var parentBundle = namespace + "/0x00000000_0xffffffff";
+        var childBundle1 = namespace + "/" + childBundle1Range;
+        var childBundle2 = namespace + "/" + childBundle2Range;
+
+        channel1.publishAssignEventAsync(parentBundle, brokerId1);
+        waitUntilNewOwner(channel1, parentBundle, brokerId1);
+        waitUntilNewOwner(channel2, parentBundle, brokerId1);
+
+        // An earlier bundle with the same range left its entry, e.g. a bundle of a deleted namespace
+        overrideTableViews(childBundle1, new ServiceUnitStateData(oldState, null, brokerId3, 1));
+
+        channel1.publishSplitEventAsync(new Split(parentBundle, brokerId1, Map.of(
+                childBundle1Range, Optional.empty(), childBundle2Range, Optional.empty())));
+        waitUntilState(channel1, parentBundle, Init);
+        waitUntilState(channel2, parentBundle, Init);
+
+        waitUntilNewOwner(channel1, childBundle1, brokerId1);
+        waitUntilNewOwner(channel1, childBundle2, brokerId1);
+        waitUntilNewOwner(channel2, childBundle1, brokerId1);
+        waitUntilNewOwner(channel2, childBundle2, brokerId1);
+    }
+
     @Test(priority = 7)
     public void handleMetadataSessionEventTest() throws IllegalAccessException {
         var ts = System.currentTimeMillis();
