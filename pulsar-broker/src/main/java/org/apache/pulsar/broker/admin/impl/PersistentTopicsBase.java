@@ -1834,7 +1834,14 @@ public class PersistentTopicsBase extends AdminResource {
                         .isServiceUnitOwnedAsync(partition)
                         .thenCompose(owned -> {
                             if (owned) {
-                                return getTopicReferenceAsync(partition)
+                                // Not getTopicReferenceAsync: to explain why a partition is missing, it lists the
+                                // topics of the namespace, which the caller may not be allowed to do.
+                                return pulsar().getBrokerService().getTopicIfExists(partition.toString())
+                                        .thenCompose(topic -> topic
+                                                .map(CompletableFuture::completedFuture)
+                                                .orElseGet(() -> FutureUtil.failedFuture(
+                                                        new RestException(Status.NOT_FOUND,
+                                                                getTopicNotFoundErrorMessage(partition.toString())))))
                                         .thenCompose(ref -> ref.asyncGetStats(getStatsOptions))
                                         .thenApply(s -> (TopicStats) s);
                             } else {

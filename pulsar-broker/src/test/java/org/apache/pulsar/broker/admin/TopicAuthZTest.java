@@ -300,6 +300,35 @@ public class TopicAuthZTest extends AuthZTest {
 
     @Test
     @SneakyThrows
+    public void testGetPartitionedStatsWithTopicPermissionWhenAllPartitionsAreMissing() {
+        final String topic = "persistent://public/default/" + UUID.randomUUID();
+        final String subject = UUID.randomUUID().toString();
+        final String token = Jwts.builder()
+                .claim("sub", subject).signWith(SECRET_KEY).compact();
+        superUserAdmin.topics().createPartitionedTopic(topic, 2);
+        superUserAdmin.topics().grantPermission(topic, subject, Set.of(AuthAction.consume));
+        // the cleanup of inactive topics also deletes the partitions and keeps the partitioned topic
+        superUserAdmin.topics().delete(TopicName.get(topic).getPartition(0).toString());
+        superUserAdmin.topics().delete(TopicName.get(topic).getPartition(1).toString());
+
+        @Cleanup
+        final PulsarAdmin subAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(token))
+                .build();
+        // the role must not need GET_TOPICS on the namespace to learn that the partitions are missing
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> subAdmin.topics().getList("public/default"));
+        assertThat(subAdmin.topics().getPartitionedStats(topic, false).getPartitions())
+                .as("partitions without perPartition").isEmpty();
+        assertThat(subAdmin.topics().getPartitionedStats(topic, true).getPartitions())
+                .as("placeholder for the missing partitions").containsOnlyKeys(topic);
+
+        superUserAdmin.topics().deletePartitionedTopic(topic, true);
+    }
+
+    @Test
+    @SneakyThrows
     public void testGetNonPersistentPartitionedStats() {
         final String random = UUID.randomUUID().toString();
         final String topic = "non-persistent://public/default/" + random;
