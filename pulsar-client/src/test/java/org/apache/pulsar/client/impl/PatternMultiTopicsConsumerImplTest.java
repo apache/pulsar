@@ -35,6 +35,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.collect.Sets;
@@ -523,6 +524,33 @@ public class PatternMultiTopicsConsumerImplTest {
         } finally {
             consumer.closeAsync().get(5, TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    public void testCloseDuringFailedUnsubscribeClosesTopicConsumers() throws Exception {
+        String topic = "persistent://tenant/namespace/topic1";
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(TopicsPatternFactory.create(
+                "persistent://tenant/namespace/.*", TopicsPattern.RegexImplementation.JDK));
+        CompletableFuture<Void> topicUnsubscribe = new CompletableFuture<>();
+        ConsumerImpl<byte[]> topicConsumer = mock();
+        when(topicConsumer.getTopic()).thenReturn(topic);
+        when(topicConsumer.unsubscribeAsync(false)).thenReturn(topicUnsubscribe);
+        when(topicConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        consumer.consumers.put(topic, topicConsumer);
+
+        CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+        verify(topicConsumer, timeout(5000)).unsubscribeAsync(false);
+        CompletableFuture<Void> close = consumer.closeAsync();
+        assertThat(close).isNotDone();
+
+        topicUnsubscribe.completeExceptionally(
+                new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+        assertThatThrownBy(() -> unsubscribe.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.BrokerMetadataException.class);
+
+        close.get(5, TimeUnit.SECONDS);
+        verify(topicConsumer).closeAsync();
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
     }
 
     @Test
