@@ -1069,8 +1069,7 @@ public class PersistentTopicsBase extends AdminResource {
                                     }
                                 });
                             }
-                            return internalRemovePartitionsAuthenticationPoliciesAsync()
-                                    .thenCompose(unused -> internalRemovePartitionsTopicAsync(numPartitions, force));
+                            return internalRemovePartitionsTopicAsync(numPartitions, force);
                         })
                 // Only tries to delete the znode for partitioned topic when all its partitions are successfully deleted
                 ).thenCompose(ignore ->
@@ -1120,7 +1119,10 @@ public class PersistentTopicsBase extends AdminResource {
     private CompletableFuture<Void> internalRemovePartitionsTopicAsync(int numPartitions, boolean force) {
         return pulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
                 .runWithMarkDeleteAsync(topicName,
-                    () -> internalRemovePartitionsTopicNoAutoCreationDisableAsync(numPartitions, force));
+                    () -> internalRemovePartitionsTopicNoAutoCreationDisableAsync(numPartitions, force)
+                            // Only after all the partitions are deleted: the topic keeps its permissions when a
+                            // partition can't be deleted, for example because it still has clients.
+                            .thenCompose(__ -> internalRemovePartitionsAuthenticationPoliciesAsync()));
     }
 
     private CompletableFuture<Void> internalRemovePartitionsTopicNoAutoCreationDisableAsync(int numPartitions,
