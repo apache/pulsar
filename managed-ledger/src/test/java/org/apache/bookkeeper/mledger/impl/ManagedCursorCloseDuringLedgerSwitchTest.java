@@ -1795,6 +1795,32 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         assertThat(recovered.isMessageDeleted(fourth)).isEqualTo(outcome == ResetOutcome.FAILURE);
     }
 
+    @Test(timeOut = 30000)
+    public void testCompactionAckWaitsForPersistenceDespiteThrottling() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("compaction-ack-throttle", defaultConfig().setThrottleMarkDelete(0.001));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("__compaction");
+        Position first = ledger.addEntry("first".getBytes());
+        Position second = ledger.addEntry("second".getBytes());
+        ledger.addEntry("unread".getBytes());
+        cursor.markDelete(first, Map.of("CompactedTopicLedger", 111L));
+
+        long previousEntry = cursor.getCursorLedgerLastEntry();
+        CompletableFuture<Void> gate = bkc.addEntryResponseGate();
+        CompletableFuture<Void> ack;
+        try {
+            ack = ManagedLedgerUtils.markDelete(cursor, second, Map.of("CompactedTopicLedger", 222L));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> ack.isDone() || cursor.getCursorLedgerLastEntry() > previousEntry);
+            assertThat(ack).as("the compactor can delete the previous ledger on success").isNotDone();
+            assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
+        } finally {
+            gate.complete(null);
+        }
+        ack.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(second);
+    }
+
     @DataProvider
     public Object[][] compactionSeeks() {
         return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
