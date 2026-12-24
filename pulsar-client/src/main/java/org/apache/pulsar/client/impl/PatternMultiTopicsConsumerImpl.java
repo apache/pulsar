@@ -422,6 +422,10 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             for (String tp : addedTopics) {
                 TopicName topicName = TopicName.get(tp);
                 groupedTopics.add(topicName.getPartitionedTopicName());
+                // Count all the added partitions before subscribing to the first one: the receiver queue size of
+                // each of them depends on the number of partitions.
+                partitionedTopics.computeIfPresent(topicName.getPartitionedTopicName(),
+                        (__, partitions) -> Math.max(partitions, topicName.getPartitionIndex() + 1));
             }
             for (String tp : addedTopics) {
                 TopicName topicName = TopicName.get(tp);
@@ -438,11 +442,6 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                                         + " partitioned topic with the same"
                                         + " name already exists");
                     } else {
-                        if (topicName.getPartitionIndex() + 1
-                                > partitionedTopics.get(topicName.getPartitionedTopicName())) {
-                            partitionedTopics.put(topicName.getPartitionedTopicName(),
-                                    topicName.getPartitionIndex() + 1);
-                        }
                         expendPartitionsForLog.add(topicName.toString());
                         CompletableFuture<Void> consumerFuture = subscribeAsync(topicName.toString(),
                                 PartitionedTopicMetadata.NON_PARTITIONED);

@@ -65,6 +65,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -968,6 +969,44 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(1);
         } finally {
             firstSubscribe.complete(mock(ProducerResponse.class));
+            consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testReceiverQueueSizeOfPartitionsAddedToSubscribedTopic() throws Exception {
+        String base = "persistent://tenant/namespace/added-partitions";
+        String nonPartitionedTopic = "persistent://tenant/namespace/non-partitioned";
+        List<String> partitions = IntStream.range(0, 5).mapToObj(i -> base + "-partition-" + i).toList();
+        List<String> initialPartitions = partitions.subList(0, 2);
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        ConsumerConfigurationData<byte[]> conf = createConsumerConfigurationData();
+        conf.setAutoUpdatePartitions(false);
+        conf.setReceiverQueueSize(1000);
+        conf.setMaxTotalReceiverQueueSizeAcrossPartitions(100);
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(conf, pattern);
+        doReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(initialPartitions.size())))
+                .when(clientMock).getPartitionedTopicMetadata(base, true, false);
+        LookupService lookup = clientMock.getLookup();
+        doReturn(CompletableFuture.completedFuture(new GetTopicsResult(initialPartitions,
+                TopicList.calculateHash(initialPartitions), true, true)))
+                .when(lookup).getTopicsUnderNamespace(any(), any(), any(), any());
+        PatternMultiTopicsConsumerImpl.TopicsChangedListener listener = consumer.topicsChangeListener;
+        try {
+            listener.onTopicsAdded(List.of(partitions.get(0), partitions.get(1), nonPartitionedTopic))
+                    .get(5, TimeUnit.SECONDS);
+            // The periodic check reports all the added partitions together, the topic list watcher one at a time.
+            listener.onTopicsAdded(partitions.subList(2, 4)).get(5, TimeUnit.SECONDS);
+            listener.onTopicsAdded(partitions.subList(4, 5)).get(5, TimeUnit.SECONDS);
+
+            assertThat(partitions)
+                    .extracting(partition -> consumer.consumers.get(partition).getCurrentReceiverQueueSize())
+                    .as("receiver queue size of each partition")
+                    .containsExactly(50, 50, 25, 25, 20);
+            assertThat(consumer.consumers.get(nonPartitionedTopic).getCurrentReceiverQueueSize())
+                    .as("receiver queue size of the topic without partitions").isEqualTo(1000);
+        } finally {
             consumer.closeAsync().get(5, TimeUnit.SECONDS);
         }
     }

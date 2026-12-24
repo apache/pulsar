@@ -470,9 +470,10 @@ public interface ConsumerBuilder<T> extends Cloneable {
      * topic, the total number of messages accumulated in this consumer will be the sum of
      * {@link #receiverQueueSize(int)} and maxTotalReceiverQueueSizeAcrossPartitions.
      *
-     * <p>When partitions are added to the topic after the consumer has subscribed, the queue of each added partition is
-     * limited to this value divided by the new number of partitions, but holds at least one message. The queues of the
-     * existing partitions are not reduced, so the total can exceed this value until the consumer is recreated.
+     * <p>When partitions are added to a topic after the consumer has subscribed, the queue of each added partition is
+     * limited to this value divided by the number of partitions that the consumer knows at that time, but holds at
+     * least one message. The queues of the existing partitions are not reduced, so the total can exceed this value
+     * until the consumer is recreated.
      *
      * @param maxTotalReceiverQueueSizeAcrossPartitions max pending messages across all the partitions
      * @return the consumer builder instance

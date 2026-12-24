@@ -1409,6 +1409,12 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         } else {
             allTopicPartitionsNumber.incrementAndGet();
 
+            // A pattern consumer subscribes to each partition that is added to one of its topics as a single topic.
+            Integer partitionsOfTopic =
+                    partitionedTopics.get(TopicName.get(topicName).getPartitionedTopicName());
+            ConsumerConfigurationData<T> configurationData = partitionsOfTopic != null
+                    ? getPartitionConsumerConfig(topicName, partitionsOfTopic) : internalConfig;
+
             CompletableFuture<Consumer<T>> subscribeFuture = new CompletableFuture<>();
             subscribedToPartitions = subscribeFuture.thenApply(__ -> false);
 
@@ -1423,7 +1429,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                         subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
                         return existingValue;
                     } else {
-                        ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
+                        ConsumerImpl<T> newConsumer = createInternalConsumer(configurationData, topicName,
                                 -1, subscribeFuture, createIfDoesNotExist, schema);
                         return newConsumer;
                     }
