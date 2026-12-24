@@ -38,8 +38,8 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * The pending-ack handle future must complete exceptionally, not stay pending, when the handle is closed before its
- * store has opened: the consumers that subscribe wait for that future.
+ * The pending-ack handle future must not stay pending when the handle is closed before its initialization has finished:
+ * the consumers that subscribe wait for that future.
  */
 @Test(groups = "broker")
 public class PendingAckHandleImplCloseDuringInitTest {
@@ -59,13 +59,7 @@ public class PendingAckHandleImplCloseDuringInitTest {
             PendingAckStore store = mock(PendingAckStore.class);
             when(store.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
             TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
-            PersistentSubscription subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
-            when(subscription.getTopicName()).thenReturn("persistent://public/default/pending-ack-close");
-            when(subscription.getName()).thenReturn("sub");
-            var pulsar = subscription.getTopic().getBrokerService().getPulsar();
-            when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
-                    .thenReturn(executor);
-            when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+            PersistentSubscription subscription = mockSubscription(provider, executor);
             when(provider.checkInitializedBefore(subscription)).thenReturn(initializedBefore);
             when(provider.newPendingAckStore(subscription)).thenReturn(storeFuture);
 
@@ -85,5 +79,41 @@ public class PendingAckHandleImplCloseDuringInitTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    /**
+     * If the close or the deletion fails after it has closed the handle, the subscription goes back into service with
+     * the same handle. Without a store there is nothing to recover, so it must accept consumers again.
+     */
+    @Test
+    public void testHandleFutureSucceedsWhenClosedBeforeNoStoreIsFound() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pending-ack-pinned"));
+        try {
+            CompletableFuture<Boolean> initializedBefore = new CompletableFuture<>();
+            TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
+            PersistentSubscription subscription = mockSubscription(provider, executor);
+            when(provider.checkInitializedBefore(subscription)).thenReturn(initializedBefore);
+
+            PendingAckHandleImpl handle = new PendingAckHandleImpl(subscription);
+            assertThat(handle.closeAsync()).as("close of the handle").succeedsWithin(5, TimeUnit.SECONDS);
+            initializedBefore.complete(false);
+
+            assertThat(handle.pendingAckHandleFuture()).as("future that the consumers wait for")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static PersistentSubscription mockSubscription(TransactionPendingAckStoreProvider provider,
+                                                           ExecutorService executor) {
+        PersistentSubscription subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
+        when(subscription.getTopicName()).thenReturn("persistent://public/default/pending-ack-close");
+        when(subscription.getName()).thenReturn("sub");
+        var pulsar = subscription.getTopic().getBrokerService().getPulsar();
+        when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
+                .thenReturn(executor);
+        when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        return subscription;
     }
 }
