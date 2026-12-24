@@ -69,8 +69,8 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
         MutableObject<String> msgThroughputUnderloadedBroker = new MutableObject<>();
         MutableDouble maxMsgRate = new MutableDouble(-1);
         MutableDouble maxThroughput = new MutableDouble(-1);
-        MutableDouble minMsgRate = new MutableDouble(Integer.MAX_VALUE);
-        MutableDouble minThroughput = new MutableDouble(Integer.MAX_VALUE);
+        MutableDouble minMsgRate = new MutableDouble(Double.MAX_VALUE);
+        MutableDouble minThroughput = new MutableDouble(Double.MAX_VALUE);
 
         brokersData.forEach((broker, data) -> {
             double msgRate = data.getLocalData().getMsgRateIn() + data.getLocalData().getMsgRateOut();

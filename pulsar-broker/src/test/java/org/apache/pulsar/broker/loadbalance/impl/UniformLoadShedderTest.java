@@ -412,6 +412,42 @@ public class UniformLoadShedderTest {
         assertThat(bundlesToUnload.get("broker-1")).hasSize(1);
     }
 
+    @DataProvider
+    public Object[][] brokerThroughputsAboveIntegerMaxValue() {
+        // {GiB/s of broker-1, GiB/s of broker-2, expected number of unloaded bundles with 0.25 GiB/s}
+        return new Object[][]{
+                // The ratio is 1.2, which is below the threshold of 4.
+                {12, 10, 0},
+                // The ratio is 6 and the traffic to unload is (30 GiB/s - 5 GiB/s) * 0.5 = 12.5 GiB/s.
+                {30, 5, 50}};
+    }
+
+    @Test(dataProvider = "brokerThroughputsAboveIntegerMaxValue")
+    public void testComparesBrokersWithThroughputAboveIntegerMaxValue(int broker1Gib, int broker2Gib,
+                                                                      int expectedBundles) {
+        double gib = 1024 * 1024 * 1024;
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+        LoadData loadData = new LoadData();
+        for (int i = 0; i < broker1Gib * 4; i++) {
+            TimeAverageMessageData shortTermData = new TimeAverageMessageData();
+            shortTermData.setMsgThroughputIn(0.25 * gib);
+            BundleData bundle = new BundleData();
+            bundle.setShortTermData(shortTermData);
+            loadData.getBundleData().put("bundle-" + i, bundle);
+            broker1.getBundles().add("bundle-" + i);
+        }
+        broker1.setMsgThroughputIn(broker1Gib * gib);
+        broker2.setMsgThroughputIn(broker2Gib * gib);
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        Multimap<String, String> bundlesToUnload =
+                uniformLoadShedder.findBundlesForUnloading(loadData, new ServiceConfiguration());
+
+        assertThat(bundlesToUnload.get("broker-1")).hasSize(expectedBundles);
+    }
+
     @Test
     public void testSkipsBundleWhenLatestOwnerMsgRateExceedsRemainingBudget() {
         // Same as above for the msg-rate branch: bundle-X's short-term average (2600 msg/s) lags the owner's
