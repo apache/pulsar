@@ -173,6 +173,40 @@ public class PersistentDispatcherMultipleConsumersReadLimitsTest extends Produce
         }
     }
 
+    @Test(dataProvider = "subscriptionTypesAndFlowControl", timeOut = 60_000)
+    public void testMessagesAreDeliveredWhileMaxReadBatchSizeIsZero(SubscriptionType subscriptionType,
+                                                                    boolean preciseFlowControl) throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/zero-read-batch-size");
+        int originalMaxReadBatchSize = conf.getDispatcherMaxReadBatchSize();
+        boolean originalPreciseFlowControl = conf.isPreciseDispatcherFlowControl();
+        conf.setPreciseDispatcherFlowControl(preciseFlowControl);
+        // Dynamic updates to 0 are rejected, but a value that is already stored is applied without validation.
+        conf.setDispatcherMaxReadBatchSize(0);
+        try {
+            @Cleanup
+            Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                    .topic(topicName)
+                    .subscriptionName("sub")
+                    .subscriptionType(subscriptionType)
+                    .subscribe();
+            @Cleanup
+            Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+            int numberOfMessages = 20;
+            for (int i = 0; i < numberOfMessages; i++) {
+                producer.send(new byte[] {(byte) i});
+            }
+            for (int i = 0; i < numberOfMessages; i++) {
+                Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+                assertThat(message).as("message %s of %s", i + 1, numberOfMessages).isNotNull();
+                assertThat(message.getValue()).containsExactly(i);
+                consumer.acknowledge(message);
+            }
+        } finally {
+            conf.setDispatcherMaxReadBatchSize(originalMaxReadBatchSize);
+            conf.setPreciseDispatcherFlowControl(originalPreciseFlowControl);
+        }
+    }
+
     @SuppressWarnings("deprecation")
     @Test(timeOut = 30 * 1000)
     public void testDispatcherMaxReadSizeBytes() throws Exception {

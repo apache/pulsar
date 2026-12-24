@@ -512,7 +512,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             availablePermits = 1;
         }
 
-        int maxReadBatchSize = Math.min(readBatchSize, serviceConfig.getDispatcherMaxReadBatchSize());
+        // With a limit of 0, the rate limit check below would take the read as throttled and only reschedule it
+        int maxReadBatchSize = Math.min(readBatchSize, Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1));
         int messagesToRead = Math.min(availablePermits, maxReadBatchSize);
         long bytesToRead = serviceConfig.getDispatcherMaxReadSizeBytes();
         // if turn of precise dispatcher flow control, adjust the records to read

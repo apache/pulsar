@@ -813,7 +813,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     // left pair is messagesToRead, right pair is bytesToRead
     protected Pair<Integer, Long> calculateToRead(int currentTotalAvailablePermits) {
-        int maxReadBatchSize = Math.min(readBatchSize, serviceConfig.getDispatcherMaxReadBatchSize());
+        // With a limit of 0, the rate limit check below would take the read as throttled and only reschedule it
+        int maxReadBatchSize = Math.min(readBatchSize, Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1));
         int messagesToRead = Math.min(currentTotalAvailablePermits, maxReadBatchSize);
         long bytesToRead = serviceConfig.getDispatcherMaxReadSizeBytes();
 
