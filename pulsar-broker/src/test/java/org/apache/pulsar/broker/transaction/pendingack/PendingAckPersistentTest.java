@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.transaction.pendingack;
 import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertMetricLongSumValue;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -1050,5 +1051,67 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
         // can unload success
         admin.topics().unload(topic);
+    }
+
+    @DataProvider(name = "unloadBeforeCommit")
+    public Object[][] unloadBeforeCommit() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "unloadBeforeCommit")
+    public void testCumulativeAckOfPartialBatchAfterUnload(boolean unloadBeforeCommit) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/tp");
+        String subName = "sub";
+        int batchSize = 10;
+        int ackedMessages = 4;
+
+        Consumer<Integer> consumer = subscribeWithBatchIndexAck(topic, subName);
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .batchingMaxMessages(batchSize)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create();
+        for (int i = 0; i < batchSize; i++) {
+            producer.sendAsync(i);
+        }
+        producer.flush();
+
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        for (int i = 0; i < ackedMessages; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s", i).isNotNull();
+            assertThat(((BatchMessageIdImpl) message.getMessageId()).getBatchSize())
+                    .as("all messages must be in one batch").isEqualTo(batchSize);
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+        }
+        consumer.close();
+
+        // The pending ack log is replayed when the topic is loaded again.
+        if (unloadBeforeCommit) {
+            admin.topics().unload(topic);
+            txn.commit().get();
+        } else {
+            txn.commit().get();
+            admin.topics().unload(topic);
+        }
+
+        @Cleanup
+        Consumer<Integer> newConsumer = subscribeWithBatchIndexAck(topic, subName);
+        for (int i = ackedMessages; i < batchSize; i++) {
+            Message<Integer> message = newConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s was not acknowledged and must be delivered again", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo(i);
+        }
+    }
+
+    private Consumer<Integer> subscribeWithBatchIndexAck(String topic, String subName) throws Exception {
+        return pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .enableBatchIndexAcknowledgment(true)
+                .subscribe();
     }
 }
