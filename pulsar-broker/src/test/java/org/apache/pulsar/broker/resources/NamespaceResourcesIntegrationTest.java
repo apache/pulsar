@@ -54,4 +54,25 @@ public class NamespaceResourcesIntegrationTest {
                     .hasCauseInstanceOf(KeeperException.NotEmptyException.class);
         }
     }
+
+    @Test
+    public void testClearPartitionedTopicTenantWithRemainingNamespace() throws Exception {
+        try (TestZKServer zks = new TestZKServer();
+                MetadataStore store = MetadataStoreFactory.create(zks.getConnectionString(),
+                        MetadataStoreConfig.builder().build());
+                Closer caches = Closer.create()) {
+            NamespaceResources resources = newNamespaceResources(store, caches);
+            String tenant = "tenant-" + UUID.randomUUID();
+            String tenantPath = "/admin/partitioned-topics/" + tenant;
+
+            // Simulate metadata left behind after namespace deletion.
+            store.put(tenantPath + "/namespace/persistent", new byte[0], Optional.of(-1L))
+                    .get(5, TimeUnit.SECONDS);
+
+            resources.getPartitionedTopicResources()
+                    .clearPartitionedTopicTenantAsync(tenant).get(5, TimeUnit.SECONDS);
+
+            assertThat(store.get(tenantPath).get(5, TimeUnit.SECONDS)).isEmpty();
+        }
+    }
 }

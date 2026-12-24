@@ -372,7 +372,7 @@ public class NamespaceResources extends BaseResources<Policies> {
                     .attr("tenant", tenant)
                     .attr("path", partitionedTopicPath)
                     .log("Clearing partitioned topic metadata");
-            return deleteIfExistsAsync(partitionedTopicPath);
+            return getStore().deleteRecursive(partitionedTopicPath);
         }
 
         public CompletableFuture<Void> markPartitionedTopicDeletedAsync(TopicName tn) {
