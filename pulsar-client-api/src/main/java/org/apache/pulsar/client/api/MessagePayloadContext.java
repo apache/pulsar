@@ -57,7 +57,9 @@ public interface MessagePayloadContext {
      * @param containMetadata whether the payload contains the single message metadata
      * @param schema the schema of the batch
      * @param <T>
-     * @return the created message
+     * @return the created message, or null if the consumer has to skip it, for example because it has already been
+     *   acknowledged or is before the position that the consumer starts from. A null message must still be passed to
+     *   the callback of {@link MessagePayloadProcessor#process}.
      * @implNote The `index` and `numMessages` parameters are used to create the message id with batch index.
      *   If `containMetadata` is true, parse the single message metadata from the payload first. The fields of single
      *   message metadata will overwrite the same fields of the entry's metadata.
