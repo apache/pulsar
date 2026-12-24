@@ -1726,8 +1726,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (pos == null) {
             return CompletableFuture.completedFuture(0L);
         }
+        if (getNextValidPosition(pos).compareTo(lastConfirmedEntry) > 0) {
+            return CompletableFuture.completedFuture(-1L);
+        }
+        // 0 if the whole backlog is lost: the time isn't known, while -1 stands for no backlog
         return ManagedLedgerUtils.readFirstEntryTimestampAfter(this, pos)
-                .thenApply(timestamp -> timestamp.orElse(-1L))
+                .thenApply(timestamp -> timestamp.orElse(0L))
                 .whenComplete((__, ex) -> {
                     if (ex != null) {
                         log.error().attr("markDeletedPosition", pos).exception(ex)

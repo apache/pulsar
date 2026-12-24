@@ -95,6 +95,28 @@ public class ManagedLedgerUtilsTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testReadFirstEntryTimestampAfterReportsLostData() throws Exception {
+        ManagedLedger ledger = openLedger(true);
+        List<Position> positions = addEntriesWithIndexAsTimestamp(ledger, 8);
+        long secondLedgerId = positions.get(3).getLedgerId();
+        long thirdLedgerId = positions.get(6).getLedgerId();
+
+        failReads(positions, BKException.Code.NoSuchEntryException);
+        List<Position> lost = new ArrayList<>();
+        assertThat(ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger, positions.get(0), lost::add).get())
+                .isEmpty();
+        assertThat(lost).as("lost entries").containsExactlyElementsOf(positions.subList(1, 8));
+
+        failReads(positions, BKException.Code.NoSuchLedgerExistsException);
+        lost.clear();
+        assertThat(ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger, positions.get(0), lost::add).get())
+                .isEmpty();
+        assertThat(lost).as("the ends of the lost ledgers").containsExactly(
+                PositionFactory.create(secondLedgerId, -1), PositionFactory.create(thirdLedgerId, -1),
+                positions.get(7));
+    }
+
+    @Test(timeOut = 20000)
     public void testReadFirstEntryTimestampAfterFailsOnLostDataWithoutAutoSkip() throws Exception {
         ManagedLedger ledger = openLedger(false);
         List<Position> positions = addEntriesWithIndexAsTimestamp(ledger, 5);

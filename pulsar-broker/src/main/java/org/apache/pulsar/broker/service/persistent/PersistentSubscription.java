@@ -1894,8 +1894,12 @@ public class PersistentSubscription extends AbstractSubscription {
         if (pos == null) {
             return CompletableFuture.completedFuture(0L);
         }
+        if (ml.getNextValidPosition(pos).compareTo(ml.getLastConfirmedEntry()) > 0) {
+            return CompletableFuture.completedFuture(-1L);
+        }
+        // 0 if the whole backlog is lost: the time isn't known, while -1 stands for no backlog
         return ManagedLedgerUtils.readFirstEntryTimestampAfter(ml, pos)
-                .thenApply(timestamp -> timestamp.orElse(-1L))
+                .thenApply(timestamp -> timestamp.orElse(0L))
                 .whenComplete((__, ex) -> {
                     if (ex != null) {
                         log.error().attr("markDeletedPosition", pos).exception(ex)

@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
@@ -365,6 +366,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             OldestPositionInfo.class,
             "oldestPositionInfo");
     private volatile Map<String, OldestPositionInfo> subscriptionOldestPositionInfos;
+    // The lost data that the last reads of the oldest message in a backlog skipped, so that the next ones start after
+    // it. Without this, each of them reads all the lost entries again as long as there is no message that can be read.
+    private volatile LostBacklogData lostBacklogData;
 
     @Value
     private static class OldestPositionInfo {
@@ -372,6 +376,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         String cursorName;
         long positionPublishTimestampInMillis;
         long dataVersion;
+    }
+
+    /** All the data after the start position, up to and including the end position, is lost. */
+    private record LostBacklogData(Position start, Position end) {
+        boolean includesFirstEntryAfter(Position position) {
+            return start.compareTo(position) <= 0 && end.compareTo(position) > 0;
+        }
     }
 
     @Value
@@ -4621,6 +4632,18 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 dataVersion, existingResult.getDataVersion()) >= 0 ? null : existingResult);
     }
 
+    private CompletableFuture<OptionalLong> readOldestBacklogEntryTimestamp(Position markDeletePosition) {
+        LostBacklogData knownLostData = lostBacklogData;
+        // The setting can be disabled at runtime: a lost message must fail the read then
+        boolean skipKnownLostData = knownLostData != null
+                && knownLostData.includesFirstEntryAfter(markDeletePosition)
+                && ledger.getConfig().isAutoSkipNonRecoverableData();
+        Position lostDataStart = skipKnownLostData ? knownLostData.start() : markDeletePosition;
+        return ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger,
+                skipKnownLostData ? knownLostData.end() : markDeletePosition,
+                lostDataEnd -> lostBacklogData = new LostBacklogData(lostDataStart, lostDataEnd));
+    }
+
     private boolean isSubscriptionOldPositionInfoReusable(String subscriptionName, Position markDeletePosition) {
         Map<String, OldestPositionInfo> positionInfos = subscriptionOldestPositionInfos;
         OldestPositionInfo positionInfo = positionInfos == null ? null : positionInfos.get(subscriptionName);
@@ -4716,7 +4739,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                                              long dataVersion,
                                                                              Set<String> failedSubscriptionNames,
                                                                              boolean preciseBacklogQuotaCheck) {
-        return ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger, markDeletePosition).thenAccept(timestamp -> {
+        return readOldestBacklogEntryTimestamp(markDeletePosition).thenAccept(timestamp -> {
             if (timestamp.isEmpty()) {
                 clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
             } else if (isSubscriptionOldPositionInfoReadResultStillValid(
@@ -4830,7 +4853,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         if (preciseTimeBasedBacklogQuotaCheck) {
             // Check if first unconsumed message(first message after mark delete position)
             // for slowest cursor's has expired.
-            return ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger, oldestMarkDeletePosition)
+            return readOldestBacklogEntryTimestamp(oldestMarkDeletePosition)
                     .thenAccept(timestamp -> {
                         if (timestamp.isEmpty()) {
                             clearResultIfNewer(oldestMarkDeleteCursorInfo.getVersion());
@@ -4892,12 +4915,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         log.debug()
                 .attr("backlogQuotaLimitInSecond", backlogQuotaLimitInSecond)
                 .log("Time backlog quota =. Checking if exceeded.");
+        if (backlogQuotaLimitInSecond <= 0) {
+            // Don't let the caller, such as the creation of a producer, wait for a read that isn't needed
+            return CompletableFuture.completedFuture(false);
+        }
         CompletableFuture<Void> updateFuture = shouldUpdateOldPositionInfo ? updateOldPositionInfo()
                 : CompletableFuture.completedFuture(null);
         return updateFuture.thenCompose(__ -> {
-            if (backlogQuotaLimitInSecond <= 0) {
-                return CompletableFuture.completedFuture(false);
-            }
             if (oldestPositionInfo == null) {
                 return CompletableFuture.completedFuture(false);
             }
