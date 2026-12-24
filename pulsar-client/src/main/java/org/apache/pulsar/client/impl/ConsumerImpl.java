@@ -3126,9 +3126,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     ? messageIds : Sets.difference(messageIds, deferred.keySet()));
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
                 getRedeliveryMessageIdData(ids, deferred).thenAccept(messageIdData -> {
-                    // Deferred chunks may expand beyond the original batch size on DLQ failure.
-                    int batchSize = deferred == null ? Integer.MAX_VALUE : MAX_REDELIVER_UNACKNOWLEDGED;
-                    for (List<MessageIdData> batch : Lists.partition(messageIdData, batchSize)) {
+                    // A single message can expand into many chunk IDs after a failed DLQ send.
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, MAX_REDELIVER_UNACKNOWLEDGED)) {
                         ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }

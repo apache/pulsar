@@ -72,8 +72,12 @@ public class InstantSchema extends AbstractSchema<Instant> {
       if (null == byteBuf) {
          return null;
       }
-      long epochSecond = byteBuf.readLong();
-      int nanos = byteBuf.readInt();
+      if (byteBuf.readableBytes() < Long.BYTES + Integer.BYTES) {
+         throw new IndexOutOfBoundsException("Not enough readable bytes to decode an Instant");
+      }
+      int index = byteBuf.readerIndex();
+      long epochSecond = byteBuf.getLong(index);
+      int nanos = byteBuf.getInt(index + Long.BYTES);
       return Instant.ofEpochSecond(epochSecond, nanos);
    }
 
