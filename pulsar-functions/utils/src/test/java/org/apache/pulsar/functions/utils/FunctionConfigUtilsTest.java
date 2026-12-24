@@ -1086,6 +1086,41 @@ public class FunctionConfigUtilsTest {
         assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getClientApi()).isNull();
     }
 
+    @DataProvider(name = "nonJavaRuntimes")
+    public Object[][] nonJavaRuntimes() {
+        return new Object[][] {{PYTHON}, {GO}};
+    }
+
+    @Test(dataProvider = "nonJavaRuntimes")
+    public void testMergeTypeClassNames(FunctionConfig.Runtime runtime) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setRuntime(runtime);
+        functionConfig.setInputTypeClassName("old.Input");
+        functionConfig.setOutputTypeClassName("old.Output");
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+        assertThat(existingConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(existingConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        FunctionConfig update = createFunctionConfig();
+        update.setRuntime(runtime);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setInputTypeClassName("new.Input");
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("new.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setOutputTypeClassName("new.Output");
+        FunctionDetails functionDetails =
+                FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
+        assertThat(functionDetails.getSource().getTypeClassName()).isEqualTo("new.Input");
+        assertThat(functionDetails.getSink().getTypeClassName()).isEqualTo("new.Output");
+    }
+
     @Test
     public void testMergeClientApi() {
         FunctionConfig functionConfig = createFunctionConfig();
