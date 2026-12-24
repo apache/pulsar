@@ -67,7 +67,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     private final Runnable cancelListener;
     // Guarded by queuedCursorCallbacks. The factory calls close() before shutdownNow() on the ordered executor.
     private final Set<Runnable> queuedCursorCallbacks = new HashSet<>();
-    private boolean closed;
+    private volatile boolean closed;
 
     private static final int MAGIC_MANAGED_INFO_METADATA = 0x4778; // 0100 0111 0111 1000
     private final MetadataCompressionConfig ledgerInfoCompressionConfig;
@@ -304,10 +304,20 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     .attr("info", info)
                     .log("Updating consumer on meta-data store");
         }
-        FutureUtil.supplySafely(() -> store.put(path, compressCursorInfo(info), Optional.of(expectedVersion),
-                        Set.of(VerifyPublication.INSTANCE)))
-                .whenComplete((version, error) -> dispatchCursorInfo(ledgerName, callback, error,
-                        () -> callback.operationComplete(null, version)));
+        FutureUtil.supplySafely(() -> {
+            byte[] data = compressCursorInfo(info);
+            checkCursorWriteAllowed();
+            return store.put(path, data, Optional.of(expectedVersion), Set.of(VerifyPublication.INSTANCE));
+        }).whenComplete((version, error) -> dispatchCursorInfo(ledgerName, callback, error,
+                () -> callback.operationComplete(null, version)));
+    }
+
+    // A timed-out factory shutdown can leave callbacks waiting on an earlier PUT or ledger write.
+    // The shared store may already contain a replacement cursor with the same name and version.
+    private void checkCursorWriteAllowed() {
+        if (closed) {
+            throw new RejectedExecutionException("Cursor metadata store closed");
+        }
     }
 
     private void dispatchCursorInfo(String ledgerName, MetaStoreCallback<?> callback, Throwable error,
@@ -359,7 +369,10 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Remove cursor");
 
         // A rejected callback dispatch must not turn a successful deletion into a failed one.
-        FutureUtil.supplySafely(() -> store.delete(path, Optional.empty())).whenComplete((ignored, error) ->
+        FutureUtil.supplySafely(() -> {
+            checkCursorWriteAllowed();
+            return store.delete(path, Optional.empty());
+        }).whenComplete((ignored, error) ->
                 dispatchCursorRemoval(ledgerName, () -> {
                     if (error == null) {
                         log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName)

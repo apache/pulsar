@@ -82,19 +82,27 @@ public class ManagedCursorRecheckTest extends MockedBookKeeperTestCase {
         config.setCursorPositionFlushSeconds(3600);
     }
 
-    @Test(dataProvider = "booleans", timeOut = 30000)
-    public void delayedPropertyReplyMustNotRemoveReplacementAfterLedgerReopen(boolean fenced) throws Exception {
+    private enum OwnerChange {
+        CLOSE, FENCE, SHUTDOWN
+    }
+
+    @DataProvider
+    public Object[][] ownerChanges() {
+        return new Object[][] {{OwnerChange.CLOSE}, {OwnerChange.FENCE}, {OwnerChange.SHUTDOWN}};
+    }
+
+    @Test(dataProvider = "ownerChanges", timeOut = 30000)
+    public void delayedPropertyReplyMustNotRemoveReplacementAfterLedgerReopen(OwnerChange change) throws Exception {
         String name = "tenant/review/persistent/delete-after-reopen";
         String path = "/managed-ledgers/" + name + "/cursor";
         FaultInjectionMetadataStore store = spy(metadataStore);
         CountDownLatch committed = new CountDownLatch(1);
         CompletableFuture<Void> releaseReply = new CompletableFuture<>();
-        @Cleanup("shutdown")
         ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(store, bkc);
-        ManagedLedgerImpl oldLedger = (ManagedLedgerImpl) gatedFactory.open(name, defaultConfig());
-        ManagedCursorImpl old = (ManagedCursorImpl) oldLedger.openCursor("cursor");
-        CompletableFuture<Void> deleted = new CompletableFuture<>();
         try {
+            ManagedLedgerImpl oldLedger = (ManagedLedgerImpl) gatedFactory.open(name, defaultConfig());
+            ManagedCursorImpl old = (ManagedCursorImpl) oldLedger.openCursor("cursor");
+            CompletableFuture<Void> deleted = new CompletableFuture<>();
             // Commit the PUT before unloading. Only its response is delayed.
             doAnswer(inv -> {
                 Set<Option> options = inv.getArgument(3);
@@ -117,14 +125,18 @@ public class ManagedCursorRecheckTest extends MockedBookKeeperTestCase {
                     deleted.completeExceptionally(exception);
                 }
             }, null);
-            if (fenced) {
+            if (change == OwnerChange.FENCE) {
                 // A new owner can open the ledger immediately, before the old PUT returns.
                 oldLedger.setFenced();
+            } else if (change == OwnerChange.SHUTDOWN) {
+                gatedFactory.setShutdownLedgerCloseTimeoutMillis(100);
+                gatedFactory.shutdown();
             } else {
                 closeLedgerWhileReplyIsHeld(oldLedger, releaseReply);
             }
 
-            ManagedLedgerImpl reopened = (ManagedLedgerImpl) gatedFactory.open(name, defaultConfig());
+            var owner = change == OwnerChange.SHUTDOWN ? factory : gatedFactory;
+            ManagedLedgerImpl reopened = (ManagedLedgerImpl) owner.open(name, defaultConfig());
             assertThat(reopened).isNotSameAs(oldLedger);
             reopened.openCursor("cursor");
             reopened.deleteCursor("cursor");
@@ -135,16 +147,21 @@ public class ManagedCursorRecheckTest extends MockedBookKeeperTestCase {
             releaseReply.complete(null);
             write.handle((__, error) -> error).get(5, TimeUnit.SECONDS);
             Throwable failure = deleted.handle((__, error) -> error).get(5, TimeUnit.SECONDS);
-            if (fenced) {
+            assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS))
+                    .as("metadata of the replacement cursor after the old delete finished").isPresent();
+            assertThat(readCursorInfo(reopened, replacement).getCursorPropertyAt(0).getValue()).isEqualTo("new");
+            if (change == OwnerChange.SHUTDOWN) {
+                assertThat(failure).isInstanceOf(MetaStoreException.class);
+            } else if (change == OwnerChange.FENCE) {
                 assertThat(failure).isInstanceOf(ManagedLedgerFencedException.class);
             } else {
                 assertThat(failure).isNull();
             }
-            assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS))
-                    .as("metadata of the replacement cursor after the old delete finished").isPresent();
-            assertThat(readCursorInfo(reopened, replacement).getCursorPropertyAt(0).getValue()).isEqualTo("new");
         } finally {
             releaseReply.complete(null);
+            if (!gatedFactory.getScheduledExecutor().isShutdown()) {
+                gatedFactory.shutdown();
+            }
         }
     }
 

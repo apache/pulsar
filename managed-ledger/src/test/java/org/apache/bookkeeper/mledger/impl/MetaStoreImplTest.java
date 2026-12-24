@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -386,6 +387,23 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
                 callback -> store.asyncRemoveCursor(ledgerName, "non-existing-cursor", callback));
         MetaStoreImplTest.<Void>assertCallbackInvoked("removeManagedLedger",
                 callback -> store.removeManagedLedger(ledgerName, callback));
+    }
+
+    @Test(timeOut = 20000)
+    void testClosedStoreCannotReplaceNewCursor() throws Exception {
+        MetaStoreImpl old = new MetaStoreImpl(metadataStore, executor);
+        old.close();
+        MetaStoreImpl current = new MetaStoreImpl(metadataStore, executor);
+        try {
+            Stat version = writeCursorInfo(current, new ManagedCursorInfo().setCursorsLedgerId(1), null);
+            assertThatThrownBy(() -> writeCursorInfo(old, new ManagedCursorInfo().setCursorsLedgerId(2), version))
+                    .hasCauseInstanceOf(MetaStoreException.class);
+            // A rejected callback alone would still leave a committed PUT and invalidate this version.
+            Stat updated = writeCursorInfo(current, new ManagedCursorInfo().setCursorsLedgerId(3), version);
+            assertThat(updated.getVersion()).isEqualTo(version.getVersion() + 1);
+        } finally {
+            current.close();
+        }
     }
 
     @Test(timeOut = 20000)
