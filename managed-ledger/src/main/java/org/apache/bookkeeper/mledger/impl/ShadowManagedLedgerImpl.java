@@ -50,6 +50,10 @@ import org.apache.pulsar.metadata.api.Stat;
 public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     private final String sourceMLName;
     private volatile Stat sourceLedgersStat;
+    // Until the load is finished, updates of the source are not applied. Only the newest one is kept.
+    private boolean loaded;
+    private ManagedLedgerInfo pendingSourceInfo;
+    private Stat pendingSourceStat;
     // Kept so that closing this instance unwatches the source only if no other instance has started watching it
     private final MetaStore.UpdateCallback<ManagedLedgerInfo> sourceManagedLedgerInfoCallback =
             (managedLedgerInfo, stat) ->
@@ -82,8 +86,23 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         if (failInitializationIfAbandoned(callback)) {
             return;
         }
-        // Fetch the list of existing ledgers in the source managed ledger
         store.watchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+        loadSourceLedgers(new ManagedLedgerInitializeLedgerCallback() {
+            @Override
+            public void initializeComplete() {
+                callback.initializeComplete();
+                executor.execute(ShadowManagedLedgerImpl.this::finishLoad);
+            }
+
+            @Override
+            public void initializeFailed(ManagedLedgerException e) {
+                callback.initializeFailed(e);
+            }
+        }, ctx);
+    }
+
+    private void loadSourceLedgers(ManagedLedgerInitializeLedgerCallback callback, Object ctx) {
+        // Fetch the list of existing ledgers in the source managed ledger
         store.getManagedLedgerInfo(sourceMLName, false, null, new MetaStore.MetaStoreCallback<>() {
             @Override
             public void operationComplete(ManagedLedgerInfo mlInfo, Stat stat) {
@@ -92,12 +111,13 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                         .attr("mlInfo", mlInfo)
                         .log("Source ML info");
                 if (sourceLedgersStat != null && sourceLedgersStat.getVersion() >= stat.getVersion()) {
-                    log.warn().attr("previousStat", sourceLedgersStat)
-                            .attr("currentStat", stat)
-                            .log("Newer version of mlInfo is already processed");
+                    // The list was read again because its last ledger doesn't exist, but the source still lists it.
+                    // Continue without that ledger.
+                    ShadowManagedLedgerImpl.super.initialize(callback, ctx);
                     return;
                 }
                 sourceLedgersStat = stat;
+                ledgers.clear();
                 if (mlInfo.getLedgerInfosCount() == 0) {
                     // Small chance here, since shadow topic is created after source topic exists.
                     log.warn().attr("name", name)
@@ -158,7 +178,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                     } else if (isNoSuchLedgerExistsException(rc)) {
                         log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
                         ledgers.remove(lastLedgerId);
-                        ShadowManagedLedgerImpl.super.initialize(callback, ctx);
+                        // The source can have deleted the ledger after its list was read. Load the new list then.
+                        loadSourceLedgers(callback, ctx);
                     } else {
                         log.error().attr("name", name)
                                 .attr("ledgerId", lastLedgerId)
@@ -188,6 +209,21 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 }
             }
         });
+    }
+
+    /**
+     * Applies the newest update of the source that arrived during the load. Later updates are applied directly.
+     */
+    private synchronized void finishLoad() {
+        if (state == State.Closed || state.isFenced()) {
+            return;
+        }
+        loaded = true;
+        if (pendingSourceInfo != null) {
+            processSourceManagedLedgerInfo(pendingSourceInfo, pendingSourceStat);
+            pendingSourceInfo = null;
+            pendingSourceStat = null;
+        }
     }
 
     @Override
@@ -308,6 +344,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 .attr("previousStat", sourceLedgersStat)
                 .attr("stat", stat)
                 .log("New SourceManagedLedgerInfo");
+        if (!loaded) {
+            // The load works on the ledgers and the current ledger from its own read of the source.
+            if (pendingSourceStat == null || pendingSourceStat.getVersion() < stat.getVersion()) {
+                pendingSourceInfo = mlInfo;
+                pendingSourceStat = stat;
+            }
+            return;
+        }
         if (sourceLedgersStat != null && sourceLedgersStat.getVersion() >= stat.getVersion()) {
             log.warn().attr("previousStat", sourceLedgersStat)
                     .attr("currentStat", stat)
