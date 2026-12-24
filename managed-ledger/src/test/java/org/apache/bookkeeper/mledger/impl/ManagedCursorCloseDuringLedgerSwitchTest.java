@@ -534,6 +534,47 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
     }
 
     @Test(timeOut = 30000)
+    public void testFailedResetKeepsPropertiesAcrossQueuedIndividualAck() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("failed-reset-queued-properties",
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position second = ledger.addEntry("second".getBytes());
+        Position third = ledger.addEntry("third".getBytes());
+        ledger.addEntry("unread".getBytes());
+        cursor.markDelete(first, Map.of("ack", 1L));
+
+        Map<String, Long> properties = Map.of("ack", 2L);
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        ResetCursorCallback reset = mock(ResetCursorCallback.class);
+        CompletableFuture<Void> cumulative;
+        CompletableFuture<Void> individual;
+        try {
+            cursor.startCreatingNewMetadataLedger();
+            cumulative = ManagedLedgerUtils.markDelete(cursor, second, properties);
+            cursor.internalResetCursor(second, reset);
+            individual = delete(cursor, third);
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(third);
+        } finally {
+            createGate.completeExceptionally(BKException.create(BKException.Code.NoBookieAvailableException));
+        }
+        verify(reset, timeout(5000)).resetFailed(any(ManagedLedgerException.class), eq(second));
+        assertThat(cumulative).isCompletedExceptionally();
+        assertThat(individual.handle((__, error) -> error).get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ManagedLedgerException.class);
+
+        // The reset splits the pending writes. Its failure must preserve the properties from before it.
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                third.equals(cursor.getPersistentMarkDeletedPosition()));
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recovery = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recovery.open(ledger.getName(), ledger.getConfig()).openCursor(cursor.getName());
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(third);
+        assertThat(recovered.getProperties()).isEqualTo(properties);
+    }
+
+    @Test(timeOut = 30000)
     public void testQueuedWriteKeepsNewerThrottledPropertiesAtSamePosition() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("queued-before-property-change",
                 defaultConfig().setThrottleMarkDelete(0));
@@ -716,13 +757,16 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
             cursor.setThrottleMarkDelete(0);
             cursor.flush();
 
-            // A flush can queue by itself. If an ACK already owns the queue, it carries the new
-            // checkpoint and the flush must leave the dirty flag set instead of queuing a duplicate.
+            // A throttled ACK leaves the queued write at its original position. The flush joins the
+            // batch at the accepted checkpoint and retries it if publishing the new ledger fails.
             synchronized (cursor.pendingMarkDeleteOps) {
-                assertThat(cursor.pendingMarkDeleteOps).hasSize(1);
-                assertThat(cursor.pendingMarkDeleteOps.getFirst().newPosition).isEqualTo(acknowledged);
+                assertThat(cursor.pendingMarkDeleteOps).hasSize(queuedAck ? 2 : 1);
+                if (queuedAck) {
+                    assertThat(cursor.pendingMarkDeleteOps.getFirst().newPosition).isEqualTo(first);
+                }
+                assertThat(cursor.pendingMarkDeleteOps.getLast().newPosition).isEqualTo(acknowledged);
             }
-            assertThat(cursor.isDirty()).isEqualTo(queuedAck);
+            assertThat(cursor.isDirty()).isFalse();
             metadataStore.failConditional(new MetadataStoreException("injected cursor metadata failure"),
                     (op, path) -> op == OperationType.PUT && path.equals("/managed-ledgers/" + ledgerName + "/cursor"));
         } finally {

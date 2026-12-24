@@ -3670,7 +3670,8 @@ public class BrokerService implements Closeable {
 
             // Topic needs to be unloaded
             log.info().attr("topic", topicName).log("Unloading topic");
-            if (topicFuture.isCompletedExceptionally()) {
+            // get() throws directly on cancellation. Let the close stage below propagate it to waitForAll.
+            if (topicFuture.isCompletedExceptionally() && !topicFuture.isCancelled()) {
                 try {
                     topicFuture.get();
                 } catch (InterruptedException | ExecutionException ex) {
@@ -5367,11 +5368,9 @@ public class BrokerService implements Closeable {
     }
 
     /**
-     * Adds given dispatcher's unackMessage count to broker-unack message count and if it reaches to the
-     * {@link #maxUnackedMessages} then it blocks all the dispatchers which has unack-messages higher than
-     * {@link #maxUnackedMsgsPerDispatcher}. It unblocks all dispatchers once broker-unack message counts decreased to
-     * ({@link #maxUnackedMessages}/2)
-     *
+     * When the broker reaches {@link #maxUnackedMessages}, block dispatchers above
+     * {@link #maxUnackedMsgsPerDispatcher}. Unblock them when the broker count reaches zero or falls
+     * below half the broker limit (rounded down).
      */
     public void checkUnAckMessageDispatching() {
 
@@ -5387,7 +5386,8 @@ public class BrokerService implements Closeable {
                     .attr("maxUnackedMsgsPerDispatcher", maxUnackedMsgsPerDispatcher)
                     .log("Starting blocking dispatchers with unacked msgs due to reached max broker limit");
             executor().execute(() -> blockDispatchersWithLargeUnAckMessages());
-        } else if (blockedDispatcherOnHighUnackedMsgs.get() && unAckedMessages < maxUnackedMessages / 2) {
+        } else if (blockedDispatcherOnHighUnackedMsgs.get()
+                && (unAckedMessages == 0 || unAckedMessages < maxUnackedMessages / 2)) {
             // unblock broker-dispatching if received enough acked messages back
             if (blockedDispatcherOnHighUnackedMsgs.compareAndSet(true, false)) {
                 unblockDispatchersOnUnAckMessages(blockedDispatchers.stream().toList());
