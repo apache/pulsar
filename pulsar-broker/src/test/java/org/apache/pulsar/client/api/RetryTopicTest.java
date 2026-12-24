@@ -50,6 +50,7 @@ import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.util.RetryMessageUtil;
 import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
@@ -262,6 +263,74 @@ public class RetryTopicTest extends SharedPulsarBaseTest {
         long delay = System.currentTimeMillis() - timestamp;
         assertTrue(delay >= 2000);
         consumer.close();
+    }
+
+    @DataProvider
+    public static Object[][] nonSharedConsumers() {
+        return new Object[][] {
+                // subscriptionType / usePayloadProcessor
+                { SubscriptionType.Exclusive, false },
+                { SubscriptionType.Exclusive, true },
+                { SubscriptionType.Failover, false },
+                { SubscriptionType.Failover, true }
+        };
+    }
+
+    // The retry topic is always consumed with a shared subscription, so its messages can reach the maximum redelivery
+    // count whatever the subscription type of the consumer is.
+    @Test(dataProvider = "nonSharedConsumers", timeOut = 60000)
+    public void testNegativelyAckedRetryMessageIsSentToDeadLetterTopic(SubscriptionType subscriptionType,
+                                                                       boolean usePayloadProcessor) throws Exception {
+        final String topic = newTopicName();
+        final String retryTopic = topic + "-RETRY";
+        final String deadLetterTopic = topic + "-DLQ";
+        final int maxRedeliverCount = 2;
+
+        @Cleanup
+        Consumer<String> deadLetterConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(deadLetterTopic)
+                .subscriptionName("dlq-sub")
+                .subscribe();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("my-subscription")
+                .subscriptionType(subscriptionType)
+                .enableRetry(true)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(maxRedeliverCount)
+                        .retryLetterTopic(retryTopic)
+                        .deadLetterTopic(deadLetterTopic)
+                        .build())
+                .messagePayloadProcessor(usePayloadProcessor ? MessagePayloadProcessor.DEFAULT : null)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+        producer.send("msg");
+
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).as("message of the original topic").isNotNull();
+        consumer.reconsumeLater(message, 100, TimeUnit.MILLISECONDS);
+
+        for (int redeliveryCount = 0; redeliveryCount <= maxRedeliverCount; redeliveryCount++) {
+            message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message of the retry topic with redelivery count %s", redeliveryCount).isNotNull();
+            assertThat(message.getTopicName()).isEqualTo(retryTopic);
+            assertThat(message.getRedeliveryCount()).isEqualTo(redeliveryCount);
+            consumer.negativeAcknowledge(message);
+        }
+
+        Message<String> deadLetter = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
+        assertThat(deadLetter).as("message in the dead letter topic").isNotNull();
+        assertThat(deadLetter.getValue()).isEqualTo("msg");
+        Awaitility.await().untilAsserted(() -> assertThat(
+                admin.topics().getStats(retryTopic).getSubscriptions().get("my-subscription").getMsgBacklog())
+                .as("backlog of the retry topic").isZero());
+        assertThat(consumer.receive(500, TimeUnit.MILLISECONDS))
+                .as("message delivered above the maximum redelivery count").isNull();
     }
 
     @Test(timeOut = 30000)

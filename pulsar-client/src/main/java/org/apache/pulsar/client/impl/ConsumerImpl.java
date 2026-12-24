@@ -131,6 +131,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.EncryptionKeys;
 import org.apache.pulsar.common.api.proto.KeyValue;
@@ -1668,7 +1669,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 if (message == null) {
                     skippedMessages.incrementAndGet();
                 } else if (possibleToDeadLetter != null) {
-                    possibleToDeadLetter.add((MessageImpl<T>) message);
+                    if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
+                        // Acknowledged already, but the acknowledgment has not been sent to the broker yet
+                        message.release();
+                        skippedMessages.incrementAndGet();
+                    } else {
+                        possibleToDeadLetter.add((MessageImpl<T>) message);
+                    }
                 } else {
                     executeNotifyCallback((MessageImpl<T>) message);
                 }
@@ -2863,8 +2870,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        if (conf.getSubscriptionType() != SubscriptionType.Shared
-                && conf.getSubscriptionType() != SubscriptionType.Key_Shared) {
+        // The retry letter topic is subscribed as Shared whatever the configured subscription type is
+        final SubType subType = getSubType();
+        if (subType != SubType.Shared && subType != SubType.Key_Shared) {
             // We cannot redeliver single messages if subscription type is not Shared
             redeliverUnacknowledgedMessages();
             return;

@@ -128,8 +128,10 @@ public class ConsumerDeadLetterProcessingTest {
     @DataProvider
     public Object[][] duplicateBatchMessages() {
         return new Object[][] {
-                {MAX_REDELIVERIES, 1}, {MAX_REDELIVERIES, 2},
-                {MAX_REDELIVERIES + 1, 1}, {MAX_REDELIVERIES + 1, 2}
+                {MAX_REDELIVERIES, 1, false}, {MAX_REDELIVERIES, 2, false},
+                {MAX_REDELIVERIES + 1, 1, false}, {MAX_REDELIVERIES + 1, 2, false},
+                {MAX_REDELIVERIES, 1, true}, {MAX_REDELIVERIES, 2, true},
+                {MAX_REDELIVERIES + 1, 1, true}, {MAX_REDELIVERIES + 1, 2, true}
         };
     }
 
@@ -429,9 +431,11 @@ public class ConsumerDeadLetterProcessingTest {
 
     @Test(dataProvider = "duplicateBatchMessages", timeOut = 30000)
     public void testDuplicateBatchMessagesAreReleasedAndExcludedFromDeadLetter(int redeliveryCount,
-                                                                             int acknowledgedMessages)
+                                                                             int acknowledgedMessages,
+                                                                             boolean payloadProcessor)
             throws Exception {
-        try (Fixture fixture = new Fixture(true, true)) {
+        try (Fixture fixture = new Fixture(true, true)
+                .withPayloadProcessor(payloadProcessor ? MessagePayloadProcessor.DEFAULT : null)) {
             ByteBuf original = fixture.deliver(0);
             for (int index = 0; index < 2; index++) {
                 Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
@@ -466,6 +470,8 @@ public class ConsumerDeadLetterProcessingTest {
             assertThat(fixture.consumer.numMessagesInQueue()).isZero();
             assertThat(redelivery.refCnt()).as("discarded duplicates have no application or DLQ buffer owner")
                     .isZero();
+            assertThat(fixture.consumer.getAvailablePermits()).as("permits of two messages delivered twice")
+                    .isEqualTo(4);
         }
     }
 
