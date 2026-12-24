@@ -609,12 +609,13 @@ public class PersistentTopicsBase extends AdminResource {
     /**
      * Copies the durable subscriptions of {@code sourcePartition} to {@code targetPartitions}, starting at the
      * earliest position so that messages published before a consumer attaches are not skipped. A subscription
-     * that already exists on a target partition is left as is.
+     * that already exists on a target partition is left as is. Fails if a target partition refuses a subscription.
      */
     private CompletableFuture<Void> copySubscriptionsAsync(PulsarAdmin admin, TopicName sourcePartition,
                                                            List<TopicName> targetPartitions) {
         return admin.topics().getStatsAsync(sourcePartition.toString())
                 .thenCompose(stats -> {
+                    Map<TopicName, Map<String, Throwable>> conflicts = new ConcurrentHashMap<>();
                     List<CompletableFuture<Void>> futures = stats.getSubscriptions().entrySet()
                             // We must not re-create non-durable subscriptions on the new partitions
                             .stream().filter(entry -> entry.getValue().isDurable())
@@ -639,14 +640,37 @@ public class PersistentTopicsBase extends AdminResource {
                                                             .log("Error copying subscription");
                                                     throw FutureUtil.wrapToCompletionException(rc);
                                                 }
-                                                // Ignore subscription already exist exception
+                                                conflicts.computeIfAbsent(targetPartition,
+                                                        __ -> new ConcurrentHashMap<>()).put(entry.getKey(), rc);
                                                 return null;
                                             }));
                                 }
                                 return FutureUtil.waitForAll(innerFutures);
                             }).collect(Collectors.toList());
-                    return FutureUtil.waitForAll(futures);
+                    // Ignore the conflicts of the subscriptions that already exist
+                    return FutureUtil.waitForAll(futures).thenCompose(__ -> FutureUtil.waitForAll(
+                            conflicts.entrySet().stream().map(entry -> checkSubscriptionsExistAfterConflictAsync(
+                                    admin, entry.getKey(), entry.getValue())).toList()));
                 });
+    }
+
+    /**
+     * Checks that the partition has the subscriptions whose creation failed with a conflict. The conflict alone
+     * doesn't say that the subscription already exists: a partition also answers it when it refuses a new
+     * subscription, for example because of maxSubscriptionsPerTopic. Fails with the conflict of a missing one.
+     *
+     * @param conflicts the conflict of each subscription, by subscription name
+     */
+    private static CompletableFuture<Void> checkSubscriptionsExistAfterConflictAsync(
+            PulsarAdmin admin, TopicName partition, Map<String, Throwable> conflicts) {
+        return admin.topics().getSubscriptionsAsync(partition.toString()).thenAccept(subscriptions -> {
+            Set<String> existingSubscriptions = Set.copyOf(subscriptions);
+            conflicts.forEach((subscription, conflict) -> {
+                if (!existingSubscriptions.contains(subscription)) {
+                    throw FutureUtil.wrapToCompletionException(conflict);
+                }
+            });
+        });
     }
 
     /**
@@ -2695,33 +2719,43 @@ public class PersistentTopicsBase extends AdminResource {
                             if (numPartitions > 0) {
                                 final CompletableFuture<Void> future = new CompletableFuture<>();
                                 final AtomicInteger count = new AtomicInteger(numPartitions);
-                                final AtomicInteger failureCount = new AtomicInteger(0);
+                                final AtomicInteger alreadyExistsCount = new AtomicInteger(0);
                                 final AtomicReference<Throwable> partitionException = new AtomicReference<>();
 
                                 // Create the subscription on each partition
                                 for (int i = 0; i < numPartitions; i++) {
                                     TopicName topicNamePartition = topicName.getPartition(i);
                                     try {
-                                        pulsar().getAdminClient().topics()
+                                        PulsarAdmin admin = pulsar().getAdminClient();
+                                        admin.topics()
                                                 .createSubscriptionAsync(topicNamePartition.toString(),
                                                         subscriptionName, targetMessageId, replicated, properties)
-                                                .handle((r, ex) -> {
+                                                .exceptionallyCompose(ex -> {
+                                                    Throwable rc = FutureUtil.unwrapCompletionException(ex);
+                                                    if (!(rc instanceof PulsarAdminException.ConflictException)) {
+                                                        return CompletableFuture.failedFuture(ex);
+                                                    }
+                                                    return checkSubscriptionsExistAfterConflictAsync(admin,
+                                                            topicNamePartition, Map.of(subscriptionName, rc))
+                                                            .thenRun(() -> {
+                                                                // fail the operation if all the partitions failed
+                                                                // due to subscription-already-exist
+                                                                if (alreadyExistsCount.incrementAndGet()
+                                                                        == numPartitions) {
+                                                                    partitionException.set(rc);
+                                                                }
+                                                            });
+                                                })
+                                                .whenComplete((r, ex) -> {
+                                                    // fail the operation if a partition doesn't have the subscription
                                                     if (ex != null) {
-                                                        // fail the operation on unknown exception or
-                                                        // if all the partitioned failed due to
-                                                        // subscription-already-exist
-                                                        if (failureCount.incrementAndGet() == numPartitions
-                                                                || !(ex instanceof PulsarAdminException
-                                                                        .ConflictException)) {
-                                                            partitionException.set(ex);
-                                                        }
+                                                        partitionException.set(
+                                                                FutureUtil.unwrapCompletionException(ex));
                                                     }
 
                                                     if (count.decrementAndGet() == 0) {
                                                         future.complete(null);
                                                     }
-
-                                                    return null;
                                                 });
                                     } catch (Exception e) {
                                         log.warn()

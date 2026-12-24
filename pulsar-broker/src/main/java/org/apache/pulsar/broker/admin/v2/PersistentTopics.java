@@ -968,7 +968,9 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "404", description = "Topic does not exist"),
             @ApiResponse(responseCode = "409", description = "The topic is unpartitioned, validation observes a"
                     + " deletion marker, unexpected partitions exist with force disabled, a repair observes a"
-                    + " lower count, or rechecking a deletion marker detects a conflicting count change."),
+                    + " lower count, rechecking a deletion marker detects a conflicting count change, or a"
+                    + " partition refuses a copied subscription, for example because of"
+                    + " maxSubscriptionsPerTopic."),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
             @ApiResponse(responseCode = "422", description = "The requested count must be at least the current count"
                     + " and within the maxNumPartitionsPerPartitionedTopic limit when enabled. A replicated update"
@@ -1028,7 +1030,8 @@ public class PersistentTopics extends PersistentTopicsBase {
                     "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Tenant does not exist"),
-            @ApiResponse(responseCode = "409", description = "Partitioned topic is being deleted"),
+            @ApiResponse(responseCode = "409", description = "Partitioned topic is being deleted, or a created"
+                    + " partition refuses a copied subscription, for example because of maxSubscriptionsPerTopic"),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error")
     })
