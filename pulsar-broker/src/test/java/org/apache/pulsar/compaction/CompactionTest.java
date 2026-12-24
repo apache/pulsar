@@ -3181,12 +3181,20 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                     responseGate.set(pulsarTestContext.getMockBookKeeper().addEntryResponseGate());
                     return CompletableFuture.completedFuture(null);
                 });
-        assertThatThrownBy(() -> lateResponseCompactor.compact(topic).get())
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(PulsarClientException.TimeoutException.class);
+        try {
+            assertThatThrownBy(() -> lateResponseCompactor.compact(topic).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(PulsarClientException.TimeoutException.class);
+        } finally {
+            // Always release the gate: left armed on the shared mock BookKeeper, it would hang later tests. It is not
+            // set when the compaction fails before the hook runs.
+            CompletableFuture<Void> gate = responseGate.get();
+            if (gate != null) {
+                gate.complete(null);
+            }
+        }
 
         // The broker finishes the acknowledgment after the compactor gave up, and deletes the previous ledger.
-        responseGate.get().complete(null);
         Awaitility.await().untilAsserted(() ->
                 assertThat(pulsarTestContext.getMockBookKeeper().getLedgerMap()).doesNotContainKey(previousLedger));
 
