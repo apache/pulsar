@@ -630,6 +630,118 @@ public class FunctionConfigUtilsTest {
         );
     }
 
+    private static WindowConfig createSlidingCountWindowConfig() {
+        return new WindowConfig()
+                .setWindowLengthCount(10)
+                .setSlidingIntervalCount(5)
+                .setLateDataTopic("late")
+                .setMaxLagMs(1234L)
+                .setWatermarkEmitIntervalMs(777L)
+                .setTimestampExtractorClassName("x.Extractor");
+    }
+
+    private static WindowConfig createCountWindowConfig(Integer length, Integer slidingInterval) {
+        return new WindowConfig().setWindowLengthCount(length).setSlidingIntervalCount(slidingInterval);
+    }
+
+    private static WindowConfig createDurationWindowConfig(Long length, Long slidingInterval) {
+        return new WindowConfig().setWindowLengthDurationMs(length).setSlidingIntervalDurationMs(slidingInterval);
+    }
+
+    // registered window config, update, expected window config
+    @DataProvider
+    public Object[][] windowConfigUpdates() {
+        return new Object[][] {
+                // settings that are not in the update are kept
+                {createSlidingCountWindowConfig(), new WindowConfig().setWindowLengthCount(20),
+                        createSlidingCountWindowConfig().setWindowLengthCount(20)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setSlidingIntervalCount(2),
+                        createSlidingCountWindowConfig().setSlidingIntervalCount(2)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setLateDataTopic("new-late"),
+                        createSlidingCountWindowConfig().setLateDataTopic("new-late")},
+                {createSlidingCountWindowConfig(), new WindowConfig().setMaxLagMs(0L),
+                        createSlidingCountWindowConfig().setMaxLagMs(0L)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setWatermarkEmitIntervalMs(1L),
+                        createSlidingCountWindowConfig().setWatermarkEmitIntervalMs(1L)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setTimestampExtractorClassName("y.Extractor"),
+                        createSlidingCountWindowConfig().setTimestampExtractorClassName("y.Extractor")},
+                {createDurationWindowConfig(1000L, 500L), createDurationWindowConfig(2000L, null),
+                        createDurationWindowConfig(2000L, 500L)},
+                {createDurationWindowConfig(1000L, 500L), createDurationWindowConfig(null, 200L),
+                        createDurationWindowConfig(1000L, 200L)},
+                // a new sliding interval replaces the one of the other type
+                {createDurationWindowConfig(1000L, null).setSlidingIntervalCount(5),
+                        createDurationWindowConfig(null, 200L), createDurationWindowConfig(1000L, 200L)},
+                // a tumbling window stays a tumbling window
+                {createCountWindowConfig(10, null), createCountWindowConfig(20, null),
+                        createCountWindowConfig(20, 20)},
+                {createDurationWindowConfig(1000L, null), createDurationWindowConfig(2000L, null),
+                        createDurationWindowConfig(2000L, 2000L)},
+                {createCountWindowConfig(10, null), createCountWindowConfig(20, 5), createCountWindowConfig(20, 5)},
+                // the other window type drops the old length and sliding interval
+                {createSlidingCountWindowConfig(), createDurationWindowConfig(1000L, null),
+                        createSlidingCountWindowConfig().setWindowLengthCount(null).setSlidingIntervalCount(null)
+                                .setWindowLengthDurationMs(1000L).setSlidingIntervalDurationMs(1000L)},
+                {createDurationWindowConfig(1000L, 500L), createCountWindowConfig(10, 5),
+                        createCountWindowConfig(10, 5)}
+        };
+    }
+
+    @Test(dataProvider = "windowConfigUpdates")
+    public void testMergeWindowConfig(WindowConfig registered, WindowConfig update, WindowConfig expected) {
+        FunctionConfig existingConfig = registerWindowFunction(registered);
+        FunctionConfig mergedConfig =
+                FunctionConfigUtils.validateUpdate(existingConfig, createWindowConfigUpdate(update));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+
+        FunctionConfigUtils.inferMissingArguments(mergedConfig, false);
+        assertThat(mergedConfig.getWindowConfig()).usingRecursiveComparison()
+                .ignoringFields("actualWindowFunctionClassName", "processingGuarantees").isEqualTo(expected);
+        WindowConfigUtils.validate(mergedConfig.getWindowConfig());
+    }
+
+    @Test
+    public void testMergeUnchangedWindowConfig() {
+        // the worker rejects an update when the merged config equals the existing one
+        FunctionConfig existingConfig = registerWindowFunction(createSlidingCountWindowConfig());
+        assertThat(FunctionConfigUtils.validateUpdate(existingConfig,
+                createWindowConfigUpdate(createSlidingCountWindowConfig()))).isEqualTo(existingConfig);
+
+        FunctionConfig existingTumblingConfig = registerWindowFunction(createCountWindowConfig(10, null));
+        assertThat(FunctionConfigUtils.validateUpdate(existingTumblingConfig,
+                createWindowConfigUpdate(createCountWindowConfig(10, null)))).isEqualTo(existingTumblingConfig);
+    }
+
+    @Test
+    public void testMergeWindowConfigWithBothLengths() {
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(
+                registerWindowFunction(createSlidingCountWindowConfig()),
+                createWindowConfigUpdate(createCountWindowConfig(20, null).setWindowLengthDurationMs(1000L)));
+        assertThatThrownBy(() -> WindowConfigUtils.validate(mergedConfig.getWindowConfig()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Window length for time and count are set");
+    }
+
+    /**
+     * Returns the config that the worker rebuilds from the details it stores when the function is registered.
+     */
+    private FunctionConfig registerWindowFunction(WindowConfig windowConfig) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setClassName(WordCountWindowFunction.class.getName());
+        functionConfig.setWindowConfig(windowConfig);
+        FunctionConfigUtils.inferMissingArguments(functionConfig, false);
+        return FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+    }
+
+    private FunctionConfig createWindowConfigUpdate(WindowConfig windowConfig) {
+        FunctionConfig functionConfig = new FunctionConfig();
+        functionConfig.setTenant("test-tenant");
+        functionConfig.setNamespace("test-namespace");
+        functionConfig.setName("test-function");
+        functionConfig.setWindowConfig(windowConfig);
+        return functionConfig;
+    }
+
     @Test
     public void testMergeDifferentProducerConfig() {
         FunctionConfig functionConfig = createFunctionConfig();

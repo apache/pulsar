@@ -1157,7 +1157,8 @@ public class FunctionConfigUtils {
                     .setResources(ResourceConfigUtils.merge(existingConfig.getResources(), newConfig.getResources()));
         }
         if (newConfig.getWindowConfig() != null) {
-            mergedConfig.setWindowConfig(newConfig.getWindowConfig());
+            mergedConfig.setWindowConfig(
+                    WindowConfigUtils.merge(existingConfig.getWindowConfig(), newConfig.getWindowConfig()));
         }
         if (newConfig.getTimeoutMs() != null) {
             mergedConfig.setTimeoutMs(newConfig.getTimeoutMs());
