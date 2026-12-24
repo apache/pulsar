@@ -67,6 +67,7 @@ import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.PulsarMockReadHandleInterceptor;
 import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.client.api.LastConfirmedAndEntry;
 import org.apache.bookkeeper.client.api.LedgerEntries;
@@ -859,6 +860,7 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
 
     static final class IndexedOffloader extends SeekTestOffloader {
         final AtomicInteger indexLookups = new AtomicInteger();
+        volatile PulsarMockReadHandleInterceptor readInterceptor;
         private final List<Long> offloadedReads = Collections.synchronizedList(new ArrayList<>());
         private final int indexInterval;
 
@@ -886,7 +888,10 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
                 @Override
                 public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
                     offloadedReads.add(firstEntry);
-                    return super.readAsync(firstEntry, lastEntry);
+                    var interceptor = readInterceptor;
+                    var read = super.readAsync(firstEntry, lastEntry);
+                    return interceptor == null ? read : read.thenCompose(data ->
+                            interceptor.interceptReadAsync(ledgerId, firstEntry, lastEntry, data));
                 }
             });
         }
