@@ -1396,6 +1396,60 @@ public class ConsumerImplTest {
         verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
+    @DataProvider
+    public static Object[][] reconnectedBeforeClose() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "reconnectedBeforeClose", timeOut = 30000)
+    public void testCloseFailsSeekThatWaitsForConnection(boolean reconnected) {
+        CompletableFuture<Void> seek = seekWithoutConnection();
+        CompletableFuture<Boolean> lockHeld = seek.handle((ignore, e) -> Thread.holdsLock(consumer));
+        if (reconnected) {
+            // The broker does not answer the close request
+            consumer.setClientCnx(mockConnection(new CompletableFuture<>()));
+        }
+
+        consumer.closeAsync();
+
+        assertFailedWithAlreadyClosed(seek);
+        assertThat(lockHeld).as("callbacks run under the consumer's lock").isCompletedWithValue(false);
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeFailsSeekThatWaitsForConnection() throws Exception {
+        CompletableFuture<Void> seek = seekWithoutConnection();
+        consumer.setClientCnx(mockConnection(CompletableFuture.completedFuture(null)));
+
+        consumer.unsubscribeAsync().get(5, TimeUnit.SECONDS);
+
+        assertFailedWithAlreadyClosed(seek);
+    }
+
+    // Starts a seek whose retry never runs, as when closing the client shuts down the executor.
+    private CompletableFuture<Void> seekWithoutConnection() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        CompletableFuture<Void> seek = consumer.seekAsync(1L);
+        verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+        return seek;
+    }
+
+    private static ClientCnx mockConnection(CompletableFuture<ProducerResponse> response) {
+        ClientCnx cnx = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return response;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        return cnx;
+    }
+
+    private static void assertFailedWithAlreadyClosed(CompletableFuture<Void> seek) {
+        assertThat(seek).isCompletedExceptionally();
+        assertThatThrownBy(seek::join).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
     @Test
     public void testSeekRemovesChunkMappingsOfQueuedMessages() {
         // A reassembled chunked message registers its chunk message IDs in
