@@ -5039,6 +5039,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                         createLedger = true;
                     } else {
                         failedMarkDeletes = drainPendingMarkDeletes();
+                        // Don't leave the abandoned switch as pending: its future is only completed below.
+                        ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
                         completedSwitch = ledgerSwitchFuture;
                     }
                     break;
@@ -5208,6 +5210,32 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
             return State.Deleting;
         });
+    }
+
+    /**
+     * Puts the cursor back into service after its metadata could not be removed, because the cursor still exists then.
+     * A cursor that was closed before its deletion, or whose managed ledger was closed in the meantime, stays closed in
+     * {@link State#DeletingFailed}.
+     *
+     * @param stateBeforeDeletion the state of the cursor before it was moved to {@link State#Deleting}
+     * @return whether the cursor is in service again
+     */
+    boolean reopenAfterFailedDeletion(State stateBeforeDeletion) {
+        synchronized (pendingMarkDeleteOps) {
+            // The managed ledger is marked as closed before it closes its cursors, and closing a cursor takes this
+            // lock: the close either finds the cursor in service or has already skipped it.
+            if (stateBeforeDeletion.isClosed() || ledger.getState() == ManagedLedgerImpl.State.Closed) {
+                state = State.DeletingFailed;
+                return false;
+            }
+            boolean switchingLedger = !ledgerSwitchFuture.isDone()
+                    && ledgerSwitchPhase != LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
+            // Without a switch in progress, the next mark-delete creates a new cursor ledger, as after a recovery.
+            state = switchingLedger ? State.SwitchingLedger : State.NoLedger;
+            // Mark-deletes and flushes that failed during the deletion have not been persisted.
+            isDirty = true;
+            return true;
+        }
     }
 
     /**

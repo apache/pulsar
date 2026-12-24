@@ -1525,13 +1525,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             @Override
             public void operationFailed(MetaStoreException e) {
-                cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
                 cursor.failPendingMarkDeletesOnDelete("Cursor deletion failed");
+                boolean reopened = cursor.reopenAfterFailedDeletion(beforeChangingState);
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
-                // Unload skips normal cursor cleanup in the DeletingFailed state.
-                cursor.closeReadOnlyCursorLedger();
+                if (!reopened) {
+                    // Unload skips normal cursor cleanup in the DeletingFailed state.
+                    cursor.closeReadOnlyCursorLedger();
+                }
                 callback.deleteCursorFailed(e, ctx);
                 deleteFuture.completeExceptionally(e);
             }

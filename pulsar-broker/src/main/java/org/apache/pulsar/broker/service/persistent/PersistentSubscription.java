@@ -1568,6 +1568,10 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
+            if (closeIfConsumersConnected) {
+                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                resumeAfterFence();
+            }
             IS_FENCED_UPDATER.set(this, FALSE);
             logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);

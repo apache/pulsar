@@ -1867,6 +1867,38 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    void testCursorInServiceAfterFailedDeletion() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        ManagedLedger ledger = factory.open("cursor_failed_deletion", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry-1".getBytes(Encoding));
+        Position second = ledger.addEntry("entry-2".getBytes(Encoding));
+        Position third = ledger.addEntry("entry-3".getBytes(Encoding));
+        cursor.markDelete(first);
+
+        metadataStore.failConditional(new MetadataStoreException("error"), (op, path) ->
+                path.equals("/managed-ledgers/cursor_failed_deletion/c1")
+                        && op == FaultInjectionMetadataStore.OperationType.DELETE
+        );
+        expectThrows(ManagedLedgerException.MetaStoreException.class, () -> ledger.deleteCursor("c1"));
+
+        // The cursor still exists: it reads entries, and persists acknowledgments
+        List<Entry> entries = cursor.readEntries(10);
+        assertThat(entries).extracting(Entry::getPosition).contains(second, third);
+        entries.forEach(Entry::release);
+        cursor.markDelete(second);
+        ledger.close();
+
+        ManagedLedger reopened = factory.open("cursor_failed_deletion", config);
+        assertThat(reopened.openCursor("c1").getMarkDeletedPosition()).isEqualTo(second);
+
+        // The deletion can be retried
+        reopened.deleteCursor("c1");
+        assertThat(reopened.getCursors()).isEmpty();
+        reopened.close();
+    }
+
+    @Test(timeOut = 20000)
     void failDuringRecoveryWithEmptyLedger() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor cursor = ledger.openCursor("cursor");
