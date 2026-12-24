@@ -46,6 +46,7 @@ import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.ConflictException;
 import org.apache.pulsar.client.api.Consumer;
@@ -57,8 +58,11 @@ import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.policies.data.TopicType;
+import org.apache.pulsar.compaction.Compactor;
 import org.awaitility.Awaitility;
 import org.eclipse.jetty.http.HttpStatus;
 import org.testng.annotations.DataProvider;
@@ -197,6 +201,51 @@ public class CreateSubscriptionTest extends SharedPulsarBaseTest {
 
         // The subscription exists on partition 0, so only a missing one fails the repair
         admin.topics().deleteSubscription(partition1, "other");
+        admin.topics().updatePartitionedTopic(topic.toString(), 2);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("sub-1");
+    }
+
+    @Test
+    public void createSubscriptionOnPartitionedTopicFailsWhenPartitionCannotBeCreated() throws Exception {
+        TopicName topic = TopicName.get(newTopicName());
+        String partition0 = topic.getPartition(0).toString();
+        String partition1 = topic.getPartition(1).toString();
+        // The partitions of an auto-created partitioned topic are only created when they are used
+        admin.namespaces().setAutoTopicCreation(getNamespace(), AutoTopicCreationOverride.builder()
+                .allowAutoTopicCreation(true)
+                .topicType(TopicType.PARTITIONED.toString())
+                .defaultNumPartitions(2)
+                .build());
+        assertThat(pulsarClient.getPartitionsForTopic(topic.toString(), true).get()).hasSize(2);
+        admin.topics().createSubscription(partition0, "other", MessageId.earliest);
+        admin.namespaces().setMaxTopicsPerNamespace(getNamespace(), 1);
+
+        // The subscriptions of partition 1 can't be listed, because it doesn't exist
+        assertThatThrownBy(() -> admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest))
+                .as("creation of a subscription on a partition that can't be created")
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("Exceed maximum number of topics in namespace");
+
+        admin.namespaces().setMaxTopicsPerNamespace(getNamespace(), 2);
+        admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("sub-1");
+    }
+
+    @Test
+    public void updatePartitionedTopicIgnoresRefusedCompactionSubscription() throws Exception {
+        TopicName topic = TopicName.get(newTopicName());
+        String partition0 = topic.getPartition(0).toString();
+        String partition1 = topic.getPartition(1).toString();
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest);
+        admin.topics().triggerCompaction(partition0);
+        Awaitility.await().untilAsserted(() -> assertThat(admin.topics().compactionStatus(partition0).status)
+                .isEqualTo(LongRunningProcessStatus.Status.SUCCESS));
+        assertThat(admin.topics().getSubscriptions(partition0))
+                .containsExactlyInAnyOrder("sub-1", Compactor.COMPACTION_SUBSCRIPTION);
+        limitSubscriptionsToOne(partition0, partition1);
+
+        // Partition 1 refuses the compaction subscription, but no subscription of a user is missing
         admin.topics().updatePartitionedTopic(topic.toString(), 2);
         assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("sub-1");
     }

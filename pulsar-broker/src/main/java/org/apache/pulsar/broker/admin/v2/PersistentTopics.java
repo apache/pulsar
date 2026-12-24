@@ -1976,6 +1976,8 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Namespace or topic or subscription does not exist"),
             @ApiResponse(responseCode = "405", description = "Not supported for partitioned topics"),
+            @ApiResponse(responseCode = "409", description = "Subscription already exists, or the topic or one of"
+                    + " its partitions refuses it, for example because of maxSubscriptionsPerTopic"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "503", description = "Failed to validate global cluster configuration")})
     public void createSubscription(

@@ -609,7 +609,8 @@ public class PersistentTopicsBase extends AdminResource {
     /**
      * Copies the durable subscriptions of {@code sourcePartition} to {@code targetPartitions}, starting at the
      * earliest position so that messages published before a consumer attaches are not skipped. A subscription
-     * that already exists on a target partition is left as is. Fails if a target partition refuses a subscription.
+     * that already exists on a target partition is left as is. Fails if a target partition refuses a subscription,
+     * except for the compaction subscription: compaction creates it when it runs on the partition.
      */
     private CompletableFuture<Void> copySubscriptionsAsync(PulsarAdmin admin, TopicName sourcePartition,
                                                            List<TopicName> targetPartitions) {
@@ -640,8 +641,10 @@ public class PersistentTopicsBase extends AdminResource {
                                                             .log("Error copying subscription");
                                                     throw FutureUtil.wrapToCompletionException(rc);
                                                 }
-                                                conflicts.computeIfAbsent(targetPartition,
-                                                        __ -> new ConcurrentHashMap<>()).put(entry.getKey(), rc);
+                                                if (!Compactor.COMPACTION_SUBSCRIPTION.equals(entry.getKey())) {
+                                                    conflicts.computeIfAbsent(targetPartition,
+                                                            __ -> new ConcurrentHashMap<>()).put(entry.getKey(), rc);
+                                                }
                                                 return null;
                                             }));
                                 }
@@ -657,13 +660,20 @@ public class PersistentTopicsBase extends AdminResource {
     /**
      * Checks that the partition has the subscriptions whose creation failed with a conflict. The conflict alone
      * doesn't say that the subscription already exists: a partition also answers it when it refuses a new
-     * subscription, for example because of maxSubscriptionsPerTopic. Fails with the conflict of a missing one.
+     * subscription, for example because of maxSubscriptionsPerTopic, or when it can't be created because of
+     * maxTopicsPerNamespace. Fails with the conflict of a missing one.
      *
      * @param conflicts the conflict of each subscription, by subscription name
      */
     private static CompletableFuture<Void> checkSubscriptionsExistAfterConflictAsync(
             PulsarAdmin admin, TopicName partition, Map<String, Throwable> conflicts) {
-        return admin.topics().getSubscriptionsAsync(partition.toString()).thenAccept(subscriptions -> {
+        return admin.topics().getSubscriptionsAsync(partition.toString()).exceptionally(ex -> {
+            if (FutureUtil.unwrapCompletionException(ex) instanceof NotFoundException) {
+                // A partition that doesn't exist has no subscriptions
+                return List.of();
+            }
+            throw FutureUtil.wrapToCompletionException(ex);
+        }).thenAccept(subscriptions -> {
             Set<String> existingSubscriptions = Set.copyOf(subscriptions);
             conflicts.forEach((subscription, conflict) -> {
                 if (!existingSubscriptions.contains(subscription)) {
