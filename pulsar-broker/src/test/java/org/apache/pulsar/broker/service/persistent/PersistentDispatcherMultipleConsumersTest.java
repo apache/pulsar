@@ -413,6 +413,32 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         admin.topics().delete(topicName, false);
     }
 
+    @Test
+    public void testReadBatchSizeRecoversWhenCreatedWithNonPositiveMaxReadBatchSize() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+
+        int originalMaxReadBatchSize = getConfig().getDispatcherMaxReadBatchSize();
+        getConfig().setDispatcherMaxReadBatchSize(0);
+        try {
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    new PersistentDispatcherMultipleConsumers(topic, sub.getCursor(), sub);
+            Assert.assertEquals(dispatcher.readBatchSize, 1);
+
+            // The batch size grows by doubling once the setting is corrected, which can't start from 0.
+            getConfig().setDispatcherMaxReadBatchSize(100);
+            dispatcher.readEntriesComplete(new ArrayList<>(), PersistentDispatcherMultipleConsumers.ReadType.Normal);
+            Assert.assertEquals(dispatcher.readBatchSize, 2);
+        } finally {
+            getConfig().setDispatcherMaxReadBatchSize(originalMaxReadBatchSize);
+        }
+        admin.topics().delete(topicName, false);
+    }
+
     @Test(timeOut = 30 * 1000)
     public void testTopicDeleteIfConsumerSetMismatchConsumerList2() throws Exception {
         final String topicName = newTopicName();

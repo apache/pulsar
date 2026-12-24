@@ -1682,6 +1682,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
     // <-- dispatcher read settings -->
     @FieldContext(
         dynamic = true,
+        minValue = 1,
         category = CATEGORY_SERVER,
         doc = "Max number of entries to read from bookkeeper. By default it is 500 entries."
     )

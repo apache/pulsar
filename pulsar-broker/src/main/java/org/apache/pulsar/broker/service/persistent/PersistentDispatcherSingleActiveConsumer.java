@@ -97,7 +97,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .attr("topic", topic.getName())
                 .attr("subscription", cursor.getName() != null ? Codec.decode(cursor.getName()) : "")
                 .build();
-        this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
+        // readBatchSize grows by doubling, so it could not recover from a non-positive value
+        this.readBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
         this.readFailureBackoff = new DispatcherReadFailureBackoff(serviceConfig);
         this.redeliveryTracker = RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
         this.initializeDispatchRateLimiterIfNeeded();

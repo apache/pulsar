@@ -108,6 +108,34 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
         admin.topics().delete(topicName, false);
     }
 
+    @Test
+    public void testReadBatchSizeRecoversWhenCreatedWithNonPositiveMaxReadBatchSize() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+
+        ServiceConfiguration config = getConfig();
+        int originalMaxReadBatchSize = config.getDispatcherMaxReadBatchSize();
+        config.setDispatcherMaxReadBatchSize(0);
+        try {
+            PersistentDispatcherSingleActiveConsumer dispatcher =
+                    new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                            CommandSubscribe.SubType.Exclusive, 0, topic, sub);
+            Assert.assertEquals(dispatcher.readBatchSize, 1);
+
+            // The batch size grows by doubling once the setting is corrected, which can't start from 0.
+            config.setDispatcherMaxReadBatchSize(100);
+            dispatcher.readEntriesComplete(new ArrayList<>(), mock(Consumer.class), 0, 0, null);
+            Assert.assertEquals(dispatcher.readBatchSize, 2);
+        } finally {
+            config.setDispatcherMaxReadBatchSize(originalMaxReadBatchSize);
+        }
+        admin.topics().delete(topicName, false);
+    }
+
     /**
      * The read-failure backoff settings ({@code dispatcherReadFailureBackoffInitialTimeInMs} and its siblings)
      * are dynamic, but the dispatcher builds its read-failure {@code Backoff} once in its constructor from the

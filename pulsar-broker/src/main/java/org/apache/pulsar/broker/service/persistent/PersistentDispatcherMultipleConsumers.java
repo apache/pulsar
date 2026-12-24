@@ -206,7 +206,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // subscriptionRedeliveryTrackerEnabled is dynamic, so it is checked on every use instead of once here.
         this.redeliveryTracker = new SwitchableRedeliveryTracker(new InMemoryRedeliveryTracker(),
                 serviceConfig::isSubscriptionRedeliveryTrackerEnabled);
-        this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
+        // readBatchSize grows by doubling, so it could not recover from a non-positive value
+        this.readBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
         this.maxReplayPriorityDurationNanos =
                 TimeUnit.MILLISECONDS.toNanos(serviceConfig.getDispatcherMaxReplayPriorityDurationInMillis());
         this.initializeDispatchRateLimiterIfNeeded();
