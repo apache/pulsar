@@ -259,8 +259,9 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                                             MessageIdData messageId, ClientCnx cnx, long consumerEpoch,
                                             boolean isEncrypted) {
 
-        rejectBatchMessageByClosingConsumer(
-                new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(), getPartitionIndex())
+        rejectEntryByClosingConsumer(
+                new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(), getPartitionIndex()),
+                "Batch message"
         );
     }
 
@@ -278,7 +279,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         if (this.isBatch(messageMetadata)) {
             // The caller expects this method to release byteBuf even when it rejects the batch.
             byteBuf.release();
-            rejectBatchMessageByClosingConsumer(messageId);
+            rejectEntryByClosingConsumer(messageId, "Batch message");
         } else {
             super.processPayloadByProcessor(brokerEntryMetadata, messageMetadata, byteBuf, messageId, schema,
                     redeliveryCount, ackSet, consumerEpoch);
@@ -315,20 +316,21 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
             messages.forEach(messageConsumer);
         } else {
             messages.forEach(Message::release);
-            rejectBatchMessageByClosingConsumer(messageId);
+            rejectEntryByClosingConsumer(messageId, "multi-message entry");
         }
     }
 
-    private void rejectBatchMessageByClosingConsumer(MessageIdImpl messageId) {
+    private void rejectEntryByClosingConsumer(MessageIdImpl messageId, String entryType) {
         log.warn().attr("messageId", messageId)
-                .log("Closing consumer - due to unsupported received batch-message with zero receiver queue size");
+                .attr("entryType", entryType)
+                .log("Closing consumer - due to unsupported received entry with zero receiver queue size");
         internalPinnedExecutor.execute(() -> {
             // notify callback with failure result before closing, since closing fails the pending receives
             // with a generic AlreadyClosedException
             notifyPendingReceivedCallback(null,
                     new PulsarClientException.InvalidMessageException(
-                            format("Unsupported Batch message with 0 size receiver queue for [%s]-[%s] ",
-                                    subscription, consumerName)));
+                            format("Unsupported %s with 0 size receiver queue for [%s]-[%s] ",
+                                    entryType, subscription, consumerName)));
             // close connection
             closeAsync();
         });

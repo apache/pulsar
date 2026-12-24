@@ -33,6 +33,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -2169,12 +2170,45 @@ public class ConsumerImplTest {
         }
 
         assertThatThrownBy(() -> receive.get(10, TimeUnit.SECONDS))
-                .hasCauseInstanceOf(PulsarClientException.InvalidMessageException.class);
+                .hasCauseInstanceOf(PulsarClientException.InvalidMessageException.class)
+                .hasMessageContaining("Unsupported multi-message entry");
         assertThat(headersAndPayload.refCnt())
                 .as("the zero queue consumer should release the messages it rejects")
                 .isZero();
         // The permit of the pending receive, but no acknowledgment of the entry
         verify(cnx.ctx(), times(1)).writeAndFlush(any(), any());
+    }
+
+    @Test(timeOut = 30000)
+    public void testZeroQueueConsumerReturnsPermitOfSkippedMessage() {
+        consumerConf.setReceiverQueueSize(0);
+        consumerConf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) {
+                messageConsumer.accept(null);
+            }
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Message<byte[]>> receive = consumer.receiveAsync();
+        verify(cnx.ctx(), timeout(10_000).times(1)).writeAndFlush(any(), any());
+
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis());
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
+                Unpooled.EMPTY_BUFFER);
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, cnx);
+        } finally {
+            // The connection handler releases the frame after messageReceived returns.
+            headersAndPayload.release();
+        }
+
+        // The receive is still pending, so the broker needs another permit to send the next entry
+        verify(cnx.ctx(), timeout(10_000).times(2)).writeAndFlush(any(), any());
+        assertThat(receive).isNotDone();
     }
 
 
