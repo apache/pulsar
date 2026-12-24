@@ -221,6 +221,8 @@ public class BackoffTest {
 
         backoff.reset();
         assertEquals(backoff.next().toMillis(), 1000);
+        // only the second delay after a reset comes from the value that reset() sets
+        assertEquals(backoff.next().toMillis(), 1000);
 
         // the configured value is still reported
         assertEquals(backoff.getInitial(), Duration.ofSeconds(60));
