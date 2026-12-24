@@ -1351,6 +1351,12 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             return;
         }
         Pair<Producer, CompletableFuture<Optional<Long>>> nextWaitingProducer = waitingExclusiveProducers.poll();
+        while (nextWaitingProducer != null && hasStaleTopicEpoch(nextWaitingProducer.getKey())) {
+            // Another producer owned the topic after this one lost it
+            nextWaitingProducer.getValue()
+                    .completeExceptionally(staleTopicEpochException(nextWaitingProducer.getKey()));
+            nextWaitingProducer = waitingExclusiveProducers.poll();
+        }
         if (nextWaitingProducer != null) {
             Producer nextProducer = nextWaitingProducer.getKey();
             CompletableFuture<Optional<Long>> producerFuture = nextWaitingProducer.getValue();
