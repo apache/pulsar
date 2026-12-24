@@ -56,6 +56,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -841,6 +842,55 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         ledger.delete();
     }
 
+    private static class SeekTestOffloader extends MockLedgerOffloader {
+        private final ConcurrentLinkedQueue<MockOffloadReadHandle> copies = new ConcurrentLinkedQueue<>();
+
+        CompletableFuture<ReadHandle> trackCopy(MockOffloadReadHandle copy) {
+            copies.add(copy);
+            return CompletableFuture.completedFuture(copy);
+        }
+
+        @Override
+        public void close() {
+            copies.forEach(handle -> handle.entries.forEach(ByteBuf::release));
+            offloads.values().forEach(handle -> ((MockOffloadReadHandle) handle).entries.forEach(ByteBuf::release));
+        }
+    }
+
+    static final class IndexedOffloader extends SeekTestOffloader {
+        final AtomicInteger indexLookups = new AtomicInteger();
+        private final List<Long> offloadedReads = Collections.synchronizedList(new ArrayList<>());
+        private final int indexInterval;
+
+        IndexedOffloader(int indexInterval) {
+            this.indexInterval = indexInterval;
+        }
+
+        @SneakyThrows
+        @Override
+        public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                           Map<String, String> offloadDriverMetadata) {
+            return trackCopy(new MockOffloadReadHandle(offloads.get(uuid)) {
+                @Override
+                public long getIndexedEntryIdFloor(long entryId) {
+                    indexLookups.incrementAndGet();
+                    return entryId - entryId % indexInterval;
+                }
+
+                @Override
+                public long getIndexedEntryIdCeiling(long entryId) {
+                    long ceiling = entryId + (indexInterval - entryId % indexInterval) % indexInterval;
+                    return ceiling <= getLastAddConfirmed() ? ceiling : -1;
+                }
+
+                @Override
+                public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
+                    offloadedReads.add(firstEntry);
+                    return super.readAsync(firstEntry, lastEntry);
+                }
+            });
+        }
+    }
 
     @DataProvider(name = "positionFinders")
     public Object[][] positionFinders() {
@@ -850,40 +900,16 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
     @Test(dataProvider = "positionFinders")
     public void testFindPositionProbesIndexedEntriesOfOffloadedLedgers(boolean seek) throws Exception {
         final int indexInterval = 10;
-        AtomicInteger indexLookups = new AtomicInteger();
-        List<Long> offloadedReads = Collections.synchronizedList(new ArrayList<>());
-        MockLedgerOffloader offloader = new MockLedgerOffloader() {
-            @SneakyThrows
-            @Override
-            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
-                                                               Map<String, String> offloadDriverMetadata) {
-                return CompletableFuture.completedFuture(new MockOffloadReadHandle(offloads.get(uuid)) {
-                    @Override
-                    public long getIndexedEntryIdFloor(long entryId) {
-                        indexLookups.incrementAndGet();
-                        return entryId - entryId % indexInterval;
-                    }
-
-                    @Override
-                    public long getIndexedEntryIdCeiling(long entryId) {
-                        long ceiling = entryId + (indexInterval - entryId % indexInterval) % indexInterval;
-                        return ceiling <= getLastAddConfirmed() ? ceiling : -1;
-                    }
-
-                    @Override
-                    public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
-                        offloadedReads.add(firstEntry);
-                        return super.readAsync(firstEntry, lastEntry);
-                    }
-                });
-            }
-        };
+        @Cleanup
+        IndexedOffloader offloader = new IndexedOffloader(indexInterval);
+        List<Long> offloadedReads = offloader.offloadedReads;
         ManagedLedgerConfig config = defaultConfig();
         config.setMaxEntriesPerLedger(100);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
         config.setRetentionTime(10, TimeUnit.MINUTES);
         config.setRetentionSizeInMB(10);
         config.setLedgerOffloader(offloader);
+        @Cleanup
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
 
         int numEntries = 250;
@@ -915,7 +941,7 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
             }
             if (target == 1) {
                 // The first search starts with a cold cache. Entry zero alone would prove no index use.
-                assertThat(indexLookups.get()).isPositive();
+                assertThat(offloader.indexLookups.get()).isPositive();
                 assertThat(offloadedReads).anyMatch(id -> id > 0 && id % indexInterval == 0);
             }
             // Only the last steps of the search, around a single data block, read entries that are not indexed:
@@ -924,7 +950,6 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
             assertThat(unindexedReads).as("unindexed offloaded entries read for target %d: %s", target, offloadedReads)
                     .isLessThanOrEqualTo(6);
         }
-        ledger.close();
     }
 
     @DataProvider
@@ -939,16 +964,19 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         AtomicLong secondLedger = new AtomicLong(-1);
         AtomicInteger attempts = new AtomicInteger();
         OffloadReadHandleClosedException closed = new OffloadReadHandleClosedException();
-        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+        @Cleanup
+        MockLedgerOffloader offloader = new SeekTestOffloader() {
+            @SneakyThrows
             @Override
             public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
                                                                Map<String, String> offloadDriverMetadata) {
                 if (ledgerId == secondLedger.get() && attempts.incrementAndGet() <= closedHandles) {
+                    // The spy shares the original offload's buffers and owns no copies.
                     ReadHandle expired = spy(offloads.get(uuid));
                     doReturn(CompletableFuture.failedFuture(closed)).when(expired).readAsync(anyLong(), anyLong());
                     return CompletableFuture.completedFuture(expired);
                 }
-                return super.readOffloaded(ledgerId, uuid, offloadDriverMetadata);
+                return trackCopy(new VerifyClosingReadHandle(offloads.get(uuid)));
             }
         };
         @Cleanup
