@@ -54,6 +54,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import lombok.CustomLog;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ManagedLedgerInfoCallback;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -294,7 +297,8 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "404", description = "Topic doesn't exist"),
             @ApiResponse(responseCode = "409", description = "Already a scalable topic, being created as one, or "
                     + "legacy v4 clients are still connected and force was not set"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")})
+            @ApiResponse(responseCode = "500", description = "Internal server error. If the topic is scalable "
+                    + "by now, migrate it again to terminate the old topics that are still open")})
     public void migrateToScalable(
             @Suspended final AsyncResponse asyncResponse,
             @Parameter(description = "Specify the tenant", required = true)
@@ -346,7 +350,8 @@ public class ScalableTopics extends AdminResource {
      *   <li>take the creation lock of the scalable topic, so no creation of the same topic, on any
      *       broker, can interleave with the steps up to the commit (see
      *       {@link ScalableTopicResources#runWithCreationLock});</li>
-     *   <li>reject if scalable metadata already exists;</li>
+     *   <li>if scalable metadata already exists, skip to the last step when a migration was interrupted
+     *       before it, else reject (see {@link #findUnterminatedLegacyTopicsAsync});</li>
      *   <li>resolve the source topic's existence + partition count;</li>
      *   <li>unless {@code force}, reject if any legacy v4 client is still connected;</li>
      *   <li>build the migrated layout (sealed legacy parents + active children);</li>
@@ -364,22 +369,36 @@ public class ScalableTopics extends AdminResource {
                                                              TopicName persistentBase, boolean force) {
         return resources().runWithCreationLock(scalableName,
                         lock -> createMigratedScalableTopicAsync(scalableName, persistentBase, force, lock))
-                .thenCompose(partitions -> terminateLegacyTopicsAsync(persistentBase, partitions));
+                .exceptionallyCompose(ex -> {
+                    if (!(FutureUtil.unwrapCompletionException(ex)
+                            instanceof MetadataStoreException.AlreadyExistsException)) {
+                        return CompletableFuture.failedFuture(ex);
+                    }
+                    // The scalable topic exists, but its old topics may still be open: an earlier migration was
+                    // interrupted after its commit, or the store retried the commit of this one after its response
+                    // was lost. The migration can't be undone, so finish it, also if v4 clients are connected.
+                    return findUnterminatedLegacyTopicsAsync(scalableName).thenCompose(legacyTopics ->
+                            legacyTopics.isEmpty()
+                                    ? CompletableFuture.failedFuture(ex)
+                                    : CompletableFuture.completedFuture(legacyTopics));
+                })
+                .thenCompose(this::terminateLegacyTopicsAsync);
     }
 
     /**
      * The steps of {@link #doMigrateToScalableAsync} that run under the creation lock of the scalable
-     * topic, up to its creation. Completes with the partition count of the regular topic.
+     * topic, up to its creation. Completes with the old topics, which are left to terminate, or fails with
+     * {@link MetadataStoreException.AlreadyExistsException} if the scalable topic exists.
      */
-    private CompletableFuture<Integer> createMigratedScalableTopicAsync(TopicName scalableName,
-                                                                       TopicName persistentBase, boolean force,
-                                                                       ScalableTopicResources.CreationLock lock) {
+    private CompletableFuture<List<String>> createMigratedScalableTopicAsync(
+            TopicName scalableName, TopicName persistentBase, boolean force,
+            ScalableTopicResources.CreationLock lock) {
         // Read the store, not the cache, which may miss a creation completed on another broker
         // just before the lock was taken.
         return resources().getScalableTopicMetadataAsync(scalableName, true).thenCompose(existing -> {
             if (existing.isPresent()) {
-                throw new RestException(Response.Status.CONFLICT,
-                        "Topic is already scalable: " + scalableName);
+                return CompletableFuture.failedFuture(new MetadataStoreException.AlreadyExistsException(
+                        "Topic is already scalable: " + scalableName));
             }
             return pulsar().getNamespaceService().checkTopicExistsAsync(persistentBase);
         }).thenCompose(existsInfo -> {
@@ -412,8 +431,64 @@ public class ScalableTopics extends AdminResource {
                     .thenCompose(__ -> getAuthorizationService().copyPermissionsAsync(persistentBase, scalableName))
                     .thenCompose(__ -> lock.checkHeld())
                     .thenCompose(__ -> resources().createScalableTopicAsync(scalableName, metadata))
-                    .thenApply(__ -> partitions);
+                    .thenApply(__ -> legacyTopics(metadata));
         });
+    }
+
+    /** The old topics that the sealed legacy segments of a migrated topic wrap. */
+    private static List<String> legacyTopics(ScalableTopicMetadata metadata) {
+        return metadata.getSegments().values().stream()
+                .filter(SegmentInfo::isLegacy)
+                .map(SegmentInfo::legacyTopicName)
+                .toList();
+    }
+
+    /**
+     * The old topics of a scalable topic that are left to terminate, because its migration was interrupted.
+     * Empty if they are all terminated or gone, and for a topic that was created as a scalable topic.
+     */
+    private CompletableFuture<List<String>> findUnterminatedLegacyTopicsAsync(TopicName scalableName) {
+        return resources().getScalableTopicMetadataAsync(scalableName, true).thenCompose(metadata -> {
+            Map<String, CompletableFuture<Boolean>> unterminated = new LinkedHashMap<>();
+            for (String legacyTopic : metadata.map(ScalableTopics::legacyTopics).orElse(List.of())) {
+                unterminated.put(legacyTopic, isUnterminatedAsync(TopicName.get(legacyTopic)));
+            }
+            return FutureUtil.waitForAll(unterminated.values()).thenApply(__ -> unterminated.entrySet().stream()
+                    .filter(entry -> entry.getValue().join())
+                    .map(Map.Entry::getKey)
+                    .toList());
+        });
+    }
+
+    /**
+     * Whether an old topic exists and has no termination stored in the metadata of its managed ledger. The state
+     * in the topic's stats doesn't tell: it's already "Terminated" when a termination failed to be stored, and the
+     * topic accepts messages again once it's reloaded.
+     */
+    private CompletableFuture<Boolean> isUnterminatedAsync(TopicName legacyTopic) {
+        return pulsar().getPulsarResources().getTopicResources().persistentTopicExists(legacyTopic)
+                .thenCompose(exists -> {
+                    if (!exists) {
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    return pulsar().getBrokerService().getManagedLedgerFactoryForTopic(legacyTopic)
+                            .thenCompose(factory -> {
+                                CompletableFuture<Boolean> unterminated = new CompletableFuture<>();
+                                factory.asyncGetManagedLedgerInfo(legacyTopic.getPersistenceNamingEncoding(),
+                                        new ManagedLedgerInfoCallback() {
+                                            @Override
+                                            public void getInfoComplete(ManagedLedgerInfo info, Object ctx) {
+                                                unterminated.complete(info.terminatedPosition == null);
+                                            }
+
+                                            @Override
+                                            public void getInfoFailed(ManagedLedgerException exception, Object ctx) {
+                                                unterminated.completeExceptionally(exception);
+                                            }
+                                        }, null);
+                                return unterminated;
+                            });
+                });
     }
 
     /**
@@ -504,14 +579,12 @@ public class ScalableTopics extends AdminResource {
      * Terminate the old topic(s) so no further v4 writes can land. The terminated topics
      * become the drainable sealed parent segments of the new scalable topic.
      */
-    private CompletableFuture<Void> terminateLegacyTopicsAsync(TopicName persistentBase,
-                                                               int partitions) {
+    private CompletableFuture<Void> terminateLegacyTopicsAsync(List<String> legacyTopics) {
         try {
             var admin = pulsar().getAdminClient();
-            CompletableFuture<?> terminate = partitions > 0
-                    ? admin.topics().terminatePartitionedTopicAsync(persistentBase.toString())
-                    : admin.topics().terminateTopicAsync(persistentBase.toString());
-            return terminate.thenAccept(ignored -> { });
+            return FutureUtil.waitForAll(legacyTopics.stream()
+                    .map(legacyTopic -> admin.topics().terminateTopicAsync(legacyTopic))
+                    .toList());
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
