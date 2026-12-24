@@ -286,7 +286,7 @@ public class ClientConfigurationData implements Serializable, Cloneable {
     @Schema(
             name = "concurrentLookupRequest",
             description = "The number of concurrent lookup requests that can be sent on each broker connection. "
-                    + "Setting a maximum prevents overloading a broker."
+                    + "Setting a maximum prevents overloading a broker. The value must be greater than 0."
     )
     private int concurrentLookupRequest = 5000;
 
