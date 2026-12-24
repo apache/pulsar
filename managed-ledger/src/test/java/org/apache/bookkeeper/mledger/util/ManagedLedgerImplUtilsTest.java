@@ -34,9 +34,7 @@ import java.util.function.Predicate;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.common.concurrent.FutureUtils;
-import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
-import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -117,49 +115,16 @@ public class ManagedLedgerImplUtilsTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
-    public void testGetLastValidPositionSkipsOnlyLostEntries() throws Exception {
-        ManagedLedgerImpl ledger = openLedger("testGetLastValidPositionSkipsOnlyLostEntries", true);
+    public void testGetLastValidPositionFailsOnLostEntryWithAutoSkip() throws Exception {
+        ManagedLedgerImpl ledger = openLedger("testGetLastValidPositionFailsOnLostEntry", true);
         List<Position> positions = addEntries(ledger, 4);
         failReadsFrom(positions.get(2), BKException.Code.NoSuchEntryException);
 
-        assertEquals(getLastValidPosition(ledger, positions.get(3)).get(), positions.get(1));
-    }
-
-    @Test(timeOut = 20000)
-    public void testGetLastValidPositionKeepsReadableEntryThatJoinedFailedRangeRead() throws Exception {
-        ManagedLedgerImpl ledger = openLedger("testGetLastValidPositionJoinsFailedRangeRead", true);
-        ManagedCursor cursor = ledger.openCursor("c1");
-        cursor.setInactive(); // disable caching when adding entries, so that the reads go to storage
-        List<Position> positions = addEntries(ledger, 3);
-        // Hold the range read of the cursor. It fails because the first entry is lost, the others can be read.
-        CompletableFuture<Void> rangeReadStarted = new CompletableFuture<>();
-        CompletableFuture<Void> failRangeRead = new CompletableFuture<>();
-        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
-            if (firstEntry > 0) {
-                return FutureUtils.value(entries);
-            }
-            entries.close();
-            rangeReadStarted.complete(null);
-            return failRangeRead.thenCompose(__ ->
-                    FutureUtils.exception(BKException.create(BKException.Code.NoSuchEntryException)));
-        });
-        cursor.asyncReadEntries(positions.size(), new ReadEntriesCallback() {
-            @Override
-            public void readEntriesComplete(List<Entry> entries, Object ctx) {
-                entries.forEach(Entry::release);
-            }
-
-            @Override
-            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-            }
-        }, null, PositionFactory.LATEST);
-        rangeReadStarted.get();
-
-        // The read of the last entry joins the pending range read, and fails with it
-        CompletableFuture<Position> lastValidPosition = getLastValidPosition(ledger, positions.get(2));
-        failRangeRead.complete(null);
-
-        assertEquals(lastValidPosition.get(), positions.get(2));
+        // A cursor may skip the entries before the lost one too, so they can't be the last valid position
+        ExecutionException e = expectThrows(ExecutionException.class,
+                () -> getLastValidPosition(ledger, positions.get(3)).get());
+        assertTrue(e.getCause() instanceof NonRecoverableLedgerException, "Unexpected failure: " + e.getCause());
+        assertFalse(e.getCause() instanceof LedgerNotExistException, "Unexpected failure: " + e.getCause());
     }
 
     @Test(timeOut = 20000)
