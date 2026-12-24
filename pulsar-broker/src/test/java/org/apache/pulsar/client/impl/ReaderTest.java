@@ -957,6 +957,39 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testHasMessageAvailableWithStartMessageRollback() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName(
+                "persistent://my-property/my-ns/has-message-available-with-rollback");
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        TypedMessageBuilderImpl<String> oldMessage =
+                (TypedMessageBuilderImpl<String>) producer.newMessage().value("old");
+        oldMessage.getMetadataBuilder()
+                .setPublishTime(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(5))
+                .setProducerName(producer.getProducerName())
+                .setReplicatedFrom("us-west1");
+        oldMessage.send();
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                .startMessageFromRollbackDuration(2, TimeUnit.HOURS).create();
+        assertFalse(reader.hasMessageAvailable());
+
+        producer.send("new");
+        assertTrue(reader.hasMessageAvailable());
+        // A reader gets the messages of a topic in order, so "old" would come first if the reader could read it.
+        Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(message.getValue(), "new");
+        assertFalse(reader.hasMessageAvailable());
+
+        @Cleanup
+        Reader<String> readerWithAvailableMessage = pulsarClient.newReader(Schema.STRING).topic(topic)
+                .startMessageFromRollbackDuration(2, TimeUnit.HOURS).create();
+        assertTrue(readerWithAvailableMessage.hasMessageAvailable());
+    }
+
+    @Test
     public void testReaderBuilderStateOnRetryFailure() throws Exception {
         String ns = "my-property/my-ns";
         String topic = "persistent://" + ns + "/testRetryReader";

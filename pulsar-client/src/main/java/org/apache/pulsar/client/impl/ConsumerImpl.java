@@ -1120,9 +1120,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
         }
         // startMessageRollbackDurationInSec should be consider only once when consumer connects to first time
-        long startMessageRollbackDuration = (startMessageRollbackDurationInSec > 0
-                && startMessageId != null
-                && startMessageId.equals(initialStartMessageId)) ? startMessageRollbackDurationInSec : 0;
+        long startMessageRollbackDuration = startsFromRollbackPosition() ? startMessageRollbackDurationInSec : 0;
 
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
         final CompletableFuture<Void> future = new CompletableFuture<>();
@@ -3446,7 +3444,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
-            if (startMessageId == null) {
+            // With a start message rollback, only the broker knows the position to start and startMessageId is a
+            // placeholder, so we have to compare with the mark-delete position. This doesn't apply to a compacted read:
+            // when startMessageId is earliest, the broker starts it from the beginning of the compacted data.
+            if (startMessageId == null || (startsFromRollbackPosition() && !readCompacted)) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,
@@ -3524,6 +3525,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         return booleanFuture;
+    }
+
+    /**
+     * Whether the consumer starts from the position that the broker finds for the start message rollback. This is the
+     * case until {@link #startMessageId} changes from its initial value.
+     */
+    private boolean startsFromRollbackPosition() {
+        MessageIdAdv startMessageId = this.startMessageId;
+        return startMessageRollbackDurationInSec > 0
+                && startMessageId != null
+                && startMessageId.equals(initialStartMessageId);
     }
 
     private void completehasMessageAvailableWithValue(CompletableFuture<Boolean> future, boolean value) {

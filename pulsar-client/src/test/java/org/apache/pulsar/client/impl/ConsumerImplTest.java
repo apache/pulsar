@@ -96,6 +96,7 @@ import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
+import org.apache.pulsar.common.api.proto.CommandGetLastMessageIdResponse;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.MessageIdData;
@@ -1424,6 +1425,39 @@ public class ConsumerImplTest {
         assertThat(consumer.seekAsync(1L)).isCompleted();
 
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
+    }
+
+    @DataProvider
+    public static Object[][] startMessageRollbackPositions() {
+        return new Object[][] {
+                // readCompacted, entry id of the mark-delete position, whether a message is available
+                {false, 10L, false},
+                {false, 9L, true},
+                // The broker starts a compacted read from the beginning of the compacted data, not from the cursor
+                {true, 10L, true},
+        };
+    }
+
+    @Test(dataProvider = "startMessageRollbackPositions")
+    public void testHasMessageAvailableWithStartMessageRollback(boolean readCompacted, long markDeleteEntryId,
+                                                                boolean expected) throws Exception {
+        consumerConf.setSubscriptionMode(SubscriptionMode.NonDurable);
+        consumerConf.setReadCompacted(readCompacted);
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, consumerConf,
+                executorProvider, -1, false, false, new CompletableFuture<>(), MessageId.earliest, Schema.BYTES, null,
+                true, 3600);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        CommandGetLastMessageIdResponse response = new CommandGetLastMessageIdResponse().setRequestId(1);
+        response.setLastMessageId().setLedgerId(5).setEntryId(10);
+        response.setConsumerMarkDeletePosition().setLedgerId(5).setEntryId(markDeleteEntryId);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(response);
+        }).when(cnx).sendGetLastMessageId(any(), anyLong());
+        subscriber.connectionOpened(cnx).join();
+
+        assertThat(subscriber.hasMessageAvailableAsync().get(5, TimeUnit.SECONDS)).isEqualTo(expected);
     }
 
     @Test(invocationTimeOut = 1000)
