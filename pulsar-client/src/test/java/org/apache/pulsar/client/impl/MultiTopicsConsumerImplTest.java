@@ -72,6 +72,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 import lombok.Cleanup;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
@@ -296,6 +297,58 @@ public class MultiTopicsConsumerImplTest {
         // An expired timeout can still run after cleanup cancelled partition updates.
         timeout.task().run(timeout);
         assertNull(parent.getPartitionsAutoUpdateTimeout());
+    }
+
+    @DataProvider(name = "totalReceiverQueueSizes")
+    public Object[][] totalReceiverQueueSizes() {
+        // total across partitions, expected size per partition for 2 partitions, for 4 partitions
+        return new Object[][] {{100, 50, 25}, {3, 1, 1}};
+    }
+
+    @Test(dataProvider = "totalReceiverQueueSizes")
+    public void testReceiverQueueSizeOfPartitionsSubscribedDuringUpdate(int total, int initialSize, int addedSize)
+            throws Exception {
+        String topic = "persistent://public/default/added-partitions";
+        List<String> partitions = IntStream.range(0, 4).mapToObj(i -> topic + "-partition-" + i).toList();
+        String retriedPartition = partitions.get(3);
+        ClientCnx connection = ClientTestFixtures.mockClientCnx();
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(
+                executorProvider, internalExecutor, connection);
+        when(client.getPartitionsForTopic(topic, false))
+                .thenReturn(CompletableFuture.completedFuture(partitions));
+        when(client.getConnection(eq(retriedPartition), anyInt()))
+                .thenReturn(CompletableFuture.failedFuture(
+                        new PulsarClientException.AuthorizationException("lookup denied")))
+                .thenReturn(CompletableFuture.completedFuture(Pair.of(connection, false)));
+
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.getTopicNames().add(topic);
+        conf.setSubscriptionName("subscription");
+        conf.setReceiverQueueSize(1000);
+        conf.setMaxTotalReceiverQueueSizeAcrossPartitions(total);
+        conf.setAutoUpdatePartitions(true);
+        CompletableFuture<Consumer<byte[]>> subscription = new CompletableFuture<>();
+        MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
+                client, conf, executorProvider, subscription, 2, Schema.BYTES, null);
+        try {
+            subscription.get(5, TimeUnit.SECONDS);
+            PartitionsChangedListener listener = parent.topicsPartitionChangedListener;
+
+            listener.onTopicsExtended(List.of(topic)).get(5, TimeUnit.SECONDS);
+            ConsumerImpl<byte[]> failedChild = parent.consumers.get(retriedPartition);
+            assertThat(failedChild.subscribeFuture()).isCompletedExceptionally();
+
+            // The number of partitions is unchanged now, this update only retries the failed subscription.
+            listener.onTopicsExtended(List.of(topic)).get(5, TimeUnit.SECONDS);
+            assertThat(parent.consumers.get(retriedPartition)).isNotSameAs(failedChild);
+
+            assertThat(partitions)
+                    .extracting(partition -> parent.consumers.get(partition).getCurrentReceiverQueueSize())
+                    .as("receiver queue size of each partition")
+                    .containsExactly(initialSize, initialSize, addedSize, addedSize);
+        } finally {
+            parent.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test

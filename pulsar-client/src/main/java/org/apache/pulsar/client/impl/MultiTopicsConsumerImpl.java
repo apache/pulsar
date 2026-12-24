@@ -805,6 +805,16 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         return initInternalConsumerConfig(conf.cloneForTopic(topicName));
     }
 
+    /** The configuration for the partitions of a topic, each with its share of the total receiver queue size. */
+    private ConsumerConfigurationData<T> getPartitionConsumerConfig(String topicName, int numPartitions) {
+        ConsumerConfigurationData<T> partitionConfig = getInternalConsumerConfig(topicName);
+        // Never divide down to 0: the batch receives that read from the partitions are rejected for a queue size of 0.
+        int maxReceiverQueueSizePerPartition =
+                Math.max(1, conf.getMaxTotalReceiverQueueSizeAcrossPartitions() / numPartitions);
+        partitionConfig.setReceiverQueueSize(Math.min(conf.getReceiverQueueSize(), maxReceiverQueueSizePerPartition));
+        return partitionConfig;
+    }
+
     private ConsumerConfigurationData<T> initInternalConsumerConfig(
             ConsumerConfigurationData<T> internalConsumerConfig) {
         internalConsumerConfig.setSubscriptionName(subscription);
@@ -1358,10 +1368,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             }
             allTopicPartitionsNumber.addAndGet(numPartitions);
 
-            int receiverQueueSize = Math.min(conf.getReceiverQueueSize(),
-                conf.getMaxTotalReceiverQueueSizeAcrossPartitions() / numPartitions);
-            ConsumerConfigurationData<T> configurationData = getInternalConsumerConfig(topicName);
-            configurationData.setReceiverQueueSize(receiverQueueSize);
+            ConsumerConfigurationData<T> configurationData = getPartitionConsumerConfig(topicName, numPartitions);
 
             CompletableFuture<List<Integer>> partitionsFuture;
             if (createIfDoesNotExist || !TopicName.get(topicName).isPersistent()) {
@@ -1729,7 +1736,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                                     && existingConsumer.subscribeFuture().isCompletedExceptionally());
                         })
                         .map(partitionName -> subscribePartitionDuringUpdate(
-                                topicName, partitionName, childrenPublished))
+                                topicName, partitionName, currentPartitionNumber, childrenPublished))
                         .collect(Collectors.toList());
                     if (oldPartitionNumber < currentPartitionNumber) {
                         onPartitionsChange(topicName, currentPartitionNumber);
@@ -1779,7 +1786,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     private CompletableFuture<Consumer<T>> subscribePartitionDuringUpdate(
-            String topicName, String partitionName, CompletableFuture<Void> childrenPublished) {
+            String topicName, String partitionName, int numPartitions, CompletableFuture<Void> childrenPublished) {
         CompletableFuture<Void> publication = new CompletableFuture<>();
         synchronized (partitionPublications) {
             if (getState() != State.Ready) {
@@ -1790,7 +1797,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         try {
             int partitionIndex = TopicName.getPartitionIndex(partitionName);
             return addNewConsumerIfNotExists(partitionName,
-                    () -> createInternalConsumer(getInternalConsumerConfig(topicName), partitionName,
+                    () -> createInternalConsumer(getPartitionConsumerConfig(topicName, numPartitions), partitionName,
                             partitionIndex, new CompletableFuture<>(), true, schema), childrenPublished);
         } finally {
             synchronized (partitionPublications) {
