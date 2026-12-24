@@ -38,10 +38,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationDataHttps;
@@ -51,6 +53,7 @@ import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.rest.Topics;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.service.BrokerServiceException.MetadataSessionLostException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -260,6 +263,11 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
     public Object[][] lookupsWithoutBroker() {
         return new Object[][]{
                 {new BrokerServiceException("Fake lookup failure"), 500, "Fake lookup failure"},
+                {new MetadataSessionLostException("Fake lost session"), 503, "Fake lost session"},
+                // The lookup selected this broker, which can't acquire the bundle.
+                {new PulsarServerException("Fake acquire failure",
+                        new CompletionException(new MetadataSessionLostException("Fake lost session"))),
+                        503, "Fake lost session"},
                 // The lookup completes without a broker.
                 {null, 503, "No broker was found available"},
         };

@@ -57,6 +57,7 @@ import org.apache.avro.io.DecoderFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.admin.impl.PersistentTopicsBase;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.broker.lookup.LookupResult;
@@ -453,16 +454,23 @@ public class TopicsBase extends PersistentTopicsBase {
         return true;
     }
 
-    // Answer a lookup that found no broker, with the same status as the topic lookup endpoint for a throttled lookup
-    // and for a lookup without an available broker.
+    // Answer a lookup that found no broker. Like the topic lookup endpoint, answer 503 if the lookup was throttled, if
+    // the broker lost its metadata session, or if no broker is available, so that the client can retry.
     private static RestException toLookupFailure(TopicName topicName, Throwable e) {
         if (e == null) {
             return new RestException(Status.SERVICE_UNAVAILABLE,
                     "No broker was found available for topic " + topicName);
         }
         Throwable cause = FutureUtil.unwrapCompletionException(e);
-        return new RestException(cause instanceof BrokerServiceException.TooManyRequestsException
-                ? Status.SERVICE_UNAVAILABLE : Status.INTERNAL_SERVER_ERROR,
+        if (cause instanceof PulsarServerException
+                && FutureUtil.unwrapCompletionException(cause.getCause())
+                        instanceof BrokerServiceException.MetadataSessionLostException sessionLost) {
+            // The lookup selected this broker, which can't acquire the bundle while its metadata session is lost.
+            cause = sessionLost;
+        }
+        boolean retryable = cause instanceof BrokerServiceException.TooManyRequestsException
+                || cause instanceof BrokerServiceException.MetadataSessionLostException;
+        return new RestException(retryable ? Status.SERVICE_UNAVAILABLE : Status.INTERNAL_SERVER_ERROR,
                 "Fail to look up the owner broker of topic " + topicName + ": " + cause.getMessage());
     }
 
