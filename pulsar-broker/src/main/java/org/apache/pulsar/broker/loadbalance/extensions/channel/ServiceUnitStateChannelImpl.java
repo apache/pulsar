@@ -993,7 +993,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     .onNamespaceBundleOwned(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             lastOwnEventHandledAt = System.currentTimeMillis();
             stateChangeListeners.notify(serviceUnit, data, null);
-            log(null, serviceUnit, data, null);
+            // The leader leaves out the source broker when it gives the bundle of an unfinished transfer back to it.
+            var isGivenBackToSource = data.force() && StringUtils.isBlank(data.sourceBroker());
+            var future = isGivenBackToSource
+                    ? closeHalfClosedTopics(serviceUnit) : CompletableFuture.completedFuture(null);
+            future.whenComplete((__, e) -> log(e, serviceUnit, data, null));
         } else if (isTargetBroker(data.sourceBroker())) {
             var isOrphanCleanup = data.force();
             var isTransfer = isTransferCommand(data) && pulsar.getConfig().isLoadBalancerMultiPhaseBundleUnload();
@@ -1235,6 +1239,27 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                                 .log("Unloaded bundle topics");
                     }
                 });
+    }
+
+    /**
+     * Finishes closing the topics of a bundle that this broker started to transfer and then got back. The first phase
+     * of the transfer left them fenced and their clients connected, so they are unusable until they are closed and
+     * loaded again. That phase has already reported the bundle as unloaded, so this doesn't report it again.
+     */
+    private CompletableFuture<Integer> closeHalfClosedTopics(String serviceUnit) {
+        NamespaceBundle bundle = LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit);
+        // See closeServiceUnit for why the close and the cleanup share one snapshot.
+        Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
+                pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        return pulsar.getBrokerService().unloadServiceUnit(
+                        bundle,
+                        true,
+                        true,
+                        pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
+                        TimeUnit.MILLISECONDS,
+                        topicFutures)
+                .whenComplete((__, ex) ->
+                        pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures));
     }
 
     private CompletableFuture<Void> splitServiceUnit(String serviceUnit, ServiceUnitStateData data) {
