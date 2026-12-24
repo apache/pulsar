@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import com.google.common.collect.Range;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -294,6 +295,89 @@ public class SeekPositionConsumptionTest extends MockedBookKeeperTestCase {
                 .extracting(FutureUtil::unwrapCompletionException)
                 .isInstanceOf(ManagedLedgerException.NoMoreEntriesToReadException.class);
         assertPointReadFails(ledger, resume);
+    }
+
+    @Test(timeOut = 30000)
+    public void seekExcludesTheFirstUnconfirmedAppendAfterRollover() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = open("seek-pending-append");
+        Position tail = ledger.addEntry(new byte[]{90});
+        roll(ledger, tail);
+        Position next = PositionFactory.create(ledger.getCurrentLedger().getId(), 0);
+        CompletableFuture<Void> response = bkc.addEntryResponseGate();
+        var append = cachedExecutor.submit(() -> ledger.addEntry(new byte[]{100}));
+        try {
+            Awaitility.await().until(() -> response.getNumberOfDependents() > 0);
+            assertThat(ledger.getCurrentLedger().getLastAddConfirmed()).isZero();
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(tail);
+            List<Position> probes = new ArrayList<>();
+            Predicate<Entry> reached = entry -> {
+                probes.add(PositionFactory.create(entry.getPosition()));
+                return REACHED.test(entry);
+            };
+            assertThat(ledger.asyncFindSeekPosition(Range.atLeast(next), reached).get(5, TimeUnit.SECONDS))
+                    .isEqualTo(new SeekResult.Empty());
+            assertThat(probes).isEmpty();
+            assertThat(ledger.asyncFindSeekPosition(Range.all(), reached).get(5, TimeUnit.SECONDS))
+                    .isEqualTo(new SeekResult.Exhausted(next, Range.singleton(tail)));
+            assertThat(probes).containsExactly(tail);
+        } finally {
+            response.complete(null);
+        }
+        assertThat(append.get(5, TimeUnit.SECONDS)).isEqualTo(next);
+        assertThat(ledger.asyncFindSeekPosition(Range.atLeast(next), REACHED).get(5, TimeUnit.SECONDS))
+                .isEqualTo(new SeekResult.Matched(next, Range.singleton(next)));
+    }
+
+    @Test(timeOut = 20000)
+    public void continuingAfterAnEmptyPollPreservesTheExclusiveUpperBound() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = open("seek-bounded-poll");
+        Position first = ledger.addEntry(new byte[]{90});
+        Position next = first.getNext();
+        Position end = next.getNext();
+        List<Position> probes = new ArrayList<>();
+        Predicate<Entry> reached = entry -> {
+            probes.add(PositionFactory.create(entry.getPosition()));
+            return REACHED.test(entry);
+        };
+        assertThat(ledger.asyncFindSeekPosition(Range.closedOpen(first, end), reached).get(5, TimeUnit.SECONDS))
+                .isEqualTo(new SeekResult.Exhausted(next, Range.singleton(first)));
+        probes.clear();
+        Range<Position> rest = Range.closedOpen(next, end);
+        assertThat(ledger.asyncFindSeekPosition(rest, reached).get(5, TimeUnit.SECONDS))
+                .isEqualTo(new SeekResult.Empty());
+        assertThat(probes).isEmpty();
+        assertThat(ledger.addEntry(new byte[]{95})).isEqualTo(next);
+        assertThat(ledger.addEntry(new byte[]{100})).isEqualTo(end);
+        assertThat(ledger.asyncFindSeekPosition(rest, reached).get(5, TimeUnit.SECONDS))
+                .isEqualTo(new SeekResult.Exhausted(end, Range.singleton(next)));
+        assertThat(probes).containsExactly(next);
+        assertThat(ledger.asyncFindSeekPosition(Range.atLeast(next), reached).get(5, TimeUnit.SECONDS))
+                .isEqualTo(new SeekResult.Matched(end, Range.closed(next, end)));
+    }
+
+    @Test(timeOut = 20000)
+    public void individualAckAffectsConsumptionButDoesNotHideThePhysicalMatch() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = open("seek-individual-ack");
+        @Cleanup
+        ManagedCursor cursor = ledger.openCursor("reader");
+        Position first = ledger.addEntry(new byte[]{90});
+        ledger.addEntry(new byte[]{95});
+        Position match = ledger.addEntry(new byte[]{100});
+        Position after = ledger.addEntry(new byte[]{105});
+        cursor.delete(match);
+        Position mark = cursor.getMarkDeletedPosition();
+        assertThat(mark).isLessThan(first);
+        assertThat(cursor.isMessageDeleted(match)).isTrue();
+        SeekResult result = ledger.asyncFindSeekPosition(Range.all(), REACHED).get(5, TimeUnit.SECONDS);
+        assertThat(result).isEqualTo(new SeekResult.Matched(match, Range.closed(first, after)));
+        assertThat(readAt(ledger, match).get(5, TimeUnit.SECONDS)).isEqualTo(match);
+        cursor.seek(result.seekPosition().orElseThrow());
+        assertThat(readOne(cursor)).containsExactly(after);
+        assertThat(cursor.isMessageDeleted(match)).isTrue();
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(mark);
     }
 
     private ManagedLedgerImpl open(String name) throws Exception {

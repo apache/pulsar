@@ -50,6 +50,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.EntryReadCountHandler;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.FindPositionException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.FindPositionException.Stage;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlreadyClosedException;
@@ -63,6 +64,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
@@ -838,6 +840,136 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
         complete.accept(late);
         assertThat(failureOf(result, RangeChangedException.class).getRange()).isEqualTo(Range.singleton(first));
         assertThat(refsAtCompletion.get(5, TimeUnit.SECONDS)).isZero();
+    }
+
+    @DataProvider
+    public Object[][] lookupOutcomes() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "lookupOutcomes", timeOut = 20000)
+    public void truncatingDuringIndexLookupInvalidatesTheOldProbe(boolean fail) throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = openWithRollover("seek-truncate-index-" + fail);
+        List<Position> entries = appendSeven(source);
+        Position last = entries.getLast();
+        Position middle = entries.get(3);
+        ManagedLedgerImpl ledger = spy(source);
+        var handle = new CompletableFuture<long[]>();
+        doReturn(handle).when(ledger).getIndexedEntryIdsAround(middle);
+        var firstRead = holdRead(ledger, entries.getFirst());
+        var lastRead = holdRead(ledger, last);
+        Predicate<Entry> reached = entry -> entry.getPosition().equals(last);
+        Range<Position> request = Range.atLeast(entries.getFirst());
+        var result = ledger.asyncFindSeekPosition(request, reached);
+        firstRead.get(5, TimeUnit.SECONDS).accept(entryAt(entries.getFirst()));
+        lastRead.get(5, TimeUnit.SECONDS).accept(entryAt(last));
+        verify(ledger).getIndexedEntryIdsAround(middle);
+        assertThat(result).isNotDone();
+        ledger.asyncTruncate().get(5, TimeUnit.SECONDS);
+        assertThat(ledger.getLedgersInfo()).doesNotContainKey(middle.getLedgerId()).containsKey(last.getLedgerId());
+        var error = new IllegalStateException("lookup failed");
+        if (fail) {
+            handle.completeExceptionally(error);
+        } else {
+            handle.complete(null);
+        }
+        var failure = failureOf(result, RangeChangedException.class);
+        assertThat(failure.getRange()).isEqualTo(request);
+        if (fail) {
+            assertProbeFailure(failure.getCause(), Stage.READ, middle, Range.closed(entries.get(1), last), error);
+        } else {
+            assertThat(failure.getCause()).isNull();
+        }
+        verify(ledger, never()).asyncReadEntry(eq(middle), any(ReadEntryCallback.class), any());
+        assertResult(source.asyncFindSeekPosition(request, reached),
+                new SeekResult.Matched(last, Range.singleton(last)));
+    }
+
+    @Test(timeOut = 20000)
+    public void cancellingDuringRegistrationCancelsOnlyThePrivateLookup() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = open("seek-cancel-registration");
+        List<Position> entries = appendSeven(source);
+        ManagedLedgerImpl ledger = spy(source);
+        var firstRead = holdRead(ledger, entries.getFirst());
+        var lastRead = holdRead(ledger, entries.getLast());
+        var result = ledger.asyncFindSeekPosition(Range.all(), e -> e.getPosition().equals(entries.getLast()));
+        var owned = new CompletableFuture<CompletableFuture<long[]>>();
+        var shared = new CompletableFuture<long[]>() {
+            @Override
+            public CompletableFuture<long[]> copy() {
+                var copy = super.copy();
+                owned.complete(copy);
+                return copy;
+            }
+        };
+        Position middle = entries.get(3);
+        doAnswer(invocation -> {
+            result.cancel(false);
+            return shared;
+        }).when(ledger).getIndexedEntryIdsAround(middle);
+        firstRead.get(5, TimeUnit.SECONDS).accept(entryAt(entries.getFirst()));
+        lastRead.get(5, TimeUnit.SECONDS).accept(entryAt(entries.getLast()));
+        assertThat(result).isCancelled();
+        assertThat(owned.get(5, TimeUnit.SECONDS)).isCancelled();
+        assertThat(shared.complete(null)).isTrue();
+        verify(ledger, never()).asyncReadEntry(eq(middle), any(ReadEntryCallback.class), any());
+    }
+
+    @Test(timeOut = 20000)
+    public void closeDuringAnIndependentFailedMidpointReadPreservesContext() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = open("seek-close-probe");
+        List<Position> entries = appendSeven(source);
+        ManagedLedgerImpl ledger = spy(source);
+        Position middle = entries.get(3);
+        var read = new CompletableFuture<ReadEntryCallback>();
+        doAnswer(invocation -> {
+            read.complete(invocation.getArgument(1));
+            return null;
+        }).when(ledger).asyncReadEntry(eq(middle), any(ReadEntryCallback.class), any());
+        var result = ledger.asyncFindSeekPosition(Range.all(), e -> e.getPosition().equals(entries.getLast()));
+        ReadEntryCallback callback = read.get(5, TimeUnit.SECONDS);
+        ledger.close();
+        var error = new ManagedLedgerException("read failed");
+        callback.readEntryFailed(error, null);
+        var failure = failureOf(result, ManagedLedgerAlreadyClosedException.class);
+        assertThat(failure.getSuppressed()).hasSize(1);
+        assertProbeFailure(failure.getSuppressed()[0], Stage.READ, middle,
+                Range.closed(entries.get(1), entries.getLast()), error);
+    }
+
+    @DataProvider
+    public Object[][] readErrors() {
+        return new Object[][] {
+                {new ManagedLedgerAlreadyClosedException("closed")}, {new ManagedLedgerFencedException()}
+        };
+    }
+
+    @Test(dataProvider = "readErrors", timeOut = 20000)
+    public void readLifecycleExceptionsPropagateWithoutWrapping(ManagedLedgerException error) throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = open("seek-read-" + error.getClass().getSimpleName());
+        Position first = source.addEntry(new byte[]{1});
+        ManagedLedgerImpl ledger = spy(source);
+        doAnswer(invocation -> {
+            ReadEntryCallback callback = invocation.getArgument(1);
+            callback.readEntryFailed(error, invocation.getArgument(2));
+            return null;
+        }).when(ledger).asyncReadEntry(eq(first), any(ReadEntryCallback.class), any());
+        AtomicInteger calls = new AtomicInteger();
+        var result = ledger.asyncFindSeekPosition(Range.all(), entry -> calls.incrementAndGet() > 0);
+        assertThat(failureOf(result, ManagedLedgerException.class)).isSameAs(error);
+        assertThat(calls.get()).isZero();
+    }
+
+    private static List<Position> appendSeven(ManagedLedgerImpl ledger) throws Exception {
+        List<Position> entries = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            entries.add(ledger.addEntry(new byte[]{(byte) i}));
+        }
+        return entries;
     }
 
     private ManagedLedgerImpl open(String name) throws Exception {
