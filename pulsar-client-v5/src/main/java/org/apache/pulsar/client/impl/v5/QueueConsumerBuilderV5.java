@@ -201,7 +201,7 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> processingTimeout(ProcessingTimeoutPolicy policy) {
-        conf.setAckTimeoutMillis(policy.timeout().toMillis());
+        conf.setAckTimeoutMillis(V5Utils.toMillisKeepingPositive(policy.timeout()));
         BackoffPolicy backoff = policy.redeliveryBackoff();
         if (backoff != null) {
             conf.setAckTimeoutRedeliveryBackoff(toRedeliveryBackoff(backoff));
@@ -234,8 +234,8 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
      * accepts a multiplier above 1, so a fixed policy is converted to a constant delay instead.
      */
     private static RedeliveryBackoff toRedeliveryBackoff(BackoffPolicy backoff) {
-        long initialDelayMs = backoff.initialInterval().toMillis();
-        long maxDelayMs = backoff.maxInterval().toMillis();
+        long initialDelayMs = V5Utils.toMillisKeepingPositive(backoff.initialInterval());
+        long maxDelayMs = V5Utils.toMillisKeepingPositive(backoff.maxInterval());
         if (backoff.multiplier() == 1.0) {
             checkArgument(initialDelayMs >= 0, "initialInterval must be >= 0");
             checkArgument(maxDelayMs >= initialDelayMs, "maxInterval must be >= initialInterval");
