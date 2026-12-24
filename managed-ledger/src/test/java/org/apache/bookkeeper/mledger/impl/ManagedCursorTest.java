@@ -6802,6 +6802,68 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 .as("no cursor node is left to reference the retained ledger").isEmpty());
     }
 
+    @DataProvider
+    public Object[][] cursorDeletedDuringPublication() {
+        return new Object[][] {
+                {"before the metadata write is applied", true},
+                {"before the reconciliation read of a failed metadata write", false}
+        };
+    }
+
+    @Test(timeOut = 20000, dataProvider = "cursorDeletedDuringPublication")
+    public void testNewCursorLedgerIsDeletedWhenTheCursorIsDeletedDuringItsPublication(String description,
+            boolean holdWrite) throws Exception {
+        String ledgerName = "cursor_deleted_during_publication_" + holdWrite;
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean interceptNextPut = new AtomicBoolean();
+        AtomicBoolean holdNextGet = new AtomicBoolean();
+        CountDownLatch held = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (!interceptNextPut.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            if (!holdWrite) {
+                holdNextGet.set(true);
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write request timed out"));
+            }
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> expectedVersion = invocation.getArgument(2);
+            held.countDown();
+            return release.thenCompose(ignored -> metadataStore.put(path, value, expectedVersion));
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        doAnswer(invocation -> {
+            if (!holdNextGet.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            held.countDown();
+            return release.thenCompose(ignored -> metadataStore.get(path));
+        }).when(spyStore).get(eq(path));
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        long oldLedger = cursor.getCursorLedger();
+
+        interceptNextPut.set(true);
+        CompletableFuture<Void> publication = createCursorMetadataLedger(cursor);
+        assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(ledgersCreatedSince(ledgersBefore)).as("the old and the new cursor ledger")
+                .hasSize(2).contains(oldLedger);
+
+        ledger.deleteCursor(cursorName);
+        assertThat(metadataStore.exists(path).get(5, TimeUnit.SECONDS)).isFalse();
+        release.complete(null);
+        assertThat(publicationFailure(publication)).isInstanceOf(MetaStoreException.class);
+
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("no ledger of the deleted cursor is left when it is deleted %s", description).isEmpty());
+    }
+
     @Test(timeOut = 20000)
     public void testCursorLedgerPublicationRecoversAfterTheCursorNodeCreationTimestampChanges() throws Exception {
         String ledgerName = "cursor_node_creation_timestamp_changed";
