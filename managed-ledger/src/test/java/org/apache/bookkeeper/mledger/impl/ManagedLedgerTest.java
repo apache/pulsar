@@ -4029,10 +4029,8 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertEquals(length, 0);
     }
 
-    @Test(timeOut = 30000)
-    public void testIndividualAckPreservesGapAcrossLedgerRollover() throws Exception {
-        @Cleanup("shutdown")
-        ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+    private ManagedLedgerFactoryImpl createFactoryWithMockableLedger() throws Exception {
+        return new ManagedLedgerFactoryImpl(metadataStore, bkc) {
             @Override
             protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
                     ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
@@ -4042,6 +4040,12 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                         .defaultAnswer(Mockito.CALLS_REAL_METHODS));
             }
         };
+    }
+
+    @Test(timeOut = 30000)
+    public void testIndividualAckPreservesGapAcrossLedgerRollover() throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = createFactoryWithMockableLedger();
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
                 .setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
         String name = "individual-ack-during-rollover";
@@ -4220,10 +4224,12 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 30000)
     public void testReadDoesNotSkipTailDuringRollover() throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = createFactoryWithMockableLedger();
         @Cleanup
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("read-during-rollover",
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open("read-during-rollover",
                 initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2));
-        ManagedCursor cursor = ledger.openCursor("cursor");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry(new byte[] {1});
         cursor.readEntries(1).forEach(Entry::release);
         Position tail = first.getNext();
@@ -4237,12 +4243,39 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             return invocation.callRealMethod();
         }).doCallRealMethod().when(limit).getEntryId();
 
-        List<Entry> entries = ManagedLedgerUtils.readEntries(cursor, 1, limit).get(10, TimeUnit.SECONDS);
+        // The stale limit can require one retry at the tail. By then the ledger is sealed and its
+        // tail is confirmed, so another retry there would be a continuation without progress.
+        AtomicInteger attempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            OpReadEntry op = invocation.getArgument(0);
+            if (tail.equals(op.readPosition) && attempts.incrementAndGet() > 2) {
+                op.readEntriesFailed(new ManagedLedgerException("Repeated read at " + tail), op.ctx);
+                return null;
+            }
+            return invocation.callRealMethod();
+        }).when(ledger).asyncReadEntries(any(OpReadEntry.class));
+
+        RecordingReadEntriesCallback recording = spy(new RecordingReadEntriesCallback());
         try {
-            assertThat(entries).extracting(Entry::getPosition).containsExactly(tail);
+            cursor.asyncReadEntries(1, recording, null, limit);
+            assertThat(recording.await()).isTrue();
+            assertThat(recording.failure.get()).isNull();
+            assertThat(attempts.get()).as("read attempts at the old tail").isBetween(1, 2);
+            assertThat(recording.entries).extracting(Entry::getPosition).containsExactly(tail);
+        } finally {
+            recording.entries.forEach(Entry::release);
+        }
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        Position next = ledger.addEntry(new byte[] {3});
+        List<Entry> entries = cursor.readEntries(1);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(next);
         } finally {
             entries.forEach(Entry::release);
         }
+        verify(recording).readEntriesComplete(any(), any());
+        verify(recording, never()).readEntriesFailed(any(), any());
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
     }
 
     private static void appendTailAndRollOver(ManagedLedgerImpl ledger, Position tail) throws Exception {
