@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import lombok.Builder;
 import lombok.CustomLog;
@@ -77,6 +78,8 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
     private final Consumer<Throwable> tableViewShutDownListener;
     private final Runnable cancelListener;
     private final Runnable cancelSessionListener;
+    // True from the loss of the metadata store session until it is reestablished
+    private volatile boolean sessionLost;
 
     @Deprecated
     @Builder
@@ -220,6 +223,18 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
     }
 
     public void handleSessionEvent(SessionEvent sessionEvent) {
+        if (sessionEvent == SessionEvent.Reconnected) {
+            // After a lost session, SessionReestablished follows, which refills the view
+            if (!sessionLost) {
+                catchUpAfterReconnection();
+            }
+            return;
+        }
+        if (sessionEvent == SessionEvent.SessionLost) {
+            sessionLost = true;
+        } else if (sessionEvent == SessionEvent.SessionReestablished) {
+            sessionLost = false;
+        }
         if (CollectionUtils.isEmpty(outdatedItemListeners)) {
             log.warn().attr("name", name).attr("event", sessionEvent)
                     .log("Skipped handle metadata store session event because does not set itemOutdatedListeners");
@@ -270,6 +285,22 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
                 return null;
             });
         }
+    }
+
+    /**
+     * Reads all items again, because the metadata store doesn't send the notifications of the changes that were made
+     * while it was disconnected. The items are handled like notified ones, so only the changed ones are reported, to
+     * the tail item listeners.
+     */
+    private void catchUpAfterReconnection() {
+        log.info().attr("name", name).log("Reading all items again after the metadata store reconnected");
+        // Only the view still has the deleted items, and only the store has the created ones
+        data.keySet().forEach(key -> doHandleNotification(getPath(key)));
+        handleExistingLeafs(pathPrefix, pathPrefix, this::doHandleNotification, null, false).exceptionally(ex -> {
+            log.error().attr("name", name).exception(ex)
+                    .log("Failed to read all items again after the metadata store reconnected");
+            return null;
+        });
     }
 
     private void handleTailItem(String key, T val) {
@@ -356,8 +387,9 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
         }
     }
 
-    private CompletableFuture<Void> handleExistingLeafs(String rootPath, String path, @Nullable AtomicLong count,
-                                                        boolean printDetails) {
+    private CompletableFuture<Void> handleExistingLeafs(String rootPath, String path,
+                                                        Function<String, CompletableFuture<Void>> leafHandler,
+                                                        @Nullable AtomicLong count, boolean printDetails) {
         return store.getChildren(path).thenCompose(children -> {
             if (children.isEmpty()) {
                 // Skip root path.
@@ -371,7 +403,7 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
                 if (printDetails) {
                     log.info().attr("path", path).log("Handling existing leaf");
                 }
-                return handleExisting(path);
+                return leafHandler.apply(path);
             } else {
                 // Dir node.
                 // The limitation of max quantity of concurrency reading is not needed, because the metadata store
@@ -382,7 +414,8 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
                 }
                 List<CompletableFuture<Void>> futureList = new ArrayList<>();
                 for (var child : children) {
-                    futureList.add(handleExistingLeafs(rootPath, path + "/" + child, count, printDetails));
+                    futureList.add(handleExistingLeafs(rootPath, path + "/" + child, leafHandler, count,
+                            printDetails));
                 }
                 return FutureUtil.waitForAll(futureList);
             }
@@ -393,7 +426,7 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
      * @param loadedCounter a metric value, to know how many value has been loaded, which is an internal value.
      */
     private CompletableFuture<Void> fillAsync(@Nullable AtomicLong loadedCounter, boolean printDetails) {
-        return handleExistingLeafs(pathPrefix, pathPrefix, loadedCounter, printDetails);
+        return handleExistingLeafs(pathPrefix, pathPrefix, this::handleExisting, loadedCounter, printDetails);
     }
 
 

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -30,13 +31,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -48,11 +52,16 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
+import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.cache.impl.JSONMetadataSerdeSimpleType;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.MetadataStoreFactoryImpl;
 import org.apache.pulsar.metadata.tableview.impl.MetadataStoreTableViewImpl;
 import org.awaitility.Awaitility;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -63,11 +72,13 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
 
     LinkedBlockingDeque<Pair<String, Integer>> tails;
     LinkedBlockingDeque<Pair<String, Integer>> existings;
+    LinkedBlockingDeque<Pair<String, Integer>> outdated;
 
     @BeforeMethod
     void init(){
         tails = new LinkedBlockingDeque<>();
         existings = new LinkedBlockingDeque<>();
+        outdated = new LinkedBlockingDeque<>();
     }
 
     private void tailListener(String k, Integer v){
@@ -76,6 +87,10 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
 
     private void existingListener(String k, Integer v){
         existings.add(Pair.of(k, v));
+    }
+
+    private void outdatedListener(String k, Integer v){
+        outdated.add(Pair.of(k, v));
     }
 
     MetadataStoreTableViewImpl<Integer> createTestTableView(MetadataStore store, String prefix,
@@ -118,6 +133,121 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         //Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(tv.get(path), expected));
     }
 
+    /**
+     * A client that misses the notifications of the changes made while it is disconnected, like a ZooKeeper client that
+     * reconnects with the same session: ZooKeeper doesn't send the events that a persistent watch missed.
+     */
+    private static class DisconnectableMetadataStore extends FaultInjectionMetadataStore {
+        private volatile boolean connected = true;
+
+        DisconnectableMetadataStore(MetadataStore store) {
+            super((MetadataStoreExtended) store);
+        }
+
+        @Override
+        public Runnable registerCancellableListener(Consumer<Notification> listener) {
+            return super.registerCancellableListener(n -> {
+                if (connected) {
+                    listener.accept(n);
+                }
+            });
+        }
+
+        void disconnect() {
+            connected = false;
+            triggerSessionEvent(SessionEvent.ConnectionLost);
+        }
+
+        void reconnect() {
+            connected = true;
+            triggerSessionEvent(SessionEvent.Reconnected);
+        }
+    }
+
+    private MetadataStoreTableViewImpl<Integer> createTestTableView(MetadataStore store, String prefix,
+                                                                    boolean withOutdatedItemListener)
+            throws Exception {
+        var tv = new MetadataStoreTableViewImpl<Integer>(Integer.class, "test", store, prefix, (old, cur) -> true, null,
+                List.of(this::tailListener), List.of(this::existingListener),
+                withOutdatedItemListener ? List.of(this::outdatedListener) : null, true, 5_000, null);
+        tv.start();
+        return tv;
+    }
+
+    @DataProvider
+    public Object[][] withOutdatedItemListener() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "withOutdatedItemListener")
+    public void testChangesMissedWhileDisconnectedAreReportedAfterReconnection(boolean withOutdatedItemListener)
+            throws Exception {
+        String prefix = newKey();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactoryImpl.create("memory:" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        DisconnectableMetadataStore client = new DisconnectableMetadataStore(store);
+        @Cleanup
+        MetadataStoreTableViewImpl<Integer> tv = createTestTableView(client, prefix, withOutdatedItemListener);
+        for (String key : List.of("ns/unchanged", "ns/modified", "ns/deleted")) {
+            tv.put(key, 1).get(5, TimeUnit.SECONDS);
+            assertEquals(tails.poll(5, TimeUnit.SECONDS), Pair.of(key, 1));
+        }
+
+        client.disconnect();
+        // The view's listener is registered before this one, so it has missed all changes once this one gets the last
+        CountDownLatch changesNotified = new CountDownLatch(1);
+        store.registerCancellableListener(n -> {
+            if (n.getPath().equals(prefix + "/other-ns/created")) {
+                changesNotified.countDown();
+            }
+        });
+        // Another client makes the changes
+        store.put(prefix + "/ns/modified", serde.serialize(prefix, 2), Optional.empty()).get(5, TimeUnit.SECONDS);
+        store.delete(prefix + "/ns/deleted", Optional.empty()).get(5, TimeUnit.SECONDS);
+        store.put(prefix + "/other-ns/created", serde.serialize(prefix, 1), Optional.empty())
+                .get(5, TimeUnit.SECONDS);
+        assertThat(changesNotified.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(tails).as("changes reported while disconnected").isEmpty();
+
+        client.reconnect();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(tv.entrySet()).as("items after the reconnection").containsExactlyInAnyOrderElementsOf(
+                    Map.of("ns/unchanged", 1, "ns/modified", 2, "other-ns/created", 1).entrySet());
+            assertThat(tails).as("changes reported after the reconnection").containsExactlyInAnyOrder(
+                    Pair.of("ns/modified", 2), Pair.of("ns/deleted", null), Pair.of("other-ns/created", 1));
+        });
+        tails.clear();
+        assertNextTailItemIsMarker(store, prefix, "marker");
+        assertThat(existings).as("items reported as existing").isEmpty();
+        assertThat(outdated).as("items reported as outdated").isEmpty();
+    }
+
+    @Test
+    public void testItemsAreReportedOnceAfterSessionIsReestablished() throws Exception {
+        String prefix = newKey();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactoryImpl.create("memory:" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        FaultInjectionMetadataStore client = new FaultInjectionMetadataStore((MetadataStoreExtended) store);
+        @Cleanup
+        MetadataStoreTableViewImpl<Integer> tv = createTestTableView(client, prefix, true);
+        tv.put("key", 1).get(5, TimeUnit.SECONDS);
+        assertEquals(tails.poll(5, TimeUnit.SECONDS), Pair.of("key", 1));
+
+        client.triggerSessionEvent(SessionEvent.SessionLost);
+        assertThat(outdated).containsExactly(Pair.of("key", 1));
+        // With a new session, the store sends Reconnected before SessionReestablished, which refills the view
+        client.triggerSessionEvent(SessionEvent.Reconnected);
+        assertNextTailItemIsMarker(store, prefix, "marker");
+        assertThat(tv.get("key")).as("item before the session is reestablished").isNull();
+
+        client.triggerSessionEvent(SessionEvent.SessionReestablished);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(existings).containsExactlyInAnyOrder(Pair.of("key", 1), Pair.of("marker", 0)));
+        assertThat(tv.get("key")).isEqualTo(1);
+        assertThat(tails).as("items reported as changed").isEmpty();
+    }
 
     @Test(dataProvider = "impl")
     public void emptyTableViewTest(String provider, Supplier<String> urlSupplier) throws Exception {
