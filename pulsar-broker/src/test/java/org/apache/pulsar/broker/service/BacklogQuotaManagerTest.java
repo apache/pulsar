@@ -218,6 +218,7 @@ public class BacklogQuotaManagerTest {
     void createNamespaces() throws Exception {
         config.setPreciseTimeBasedBacklogQuotaCheck(false);
         config.setExposeSubscriptionBacklogAgeInPrometheus(false);
+        config.setAutoSkipNonRecoverableData(false);
         createNamespaceForTest("prop/ns-quota");
         createNamespaceForTest("prop/quotahold");
         createNamespaceForTest("prop/quotaholdasync");
@@ -1420,6 +1421,57 @@ public class BacklogQuotaManagerTest {
         assertEquals(stats.getSubscriptions().get(subName2).getMsgBacklog(), 0);
         assertThat(evictionCountMetric("prop/ns-quota", topic1, "time")).isEqualTo(1);
         assertThat(evictionCountMetric("time")).isEqualTo(1);
+    }
+
+    @Test(timeOut = 60000)
+    public void testConsumerBacklogEvictionTimeQuotaPreciseAfterOldestLedgerLost() throws Exception {
+        config.setPreciseTimeBasedBacklogQuotaCheck(true);
+        config.setExposeSubscriptionBacklogAgeInPrometheus(true);
+        config.setAutoSkipNonRecoverableData(true);
+        final String topic = BrokerTestUtil.newUniqueName("persistent://prop/ns-quota/lost-ledger");
+        final String subName = "c1";
+        admin.topics().createNonPartitionedTopic(topic);
+        // No consumer is connected: its reads would skip the lost ledger
+        admin.topics().createSubscription(topic, subName, MessageId.earliest);
+        BackdatingClock clientClock = new BackdatingClock();
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(adminUrl.toString())
+                .statsInterval(0, SECONDS).clock(clientClock).build()) {
+            Producer<byte[]> producer = createProducer(client, topic);
+            // the messages of the first ledger are two hours old, and those of the second one an hour
+            clientClock.setOffset(Duration.ofHours(2));
+            MessageIdAdv lost = null;
+            for (int i = 0; i < MAX_ENTRIES_PER_LEDGER; i++) {
+                lost = (MessageIdAdv) producer.send(new byte[1024]);
+            }
+            clientClock.setOffset(Duration.ofHours(1));
+            MessageIdAdv remaining = (MessageIdAdv) producer.send(new byte[1024]);
+            assertThat(remaining.getLedgerId()).isNotEqualTo(lost.getLedgerId());
+            producer.close();
+            admin.topics().unload(topic);
+            pulsar.getBookKeeperClient().deleteLedger(lost.getLedgerId());
+        }
+
+        // The age is the one of the first message that can be read
+        assertEquals(getTopicStats(topic).getSubscriptions().get(subName).getMsgBacklog(), MAX_ENTRIES_PER_LEDGER + 1);
+        refreshOldestPositionInfo(topic);
+        refreshSubscriptionBacklogAge(topic);
+        TopicStats stats = getTopicStats(topic);
+        long expectedAgeSeconds = Duration.ofHours(1).toSeconds();
+        assertThat(stats.getOldestBacklogMessageAgeSeconds()).isCloseTo(expectedAgeSeconds, within(30L));
+        assertThat(stats.getOldestBacklogMessageSubscriptionName()).isEqualTo(subName);
+        assertThat(stats.getSubscriptions().get(subName).getOldestBacklogMessageAgeSeconds())
+                .isCloseTo(expectedAgeSeconds, within(30L));
+
+        // It exceeds the quota, so that the backlog is evicted
+        admin.namespaces().setBacklogQuota("prop/ns-quota",
+                BacklogQuota.builder()
+                        .limitTime((int) Duration.ofMinutes(30).toSeconds())
+                        .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction)
+                        .build(), message_age);
+        Awaitility.await().pollInterval(100, MILLISECONDS).untilAsserted(() -> {
+            admin.brokers().backlogQuotaCheck();
+            assertEquals(getTopicStats(topic).getSubscriptions().get(subName).getMsgBacklog(), 0);
+        });
     }
 
     @SuppressWarnings("SameParameterValue")

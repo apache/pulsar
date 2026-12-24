@@ -102,6 +102,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.util.Futures;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.mutable.MutableBoolean;
@@ -4589,6 +4590,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     }
 
+    private void clearResultIfNewer(long dataVersion) {
+        TIME_BASED_BACKLOG_QUOTA_CHECK_RESULT_UPDATER.updateAndGet(this,
+                existingResult -> existingResult == null
+                        || ManagedCursorContainer.DataVersion.compareVersions(
+                                dataVersion, existingResult.getDataVersion()) >= 0 ? null : existingResult);
+    }
+
     private void updateSubscriptionResultIfNewer(String subscriptionName, OldestPositionInfo updatedResult) {
         getSubscriptionOldestPositionInfos().compute(subscriptionName,
                 (__, existingResult) -> {
@@ -4708,45 +4716,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                                              long dataVersion,
                                                                              Set<String> failedSubscriptionNames,
                                                                              boolean preciseBacklogQuotaCheck) {
-        Position position = ledger.getNextValidPosition(markDeletePosition);
-        if (position.compareTo(ledger.getLastConfirmedEntry()) > 0) {
-            clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
-            return CompletableFuture.completedFuture(null);
-        }
-
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        ledger.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
-            @Override
-            public void readEntryComplete(Entry entry, Object ctx) {
-                try {
-                    if (isSubscriptionOldPositionInfoReadResultStillValid(
-                            subscriptionName, subscription, cursor, markDeletePosition, dataVersion,
-                            preciseBacklogQuotaCheck)) {
-                        updateSubscriptionResultIfNewer(subscriptionName,
-                                new OldestPositionInfo(
-                                        markDeletePosition,
-                                        cursor.getName(),
-                                        entry.getEntryTimestamp(),
-                                        dataVersion));
-                    }
-                    future.complete(null);
-                } catch (Exception e) {
-                    failedSubscriptionNames.add(subscriptionName);
-                    clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
-                    future.complete(null);
-                } finally {
-                    entry.release();
-                }
-            }
-
-            @Override
-            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                failedSubscriptionNames.add(subscriptionName);
+        return ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger, markDeletePosition).thenAccept(timestamp -> {
+            if (timestamp.isEmpty()) {
                 clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
-                future.complete(null);
+            } else if (isSubscriptionOldPositionInfoReadResultStillValid(
+                    subscriptionName, subscription, cursor, markDeletePosition, dataVersion,
+                    preciseBacklogQuotaCheck)) {
+                updateSubscriptionResultIfNewer(subscriptionName,
+                        new OldestPositionInfo(
+                                markDeletePosition,
+                                cursor.getName(),
+                                timestamp.getAsLong(),
+                                dataVersion));
             }
-        }, null);
-        return future;
+        }).exceptionally(e -> {
+            failedSubscriptionNames.add(subscriptionName);
+            clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
+            return null;
+        });
     }
 
     private boolean isSubscriptionOldPositionInfoReadResultStillValid(String subscriptionName,
@@ -4841,52 +4828,36 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return CompletableFuture.completedFuture(null);
         }
         if (preciseTimeBasedBacklogQuotaCheck) {
-            CompletableFuture<Void> future = new CompletableFuture<>();
             // Check if first unconsumed message(first message after mark delete position)
             // for slowest cursor's has expired.
-            Position position = ledger.getNextValidPosition(oldestMarkDeletePosition);
-            ledger.asyncReadEntry(position,
-                    new AsyncCallbacks.ReadEntryCallback() {
-                        @Override
-                        public void readEntryComplete(Entry entry, Object ctx) {
-                            try {
-                                long entryTimestamp = entry.getEntryTimestamp();
-                                updateResultIfNewer(
-                                        new OldestPositionInfo(
-                                                oldestMarkDeleteCursorInfo.getPosition(),
-                                                oldestMarkDeleteCursorInfo.getCursor().getName(),
-                                                entryTimestamp,
-                                                oldestMarkDeleteCursorInfo.getVersion()));
-                                log.debug()
-                                        .attr("name", oldestMarkDeleteCursorInfo.getCursor().getName())
-                                        .attr("position", position)
-                                        .attr("oldestMarkDeletePosition", oldestMarkDeletePosition)
-                                        .attr("entryTimestamp", entryTimestamp)
-                                        .log("Precise based update oldest position info. "
-                                                + "Oldest unacked entry read from BK. "
-                                                + "Oldest entry in cursor's backlog:. "
-                                                        + "Oldest mark-delete position:. "
-                                                        + "EntryTimestamp");
-                                future.complete(null);
-                            } catch (Exception e) {
-                                log.error()
-                                        .exceptionMessage(e)
-                                        .log("Error deserializing message for update old position");
-                                future.completeExceptionally(e);
-                            } finally {
-                                entry.release();
-                            }
+            return ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger, oldestMarkDeletePosition)
+                    .thenAccept(timestamp -> {
+                        if (timestamp.isEmpty()) {
+                            clearResultIfNewer(oldestMarkDeleteCursorInfo.getVersion());
+                            return;
                         }
-
-                        @Override
-                        public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                        long entryTimestamp = timestamp.getAsLong();
+                        updateResultIfNewer(
+                                new OldestPositionInfo(
+                                        oldestMarkDeleteCursorInfo.getPosition(),
+                                        oldestMarkDeleteCursorInfo.getCursor().getName(),
+                                        entryTimestamp,
+                                        oldestMarkDeleteCursorInfo.getVersion()));
+                        log.debug()
+                                .attr("name", oldestMarkDeleteCursorInfo.getCursor().getName())
+                                .attr("oldestMarkDeletePosition", oldestMarkDeletePosition)
+                                .attr("entryTimestamp", entryTimestamp)
+                                .log("Precise based update oldest position info. "
+                                        + "Oldest unacked entry read from BK. "
+                                        + "Oldest mark-delete position:. "
+                                        + "EntryTimestamp");
+                    }).whenComplete((__, e) -> {
+                        if (e != null) {
                             log.error()
-                                    .exceptionMessage(exception)
+                                    .exceptionMessage(e)
                                     .log("Error reading entry for precise update old position");
-                            future.completeExceptionally(exception);
                         }
-                    }, null);
-            return future;
+                    });
         } else {
             try {
                 EstimateTimeBasedBacklogQuotaCheckResult checkResult =

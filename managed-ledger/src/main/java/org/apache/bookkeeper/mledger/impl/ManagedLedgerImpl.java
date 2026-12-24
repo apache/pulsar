@@ -1723,46 +1723,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private CompletableFuture<Long> getEarliestMessagePublishTimeOfPos(Position pos) {
-        CompletableFuture<Long> future = new CompletableFuture<>();
         if (pos == null) {
-            future.complete(0L);
-            return future;
+            return CompletableFuture.completedFuture(0L);
         }
-        Position nextPos = getNextValidPosition(pos);
-
-        if (nextPos.compareTo(lastConfirmedEntry) > 0) {
-            return CompletableFuture.completedFuture(-1L);
-        }
-
-        asyncReadEntry(nextPos, new ReadEntryCallback() {
-            @Override
-            public void readEntryComplete(Entry entry, Object ctx) {
-                try {
-                    long entryTimestamp = entry.getEntryTimestamp();
-                    future.complete(entryTimestamp);
-                } catch (Exception e) {
-                    log.error().attr("position", nextPos).exception(e)
-                            .log("Error deserializing message for message position");
-                    future.completeExceptionally(e);
-                } finally {
-                    entry.release();
-                }
-            }
-
-            @Override
-            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                log.error().attr("position", nextPos).exception(exception).log("Error read entry for position");
-                future.completeExceptionally(exception);
-            }
-
-            @Override
-            public String toString() {
-                return String.format("ML [%s] get earliest message publish time of pos",
-                        ManagedLedgerImpl.this.name);
-            }
-        }, null);
-
-        return future;
+        return ManagedLedgerUtils.readFirstEntryTimestampAfter(this, pos)
+                .thenApply(timestamp -> timestamp.orElse(-1L))
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.error().attr("markDeletedPosition", pos).exception(ex)
+                                .log("Error reading the first entry after the mark-delete position");
+                    }
+                });
     }
 
     /**
