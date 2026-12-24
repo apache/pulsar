@@ -42,6 +42,13 @@ public class BundleData implements Comparable<BundleData> {
     public BundleData() {
     }
 
+    /** Snapshot both moving averages before handing the data to an asynchronous metadata write. */
+    public BundleData(BundleData source) {
+        shortTermData = source.shortTermData == null ? null : new TimeAverageMessageData(source.shortTermData);
+        longTermData = source.longTermData == null ? null : new TimeAverageMessageData(source.longTermData);
+        topics = source.topics;
+    }
+
     /**
      * Initialize the bundle data.
      *

@@ -40,7 +40,7 @@ import org.apache.pulsar.common.util.FutureUtil;
 class OpFindNewest implements ReadEntryCallback {
     private final ManagedCursorImpl cursor;
     private final ManagedLedgerImpl ledger;
-    private final Position startPosition;
+    private final Position endPosition;
     private final FindEntryCallback callback;
     private final Predicate<Entry> condition;
     private final Object ctx;
@@ -53,40 +53,44 @@ class OpFindNewest implements ReadEntryCallback {
     long min;
     long max;
     long mid;
+    // A successful probe after a gap advances the lower bound by the skipped entries as well.
+    private long skippedEntries;
     Position lastMatchedPosition = null;
     State state;
 
-    public OpFindNewest(ManagedCursorImpl cursor, Position startPosition, Predicate<Entry> condition,
-            long numberOfEntries, FindEntryCallback callback, Object ctx) {
+    OpFindNewest(ManagedLedgerImpl ledger, Position startPosition, Predicate<Entry> condition,
+                 long lastOffset, FindEntryCallback callback, Object ctx) {
+        this(ledger, null, startPosition, getSearchEnd(ledger, null),
+                condition, lastOffset, callback, ctx);
+    }
+
+    OpFindNewest(ManagedLedgerImpl ledger, ManagedCursorImpl cursor, Position startPosition, Position endPosition,
+                 Predicate<Entry> condition, long lastOffset, FindEntryCallback callback, Object ctx) {
         this.cursor = cursor;
-        this.ledger = cursor.ledger;
-        this.startPosition = startPosition;
+        this.ledger = ledger;
+        this.endPosition = endPosition;
         this.callback = new OnceFindEntryCallback(callback);
         this.condition = condition;
         this.ctx = ctx;
-
-        this.min = 0;
-        this.max = numberOfEntries;
-        this.mid = mid();
-
+        this.max = lastOffset;
         this.searchPosition = startPosition;
         this.state = State.checkFirst;
     }
 
-    public OpFindNewest(ManagedLedgerImpl ledger, Position startPosition, Predicate<Entry> condition,
-                        long numberOfEntries, FindEntryCallback callback, Object ctx) {
-        this.cursor = null;
-        this.ledger = ledger;
-        this.startPosition = startPosition;
-        this.callback = new OnceFindEntryCallback(callback);
-        this.condition = condition;
-        this.ctx = ctx;
-
-        this.min = 0;
-        this.max = numberOfEntries;
-
-        this.searchPosition = startPosition;
-        this.state = State.checkFirst;
+    // Resolve the inclusive bound once. It can point to an empty successor or beyond a closed ledger.
+    static Position getSearchEnd(ManagedLedgerImpl ledger, Position end) {
+        Position last = ledger.getLastPosition();
+        Position bound = end == null || end.compareTo(last) > 0 ? last : end;
+        if (bound.getEntryId() >= 0) {
+            if (bound.getLedgerId() == last.getLedgerId()) {
+                return bound;
+            }
+            var info = ledger.getLedgersInfo().get(bound.getLedgerId());
+            if (info != null && info.getEntries() > 0) {
+                return PositionFactory.create(bound.getLedgerId(), Math.min(bound.getEntryId(), info.getEntries() - 1));
+            }
+        }
+        return ledger.getPreviousPosition(PositionFactory.create(bound.getLedgerId(), -1));
     }
 
     @Override
@@ -102,17 +106,13 @@ class OpFindNewest implements ReadEntryCallback {
                 return;
             } else {
                 lastMatchedPosition = position;
-                // check last entry
-                state = State.checkLast;
-                searchPosition = ledger.getPositionAfterN(searchPosition, max, PositionBound.startExcluded);
-                Position lastPosition = ledger.getLastPosition();
-                if (lastPosition.compareTo(searchPosition) < 0) {
-                    log.debug().attr("firstPosition", position)
-                            .attr("expectedLastPosition", searchPosition)
-                            .attr("actualLastPosition", lastPosition)
-                            .log("First position matches, but moving to lastPos");
-                    searchPosition = lastPosition;
+                if (position.compareTo(endPosition) >= 0) {
+                    callback.findEntryComplete(position, this.ctx);
+                    return;
                 }
+                // A prefix may have been trimmed since the first read. Keep the absolute search bound.
+                state = State.checkLast;
+                searchPosition = endPosition;
                 find();
             }
             break;
@@ -123,24 +123,15 @@ class OpFindNewest implements ReadEntryCallback {
             } else {
                 // start binary search
                 state = State.searching;
-                this.mid = mid();
                 moveToMidAndFind();
             }
             break;
         case searching:
             if (condition.test(entry)) {
-                // mid - last
                 lastMatchedPosition = position;
-                min = mid;
+                min = mid + skippedEntries;
             } else {
-                // start - mid
                 max = mid - 1;
-            }
-            this.mid = mid();
-
-            if (max <= min) {
-                callback.findEntryComplete(lastMatchedPosition, OpFindNewest.this.ctx);
-                return;
             }
             moveToMidAndFind();
         }
@@ -178,21 +169,19 @@ class OpFindNewest implements ReadEntryCallback {
                         return;
                     }
                 } else if (state == State.searching) {
-                    // In searching state, if we failed to read the mid entry, try next valid position
-                    Position nextPosition = findNextValidPosition(searchPosition, exception);
-                    if (nextPosition != null && nextPosition.getEntryId() != -1) {
-                        searchPosition = nextPosition;
-                        find();
-                        return;
-                    } else {
-                        // If we can't find next valid position, try previous valid position
-                        Position prevPosition = findPreviousValidPosition(searchPosition, exception);
-                        if (prevPosition != null && prevPosition.getEntryId() != -1) {
-                            searchPosition = prevPosition;
+                    // Only probe forward across a gap. Going back to a failed entry can loop forever.
+                    Position next = findNextValidPosition(searchPosition, exception);
+                    if (next != null) {
+                        skippedEntries += ledger.getNumberOfEntries(Range.closedOpen(searchPosition, next));
+                        if (skippedEntries <= max - mid) {
+                            searchPosition = next;
                             find();
                             return;
                         }
                     }
+                    max = mid - 1;
+                    moveToMidAndFind();
+                    return;
                 }
 
                 // If don't find any entry, return the last matched position
@@ -220,14 +209,7 @@ class OpFindNewest implements ReadEntryCallback {
         } else {
             prevPosition = ledger.getPreviousPosition(searchPosition);
         }
-        if (prevPosition.getEntryId() != -1) {
-            var minPosition = ledger.getPositionAfterN(startPosition, min, PositionBound.startExcluded);
-            if (minPosition.compareTo(prevPosition) > 0) {
-                // If the previous position is out of the min position, an invalid position is returned
-                prevPosition = null;
-            }
-        }
-        return prevPosition;
+        return prevPosition.compareTo(lastMatchedPosition) > 0 ? prevPosition : null;
     }
 
     private Position findNextValidPosition(Position searchPosition, Exception exception) {
@@ -235,23 +217,16 @@ class OpFindNewest implements ReadEntryCallback {
         if (exception instanceof ManagedLedgerException.LedgerNotExistException) {
             Long nextLedgerId = ledger.getNextValidLedger(searchPosition.getLedgerId());
             if (nextLedgerId != null) {
-                Boolean nonEmptyLedger = ledger.getOptionalLedgerInfo(nextLedgerId)
-                    .map(ledgerInfo -> ledgerInfo.getEntries() > 0)
-                    .orElse(false);
-                if (nonEmptyLedger) {
-                    nextPosition = PositionFactory.create(nextLedgerId, 0);
-                }
+                // The open ledger's confirmed entries are not reflected in its stored LedgerInfo yet.
+                nextPosition = ledger.getNextValidPosition(PositionFactory.create(nextLedgerId, -1));
             }
         } else {
             nextPosition = ledger.getNextValidPosition(searchPosition);
         }
 
-        if (nextPosition != null) {
-            var maxPosition = ledger.getPositionAfterN(startPosition, max, PositionBound.startExcluded);
-            if (maxPosition.compareTo(nextPosition) < 0) {
-                // If the next position is out of the max position, an invalid position is returned
-                nextPosition = null;
-            }
+        if (nextPosition == null || nextPosition.compareTo(searchPosition) <= 0
+                || nextPosition.compareTo(endPosition) > 0) {
+            return null;
         }
         return nextPosition;
     }
@@ -278,7 +253,21 @@ class OpFindNewest implements ReadEntryCallback {
      * between {@link #min} (excluded) and {@link #max} keeps discarding at least a quarter of it with each probe.
      */
     private void moveToMidAndFind() {
-        Position midPosition = ledger.getPositionAfterN(startPosition, mid, PositionBound.startExcluded);
+        skippedEntries = 0;
+        while (max > min) {
+            mid = mid();
+            Position position = ledger.getPositionAfterN(lastMatchedPosition, mid - min, PositionBound.startExcluded);
+            // Trimming can shift a probe to or beyond the end we already checked.
+            if (position.compareTo(lastMatchedPosition) > 0 && position.compareTo(endPosition) < 0) {
+                findAtOrNear(position);
+                return;
+            }
+            max = mid - 1;
+        }
+        callback.findEntryComplete(lastMatchedPosition, ctx);
+    }
+
+    private void findAtOrNear(Position midPosition) {
         if (!hasMoreEntries(midPosition)) {
             // Completes the search without reading, and without opening the read handle of the ledger
             searchPosition = midPosition;
@@ -325,14 +314,23 @@ class OpFindNewest implements ReadEntryCallback {
 
     private void moveToIndexedEntry(Position midPosition, long floorEntryId, long ceilingEntryId) {
         if (mid >= max) {
-            // "midPosition" may have been clamped to the last position, so it may not be the entry at "mid", which
-            // the shifts below assume. Below "max", it is always the entry at "mid".
+            // Keep the final probe at its computed position.
             return;
         }
         long midEntryId = midPosition.getEntryId();
         // Entries of a ledger are contiguous, so the offset from the start position shifts by the same amount
         long lowestMid = Math.max(min + 1, min + (mid - min) / 2);
         long highestMid = mid + (max - mid) / 2;
+        // A clamped midpoint can be closer to a boundary than its offset suggests.
+        // Exclude out-of-range entries before choosing the nearest index.
+        if (midPosition.getLedgerId() == lastMatchedPosition.getLedgerId()
+                && floorEntryId <= lastMatchedPosition.getEntryId()) {
+            floorEntryId = -1;
+        }
+        if (midPosition.getLedgerId() == endPosition.getLedgerId()
+                && ceilingEntryId >= endPosition.getEntryId()) {
+            ceilingEntryId = -1;
+        }
         long bestEntryId = selectIndexedEntry(midEntryId, floorEntryId, ceilingEntryId,
                 mid - lowestMid, highestMid - mid);
         if (bestEntryId != midEntryId) {
