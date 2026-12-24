@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.ServerCnx;
@@ -220,19 +221,25 @@ public class ScalableTopicsWatcherSessionReconnectTest {
     public void listingOfAnEarlierReconnectionIsIgnored() throws Exception {
         create(DELETED, Map.of());
         start();
+        // The first listing has read the store: it has the deleted topic, but not the created one.
         resources.holdListings = true;
         reconnect(SessionEvent.Reconnected);
         resources.awaitHeldListings(1);
+        create(CREATED, Map.of());
+        awaitClientView(DELETED, CREATED);
 
         store.disconnect();
         delete(DELETED);
-        create(CREATED, Map.of());
-        resources.holdListings = false;
         reconnect(SessionEvent.SessionReestablished);
-        awaitClientView(CREATED);
+        resources.awaitHeldListings(2);
+
+        // Applying the first listing now would remove the created topic.
         resources.releaseListing();
         runScheduled();
+        assertClientView(DELETED, CREATED);
 
+        resources.releaseListing();
+        runScheduled();
         assertClientView(CREATED);
     }
 
@@ -255,17 +262,27 @@ public class ScalableTopicsWatcherSessionReconnectTest {
     public void nodeWithoutRecordIsNotSent() throws Exception {
         start();
 
-        // What a write under a deleted topic leaves.
         store.disconnect();
-        store.put(resources.topicPath(DELETED), new byte[0], Optional.empty()).get(10, TimeUnit.SECONDS);
+        createNodeWithoutRecord(DELETED);
         create(CREATED, Map.of());
-        resources.holdReads = true;
         reconnect(SessionEvent.Reconnected);
-        resources.awaitHeldReads(2);
-        resources.releaseReads();
-        runScheduled();
 
-        assertClientView(CREATED);
+        awaitClientView(CREATED);
+    }
+
+    @Test(dataProvider = "reconnections")
+    public void deletedTopicThatLeftANodeWithoutRecordIsRemoved(SessionEvent reconnection) throws Exception {
+        create(KEPT, Map.of());
+        create(DELETED, Map.of());
+        start();
+        assertClientView(KEPT, DELETED);
+
+        store.disconnect();
+        delete(DELETED);
+        createNodeWithoutRecord(DELETED);
+        reconnect(reconnection);
+
+        awaitClientView(KEPT);
     }
 
     private ScalableTopicsWatcherSession newSession(Map<String, String> propertyFilters) {
@@ -279,6 +296,12 @@ public class ScalableTopicsWatcherSessionReconnectTest {
     private void create(TopicName topic, Map<String, String> properties) throws Exception {
         resources.createScalableTopicAsync(topic, ScalableTopicMetadata.builder().properties(properties).build())
                 .get(10, TimeUnit.SECONDS);
+        awaitNotification(NotificationType.Created, topic);
+    }
+
+    /** What a write under a topic that is being deleted can leave. */
+    private void createNodeWithoutRecord(TopicName topic) throws Exception {
+        store.put(resources.topicPath(topic), new byte[0], Optional.empty()).get(10, TimeUnit.SECONDS);
         awaitNotification(NotificationType.Created, topic);
     }
 
@@ -406,12 +429,20 @@ public class ScalableTopicsWatcherSessionReconnectTest {
         @Override
         public CompletableFuture<List<String>> findScalableTopicsByPropertiesAsync(NamespaceName ns,
                                                                                    Map<String, String> filters) {
+            return list(() -> super.findScalableTopicsByPropertiesAsync(ns, filters));
+        }
+
+        @Override
+        public CompletableFuture<List<String>> listScalableTopicsWithRecordAsync(NamespaceName ns) {
+            return list(() -> super.listScalableTopicsWithRecordAsync(ns));
+        }
+
+        private CompletableFuture<List<String>> list(Supplier<CompletableFuture<List<String>>> listing) {
             if (listingFailures > 0) {
                 listingFailures--;
                 return CompletableFuture.failedFuture(new MetadataStoreException("injected failure"));
             }
-            CompletableFuture<List<String>> listing = super.findScalableTopicsByPropertiesAsync(ns, filters);
-            return holdListings ? hold(listings, listing) : listing;
+            return holdListings ? hold(listings, listing.get()) : listing.get();
         }
     }
 }

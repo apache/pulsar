@@ -369,14 +369,18 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
             resyncId = ++lastResyncId;
             changedDuringResync = new HashSet<>();
         }
-        resources.findScalableTopicsByPropertiesAsync(namespace, propertyFilters)
-                .whenComplete((listedTopics, ex) -> {
-                    if (ex != null) {
-                        retryResync(resyncId, retryBackoff, ex);
-                    } else {
-                        applyResync(resyncId, listedTopics);
-                    }
-                });
+        // A topic deleted meanwhile can have left a node that holds no record. Without filters,
+        // findScalableTopicsByPropertiesAsync lists such nodes too.
+        CompletableFuture<List<String>> listing = propertyFilters.isEmpty()
+                ? resources.listScalableTopicsWithRecordAsync(namespace)
+                : resources.findScalableTopicsByPropertiesAsync(namespace, propertyFilters);
+        listing.whenComplete((listedTopics, ex) -> {
+            if (ex != null) {
+                retryResync(resyncId, retryBackoff, ex);
+            } else {
+                applyResync(resyncId, listedTopics);
+            }
+        });
     }
 
     private void retryResync(long resyncId, Backoff retryBackoff, Throwable ex) {
@@ -395,7 +399,6 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
 
     private void applyResync(long resyncId, List<String> listedTopics) {
         Set<String> listed = new HashSet<>(listedTopics);
-        List<String> topicsToRead = new ArrayList<>();
         synchronized (currentSet) {
             if (!isLatestResync(resyncId)) {
                 return;
@@ -412,14 +415,11 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                 }
             }
             for (String topic : listed) {
-                if (!currentSet.contains(topic) && !changed.contains(topic)) {
-                    topicsToRead.add(topic);
+                if (!changed.contains(topic) && currentSet.add(topic)) {
+                    enqueueAdded(topic);
                 }
             }
         }
-        // As for a Created event, read the record before adding a topic: the listing also has the nodes
-        // that hold no record, which deleted topics can leave behind.
-        topicsToRead.forEach(this::evaluateTopic);
     }
 
     /** Whether no other resync started after this one, and the session is open. */
