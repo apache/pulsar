@@ -41,6 +41,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.topics.TopicList;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -72,6 +73,9 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
      * setups that create N topics in a tight loop).
      */
     private static final Duration COALESCE_WINDOW = Duration.ofMillis(50);
+    /** Backoff between the attempts to read a topic's record, while the metadata store fails the read. */
+    private static final Duration READ_RETRY_INITIAL_DELAY = Duration.ofSeconds(1);
+    private static final Duration READ_RETRY_MAX_DELAY = Duration.ofMinutes(1);
 
     private final Logger log;
 
@@ -101,12 +105,13 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
     private final Set<String> currentSet = Collections.synchronizedSet(new HashSet<>());
 
     /**
-     * Id of each topic's latest metadata read, while that read is in flight: the read started by
-     * the topic's latest Created / Modified event, or by {@link #start()} for a topic that changed
-     * while the initial listing was in flight. Only that read may change the topic's membership:
-     * an earlier one — or one still in flight when the topic is deleted — may have seen an older
-     * record, and applying it would undo the later event, e.g. bring a deleted topic back. Guarded
-     * by {@code currentSet}'s monitor, together with the membership changes it gates.
+     * Id of each topic's latest metadata read, while that read is in flight or, after it failed,
+     * waiting to be retried: the read started by the topic's latest Created / Modified event, or by
+     * {@link #start()} for a topic that changed while the initial listing was in flight. Only that
+     * read may change the topic's membership: an earlier one — or one still in flight when the topic
+     * is deleted — may have seen an older record, and applying it would undo the later event, e.g.
+     * bring a deleted topic back. Guarded by {@code currentSet}'s monitor, together with the
+     * membership changes it gates.
      */
     private final Map<String, Long> inFlightReads = new HashMap<>();
     private long lastReadId;
@@ -293,19 +298,25 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
             readId = ++lastReadId;
             inFlightReads.put(topicName, readId);
         }
+        readAndEvaluateTopic(topicName, readId, Backoff.builder()
+                .initialDelay(READ_RETRY_INITIAL_DELAY)
+                .maxBackoff(READ_RETRY_MAX_DELAY)
+                .build());
+    }
+
+    private void readAndEvaluateTopic(String topicName, long readId, Backoff retryBackoff) {
         TopicName tn = TopicName.get(topicName);
         resources.getScalableTopicMetadataAsync(tn, true)
                 .whenComplete((optMd, ex) -> {
+                    if (ex != null) {
+                        retryRead(topicName, readId, retryBackoff, ex);
+                        return;
+                    }
                     if (closed.get()) {
                         return;
                     }
-                    if (ex != null) {
-                        log.warn().attr("topic", topicName).exceptionMessage(ex)
-                                .log("Failed to load scalable topic metadata for filter eval");
-                    }
                     synchronized (currentSet) {
-                        boolean latestRead = inFlightReads.remove(topicName, readId);
-                        if (!latestRead || ex != null) {
+                        if (!inFlightReads.remove(topicName, readId)) {
                             return;
                         }
                         boolean wasInSet = currentSet.contains(topicName);
@@ -319,6 +330,36 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                         }
                     }
                 });
+    }
+
+    /**
+     * Nothing else reads the record again unless it changes once more, so giving up on a failed read
+     * would lose the change: retry it, backing off, until it succeeds, a later event of the topic
+     * replaces it, or the session is closed.
+     */
+    private void retryRead(String topicName, long readId, Backoff retryBackoff, Throwable ex) {
+        if (!isPendingRead(topicName, readId)) {
+            return;
+        }
+        long retryDelayMs = retryBackoff.next().toMillis();
+        log.warn().attr("topic", topicName).attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
+                .log("Failed to load scalable topic metadata for filter eval, retrying");
+        scheduler.schedule(() -> {
+            if (isPendingRead(topicName, readId)) {
+                readAndEvaluateTopic(topicName, readId, retryBackoff);
+            }
+        }, retryDelayMs, TimeUnit.MILLISECONDS);
+    }
+
+    /** Whether the read still has to settle its topic: not replaced by a later event, session open. */
+    private boolean isPendingRead(String topicName, long readId) {
+        if (closed.get()) {
+            return false;
+        }
+        synchronized (currentSet) {
+            Long latestReadId = inFlightReads.get(topicName);
+            return latestReadId != null && latestReadId == readId;
+        }
     }
 
     private boolean matchesFilters(ScalableTopicMetadata metadata) {
