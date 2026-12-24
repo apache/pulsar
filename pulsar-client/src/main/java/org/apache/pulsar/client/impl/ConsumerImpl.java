@@ -27,6 +27,7 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.github.merlimat.slog.Logger;
@@ -107,6 +108,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.UnAckedMessageTracker.RedeliverySet;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
@@ -234,6 +236,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final String topicNameWithoutPartition;
 
     private final Map<MessageIdAdv, List<MessageImpl<T>>> possibleSendToDeadLetterTopicMessages;
+    private final Map<MessageIdAdv, CompletableFuture<Boolean>> deadLetterSendsInProgress = new ConcurrentHashMap<>();
 
     private final DeadLetterPolicy deadLetterPolicy;
 
@@ -583,7 +586,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
-            closeDeadLetterAndRetryProducers().whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
+            closeInterceptors();
+            // fail all pending-receive futures to notify application, as the close path does
+            CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
+                    .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to unsubscribe");
@@ -623,7 +629,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.take();
+            message = incomingMessages.takeWithTerminationSignal();
+            if (message == null) {
+                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
+                stats.incrementNumReceiveFailed();
+                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            }
             messageProcessed(message);
             return beforeConsume(message);
         } catch (InterruptedException e) {
@@ -1080,6 +1091,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             clearReceiverQueue(true);
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
+                deadLetterSendsInProgress.clear();
             }
         }
 
@@ -1220,6 +1232,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     fail(throwable);
 
                     closeConsumerTasks();
+                    closeInterceptors();
                     subscribeFuture.completeExceptionally(throwable);
                     client.cleanupConsumer(this);
                 } else if (unrecoverable) {
@@ -1375,6 +1388,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info("Consumer creation failed for consumer after timeout");
                 }
                 closeConsumerTasks();
+                closeInterceptors();
                 deregisterFromClientCnx();
                 client.cleanupConsumer(this);
                 return false;
@@ -1484,6 +1498,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         synchronized (this) {
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
+                deadLetterSendsInProgress.clear();
             }
         }
         acknowledgmentsGroupingTracker.close();
@@ -2769,6 +2784,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    PersistentAcknowledgmentsGroupingTracker chunkRedeliveryTracker() {
+        // A multi-topic consumer coordinates redelivery and chunk expansion in the parent.
+        return !hasParentConsumer && deadLetterPolicy != null
+                && (conf.getSubscriptionType() == SubscriptionType.Shared
+                    || conf.getSubscriptionType() == SubscriptionType.Key_Shared)
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker
+                ? tracker : null;
+    }
+
     @Override
     public void redeliverUnacknowledgedMessages(Set<MessageId> messageIds) {
         if (messageIds.isEmpty()) {
@@ -2781,13 +2805,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             redeliverUnacknowledgedMessages();
             return;
         }
+        var tracker = chunkRedeliveryTracker();
+        var deferred = tracker != null && messageIds instanceof RedeliverySet batch ? batch.takeDeferredChunks() : null;
         ClientCnx cnx = cnx();
         if (isConnected() && cnx.getRemoteEndpointProtocolVersion() >= ProtocolVersion.v2.getValue()) {
-            int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
+            // A queued copy of an assembled message can be a different delivery after a reconnect.
+            int messagesFromQueue = removeExpiredMessagesFromQueue(deferred == null || deferred.isEmpty()
+                    ? messageIds : Sets.difference(messageIds, deferred.keySet()));
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
-                getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
-                    if (!messageIdData.isEmpty()) {
-                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, messageIdData);
+                getRedeliveryMessageIdData(ids, deferred).thenAccept(messageIdData -> {
+                    // A single message can expand into many chunk IDs after a failed DLQ send.
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, MAX_REDELIVER_UNACKNOWLEDGED)) {
+                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }
                 });
@@ -2798,6 +2827,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.debug().attr("increase", messagesFromQueue)
                     .log("Redeliver unacked messages and increase permits");
             return;
+        }
+        if (deferred != null) {
+            deferred.forEach(tracker::removeChunkSequenceIfNotPending);
         }
         if (cnx == null || (getState() == State.Connecting)) {
             log.warn("Client Connection needs to be established for redelivery of unacknowledged messages");
@@ -2826,28 +2858,52 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         notifyPendingBatchReceivedCallBack(op.future);
     }
 
-    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageId> messageIds) {
+    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(
+            List<MessageId> messageIds, Map<MessageIdAdv, MessageIdImpl[]> deferred) {
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
+        List<CompletableFuture<List<MessageIdData>>> futures = messageIds.stream().map(originalMessageId -> {
             final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
+            // A chunked message id carries the position of its last chunk only. Read the sequence of all chunks
+            // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
+            // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
+            // of the id it wraps.
+            var tracker = messageId instanceof ChunkMessageIdImpl ? chunkRedeliveryTracker() : null;
+            final MessageIdImpl[] chunkMessageIds = deferred != null
+                    ? deferred.get(messageId) : unAckedChunkedMessageIdSequenceMap.get(messageId);
+            if (tracker != null && !tracker.beginChunkRedelivery(messageId, chunkMessageIds)) {
+                return CompletableFuture.completedFuture(Collections.<MessageIdData>emptyList());
+            }
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
+            if (tracker != null) {
+                // Direct redelivery can be retried by the application. Only release tracker-owned sequences.
+                future = future.whenComplete((sent, error) -> tracker.endChunkRedelivery(messageId, chunkMessageIds,
+                        deferred != null && !Boolean.TRUE.equals(sent)));
+            }
             return future.thenApply(sendToDLQ -> {
-                if (!sendToDLQ) {
-                    return new MessageIdData()
-                            .setPartition(messageId.getPartitionIndex())
-                            .setLedgerId(messageId.getLedgerId())
-                            .setEntryId(messageId.getEntryId());
+                if (sendToDLQ) {
+                    return Collections.<MessageIdData>emptyList();
                 }
-                return null;
+                if (chunkMessageIds == null || chunkMessageIds.length == 0) {
+                    return Collections.singletonList(toRedeliveryMessageIdData(messageId));
+                }
+                return Arrays.stream(chunkMessageIds)
+                        .map(ConsumerImpl::toRedeliveryMessageIdData)
+                        .collect(Collectors.toList());
             });
         }).collect(Collectors.toList());
         return FutureUtil.waitForAll(futures).thenApply(v ->
-                futures.stream().map(CompletableFuture::join).filter(Objects::nonNull).collect(Collectors.toList()));
+                futures.stream().flatMap(f -> f.join().stream()).collect(Collectors.toList()));
     }
 
-    @SuppressWarnings("unchecked")
+    private static MessageIdData toRedeliveryMessageIdData(MessageIdAdv messageId) {
+        return new MessageIdData()
+                .setPartition(messageId.getPartitionIndex())
+                .setLedgerId(messageId.getLedgerId())
+                .setEntryId(messageId.getEntryId());
+    }
+
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
         if (possibleSendToDeadLetterTopicMessages == null) {
             return CompletableFuture.completedFuture(false);
@@ -2858,6 +2914,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return CompletableFuture.completedFuture(false);
         }
 
+        CompletableFuture<Boolean> future = deadLetterSendsInProgress.computeIfAbsent(deadLetterKey,
+                ignored -> sendToDeadLetterTopic(messageId, deadLetterKey, cachedMessages));
+        future.whenComplete((ignored, ex) -> deadLetterSendsInProgress.remove(deadLetterKey, future));
+        return future;
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Boolean> sendToDeadLetterTopic(MessageIdAdv messageId, MessageIdAdv deadLetterKey,
+                                                              List<MessageImpl<T>> cachedMessages) {
         // Producer customizers can throw before returning a future; handle them as send failures.
         CompletableFuture<Producer<byte[]>> producerFuture =
                 FutureUtil.supplySafely(this::initDeadLetterProducerIfNeeded);
@@ -3286,7 +3351,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            clearIncomingMessages();
+            // Messages already delivered to the application can still be acknowledged after the seek and keep their
+            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+            Message<T> queued;
+            while ((queued = incomingMessages.poll()) != null) {
+                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+                discardIncomingMessage(queued);
+            }
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null) {
@@ -4015,9 +4086,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     messageIdData.addAckSet(x);
                 }
                 bitSetRecyclable.recycle();
+                messageIdDataList.add(messageIdData);
+            } else {
+                final MessageIdImpl[] chunkMsgIds = this.unAckedChunkedMessageIdSequenceMap.remove(messageIdAdv);
+                // cumulative ack chunk by the last messageId
+                if (chunkMsgIds == null || ackType == AckType.Cumulative) {
+                    messageIdDataList.add(messageIdData);
+                } else {
+                    for (MessageIdImpl chunkMsgId : chunkMsgIds) {
+                        if (chunkMsgId != null) {
+                            messageIdDataList.add(new MessageIdData()
+                                    .setLedgerId(chunkMsgId.getLedgerId())
+                                    .setEntryId(chunkMsgId.getEntryId()));
+                        }
+                    }
+                }
             }
 
-            messageIdDataList.add(messageIdData);
             if (ackType == AckType.Cumulative) {
                 unAckedMessageTracker.removeMessagesTill(messageId);
             } else {

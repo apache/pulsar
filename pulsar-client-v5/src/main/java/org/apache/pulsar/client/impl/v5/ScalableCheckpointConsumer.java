@@ -52,6 +52,7 @@ import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 
@@ -93,6 +94,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     private final CryptoKeyReader cryptoKeyReader;
     /** The segment readers' crypto failure action; null for the reader's default. */
     private final ConsumerCryptoFailureAction cryptoFailureAction;
+    private final Map<String, String> properties;
 
     /**
      * Per-segment v4 readers. Stores futures so concurrent operations (seek, close)
@@ -202,7 +204,8 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                                        AutoCloseable sourceHandle,
                                        Checkpoint startPosition,
                                        String consumerName,
-                                       ConsumerEncryptionPolicy encryptionPolicy) {
+                                       ConsumerEncryptionPolicy encryptionPolicy,
+                                       Map<String, String> properties) {
         this.client = client;
         this.v5Schema = v5Schema;
         this.v4Schema = SchemaAdapter.toV4(v5Schema);
@@ -219,6 +222,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
             this.cryptoKeyReader = null;
             this.cryptoFailureAction = null;
         }
+        this.properties = properties;
         this.receiveQueue = new V5ReceiveQueue<>(
                 client.v4Client().externalExecutorProvider().getExecutor(), client.v4Client().timer(),
                 DEFAULT_RECEIVER_QUEUE_SIZE);
@@ -234,7 +238,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     static <T> CompletableFuture<CheckpointConsumer<T>> createUnmanagedAsync(
             PulsarClientV5 client, Schema<T> v5Schema, DagWatchClient dagWatch,
             ClientSegmentLayout initialLayout, Checkpoint startPosition, String consumerName,
-            ConsumerEncryptionPolicy encryptionPolicy) {
+            ConsumerEncryptionPolicy encryptionPolicy, Map<String, String> properties) {
         if (startPosition == CheckpointV5.LATEST) {
             // A segment that a split or merge creates later holds only messages published after the
             // consumer started, so start at the end of the segments in the layout now instead: like
@@ -246,7 +250,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         }
         ScalableCheckpointConsumer<T> consumer = new ScalableCheckpointConsumer<>(
                 client, v5Schema, dagWatch.topicName().toString(), dagWatch, startPosition, consumerName,
-                encryptionPolicy);
+                encryptionPolicy, properties);
         return consumer.applyAssignment(allSegmentsOf(initialLayout), initialLayout)
                 .thenApply(__ -> {
                     dagWatch.setListener((newLayout, oldLayout) -> consumer.onAssignmentChange(
@@ -256,6 +260,25 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                 .exceptionallyCompose(ex -> consumer.closeAsync().handle((__, ___) -> {
                     throw ex instanceof CompletionException ce ? ce : new CompletionException(ex);
                 }));
+    }
+
+    /**
+     * {@code startPosition} with {@link CheckpointV5#LATEST} resolved against the topic's current layout, as
+     * {@link #createUnmanagedAsync} does, so that a segment created after it has no position and is read from
+     * the earliest. Any other start position is returned as is, without a lookup.
+     */
+    static CompletableFuture<Checkpoint> resolveStartPositionAsync(
+            PulsarClientV5 client, TopicName topic, Checkpoint startPosition) {
+        if (startPosition != CheckpointV5.LATEST) {
+            return CompletableFuture.completedFuture(startPosition);
+        }
+        DagWatchClient dagWatch = new DagWatchClient(client.v4Client(), topic);
+        return dagWatch.start()
+                .thenApply(layout -> (Checkpoint) CheckpointV5.latestOf(allSegmentsOf(layout).stream()
+                        .map(ActiveSegment::segmentId)
+                        .toList()))
+                // Only the layout is needed here: the controller pushes later assignments itself.
+                .whenComplete((__, ___) -> dagWatch.close());
     }
 
     /**
@@ -280,9 +303,10 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     static <T> CompletableFuture<CheckpointConsumer<T>> createManagedAsync(
             PulsarClientV5 client, Schema<T> v5Schema, String topicName,
             ScalableConsumerClient session, List<ActiveSegment> initialAssignment,
-            Checkpoint startPosition, String consumerName, ConsumerEncryptionPolicy encryptionPolicy) {
+            Checkpoint startPosition, String consumerName, ConsumerEncryptionPolicy encryptionPolicy,
+            Map<String, String> properties) {
         ScalableCheckpointConsumer<T> consumer = new ScalableCheckpointConsumer<>(
-                client, v5Schema, topicName, session, startPosition, consumerName, encryptionPolicy);
+                client, v5Schema, topicName, session, startPosition, consumerName, encryptionPolicy, properties);
         return consumer.applyAssignment(initialAssignment, null)
                 .thenApply(__ -> {
                     session.setListener((newSegments, oldSegments) ->
@@ -787,6 +811,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         }
         segConf.setCryptoKeyReader(cryptoKeyReader);
         segConf.setCryptoFailureAction(cryptoFailureAction);
+        segConf.getProperties().putAll(properties);
 
         // The original attachment is passed in, never looked up again after an asynchronous boundary.
         return resolveLatestStartAsync(segConf)
@@ -919,9 +944,8 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         if (startPosition == CheckpointV5.EARLIEST) {
             return org.apache.pulsar.client.api.MessageId.earliest;
         }
-        // CheckpointV5.LATEST and anything else: latest. Only a managed consumer still has LATEST
-        // here (createUnmanagedAsync resolves it against the initial layout): its assignment can't
-        // tell a segment created after the consumer started from one moved to it by a rebalance.
+        // CheckpointV5.LATEST and anything else: latest. Both create paths resolve LATEST against the
+        // layout at creation, so this is only reached by a direct construction.
         return org.apache.pulsar.client.api.MessageId.latest;
     }
 

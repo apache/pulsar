@@ -403,7 +403,7 @@ public class Transactions extends TransactionsBase {
         } else if (cause instanceof BrokerServiceException.SubscriptionNotFoundException) {
             asyncResponse.resume(new RestException(NOT_FOUND, cause));
         } else {
-            asyncResponse.resume(new RestException(cause));
+            resumeAsyncResponseExceptionally(asyncResponse, cause);
         }
         return null;
     }
