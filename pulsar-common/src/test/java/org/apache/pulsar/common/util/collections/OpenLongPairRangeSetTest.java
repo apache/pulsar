@@ -294,6 +294,59 @@ public class OpenLongPairRangeSetTest {
         assertEquals(set.toString(), "[(0:5..0:75],(0:97..0:105]]");
     }
 
+    @DataProvider
+    public static Object[][] removedRangesWithBoundAtValueMinusOne() {
+        return new Object[][] {
+                // an open upper bound: the upper key keeps all its values
+                {Range.lessThan(new LongPair(3, -1)), "[(3:-1..3:5]]"},
+                {Range.closedOpen(new LongPair(2, 0), new LongPair(3, -1)), "[(1:0..1:10],(3:-1..3:5]]"},
+                {Range.closedOpen(new LongPair(3, -1), new LongPair(3, -1)), "[(1:0..1:10],(3:-1..3:5]]"},
+                // a closed lower bound: the values of the lower key are removed from 0 on
+                {Range.closed(new LongPair(3, -1), new LongPair(3, 2)), "[(1:0..1:10],(3:2..3:5]]"},
+                {Range.singleton(new LongPair(3, -1)), "[(1:0..1:10],(3:-1..3:5]]"},
+        };
+    }
+
+    @Test(dataProvider = "removedRangesWithBoundAtValueMinusOne")
+    public void testRemoveWithBoundAtValueMinusOne(Range<LongPair> range, String expected) {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.addOpenClosed(1, 0, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @Test(dataProvider = "removedRangesWithBoundAtValueMinusOne")
+    public void testConcurrentRemoveWithBoundAtValueMinusOne(Range<LongPair> range, String expected) {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.addOpenClosed(1, 0, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @Test
+    public void testRemoveAcrossKeysWithLowerBoundAtValueMinusOne() {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.addOpenClosed(1, -1, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(Range.closed(new LongPair(1, -1), new LongPair(3, 2)));
+        assertFalse(set.contains(1, 0));
+        assertFalse(set.contains(1, 9));
+        assertEquals(set.lastRange(), Range.openClosed(new LongPair(3, 2), new LongPair(3, 5)));
+    }
+
+    @Test
+    public void testConcurrentRemoveAcrossKeysWithLowerBoundAtValueMinusOne() {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.addOpenClosed(1, -1, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(Range.closed(new LongPair(1, -1), new LongPair(3, 2)));
+        assertFalse(set.contains(1, 0));
+        assertFalse(set.contains(1, 9));
+        assertEquals(set.lastRange(), Range.openClosed(new LongPair(3, 2), new LongPair(3, 5)));
+    }
+
     @Test
     public void testDeleteForDifferentKey() {
         OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);

@@ -458,6 +458,39 @@ public class PositionRangeSetTest {
         assertEquals(set.toString(), "[(0:5..0:75],(0:97..0:105]]");
     }
 
+    @DataProvider
+    public static Object[][] removedRangesWithBoundAtEntryMinusOne() {
+        return new Object[][] {
+                // an open upper bound: the upper ledger keeps all its entries
+                {Range.lessThan(pos(3, -1)), "[(3:-1..3:5]]"},
+                {Range.closedOpen(pos(2, 0), pos(3, -1)), "[(1:0..1:10],(3:-1..3:5]]"},
+                {Range.closedOpen(pos(3, -1), pos(3, -1)), "[(1:0..1:10],(3:-1..3:5]]"},
+                // a closed lower bound: the entries of the lower ledger are removed from 0 on
+                {Range.closed(pos(3, -1), pos(3, 2)), "[(1:0..1:10],(3:2..3:5]]"},
+                {Range.singleton(pos(3, -1)), "[(1:0..1:10],(3:-1..3:5]]"},
+        };
+    }
+
+    @Test(dataProvider = "removedRangesWithBoundAtEntryMinusOne")
+    public void testRemoveWithBoundAtEntryMinusOne(Range<Position> range, String expected) {
+        PositionRangeSet set = newSet();
+        set.addOpenClosed(1, 0, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @Test
+    public void testRemoveAcrossLedgersWithLowerBoundAtEntryMinusOne() {
+        PositionRangeSet set = newSet();
+        set.addOpenClosed(1, -1, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(Range.closed(pos(1, -1), pos(3, 2)));
+        assertFalse(set.contains(1, 0));
+        assertFalse(set.contains(1, 9));
+        assertEquals(set.lastRange(), Range.openClosed(pos(3, 2), pos(3, 5)));
+    }
+
     @Test
     public void testDeleteForDifferentKey() {
         PositionRangeSet set = newSet();

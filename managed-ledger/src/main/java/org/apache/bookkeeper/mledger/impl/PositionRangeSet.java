@@ -462,8 +462,9 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         Position upperEndpoint = range.hasUpperBound() ? range.upperEndpoint()
                 : PositionFactory.create(LATEST_LEDGER_ID, LATEST_ENTRY_ID);
 
+        // -1 is the position before the first entry of a ledger: the first entry to remove is never below 0
         long lowerEntryId = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(lowerEndpoint)
+                ? Math.max(lowerEndpoint.getEntryId(), 0)
                 : getSafeEntry(lowerEndpoint) + 1;
         long upperEntryId = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)

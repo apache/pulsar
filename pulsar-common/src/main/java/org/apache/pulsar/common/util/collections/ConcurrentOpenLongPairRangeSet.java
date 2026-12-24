@@ -397,12 +397,14 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
         LongPair lowerEndpoint = range.hasLowerBound() ? range.lowerEndpoint() : LongPair.earliest;
         LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
 
+        // -1 is the position before the first value of a key: the first value to remove is never below 0, and an open
+        // upper bound at -1 or 0 has no value to remove in its key
         long lower = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(lowerEndpoint)
+                ? Math.max(lowerEndpoint.getValue(), 0)
                 : getSafeEntry(lowerEndpoint) + 1;
         long upper = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) - 1;
+                : Math.max(upperEndpoint.getValue(), 0) - 1;
 
         // if lower-bound is not set then remove all the keys less than given upper-bound range
         if (lowerEndpoint.equals(LongPair.earliest)) {
