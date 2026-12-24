@@ -72,6 +72,7 @@ import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStore;
@@ -124,6 +125,7 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
 
     private final MetadataStoreExtended store;
     private final Runnable cancelListener;
+    private final Runnable cancelSessionListener;
 
     private final List<BookkeeperInternalCallbacks.GenericCallback<Void>> replicationEnabledCallbacks =
             new ArrayList<>();
@@ -170,6 +172,7 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
         cancelListener = store.registerCancellableListener(this::handleNotification);
 
         checkLayout();
+        cancelSessionListener = store.registerCancellableSessionListener(this::handleSessionEvent);
     }
 
     static String getBasePath(String rootPath) {
@@ -278,25 +281,51 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
                     return;
                 }
                 if (replicationDisablePath.equals(n.getPath()) && n.getType() == NotificationType.Deleted) {
-                    log.info("LedgerReplication is enabled externally through MetadataStore,"
-                            + " since DISABLE_NODE ZNode is deleted");
-                    final List<BookkeeperInternalCallbacks.GenericCallback<Void>> callbackList;
-                    synchronized (replicationEnabledCallbacks) {
-                        callbackList = new ArrayList<>(replicationEnabledCallbacks);
-                        replicationEnabledCallbacks.clear();
-                    }
-                    notificationCallbackExecutor.execute(() -> {
-                        for (BookkeeperInternalCallbacks.GenericCallback<Void> callback : callbackList) {
-                            try {
-                                callback.operationComplete(0, null);
-                            } catch (Exception e) {
-                                log.warn().exception(e).log("replicationEnabledCallbacks handle error");
-                            }
-                        }
-                    });
+                    completeReplicationEnabledCallbacks();
                 }
             }
         }
+    }
+
+    private void handleSessionEvent(SessionEvent event) {
+        if (!event.isConnected()) {
+            return;
+        }
+        synchronized (replicationEnabledCallbacks) {
+            if (replicationEnabledCallbacks.isEmpty()) {
+                return;
+            }
+        }
+        // The replication may have been enabled while disconnected, and ZooKeeper doesn't send the notifications that
+        // were missed, even if the session is still the same.
+        store.exists(replicationDisablePath).thenAccept(disabled -> {
+            if (!disabled) {
+                completeReplicationEnabledCallbacks();
+            }
+        }).exceptionally(ex -> {
+            log.warn().attr("event", event).exception(ex)
+                    .log("Failed to check whether LedgerReplication was enabled while disconnected");
+            return null;
+        });
+    }
+
+    private void completeReplicationEnabledCallbacks() {
+        log.info("LedgerReplication is enabled externally through MetadataStore,"
+                + " since DISABLE_NODE ZNode is deleted");
+        final List<BookkeeperInternalCallbacks.GenericCallback<Void>> callbackList;
+        synchronized (replicationEnabledCallbacks) {
+            callbackList = new ArrayList<>(replicationEnabledCallbacks);
+            replicationEnabledCallbacks.clear();
+        }
+        notificationCallbackExecutor.execute(() -> {
+            for (BookkeeperInternalCallbacks.GenericCallback<Void> callback : callbackList) {
+                try {
+                    callback.operationComplete(0, null);
+                } catch (Exception e) {
+                    log.warn().exception(e).log("replicationEnabledCallbacks handle error");
+                }
+            }
+        });
     }
 
     @Override
@@ -788,6 +817,7 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
     void close(long timeout, TimeUnit timeoutUnit) throws ReplicationException.UnavailableException {
         log.debug("close()");
         cancelListener.run();
+        cancelSessionListener.run();
         notificationCallbackExecutor.shutdownNow();
 
         Map<Long, Lock> locks = Map.copyOf(heldLocks);

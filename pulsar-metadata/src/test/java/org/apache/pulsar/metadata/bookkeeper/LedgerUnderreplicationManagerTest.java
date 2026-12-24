@@ -48,6 +48,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -72,6 +73,7 @@ import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
@@ -79,6 +81,7 @@ import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.MetadataStoreFactoryImpl;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.metadata.impl.batching.MetadataOp;
@@ -2152,6 +2155,48 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         } finally {
             thread1.interrupt();
         }
+    }
+
+    @DataProvider(name = "connectedEvents")
+    public Object[][] connectedEvents() {
+        return new Object[][]{{SessionEvent.Reconnected}, {SessionEvent.SessionReestablished}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "connectedEvents")
+    public void testLedgerReplicationEnabledWhileDisconnected(SessionEvent connectedEvent) throws Exception {
+        // ZooKeeper doesn't send the notifications that a client missed while it was disconnected
+        AtomicBoolean connected = new AtomicBoolean(true);
+        FaultInjectionMetadataStore faultInjectionStore = new FaultInjectionMetadataStore(MetadataStoreExtended.create(
+                zks.getConnectionString(), MetadataStoreConfig.builder().fsyncEnable(false).build())) {
+            @Override
+            public Runnable registerCancellableListener(Consumer<Notification> listener) {
+                return super.registerCancellableListener(n -> {
+                    if (connected.get()) {
+                        listener.accept(n);
+                    }
+                });
+            }
+        };
+        methodSetup(faultInjectionStore);
+        long ledgerId = 1L;
+        lum.disableLedgerReplication();
+        lum.markLedgerUnderreplicated(ledgerId, "bookie:3181");
+        // The replication worker waits in getLedgerToRereplicate(), the auditor for its own callback
+        Future<Long> ledgerToReplicate = getLedgerToReplicate(lum);
+        Awaitility.await().until(() -> isWaitingForReplicationEnabled(getLedgerToReplicateThread));
+        CompletableFuture<Void> callback = new CompletableFuture<>();
+        lum.notifyLedgerReplicationEnabled((rc, result) -> callback.complete(result));
+
+        // Both continue to wait if the replication is still disabled
+        connected.set(false);
+        faultInjectionStore.triggerSessionEvent(connectedEvent);
+        assertThat(callback).failsWithin(1, TimeUnit.SECONDS).withThrowableOfType(TimeoutException.class);
+        assertThat(ledgerToReplicate.isDone()).isFalse();
+
+        lum.enableLedgerReplication();
+        faultInjectionStore.triggerSessionEvent(connectedEvent);
+        assertThat(callback).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(ledgerToReplicate).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(ledgerId);
     }
 
     @Test(timeOut = 60000, dataProvider = "impl")
