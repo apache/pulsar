@@ -104,6 +104,11 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
         Optional<Long> getLedgerNodeVersion() {
             return ledgerNodeVersion;
         }
+
+        // The lock data is unique for each acquisition
+        boolean isCreatedAs(GetResult node) {
+            return node.getStat().isCreatedBySelf() && Arrays.equals(node.getValue(), lockData);
+        }
     }
 
     private final Map<Long, Lock> heldLocks = new ConcurrentHashMap<>();
@@ -423,26 +428,57 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
 
     @Override
     public void acquireUnderreplicatedLedger(long ledgerId) throws ReplicationException {
+        acquireUnderreplicatedLedger(ledgerId, BLOCKING_CALL_TIMEOUT, MILLISECONDS);
+    }
+
+    @VisibleForTesting
+    void acquireUnderreplicatedLedger(long ledgerId, long timeout, TimeUnit timeoutUnit) throws ReplicationException {
         try {
             // Explicit acquisition holds only the lock, without claiming an underreplication record version.
-            internalAcquireUnderreplicatedLedger(ledgerId, Optional.empty());
+            internalAcquireUnderreplicatedLedger(ledgerId, Optional.empty(), timeout, timeoutUnit);
         } catch (ExecutionException | TimeoutException | InterruptedException e) {
             throw new ReplicationException.UnavailableException("Failed to acuire under-replicated ledger", e);
         }
     }
 
-    private void internalAcquireUnderreplicatedLedger(long ledgerId, Optional<Long> ledgerNodeVersion)
+    private void internalAcquireUnderreplicatedLedger(long ledgerId, Optional<Long> ledgerNodeVersion,
+                                                      long timeout, TimeUnit timeoutUnit)
             throws ExecutionException,
             InterruptedException, TimeoutException {
         String lockPath = getUrLedgerLockPath(urLockPath, ledgerId);
         // Text-format comments are ignored by BookKeeper readers. Preserve the worker id while
         // distinguishing acquisitions made by managers sharing a store session, including after migration.
         byte[] lockData = (new String(LOCK_DATA, UTF_8) + "\n# lock-id: " + UUID.randomUUID() + "\n").getBytes(UTF_8);
-        store.put(lockPath, lockData, Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral))
-                .get(BLOCKING_CALL_TIMEOUT, MILLISECONDS);
+        Lock lock = new Lock(lockPath, ledgerNodeVersion, lockData);
         // SessionLost can be provisional or signal migration with surviving ephemeral nodes.
         // Always retain successful acquisitions; cleanup verifies the actual node's identity.
-        heldLocks.put(ledgerId, new Lock(lockPath, ledgerNodeVersion, lockData));
+        CompletableFuture<Void> acquisition = createLock(lock).thenRun(() -> heldLocks.put(ledgerId, lock));
+        try {
+            acquisition.get(timeout, timeoutUnit);
+        } catch (TimeoutException | InterruptedException e) {
+            // The store can still apply the create later. Nobody would use the lock then, so release it.
+            acquisition.thenRun(() -> releaseLock(ledgerId, lock).exceptionally(error -> {
+                log.warn().attr("ledgerId", ledgerId).attr("lockPath", lockPath).exception(error)
+                        .log("Error deleting underreplicated ledger lock that was created after the wait for it ended");
+                return null;
+            }));
+            throw e;
+        }
+    }
+
+    /**
+     * Creates the node of a lock. The create can fail although it was applied: when the connection drops before the
+     * reply arrives, the store sends it again, which conflicts with the node that is already there, or reports the
+     * connection loss. A failure therefore counts as success if the node is the one of this acquisition.
+     */
+    private CompletableFuture<Void> createLock(Lock lock) {
+        return store.put(lock.getLockPath(), lock.lockData, Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral))
+                .<Void>thenApply(__ -> null)
+                .exceptionallyCompose(error -> store.get(lock.getLockPath()).thenAccept(node -> {
+                    if (node.isEmpty() || !lock.isCreatedAs(node.get())) {
+                        throw FutureUtil.wrapToCompletionException(error);
+                    }
+                }));
     }
 
     @Override
@@ -600,7 +636,8 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
                     }
 
                     long ledgerId = getLedgerId(tryChild);
-                    internalAcquireUnderreplicatedLedger(ledgerId, Optional.of(optRes.get().getStat().getVersion()));
+                    internalAcquireUnderreplicatedLedger(ledgerId, Optional.of(optRes.get().getStat().getVersion()),
+                            BLOCKING_CALL_TIMEOUT, MILLISECONDS);
                     return ledgerId;
                 } catch (ExecutionException ee) {
                     if (ee.getCause() instanceof MetadataStoreException.BadVersionException) {
@@ -775,8 +812,7 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
     }
 
     private boolean ownsLock(long ledgerId, Lock lock, GetResult current) {
-        return heldLocks.get(ledgerId) == lock && current.getStat().isCreatedBySelf()
-                && Arrays.equals(current.getValue(), lock.lockData);
+        return heldLocks.get(ledgerId) == lock && lock.isCreatedAs(current);
     }
 
     @Override
