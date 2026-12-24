@@ -88,10 +88,7 @@ public class V5QueueConsumerBasicTest extends V5ClientBaseTest {
         QueueConsumer<String> consumer = v5Client.newQueueConsumer(Schema.string())
                 .topic(topic)
                 .subscriptionName("nack-sub")
-                // BackoffPolicy.fixed(...) sets multiplier=1.0 which the underlying v4
-                // MultiplierRedeliveryBackoff rejects (requires > 1); use exponential with
-                // initial==max so the cap pins the delay at 200ms.
-                .negativeAckRedeliveryBackoff(BackoffPolicy.exponential(
+                .negativeAckRedeliveryBackoff(BackoffPolicy.fixed(
                         Duration.ofMillis(200), Duration.ofMillis(200)))
                 .subscribe();
 
