@@ -277,6 +277,22 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
                 assertThat(store.get(path, options).get(10, TimeUnit.SECONDS)).as("recursively deleted value")
                         .isEmpty();
                 assertThat(store.get(key).get(10, TimeUnit.SECONDS)).as("recursively deleted parent").isEmpty();
+
+                // Until a parent is on the shard of the partition key and its child isn't: a delete with the key
+                // finds no children of the parent there
+                do {
+                    key = newKey();
+                    path = key + "/a/b/record";
+                    store.put(path, "value".getBytes(UTF_8), Optional.empty(), options).get(10, TimeUnit.SECONDS);
+                } while (store.get(key + "/a", options).get(10, TimeUnit.SECONDS).isEmpty()
+                        || store.get(key + "/a/b", options).get(10, TimeUnit.SECONDS).isPresent());
+
+                assertThat(run(new StringWriter(), "-md", url, "delete", "-r", "--partition-key", partitionKey, key))
+                        .as("recursive delete exit code with a parent on the shard of the key").isZero();
+                assertThat(store.get(path, options).get(10, TimeUnit.SECONDS)).as("recursively deleted record")
+                        .isEmpty();
+                assertThat(store.get(key + "/a/b").get(10, TimeUnit.SECONDS))
+                        .as("recursively deleted child of the parent on the shard of the key").isEmpty();
             }
         }
     }

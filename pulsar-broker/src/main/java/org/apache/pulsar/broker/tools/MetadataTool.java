@@ -61,9 +61,10 @@ public class MetadataTool {
             scope = ScopeType.INHERIT)
     private String metadataStoreConfigPath;
 
-    @Option(names = "--partition-key", description = "The partition key that the records were written with, used"
-            + " for every path that the command reads or writes. Oxia keeps such records on the shard of the"
-            + " partition key and needs it to find them. The other stores ignore it", scope = ScopeType.INHERIT)
+    @Option(names = "--partition-key", description = "The partition key to use for every path that the command"
+            + " reads or writes. Oxia keeps a record written with a partition key on the shard of that key and needs"
+            + " the key to find it. The key selects a shard and doesn't filter the records. The other stores ignore"
+            + " it", scope = ScopeType.INHERIT)
     private String partitionKey;
 
     @Option(names = {"-h", "--help"}, usageHelp = true, description = "Show this help message",
@@ -144,7 +145,9 @@ public class MetadataTool {
         @Parameters(description = "The path to delete")
         private String path;
 
-        @Option(names = {"-r", "--recursive"}, description = "Also delete all the paths below it")
+        @Option(names = {"-r", "--recursive"}, description = "Also delete all the paths below it. With"
+                + " --partition-key, it deletes the records of all the keys below the path, not only of that key, and"
+                + " fails if it can't reach some of them")
         private boolean recursive;
 
         @Override
@@ -155,17 +158,26 @@ public class MetadataTool {
                         "Can't delete / recursively, delete the paths below it instead");
             }
             try (MetadataStore store = tool.createStore()) {
-                if (recursive) {
-                    store.deleteRecursive(path, tool.storeOptions()).get();
-                    // The store writes the parents of a record without its partition key
-                    if (tool.partitionKey != null) {
-                        store.deleteRecursive(path).get();
-                    }
-                } else {
+                if (!recursive) {
                     store.delete(path, Optional.empty(), tool.storeOptions()).get();
+                } else if (tool.partitionKey == null) {
+                    store.deleteRecursive(path).get();
+                } else {
+                    deleteRecursive(store, path);
                 }
             }
             return 0;
+        }
+
+        // A delete with the key looks for children only on the shard of the key, so it can remove a parent whose
+        // children are on other shards. The one without the key looks on all the shards and fails on such a parent,
+        // and it also deletes the parents, which the store writes without the key
+        private void deleteRecursive(MetadataStore store, String path) throws Exception {
+            for (String child : store.getChildren(path).get()) {
+                deleteRecursive(store, path + "/" + child);
+            }
+            store.deleteIfExists(path, Optional.empty()).get();
+            store.deleteIfExists(path, Optional.empty(), tool.storeOptions()).get();
         }
     }
 
