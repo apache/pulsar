@@ -41,6 +41,7 @@ import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.UUID;
@@ -456,6 +457,32 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
 
         topic.removeProducer(waiting);
         assertThat(isSharedProducerRejected(topic)).as("shared producer is rejected on the idle topic").isFalse();
+    }
+
+    @Test
+    public void testWaitingProducerCanRetryWhenTheTopicClosesBeforeItsReplacementIsAdded() throws Exception {
+        AbstractTopic topic = spyTopic();
+        Producer owner = mockProducer(topic, "owner", ProducerAccessMode.WaitForExclusive);
+        Optional<Long> ownerEpoch = add(topic, owner).get(10, TimeUnit.SECONDS);
+        CompletableFuture<Optional<Long>> standbyAdded =
+                add(topic, mockProducer(topic, "standby", ProducerAccessMode.WaitForExclusive));
+        awaitWaitingProducers(topic, 1);
+        Producer reconnected = mockProducer(topic, "owner", ProducerAccessMode.WaitForExclusive);
+        when(reconnected.getTopicEpoch()).thenReturn(ownerEpoch);
+        CompletableFuture<Optional<Long>> reconnectedAdded = add(topic, reconnected);
+        awaitWaitingProducers(topic, 2);
+
+        // Closing a topic fences it before it removes the producers
+        topic.isFenced = true;
+        topic.removeProducer(owner);
+
+        for (CompletableFuture<Optional<Long>> added : List.of(standbyAdded, reconnectedAdded)) {
+            assertThat(added)
+                    .as("add of a producer that waited while the topic closed")
+                    .failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(BrokerServiceException.TopicFencedException.class);
+        }
     }
 
     @Test
