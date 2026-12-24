@@ -1563,6 +1563,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // to the startMessageId
                 log.debug().attr("startMessageId", startMessageId)
                         .log("Ignoring message from before the startMessageId");
+                // The ack set is sized from the metadata, which a custom payload format may not fill in
+                if (shouldAcknowledgeEntriesBeforeStart() && numMessages == msgMetadata.getNumMessagesInBatch()) {
+                    acknowledgeBatchIndexBeforeStart(messageId, index, ackSetInMessageId);
+                }
                 return null;
             }
 
@@ -1725,6 +1729,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Ignoring message as it was already being acked earlier by same consumer");
 
             increaseAvailablePermits(cnx, numMessages);
+            if (!isChunkedMessage && isSameEntry(msgId) && shouldAcknowledgeEntriesBeforeStart()) {
+                // The earlier acknowledgment may have gone to a non-durable subscription that was recreated since
+                doAcknowledge(msgId, AckType.Individual, Collections.emptyMap(), null);
+            }
             return;
         }
 
@@ -1845,6 +1853,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
                 final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
                 increaseAvailablePermits(cnx, chargedPermits);
+                if (!isMessageUndecryptable && chunkedMessageIds == null && shouldAcknowledgeEntriesBeforeStart()) {
+                    doAcknowledge(msgId, AckType.Individual, Collections.emptyMap(), null);
+                }
                 return;
             }
 
@@ -2207,6 +2218,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
                     message.release();
                     skippedMessages++;
+                    if (isSameEntry(batchMessage) && shouldAcknowledgeEntriesBeforeStart()) {
+                        acknowledgeBatchIndexBeforeStart(batchMessage, i, ackSetInMessageId);
+                    }
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -2265,6 +2279,33 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
+        }
+    }
+
+    /**
+     * Whether the entries dropped for being before {@link #startMessageId} are acknowledged. A non-durable subscription
+     * is recreated from the start id, and the broker steps it back one entry, which it sends again. Unless they are
+     * acknowledged, the dropped entries stay in the subscription's backlog. Only an exclusive subscription is sure to
+     * have delivered them to this consumer before; a compacted read is left alone. Chunked and undecryptable messages
+     * are also left alone, by the callers.
+     */
+    private boolean shouldAcknowledgeEntriesBeforeStart() {
+        return subscriptionMode == SubscriptionMode.NonDurable
+                && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted;
+    }
+
+    /**
+     * Marks a dropped batch index as acknowledged in the ack set shared by the messages of the entry, and acknowledges
+     * the entry once nothing of it is left to acknowledge.
+     */
+    private void acknowledgeBatchIndexBeforeStart(MessageIdImpl entryId, int index, BitSet ackSetInMessageId) {
+        boolean entryAcknowledged;
+        synchronized (ackSetInMessageId) {
+            ackSetInMessageId.clear(index);
+            entryAcknowledged = ackSetInMessageId.isEmpty();
+        }
+        if (entryAcknowledged) {
+            doAcknowledge(entryId, AckType.Individual, Collections.emptyMap(), null);
         }
     }
 
