@@ -1860,8 +1860,11 @@ public class PersistentSubscription extends AbstractSubscription {
         if (subStats.msgBacklog > 0) {
             ManagedLedger managedLedger = cursor.getManagedLedger();
             Position markDeletedPosition = cursor.getMarkDeletedPosition();
-            return getEarliestMessagePublishTimeOfPos(managedLedger, markDeletedPosition).thenApply(v -> {
-                subStats.earliestMsgPublishTimeInBacklog = v;
+            return getEarliestMessagePublishTimeOfPos(managedLedger, markDeletedPosition).handle((v, ex) -> {
+                // A failed read, which is already logged, leaves only this field unset. The other stats are valid.
+                if (ex == null) {
+                    subStats.earliestMsgPublishTimeInBacklog = v;
+                }
                 return subStats;
             });
         } else {

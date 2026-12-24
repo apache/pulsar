@@ -3603,19 +3603,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
             }
             if (getStatsOptions.isGetEarliestTimeInBacklog() && stats.backlogSize != 0) {
-                CompletableFuture<TopicStatsImpl> finalRes = ledger.getEarliestMessagePublishTimeInBacklog()
+                return ledger.getEarliestMessagePublishTimeInBacklog()
                     .thenApply((earliestTime) -> {
                         stats.earliestMsgPublishTimeInBacklogs = earliestTime;
                         return stats;
+                    }).exceptionally(ex -> {
+                        // Leave only this field unset. The other stats are valid.
+                        log.error()
+                                .exception(ex)
+                                .log("Failed to get earliest message publish time in backlog");
+                        return stats;
                     });
-                // print error log.
-                finalRes.exceptionally(ex -> {
-                    log.error()
-                            .exception(ex)
-                            .log("Failed to get earliest message publish time in backlog");
-                    return null;
-                });
-                return finalRes;
             } else {
                 return CompletableFuture.completedFuture(stats);
             }
