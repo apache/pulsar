@@ -3616,12 +3616,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Position lastPosition = lastConfirmedEntry;
 
         if (ledger.getId() == lastPosition.getLedgerId()) {
-            // For the current ledger, we only give read visibility to the last entry we have received a confirmation in
-            // the managed ledger layer
             lastEntryInLedger = lastPosition.getEntryId();
-        } else {
-            // For other ledgers, already closed the BK lastAddConfirmed is appropriate
+        } else if (ledger.getId() < lastPosition.getLedgerId()) {
+            // Only older ledgers have a final BookKeeper LAC.
             lastEntryInLedger = ledger.getLastAddConfirmed();
+        } else {
+            // After rollover, BookKeeper and the cache can expose the first entry before the managed
+            // ledger confirms it. Keep the cursor here even if the ledger rolls again during this read.
+            opReadEntry.updateReadPosition(opReadEntry.readPosition);
+            opReadEntry.readUpToLastConfirmedEntry = true;
+            opReadEntry.checkReadCompletion();
+            return;
         }
 
         // can read max position entryId
