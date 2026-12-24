@@ -600,6 +600,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // by listener completion or resume(), unless a new connection attempt has replaced it.
                     if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
                         flushAvailablePermitsToBroker(cnx);
+                    } else if (!incomingMessages.isTerminated()) {
+                        // The consumer was disconnected while its state was Closing, which does not reconnect it.
+                        // If it was closed in the meantime, its receiver queue is terminated: don't reconnect it.
+                        connectionHandler.reconnectIfDisconnected();
                     }
                 }
             }
