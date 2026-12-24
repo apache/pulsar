@@ -28,6 +28,7 @@ import static org.testng.Assert.fail;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -35,16 +36,20 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException.TransactionNotFoundException;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionLogImpl;
@@ -283,26 +288,94 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         List<TxnID> txnIds = new ArrayList<>();
         // The last ledger is lost twice, so that the third log continues from the IDs which the second one skipped to.
         for (int i = 0; i < 3; i++) {
-            TransactionCoordinatorID transactionCoordinatorID = new TransactionCoordinatorID(1);
-            MLTransactionSequenceIdGenerator sequenceIdGenerator = new MLTransactionSequenceIdGenerator();
-            ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
-            managedLedgerConfig.setManagedLedgerInterceptor(sequenceIdGenerator);
-            MLTransactionLogImpl transactionLog = new MLTransactionLogImpl(transactionCoordinatorID, factory,
-                    managedLedgerConfig, new TxnLogBufferedWriterConfig(), transactionTimer,
-                    DISABLED_BUFFERED_WRITER_METRICS);
-            transactionLog.initialize().get(10, TimeUnit.SECONDS);
             MLTransactionMetadataStore transactionMetadataStore =
-                    new MLTransactionMetadataStore(transactionCoordinatorID, transactionLog,
-                            new TransactionTimeoutTrackerImpl(), sequenceIdGenerator, 0L);
-            transactionMetadataStore.init(new TransactionRecoverTrackerImpl()).get(10, TimeUnit.SECONDS);
-
+                    openTransactionMetadataStore(new ManagedLedgerConfig());
             txnIds.add(transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS));
             txnIds.add(transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS));
-            long lastLedgerId = transactionLog.getManagedLedger().getLastConfirmedEntry().getLedgerId();
+            long lastLedgerId = getTransactionLogLedger().getLastConfirmedEntry().getLedgerId();
             transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
             bkc.deleteLedger(lastLedgerId);
         }
         assertThat(txnIds).as("transaction IDs issued by the coordinator").hasSize(6).doesNotHaveDuplicates();
+    }
+
+    @Test
+    public void testTxnIdsAreNotReusedWhenLedgerBeforeLostOneIsLastAgain() throws Exception {
+        // Every time the log is opened, it starts a new ledger. The first ledger only has entries of txn1, which ends
+        // in the third ledger. The second ledger is still needed, because txn2 is open.
+        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        managedLedgerConfig.setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1);
+        MLTransactionMetadataStore transactionMetadataStore = openTransactionMetadataStore(managedLedgerConfig);
+        TxnID txn1 = transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS);
+        transactionMetadataStore.updateTxnStatus(txn1, TxnStatus.COMMITTING, TxnStatus.OPEN, false)
+                .get(10, TimeUnit.SECONDS);
+        long firstLedgerId = getTransactionLogLedger().getLastConfirmedEntry().getLedgerId();
+        transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
+
+        transactionMetadataStore = openTransactionMetadataStore(managedLedgerConfig);
+        TxnID txn2 = transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS);
+        long secondLedgerId = getTransactionLogLedger().getLastConfirmedEntry().getLedgerId();
+        transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
+
+        transactionMetadataStore = openTransactionMetadataStore(managedLedgerConfig);
+        TxnID txn3 = transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS);
+        transactionMetadataStore.updateTxnStatus(txn1, TxnStatus.COMMITTED, TxnStatus.COMMITTING, false)
+                .get(10, TimeUnit.SECONDS);
+        long thirdLedgerId = getTransactionLogLedger().getLastConfirmedEntry().getLedgerId();
+        transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
+        bkc.deleteLedger(thirdLedgerId);
+
+        transactionMetadataStore = openTransactionMetadataStore(managedLedgerConfig);
+        ManagedLedgerImpl managedLedger = getTransactionLogLedger();
+        // Opening the log moves the cursor past the first ledger. That write must not get the failure injected below.
+        ManagedCursor cursor = managedLedger.getCursors().iterator().next();
+        Awaitility.await().untilAsserted(() -> assertThat(cursor.getPersistentMarkDeletedPosition())
+                .isEqualTo(PositionFactory.create(secondLedgerId, -1)));
+
+        // The first write to the ledger that replaces the lost one fails, and so does storing the next ledger
+        bkc.addEntryFailAfter(0, BKException.Code.NotEnoughBookiesException);
+        String managedLedgerPath = "/managed-ledgers/" + managedLedger.getName();
+        metadataStore.failConditional(new MetadataStoreException("injected failure"), (op, path) ->
+                op == FaultInjectionMetadataStore.OperationType.PUT && path.equals(managedLedgerPath));
+        assertThat(transactionMetadataStore.newTransaction(5000, null))
+                .failsWithin(Duration.ofSeconds(10));
+        assertThat(managedLedger.getLedgersInfo()).containsOnlyKeys(firstLedgerId, secondLedgerId);
+
+        // When the retention of the first ledger ends, the trimming stores a list that only has the second ledger
+        managedLedger.getConfig().setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        CompletableFuture<Void> trimmed = new CompletableFuture<>();
+        managedLedger.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get(10, TimeUnit.SECONDS);
+        assertThat(managedLedger.getLedgersInfo()).containsOnlyKeys(secondLedgerId);
+        transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
+
+        transactionMetadataStore = openTransactionMetadataStore(managedLedgerConfig);
+        TxnID txn4 = transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS);
+        transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
+        assertThat(List.of(txn1, txn2, txn3, txn4)).as("transaction IDs issued by the coordinator")
+                .doesNotHaveDuplicates();
+    }
+
+    private MLTransactionMetadataStore openTransactionMetadataStore(ManagedLedgerConfig managedLedgerConfig)
+            throws Exception {
+        TransactionCoordinatorID transactionCoordinatorID = new TransactionCoordinatorID(1);
+        MLTransactionSequenceIdGenerator sequenceIdGenerator = new MLTransactionSequenceIdGenerator();
+        managedLedgerConfig.setManagedLedgerInterceptor(sequenceIdGenerator);
+        MLTransactionLogImpl transactionLog = new MLTransactionLogImpl(transactionCoordinatorID, factory,
+                managedLedgerConfig, new TxnLogBufferedWriterConfig(), transactionTimer,
+                DISABLED_BUFFERED_WRITER_METRICS);
+        transactionLog.initialize().get(10, TimeUnit.SECONDS);
+        MLTransactionMetadataStore transactionMetadataStore =
+                new MLTransactionMetadataStore(transactionCoordinatorID, transactionLog,
+                        new TransactionTimeoutTrackerImpl(), sequenceIdGenerator, 0L);
+        transactionMetadataStore.init(new TransactionRecoverTrackerImpl()).get(10, TimeUnit.SECONDS);
+        return transactionMetadataStore;
+    }
+
+    // Returns the managed ledger that openTransactionMetadataStore has opened
+    private ManagedLedgerImpl getTransactionLogLedger() throws Exception {
+        return (ManagedLedgerImpl) factory.open(MLTransactionLogImpl
+                .getMLTransactionLogName(new TransactionCoordinatorID(1)).getPersistenceNamingEncoding());
     }
 
     /***

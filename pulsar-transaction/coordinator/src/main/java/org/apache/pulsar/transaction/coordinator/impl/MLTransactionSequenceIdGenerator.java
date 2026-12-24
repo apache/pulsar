@@ -68,7 +68,8 @@ public class MLTransactionSequenceIdGenerator implements ManagedLedgerIntercepto
                     if (!CollectionUtils.isEmpty(transactionLogs)) {
                         TransactionMetadataEntry lastConfirmEntry =
                                 transactionLogs.get(transactionLogs.size() - 1);
-                        this.sequenceId.set(lastConfirmEntry.getMaxLocalTxnId());
+                        // The properties can be ahead of this entry, if IDs were skipped after a later ledger was lost
+                        this.sequenceId.accumulateAndGet(lastConfirmEntry.getMaxLocalTxnId(), Math::max);
                     }
                 } finally {
                     lastEntry.release();
