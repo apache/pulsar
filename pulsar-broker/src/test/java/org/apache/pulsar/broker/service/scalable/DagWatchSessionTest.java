@@ -45,8 +45,10 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -82,6 +84,7 @@ public class DagWatchSessionTest {
 
     /** The retries the session scheduled, which run only when the test runs them. */
     private final Queue<Runnable> scheduledRetries = new ArrayDeque<>();
+    private ScheduledFuture<?> lastScheduledFuture;
     private ScalableTopicResources resources;
     private ServerCnx cnx;
     private ChannelHandlerContext ctx;
@@ -407,8 +410,9 @@ public class DagWatchSessionTest {
         when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(readFailure(), recordAtEpoch(2L));
 
         notifyChange();
-        assertEquals(scheduledRetries.size(), 1, "retries of the failed read");
+        ScheduledFuture<?> retry = scheduledRetry();
         notifyChange();
+        verify(retry).cancel(false);
         runScheduledRetries();
 
         assertEquals(pushedEpochs(), List.of(2L));
@@ -434,13 +438,31 @@ public class DagWatchSessionTest {
     }
 
     @Test
+    public void testLaterNotificationReplacesTheLookupsInFlight() {
+        NamespaceService namespaceService = mockLookups();
+        CompletableFuture<Optional<LookupResult>> ownerLookup = new CompletableFuture<>();
+        when(namespaceService.getBrokerServiceUrlAsync(any(), any())).thenReturn(ownerLookup);
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(recordAtEpoch(1L), recordAtEpoch(2L));
+
+        notifyChange();
+        when(namespaceService.getBrokerServiceUrlAsync(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        notifyChange();
+        ownerLookup.complete(Optional.empty());
+
+        assertEquals(pushedEpochs(), List.of(2L));
+    }
+
+    @Test
     public void testCloseStopsThePendingRetry() {
         mockLookups();
         when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(readFailure(), recordAtEpoch(1L));
 
         notifyChange();
-        assertEquals(scheduledRetries.size(), 1, "retries of the failed read");
+        ScheduledFuture<?> retry = scheduledRetry();
         session.close();
+        verify(retry).cancel(false);
         runScheduledRetries();
 
         assertEquals(pushedEpochs(), List.of());
@@ -567,7 +589,8 @@ public class DagWatchSessionTest {
         when(pulsar.getExecutor()).thenReturn(executor);
         when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
             scheduledRetries.add(invocation.getArgument(0));
-            return null;
+            lastScheduledFuture = mock(ScheduledFuture.class);
+            return lastScheduledFuture;
         });
         NamespaceService namespaceService = mock(NamespaceService.class);
         when(pulsar.getNamespaceService()).thenReturn(namespaceService);
@@ -583,7 +606,16 @@ public class DagWatchSessionTest {
         session.onNotification(new Notification(NotificationType.Modified, TOPIC_PATH));
     }
 
-    /** Run the scheduled retries, and the ones they schedule, until none is left. */
+    /** The retry of the failed read, which must be the only one scheduled. */
+    private ScheduledFuture<?> scheduledRetry() {
+        assertEquals(scheduledRetries.size(), 1, "retries of the failed read");
+        return lastScheduledFuture;
+    }
+
+    /**
+     * Run the scheduled retries, and the ones they schedule, until none is left. That includes the
+     * cancelled ones: cancelling doesn't stop a retry that has already started.
+     */
     private void runScheduledRetries() {
         for (Runnable retry; (retry = scheduledRetries.poll()) != null; ) {
             retry.run();

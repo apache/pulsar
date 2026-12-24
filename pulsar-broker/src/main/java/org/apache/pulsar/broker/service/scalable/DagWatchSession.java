@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -97,6 +98,13 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
      * layout it gets last.
      */
     private final AtomicLong latestReloadId = new AtomicLong();
+    /**
+     * The scheduled retry of the latest reload, once that failed. Cancelled as soon as the reload is
+     * obsolete, and not left to find that out when it is due: it waits in the broker's shared executor,
+     * and a graceful broker shutdown waits for the tasks queued there. Guarded by
+     * {@code latestReloadId}'s monitor.
+     */
+    private ScheduledFuture<?> scheduledRetry;
     private final ScalableTopicMetrics metrics;
     private final ScalableTopicMetrics.Request request;
 
@@ -319,7 +327,12 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             return;
         }
         // Metadata changed — reload and push update
-        reload(latestReloadId.incrementAndGet(), Backoff.builder()
+        long reloadId;
+        synchronized (latestReloadId) {
+            reloadId = latestReloadId.incrementAndGet();
+            cancelRetry();
+        }
+        reload(reloadId, Backoff.builder()
                 .initialDelay(RELOAD_RETRY_INITIAL_DELAY)
                 .maxBackoff(RELOAD_RETRY_MAX_DELAY)
                 .build());
@@ -346,17 +359,28 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
      * notification replaces it, or the session is closed.
      */
     private void retryReload(long reloadId, Backoff retryBackoff, Throwable ex) {
-        if (!isPendingReload(reloadId)) {
-            return;
-        }
-        long retryDelayMs = retryBackoff.next().toMillis();
-        log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
-                .log("Failed to reload the scalable topic layout after a change, retrying");
-        brokerService.getPulsar().getExecutor().schedule(() -> {
-            if (isPendingReload(reloadId)) {
-                reload(reloadId, retryBackoff);
+        synchronized (latestReloadId) {
+            if (!isPendingReload(reloadId)) {
+                return;
             }
-        }, retryDelayMs, TimeUnit.MILLISECONDS);
+            long retryDelayMs = retryBackoff.next().toMillis();
+            log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
+                    .log("Failed to reload the scalable topic layout after a change, retrying");
+            scheduledRetry = brokerService.getPulsar().getExecutor().schedule(() -> {
+                // Cancelling the retry doesn't stop it once it has started.
+                if (isPendingReload(reloadId)) {
+                    reload(reloadId, retryBackoff);
+                }
+            }, retryDelayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void cancelRetry() {
+        // Caller holds latestReloadId's monitor.
+        if (scheduledRetry != null) {
+            scheduledRetry.cancel(false);
+            scheduledRetry = null;
+        }
     }
 
     /** Whether the reload still has to update the client: not replaced by a later one, session open. */
@@ -489,6 +513,10 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         // us — no listener leak, no per-notification dispatch tax across the broker's
         // lifetime.
         resources.deregisterPathListener(this);
+        synchronized (latestReloadId) {
+            // No retry is scheduled after this: that happens under the same monitor, in an open session.
+            cancelRetry();
+        }
     }
 
     /** Stops counting this session without changing its lifecycle or request completion. */
