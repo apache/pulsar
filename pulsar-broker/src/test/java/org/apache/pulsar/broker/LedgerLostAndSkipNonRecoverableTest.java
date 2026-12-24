@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.AllArgsConstructor;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
@@ -40,6 +41,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
@@ -123,6 +125,44 @@ public class LedgerLostAndSkipNonRecoverableTest extends SharedPulsarBaseTest {
 
         // cleanup
         consumerAndReceivedMessages2.consumer.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testReaderGetsLastMessageIdAfterLastLedgerLost() throws Exception {
+        String topicName = newTopicName();
+        String subName = UUID.randomUUID().toString().replaceAll("-", "");
+        // A durable subscription keeps the ledgers from being trimmed
+        createConsumer(topicName, subName, false).close();
+        List<MessageIdImpl>[] sendMessages = sendManyMessages(topicName, 2, 3, 1);
+        long lostLedgerId = sendMessages[1].get(0).getLedgerId();
+        Assert.assertNotEquals(sendMessages[0].get(0).getLedgerId(), lostLedgerId);
+
+        // Load the topic once more, so that an empty ledger follows the one to lose. The recovery would remove a lost
+        // ledger that is the last one of the topic.
+        admin.topics().unload(topicName);
+        getTopic(topicName, false).get().get();
+        admin.topics().unload(topicName);
+        SharedPulsarCluster.get().getPulsarService().getBookKeeperClient().deleteLedger(lostLedgerId);
+
+        // The topic is loaded again, and its last confirmed entry is in the lost ledger
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.JSON(String.class))
+                .topic(topicName)
+                .startMessageId(MessageId.earliest)
+                .create();
+        List<MessageId> receivedMessages = new ArrayList<>();
+        while (reader.hasMessageAvailable()) {
+            Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message, "Received " + receivedMessages);
+            receivedMessages.add(message.getMessageId());
+        }
+        Assert.assertEquals(receivedMessages, sendMessages[0]);
+
+        MessageId newMessage = sendManyMessages(topicName, 1).get(0);
+        Assert.assertTrue(reader.hasMessageAvailable());
+        Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
+        Assert.assertNotNull(message);
+        Assert.assertEquals(message.getMessageId(), newMessage);
     }
 
     private ManagedCursorImpl getCursor(String topicName, String subName) throws Exception {
