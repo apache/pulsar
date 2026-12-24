@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -37,6 +38,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -58,7 +60,8 @@ import org.testng.annotations.Test;
  * set, unless a later event of the topic or the end of the session makes the read obsolete.
  *
  * <p>Reads complete right away, and the tasks the session schedules — retries and flushes of the
- * coalesced diff — run only when the test runs them, so each test is deterministic.
+ * coalesced diff — run only when the test runs them, so each test is deterministic. Cancelling a task
+ * doesn't keep the test from running it, just as it doesn't stop a task that has already started.
  */
 public class ScalableTopicsWatcherSessionReadFailureTest {
 
@@ -68,6 +71,7 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
     private static final Map<String, String> FILTERS = Map.of("owner", "alice");
 
     private final Queue<Runnable> scheduledTasks = new ArrayDeque<>();
+    private ScheduledFuture<?> lastScheduledFuture;
     /** The topic set a client applying the session's Snapshot / Diff frames would hold. */
     private final Set<String> clientView = new HashSet<>();
     /** The topic's record in the metadata store. */
@@ -107,7 +111,8 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
             scheduledTasks.add(invocation.getArgument(0));
-            return null;
+            lastScheduledFuture = mock(ScheduledFuture.class);
+            return lastScheduledFuture;
         });
         session = new ScalableTopicsWatcherSession(1L, NAMESPACE, FILTERS, null, cnx, resources, scheduler);
     }
@@ -150,10 +155,11 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
         readsToFail = 1;
         topicRecord = recordOwnedBy("bob");
         notifySession(NotificationType.Created);
-        assertThat(scheduledTasks).as("retry of the failed read").hasSize(1);
+        ScheduledFuture<?> retry = scheduledRetry();
 
         topicRecord = recordOwnedBy("alice");
         notifySession(NotificationType.Modified);
+        verify(retry).cancel(false);
         runScheduledTasks();
 
         assertThat(clientView).as("topics after the later event").containsExactly(TOPIC.toString());
@@ -166,9 +172,10 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
         readsToFail = 1;
         topicRecord = recordOwnedBy("alice");
         notifySession(NotificationType.Modified);
-        assertThat(scheduledTasks).as("retry of the failed read").hasSize(1);
+        ScheduledFuture<?> retry = scheduledRetry();
 
         notifySession(NotificationType.Deleted);
+        verify(retry).cancel(false);
         runScheduledTasks();
 
         assertThat(clientView).as("topics after the delete").isEmpty();
@@ -181,9 +188,10 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
         readsToFail = 1;
         topicRecord = recordOwnedBy("alice");
         notifySession(NotificationType.Created);
-        assertThat(scheduledTasks).as("retry of the failed read").hasSize(1);
+        ScheduledFuture<?> retry = scheduledRetry();
 
         session.close();
+        verify(retry).cancel(false);
         runScheduledTasks();
 
         assertThat(reads).as("reads of the record").isEqualTo(1);
@@ -197,6 +205,12 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
 
     private void notifySession(NotificationType type) {
         session.onNotification(new Notification(type, BASE_PATH + "/" + TOPIC.getEncodedLocalName()));
+    }
+
+    /** The retry of the failed read, which must be the only scheduled task. */
+    private ScheduledFuture<?> scheduledRetry() {
+        assertThat(scheduledTasks).as("retry of the failed read").hasSize(1);
+        return lastScheduledFuture;
     }
 
     /** Run the scheduled tasks, and the ones they schedule, until none is left. */

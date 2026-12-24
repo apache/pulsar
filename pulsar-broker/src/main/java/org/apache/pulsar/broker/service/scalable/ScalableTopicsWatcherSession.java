@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Getter;
@@ -115,6 +116,14 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
      */
     private final Map<String, Long> inFlightReads = new HashMap<>();
     private long lastReadId;
+
+    /**
+     * The scheduled retry of each read in {@link #inFlightReads} that failed. Cancelled as soon as the
+     * read is obsolete, and not left to find that out when it is due: the scheduler is the broker's
+     * shared executor, and a graceful broker shutdown waits for the tasks queued there. Guarded by
+     * {@code currentSet}'s monitor.
+     */
+    private final Map<String, ScheduledFuture<?>> scheduledRetries = new HashMap<>();
 
     /**
      * Last event of each topic that changed while the initial listing was in flight, or
@@ -280,6 +289,7 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
             }
             if (notification.getType() == NotificationType.Deleted) {
                 inFlightReads.remove(topicName);
+                cancelRetry(topicName);
                 if (currentSet.remove(topicName)) {
                     enqueueRemoved(topicName);
                 }
@@ -297,6 +307,7 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         synchronized (currentSet) {
             readId = ++lastReadId;
             inFlightReads.put(topicName, readId);
+            cancelRetry(topicName);
         }
         readAndEvaluateTopic(topicName, readId, Backoff.builder()
                 .initialDelay(READ_RETRY_INITIAL_DELAY)
@@ -338,28 +349,39 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
      * replaces it, or the session is closed.
      */
     private void retryRead(String topicName, long readId, Backoff retryBackoff, Throwable ex) {
-        if (!isPendingRead(topicName, readId)) {
-            return;
-        }
-        long retryDelayMs = retryBackoff.next().toMillis();
-        log.warn().attr("topic", topicName).attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
-                .log("Failed to load scalable topic metadata for filter eval, retrying");
-        scheduler.schedule(() -> {
-            if (isPendingRead(topicName, readId)) {
-                readAndEvaluateTopic(topicName, readId, retryBackoff);
+        synchronized (currentSet) {
+            if (!isPendingRead(topicName, readId)) {
+                return;
             }
-        }, retryDelayMs, TimeUnit.MILLISECONDS);
+            long retryDelayMs = retryBackoff.next().toMillis();
+            log.warn().attr("topic", topicName).attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
+                    .log("Failed to load scalable topic metadata for filter eval, retrying");
+            scheduledRetries.put(topicName, scheduler.schedule(() -> {
+                synchronized (currentSet) {
+                    // Cancelling the retry doesn't stop it once it has started.
+                    if (!isPendingRead(topicName, readId)) {
+                        return;
+                    }
+                    scheduledRetries.remove(topicName);
+                }
+                readAndEvaluateTopic(topicName, readId, retryBackoff);
+            }, retryDelayMs, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    private void cancelRetry(String topicName) {
+        // Caller holds currentSet's monitor.
+        ScheduledFuture<?> retry = scheduledRetries.remove(topicName);
+        if (retry != null) {
+            retry.cancel(false);
+        }
     }
 
     /** Whether the read still has to settle its topic: not replaced by a later event, session open. */
     private boolean isPendingRead(String topicName, long readId) {
-        if (closed.get()) {
-            return false;
-        }
-        synchronized (currentSet) {
-            Long latestReadId = inFlightReads.get(topicName);
-            return latestReadId != null && latestReadId == readId;
-        }
+        // Caller holds currentSet's monitor.
+        Long latestReadId = inFlightReads.get(topicName);
+        return !closed.get() && latestReadId != null && latestReadId == readId;
     }
 
     private boolean matchesFilters(ScalableTopicMetadata metadata) {
@@ -443,6 +465,11 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         completeInitialRequest(false);
         stopMetricsTracking();
         resources.deregisterNamespaceListener(this);
+        synchronized (currentSet) {
+            // No retry is scheduled after this: that happens under the same monitor, in an open session.
+            scheduledRetries.values().forEach(retry -> retry.cancel(false));
+            scheduledRetries.clear();
+        }
     }
 
     /** Stops counting this session without changing its lifecycle or request completion. */
