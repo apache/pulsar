@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
@@ -104,15 +105,19 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.RawMessage;
 import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.RawMessageImpl;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
@@ -121,6 +126,7 @@ import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.Stat;
@@ -3173,6 +3179,10 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
     }
 
+    // Entries for createTopicWithTrimmedMessages
+    private static final String[] SINGLE_MESSAGES =
+            {"key-0=value-0", "key-1=value-1", "key-2=value-2", "key-3=value-3"};
+
     @DataProvider(name = "endOfTopicReaders")
     public Object[][] endOfTopicReaders() {
         // receiver queue size, whether the topic is terminated before the reader is opened
@@ -3183,7 +3193,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     public void testNoEndOfTopicBeforeCompactedDataIsRead(int receiverQueueSize, boolean terminateFirst)
             throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/early-end-of-topic");
-        createTopicWithTrimmedMessages(topic, false);
+        createTopicWithTrimmedMessages(topic, SINGLE_MESSAGES);
         if (terminateFirst) {
             admin.topics().terminateTopic(topic);
         }
@@ -3207,7 +3217,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     @Test(timeOut = 60000)
     public void testNoEndOfTopicBeforeCompactedDataIsSentToDurableConsumer() throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/early-end-of-topic-durable");
-        createTopicWithTrimmedMessages(topic, false);
+        createTopicWithTrimmedMessages(topic, SINGLE_MESSAGES);
         // The broker only sends a message when the consumer asks for it
         @Cleanup
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
@@ -3225,13 +3235,42 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
     }
 
+    @DataProvider(name = "encryption")
+    public Object[][] encryption() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "encryption")
+    public void testNoEndOfTopicBeforeLastCompactedBatchIsRead(boolean encrypted) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/early-end-of-topic-batch");
+        ProducerBuilder<String> producerBuilder = pulsarClient.newProducer(Schema.STRING).topic(topic);
+        if (encrypted) {
+            producerBuilder.addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader());
+        }
+        createTopicWithTrimmedMessages(producerBuilder, compactor, "key-0=value-0", "key-1=value-1,key-2=value-2");
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .cryptoKeyReader(new EncKeyReader()).startMessageId(MessageId.earliest).create();
+        admin.topics().terminateTopic(topic);
+
+        for (int i = 0; i < 3; i++) {
+            Awaitility.await("no end of topic before message " + i).during(500, TimeUnit.MILLISECONDS)
+                    .atMost(10, TimeUnit.SECONDS).until(() -> !reader.hasReachedEndOfTopic());
+            assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "value-" + i);
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(reader::hasReachedEndOfTopic);
+    }
+
     // The client acknowledges neither the entry that it starts after nor a batch whose last message was compacted out
     @Test(timeOut = 60000)
     public void testEndOfTopicWhenLastCompactedEntryIsNotAcknowledged() throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-without-ack");
-        MessageId lastMessageId = createTopicWithTrimmedMessages(topic, false);
+        MessageId lastMessageId = createTopicWithTrimmedMessages(topic, SINGLE_MESSAGES);
         String batchTopic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-without-batch-ack");
-        createTopicWithTrimmedMessages(batchTopic, true);
+        createTopicWithTrimmedMessages(batchTopic, "key-0=value-0", "key-1=value-1,key-0=");
+        String oldBatchTopic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-without-old-batch-ack");
+        createTopicWithTrimmedMessages(pulsarClient.newProducer(Schema.STRING).topic(oldBatchTopic),
+                newCompactorWithoutBatchIndexes(), "key-0=value-0", "key-1=value-1,key-0=");
 
         ReaderBuilder<String> readerBuilder = pulsarClient.newReader(Schema.STRING).readCompacted(true);
         @Cleanup
@@ -3241,23 +3280,110 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         @Cleanup
         Reader<String> batchReader = readerBuilder.clone().topic(batchTopic).startMessageId(MessageId.earliest)
                 .create();
-        for (int i = 1; i < 4; i++) {
-            assertEquals(batchReader.readNext(10, TimeUnit.SECONDS).getValue(), "value-" + i);
+        assertEquals(batchReader.readNext(10, TimeUnit.SECONDS).getValue(), "value-1");
+        @Cleanup
+        Reader<String> oldBatchReader = readerBuilder.clone().topic(oldBatchTopic).startMessageId(MessageId.earliest)
+                .create();
+        assertEquals(oldBatchReader.readNext(10, TimeUnit.SECONDS).getValue(), "value-1");
+        for (String terminatedTopic : List.of(topic, batchTopic, oldBatchTopic)) {
+            admin.topics().terminateTopic(terminatedTopic);
         }
-        admin.topics().terminateTopic(topic);
-        admin.topics().terminateTopic(batchTopic);
 
-        for (Reader<String> reader : List.of(resumedReader, latestReader, batchReader)) {
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(reader::hasReachedEndOfTopic);
+        for (Reader<String> reader : List.of(resumedReader, latestReader, batchReader, oldBatchReader)) {
+            Awaitility.await("end of " + reader.getTopic()).atMost(10, TimeUnit.SECONDS)
+                    .until(reader::hasReachedEndOfTopic);
             assertFalse(reader.hasMessageAvailable());
         }
+    }
+
+    // Individual acknowledgments don't complete a batch if any of its messages was compacted out
+    @Test(timeOut = 60000)
+    public void testEndOfTopicAfterIndividualAcknowledgmentsOfCompactedBatch() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-individual-acks");
+        createTopicWithTrimmedMessages(topic, "key-0=value-0", "key-1=old,key-1=value-1");
+        @Cleanup
+        Consumer<String> consumer = newNonDurableCompactedConsumer(topic);
+        for (int i = 0; i < 2; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getValue(), "value-" + i);
+            consumer.acknowledge(message);
+        }
+        admin.topics().terminateTopic(topic);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
+    }
+
+    @DataProvider(name = "messagesAcknowledgedBeforeRedelivery")
+    public Object[][] messagesAcknowledgedBeforeRedelivery() {
+        return new Object[][]{{3}, {4}};
+    }
+
+    // The broker sends entries again that were acknowledged, but the client drops them without acknowledging them again
+    @Test(timeOut = 60000, dataProvider = "messagesAcknowledgedBeforeRedelivery")
+    public void testEndOfTopicAfterRedeliveryOfCompactedEntries(int acknowledgedMessages) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-after-redelivery");
+        createTopicWithTrimmedMessages(topic, SINGLE_MESSAGES);
+        @Cleanup
+        Consumer<String> consumer = newNonDurableCompactedConsumer(topic);
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getValue(), "value-" + i);
+            if (i == acknowledgedMessages - 1) {
+                consumer.acknowledgeCumulative(message);
+            }
+        }
+        // The broker has to get the acknowledgment before the redelivery request
+        Awaitility.await().until(() -> admin.topics().getStats(topic).getSubscriptions().get("sub").getConsumers()
+                .get(0).getLastAckedTimestamp() > 0);
+        consumer.redeliverUnacknowledgedMessages();
+        // The last two entries are sent again
+        Awaitility.await().untilAsserted(() -> assertEquals(getMsgOutCounter(topic), 6));
+        admin.topics().terminateTopic(topic);
+
+        if (acknowledgedMessages < 4) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getValue(), "value-3");
+            Awaitility.await("no end of topic before the last message is acknowledged")
+                    .during(500, TimeUnit.MILLISECONDS).atMost(10, TimeUnit.SECONDS)
+                    .until(() -> !consumer.hasReachedEndOfTopic());
+            consumer.acknowledgeCumulative(message);
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
+    }
+
+    @DataProvider(name = "entriesWithDeletionAtTheEnd")
+    public Object[][] entriesWithDeletionAtTheEnd() {
+        // entries, values that are left after the compaction
+        return new Object[][]{
+                {new String[]{"key-0=value-0", "key-1=value-1", "key-2=value-2", "key-0="},
+                        List.of("value-1", "value-2")},
+                {new String[]{"key-0=value-0", "key-0="}, List.of()}};
+    }
+
+    // The last compacted position is past the last entry of the compacted ledger. Without a receiver queue, the broker
+    // doesn't read further until the application asks for another message, which it doesn't have to.
+    @Test(timeOut = 60000, dataProvider = "entriesWithDeletionAtTheEnd")
+    public void testEndOfTopicWithoutFurtherReadWhenLastEntryIsCompactedOut(String[] entries, List<String> values)
+            throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-after-deletion");
+        createTopicWithTrimmedMessages(topic, entries);
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .readCompacted(true).receiverQueueSize(0)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+        for (String value : values) {
+            Message<String> message = consumer.receive();
+            assertEquals(message.getValue(), value);
+            consumer.acknowledge(message);
+        }
+        admin.topics().terminateTopic(topic);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
     }
 
     // The broker sends the compacted data again, but the client drops it without acknowledging it again
     @Test(timeOut = 60000)
     public void testEndOfTopicAfterReconnectionOfDurableCompactedConsumer() throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-after-reconnection");
-        createTopicWithTrimmedMessages(topic, false);
+        createTopicWithTrimmedMessages(topic, SINGLE_MESSAGES);
         @Cleanup
         ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING).topic(topic)
                 .subscriptionName("sub").readCompacted(true)
@@ -3270,23 +3396,65 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         admin.topics().unload(topic);
         // The dispatcher has sent all the compacted data again
-        Awaitility.await().untilAsserted(() -> assertEquals(admin.topics().getStats(topic).getSubscriptions()
-                .get("sub").getConsumers().stream().mapToLong(ConsumerStats::getMsgOutCounter).sum(), 4));
+        Awaitility.await().untilAsserted(() -> assertEquals(getMsgOutCounter(topic), 4));
         admin.topics().terminateTopic(topic);
         Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
         assertNull(consumer.receive(100, TimeUnit.MILLISECONDS));
     }
 
+    private Consumer<String> newNonDurableCompactedConsumer(String topic) throws PulsarClientException {
+        return pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionMode(SubscriptionMode.NonDurable).readCompacted(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+    }
+
+    private long getMsgOutCounter(String topic) throws Exception {
+        return admin.topics().getStats(topic).getSubscriptions().get("sub").getConsumers().stream()
+                .mapToLong(ConsumerStats::getMsgOutCounter).sum();
+    }
+
+    // Brokers before 4.1.0 didn't list the kept messages of a compacted batch in its metadata
+    private PublishingOrderCompactor newCompactorWithoutBatchIndexes() {
+        return new PublishingOrderCompactor(conf, pulsarClient, bk, compactionScheduler) {
+            @Override
+            protected Optional<RawMessage> rebatchMessage(String topic, RawMessage msg, MessageMetadata metadata,
+                                                          BiPredicate<String, MessageId> filter,
+                                                          boolean retainNullKey) throws IOException {
+                return super.rebatchMessage(topic, msg, metadata, filter, retainNullKey).map(batch -> {
+                    try (batch) {
+                        ByteBuf payload = batch.getHeadersAndPayload();
+                        MessageMetadata batchMetadata = Commands.parseMessageMetadata(payload);
+                        assertTrue(batchMetadata.getCompactedBatchIndexesCount() > 0);
+                        ByteBuf metadataAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c,
+                                batchMetadata.clearCompactedBatchIndexes(), payload);
+                        try {
+                            return new RawMessageImpl(batch.getMessageIdData(), metadataAndPayload);
+                        } finally {
+                            metadataAndPayload.release();
+                        }
+                    }
+                });
+            }
+        };
+    }
+
+    private MessageId createTopicWithTrimmedMessages(String topic, String... entries) throws Exception {
+        return createTopicWithTrimmedMessages(pulsarClient.newProducer(Schema.STRING).topic(topic), compactor, entries);
+    }
+
     /**
-     * Create a topic whose messages value-0 to value-3 are only left in the compacted ledger.
+     * Create a topic whose messages are only left in the compacted ledger.
      *
-     * @param lastMessageCompactedOut whether the last entry is a batch with value-3 and the deletion of value-0
-     * @return the id of value-3
+     * @param entries an even number of entries. Each one is a batch of comma-separated "key=value" messages, where an
+     *                empty value deletes the key.
+     * @return the id of the last message
      */
-    private MessageId createTopicWithTrimmedMessages(String topic, boolean lastMessageCompactedOut) throws Exception {
+    private MessageId createTopicWithTrimmedMessages(ProducerBuilder<String> producerBuilder,
+                                                     PublishingOrderCompactor compactor, String... entries)
+            throws Exception {
         @Cleanup
-        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
-                .batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        Producer<String> producer = producerBuilder.batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        String topic = producer.getTopic();
         ManagedLedgerImpl ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
                 .getTopicIfExists(topic).get().orElseThrow()).getManagedLedger();
         ml.getConfig().setRetentionTime(-1, TimeUnit.MINUTES);
@@ -3294,16 +3462,17 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         ml.getConfig().setMaxEntriesPerLedger(2);
         ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
         CompletableFuture<MessageId> lastMessageId = null;
-        for (int i = 0; i < 4; i++) {
-            lastMessageId = producer.newMessage().key("key-" + i).value("value-" + i).sendAsync();
-            if (i == 3 && lastMessageCompactedOut) {
-                producer.newMessage().key("key-0").value(null).sendAsync();
+        for (String entry : entries) {
+            for (String message : entry.split(",")) {
+                String[] keyAndValue = message.split("=", 2);
+                lastMessageId = producer.newMessage().key(keyAndValue[0])
+                        .value(keyAndValue[1].isEmpty() ? null : keyAndValue[1]).sendAsync();
             }
             producer.flush();
         }
-        // Two ledgers with two entries each, and an empty current ledger
-        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 3));
-        triggerAndWaitCompaction(topic);
+        // Full ledgers with two entries each, and an empty current ledger
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), entries.length / 2 + 1));
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
 
         ml.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
         ml.getConfig().setRetentionSizeInMB(0);

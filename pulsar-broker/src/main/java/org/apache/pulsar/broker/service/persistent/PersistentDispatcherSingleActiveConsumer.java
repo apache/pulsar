@@ -63,6 +63,7 @@ import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.compaction.CompactedTopicUtils;
 import org.apache.pulsar.compaction.Compactor;
+import org.apache.pulsar.compaction.TopicCompactionService;
 
 public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcherSingleActiveConsumer
         implements Dispatcher {
@@ -89,6 +90,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // The last entry sent to the active non-durable consumer that is only left in the compacted ledger, until the
     // consumer acknowledges it. The backlog of the cursor doesn't include the entries of trimmed ledgers.
     private final AtomicReference<Position> unackedTrimmedEntry = new AtomicReference<>();
+    // The last entry that the active non-durable consumer acknowledged cumulatively. The cursor ignores this
+    // acknowledgment if the ledger was trimmed, and a redelivery can send the entry again. The client then drops it
+    // without acknowledging it again.
+    private final AtomicReference<Position> lastCumulativeAck = new AtomicReference<>();
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -117,6 +122,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     protected synchronized void scheduleReadOnActiveConsumer() {
         cancelPendingRead();
         unackedTrimmedEntry.set(null);
+        lastCumulativeAck.set(null);
 
         if (havePendingRead) {
             return;
@@ -618,7 +624,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         long waitTimeMillis = readFailureBackoff.next().toMillis();
 
         if (exception instanceof NoMoreEntriesToReadException) {
-            if (!cursor.hasBacklog(false) && unackedTrimmedEntry.get() == null) {
+            if (!cursor.hasBacklog(false) && !hasUnackedTrimmedEntry()) {
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
@@ -664,32 +670,54 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
             return;
         }
-        // Nothing to do if this fails: without the compacted ledger, the consumer can't read all the messages
-        topic.getTopicCompactionService().getLastCompactedPosition().thenAcceptAsync(lastCompactedPosition -> {
+        executor.execute(this::notifyReachedEndOfTopicIfCompactedEntriesAreConsumed);
+    }
+
+    private synchronized void notifyReachedEndOfTopicIfCompactedEntriesAreConsumed() {
+        Consumer consumer = getActiveConsumer();
+        if (consumer == null || hasUnackedTrimmedEntry()) {
+            return;
+        }
+        Position readPosition = getNextCompactedReadPosition(consumer);
+        hasCompactedEntries(readPosition).thenAcceptAsync(hasEntriesToRead -> {
             synchronized (this) {
-                if (!cursor.hasBacklog(false) && !hasUnconsumedCompactedEntries(lastCompactedPosition)) {
+                // Check the state again, the cursor may have been rewound in the meantime
+                if (!hasEntriesToRead && consumer == getActiveConsumer() && !cursor.hasBacklog(false)
+                        && !hasUnackedTrimmedEntry()
+                        && getNextCompactedReadPosition(consumer).compareTo(readPosition) >= 0) {
                     checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
                 }
             }
-        }, executor);
+        }, executor).exceptionally(e -> {
+            // Without the compacted ledger, the consumer can't read all the messages
+            log.debug().exception(e).log("Failed to check whether the compacted entries are consumed");
+            return null;
+        });
     }
 
-    private boolean hasUnconsumedCompactedEntries(Position lastCompactedPosition) {
-        if (unackedTrimmedEntry.get() != null) {
-            return true;
-        }
-        Consumer activeConsumer = getActiveConsumer();
-        if (activeConsumer == null || lastCompactedPosition == null) {
-            return false;
-        }
+    private Position getNextCompactedReadPosition(Consumer consumer) {
         // A pending read can already have moved the read position of the cursor while its entries are not sent yet
-        Position nextReadPosition;
-        if (havePendingRead) {
-            nextReadPosition = pendingCompactedReadPosition;
-        } else {
-            nextReadPosition = isReadFromEarliest(activeConsumer) ? PositionFactory.EARLIEST : cursor.getReadPosition();
+        if (havePendingRead && pendingCompactedReadPosition != null) {
+            return pendingCompactedReadPosition;
         }
-        return nextReadPosition.compareTo(lastCompactedPosition) <= 0;
+        return isReadFromEarliest(consumer) ? PositionFactory.EARLIEST : cursor.getReadPosition();
+    }
+
+    private CompletableFuture<Boolean> hasCompactedEntries(Position startPosition) {
+        TopicCompactionService compactionService = topic.getTopicCompactionService();
+        return compactionService.getLastCompactedPosition().thenCompose(lastCompactedPosition -> {
+            if (lastCompactedPosition == null || startPosition.compareTo(lastCompactedPosition) > 0) {
+                return CompletableFuture.completedFuture(false);
+            }
+            // There may be no entries up to the last compacted position, if compaction dropped the last messages
+            return compactionService.readCompactedEntries(startPosition, 1).thenApply(entries -> {
+                if (entries == null) {
+                    return false;
+                }
+                entries.forEach(Entry::release);
+                return !entries.isEmpty();
+            });
+        });
     }
 
     /**
@@ -705,38 +733,63 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 continue;
             }
             // Don't wait for an acknowledgment that may never come. The client doesn't acknowledge the entry that it
-            // starts from if it has nothing left to consume there, nor a batch whose last message was compacted out.
+            // starts from if it has nothing left to consume there, and it may not acknowledge a batch completely if
+            // some of its messages were compacted out.
             if (entry.getPosition().compareTo(startMessageId.getLedgerId(), startMessageId.getEntryId()) <= 0) {
                 return;
             }
-            if (!isLastMessageCompactedOut(entry)) {
+            if (hasAllMessages(entry)) {
                 unackedTrimmedEntry.set(entry.getPosition());
                 return;
             }
         }
     }
 
-    private boolean isLastMessageCompactedOut(Entry entry) {
+    /**
+     * Check that compaction didn't drop any message of the entry. If this isn't known, for example because the batch
+     * was compacted before 4.1.0 and its metadata doesn't list the kept messages, this returns false.
+     */
+    private boolean hasAllMessages(Entry entry) {
         MessageMetadata metadata = Commands.peekMessageMetadata(entry.getDataBuffer(), getSubscriptionName(), -1);
-        int retainedMessages = metadata == null ? 0 : metadata.getCompactedBatchIndexesCount();
-        return retainedMessages > 0
-                && metadata.getCompactedBatchIndexeAt(retainedMessages - 1) < metadata.getNumMessagesInBatch() - 1;
+        if (metadata == null) {
+            return false;
+        }
+        int batchSize = metadata.getNumMessagesInBatch();
+        // Compaction keeps or drops encrypted batches as a whole
+        return batchSize <= 1 || metadata.getEncryptionKeysCount() > 0
+                || metadata.getCompactedBatchIndexesCount() == batchSize;
+    }
+
+    private boolean hasUnackedTrimmedEntry() {
+        Position unackedEntry = unackedTrimmedEntry.get();
+        Position cumulativeAck = lastCumulativeAck.get();
+        return unackedEntry != null && (cumulativeAck == null || unackedEntry.compareTo(cumulativeAck) > 0);
     }
 
     /**
      * Called for all the acknowledgments of the subscription, also those of trimmed entries that the cursor ignores.
      */
     void entriesAcknowledged(List<Position> positions, AckType ackType) {
-        Position unackedEntry = unackedTrimmedEntry.get();
-        if (unackedEntry == null) {
+        if (cursor.isDurable()) {
+            return;
+        }
+        Consumer activeConsumer = getActiveConsumer();
+        if (activeConsumer == null || !activeConsumer.readCompacted()) {
             return;
         }
         for (Position position : positions) {
-            int order = position.compareTo(unackedEntry);
-            if (order == 0 && !AckSetStateUtil.hasAckSet(position) || order > 0 && ackType == AckType.Cumulative) {
-                // This fails if later entries were sent in the meantime, which are not acknowledged yet
-                unackedTrimmedEntry.compareAndSet(unackedEntry, null);
-                return;
+            boolean partialAck = AckSetStateUtil.hasAckSet(position);
+            if (ackType == AckType.Cumulative) {
+                Position ackedEntry = partialAck
+                        ? PositionFactory.create(position.getLedgerId(), position.getEntryId() - 1) : position;
+                lastCumulativeAck.accumulateAndGet(ackedEntry,
+                        (current, next) -> current == null || current.compareTo(next) < 0 ? next : current);
+            } else if (!partialAck) {
+                Position unackedEntry = unackedTrimmedEntry.get();
+                if (unackedEntry != null && unackedEntry.compareTo(position) == 0) {
+                    // This fails if later entries were sent in the meantime, which are not acknowledged yet
+                    unackedTrimmedEntry.compareAndSet(unackedEntry, null);
+                }
             }
         }
     }
