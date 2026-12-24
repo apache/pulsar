@@ -296,18 +296,24 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         }
 
         int workerCount = workerCount();
+        if (arguments.numMessages > 0) {
+            // A thread without a share of the messages would run without a limit, so don't start it.
+            workerCount = (int) Math.min(workerCount, arguments.numMessages);
+        }
         CountDownLatch doneLatch = new CountDownLatch(workerCount);
 
-        final long numMessagesPerThread = arguments.numMessages / workerCount;
-        final int msgRatePerThread = arguments.msgRate / workerCount;
+        final long minMessagesPerThread = arguments.numMessages / workerCount;
+        final long remainingMessages = arguments.numMessages % workerCount;
+        final double msgRatePerThread = (double) arguments.msgRate / workerCount;
 
         for (int i = 0; i < workerCount; i++) {
             final int threadIdx = i;
+            final long numMessagesForThread = minMessagesPerThread + (i < remainingMessages ? 1 : 0);
             executor.submit(() -> {
                 log.info().attr("thread", threadIdx).log("Started performance test thread");
                 runProducer(
                         threadIdx,
-                        numMessagesPerThread,
+                        numMessagesForThread,
                         msgRatePerThread,
                         payloadByteList,
                         payloadBytes,
@@ -484,7 +490,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     @VisibleForTesting
     void runProducer(int producerId,
                      long numMessages,
-                     int msgRate,
+                     double msgRate,
                      List<byte[]> payloadByteList,
                      byte[] payloadBytes,
                      CountDownLatch doneLatch) {

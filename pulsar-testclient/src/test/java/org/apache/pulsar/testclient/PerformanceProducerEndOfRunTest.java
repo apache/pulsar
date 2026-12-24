@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -56,6 +57,40 @@ public class PerformanceProducerEndOfRunTest {
         assertThat(producer.clientsClosed).as("clients closed").hasValue(2);
         assertThat(producer.closesInterrupted).as("client closes interrupted").hasValue(0);
         assertThat(elapsedMillis).as("run time in ms").isBetween(1000L, 5000L);
+    }
+
+    @DataProvider
+    public Object[][] messageLimits() {
+        // Below the number of test threads, and not a multiple of it.
+        return new Object[][] {{5, 10}, {10, 3}};
+    }
+
+    /** The threads' shares of {@code -m} add up to it, and no thread runs without a limit. */
+    @Test(dataProvider = "messageLimits", timeOut = 30000)
+    public void sendsTheConfiguredNumberOfMessages(int numMessages, int numTestThreads) throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = numMessages;
+        producer.arguments.numTestThreads = numTestThreads;
+        // Ends the test threads that do not stop at the message limit.
+        producer.arguments.testTime = 1;
+
+        producer.run();
+
+        assertThat(producer.sends).as("messages sent").hasValue(numMessages);
+    }
+
+    /** At 5 msg/s, each of the 10 threads sends its first message at once and its second one 2 s later. */
+    @Test(timeOut = 30000)
+    public void keepsToARateBelowTheNumberOfThreads() throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.msgRate = 5;
+        producer.arguments.numTestThreads = 10;
+        producer.arguments.numMessages = 20;
+
+        long elapsedMillis = timeRun(producer);
+
+        assertThat(producer.sends).as("messages sent").hasValue(20);
+        assertThat(elapsedMillis).as("run time in ms").isGreaterThanOrEqualTo(2000);
     }
 
     private static long timeRun(FakeProducer producer) throws Exception {
