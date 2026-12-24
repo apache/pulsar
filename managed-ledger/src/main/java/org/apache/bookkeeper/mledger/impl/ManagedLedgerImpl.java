@@ -644,8 +644,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     } else {
                                         info.setLedgerId(ledgerId);
                                     }
-                                    return info.setEntries(lh.getLastAddConfirmed() + 1)
-                                            .setSize(lh.getLength()).setTimestamp(clock.millis());
+                                    long entries = lh.getLastAddConfirmed() + 1;
+                                    // A terminated managed ledger keeps its empty last ledger. Leave its timestamp
+                                    // at 0, as before the reopen: with a close timestamp, a search by timestamp could
+                                    // start after all the entries, and the time-based offload would pick the ledger.
+                                    return info.setEntries(entries).setSize(lh.getLength())
+                                            .setTimestamp(entries > 0 ? clock.millis() : 0);
                                 });
                                 if (managedLedgerInterceptor != null) {
                                     CompletableFuture<Void> interceptorResult = FutureUtil.supplySafely(
