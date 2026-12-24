@@ -450,28 +450,37 @@ public class TopicsBase extends PersistentTopicsBase {
             return true;
         }
         // No lookup returned a broker, so this broker is not known to own the topic and must not publish to it.
-        asyncResponse.resume(toLookupFailure(topicName, lookupFailures.peek()));
+        asyncResponse.resume(toLookupFailure(topicName, lookupFutures.size(), lookupFailures));
         return true;
     }
 
-    // Answer a lookup that found no broker. Like the topic lookup endpoint, answer 503 if the lookup was throttled, if
-    // the broker lost its metadata session, or if no broker is available, so that the client can retry.
-    private static RestException toLookupFailure(TopicName topicName, Throwable e) {
-        if (e == null) {
+    // Answer a request for which no lookup returned a broker. One lookup that returns a broker is enough to serve the
+    // request, so answer 503 if a retry can help any of them. Like for the topic lookup endpoint, that is a lookup that
+    // was throttled, that failed because the broker lost its metadata session, or that found no available broker.
+    private static RestException toLookupFailure(TopicName topicName, int lookups, Queue<Throwable> lookupFailures) {
+        List<Throwable> causes = lookupFailures.stream().map(TopicsBase::getLookupFailureCause).toList();
+        Optional<Throwable> retryable = causes.stream()
+                .filter(cause -> cause instanceof BrokerServiceException.TooManyRequestsException
+                        || cause instanceof BrokerServiceException.MetadataSessionLostException)
+                .findFirst();
+        if (retryable.isEmpty() && causes.size() < lookups) {
             return new RestException(Status.SERVICE_UNAVAILABLE,
                     "No broker was found available for topic " + topicName);
         }
+        return new RestException(retryable.isPresent() ? Status.SERVICE_UNAVAILABLE : Status.INTERNAL_SERVER_ERROR,
+                "Fail to look up the owner broker of topic " + topicName + ": "
+                        + retryable.orElseGet(() -> causes.get(0)).getMessage());
+    }
+
+    private static Throwable getLookupFailureCause(Throwable e) {
         Throwable cause = FutureUtil.unwrapCompletionException(e);
         if (cause instanceof PulsarServerException
                 && FutureUtil.unwrapCompletionException(cause.getCause())
                         instanceof BrokerServiceException.MetadataSessionLostException sessionLost) {
             // The lookup selected this broker, which can't acquire the bundle while its metadata session is lost.
-            cause = sessionLost;
+            return sessionLost;
         }
-        boolean retryable = cause instanceof BrokerServiceException.TooManyRequestsException
-                || cause instanceof BrokerServiceException.MetadataSessionLostException;
-        return new RestException(retryable ? Status.SERVICE_UNAVAILABLE : Status.INTERNAL_SERVER_ERROR,
-                "Fail to look up the owner broker of topic " + topicName + ": " + cause.getMessage());
+        return cause;
     }
 
     // Look up topic owner for non-partitioned topic or single topic partition.

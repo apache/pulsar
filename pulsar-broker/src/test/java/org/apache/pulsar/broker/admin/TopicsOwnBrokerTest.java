@@ -279,13 +279,37 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
         String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
         admin.topics().createNonPartitionedTopic(topicName);
         admin.schemas().createSchema(topicName, Schema.STRING.getSchemaInfo());
-        CompletableFuture<Optional<LookupResult>> lookup = lookupFailure == null
-                ? CompletableFuture.completedFuture(Optional.empty()) : CompletableFuture.failedFuture(lookupFailure);
         NamespaceService namespaceService = pulsar.getNamespaceService();
-        doReturn(lookup).when(namespaceService).getBrokerServiceUrlAsync(eq(TopicName.get(topicName)), any());
+        doReturn(createLookupWithoutBroker(lookupFailure))
+                .when(namespaceService).getBrokerServiceUrlAsync(eq(TopicName.get(topicName)), any());
 
         assertProduceRejected(response -> topics.produceOnPersistentTopic(response, testTenant, testNamespace,
                 testTopicName, false, createStringMessage()), expectedStatus, expectedMessage);
+    }
+
+    @DataProvider
+    public Object[][] retryableLookups() {
+        return new Object[][]{
+                {new MetadataSessionLostException("Fake lost session"), "Fake lost session"},
+                // The lookup completes without a broker.
+                {null, "No broker was found available"},
+        };
+    }
+
+    @Test(dataProvider = "retryableLookups")
+    public void testProduceWhenOnePartitionLookupIsRetryable(Throwable lookupFailure, String expectedMessage)
+            throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createPartitionedTopic(topicName, 2);
+        admin.schemas().createSchema(topicName, Schema.STRING.getSchemaInfo());
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        doReturn(CompletableFuture.failedFuture(new BrokerServiceException("Fake lookup failure")))
+                .when(namespaceService).getBrokerServiceUrlAsync(eq(TopicName.get(topicName).getPartition(0)), any());
+        doReturn(createLookupWithoutBroker(lookupFailure))
+                .when(namespaceService).getBrokerServiceUrlAsync(eq(TopicName.get(topicName).getPartition(1)), any());
+
+        assertProduceRejected(response -> topics.produceOnPersistentTopic(response, testTenant, testNamespace,
+                testTopicName, false, createStringMessage()), 503, expectedMessage);
     }
 
     @Test
@@ -317,6 +341,11 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
         verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
         assertThat(responseCaptor.getValue().getStatusInfo()).isEqualTo(Response.Status.TEMPORARY_REDIRECT);
         assertThat(responseCaptor.getValue().getLocation()).isEqualTo(requestPath);
+    }
+
+    private static CompletableFuture<Optional<LookupResult>> createLookupWithoutBroker(Throwable lookupFailure) {
+        return lookupFailure == null
+                ? CompletableFuture.completedFuture(Optional.empty()) : CompletableFuture.failedFuture(lookupFailure);
     }
 
     private static ProducerMessages createStringMessage() {
