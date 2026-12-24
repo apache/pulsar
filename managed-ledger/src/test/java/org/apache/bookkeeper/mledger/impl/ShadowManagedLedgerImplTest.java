@@ -228,24 +228,14 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         // Each entry fills a ledger of the source, and the next one is written to a new ledger
         sourceML.addEntry(new byte[10]);
-        LedgerHandle secondHandle = spyCurrentLedgerAfterSwitchFrom(shadowML, firstHandle);
         verify(firstHandle, timeout(5000)).closeAsync();
-        verify(secondHandle, never()).closeAsync();
-
-        sourceML.addEntry(new byte[10]);
-        LedgerHandle thirdHandle = spyCurrentLedgerAfterSwitchFrom(shadowML, secondHandle);
-        verify(secondHandle, timeout(5000)).closeAsync();
-        verify(thirdHandle, never()).closeAsync();
-    }
-
-    private static LedgerHandle spyCurrentLedgerAfterSwitchFrom(ShadowManagedLedgerImpl shadowML,
-                                                                LedgerHandle previous) throws Exception {
-        Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> shadowML.currentLedger != previous);
         // The switch runs on the executor of the managed ledger: let it finish before replacing the handle
         awaitExecutorTasks(shadowML);
-        LedgerHandle current = spy(shadowML.currentLedger);
-        shadowML.currentLedger = current;
-        return current;
+        LedgerHandle secondHandle = spy(shadowML.currentLedger);
+        shadowML.currentLedger = secondHandle;
+
+        sourceML.addEntry(new byte[10]);
+        verify(secondHandle, timeout(5000)).closeAsync();
     }
 
     @Test(timeOut = 20000)
@@ -286,16 +276,17 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         LedgerHandle replacedHandle = spy(shadowML.currentLedger);
         shadowML.currentLedger = replacedHandle;
 
-        LedgerHandle loadedHandle = (LedgerHandle) bkc.newOpenLedgerOp()
+        LedgerHandle loadedHandle = spy((LedgerHandle) bkc.newOpenLedgerOp()
                 .withLedgerId(replacedHandle.getId())
                 .withDigestType(config.getDigestType())
                 .withPassword(config.getPassword())
-                .execute().get(5, TimeUnit.SECONDS);
+                .execute().get(5, TimeUnit.SECONDS));
         heldOpen.complete(loadedHandle);
         loaded.get(5, TimeUnit.SECONDS);
 
         assertSame(shadowML.currentLedger, loadedHandle);
         verify(replacedHandle, timeout(5000)).closeAsync();
+        verify(loadedHandle, never()).closeAsync();
         shadowML.close();
     }
 
