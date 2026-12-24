@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.broker.web;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response.Status;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.ErrorData;
 import org.testng.annotations.Test;
 
@@ -57,6 +59,26 @@ public class RestExceptionTest {
         assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), testException.getResponse().getStatus());
         ErrorData errorData = (ErrorData) testException.getResponse().getEntity();
         assertEquals(RestException.getExceptionData(otherException), errorData.reason);
+    }
+
+    @Test
+    public void testPulsarAdminExceptionFromServer() {
+        RestException testException = new RestException(
+                new PulsarAdminException(new Exception("test cause"), "test http error", 405));
+
+        assertThat(testException.getResponse().getStatus()).as("status code").isEqualTo(405);
+        assertThat(((ErrorData) testException.getResponse().getEntity()).reason).as("reason")
+                .isEqualTo("test http error");
+    }
+
+    @Test
+    public void testPulsarAdminExceptionWithoutResponseFromServer() {
+        RestException testException = new RestException(
+                new PulsarAdminException.TimeoutException(new Exception("test request timeout")));
+
+        assertThat(testException.getResponse().getStatus()).as("status code").isEqualTo(500);
+        assertThat(((ErrorData) testException.getResponse().getEntity()).reason).as("reason")
+                .contains("test request timeout");
     }
 
 }

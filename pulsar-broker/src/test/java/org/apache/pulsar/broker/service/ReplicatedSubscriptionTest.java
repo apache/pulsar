@@ -933,8 +933,13 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
                 .statsInterval(0, TimeUnit.SECONDS).build();
 
         Consumer<byte[]> consumer4 = client4.newConsumer().topic(topicName).subscriptionName(subName).subscribe();
-        Assert.expectThrows(PulsarAdminException.class, () ->
-                admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, true));
+        for (String name : List.of(topicName, topicName + "-partition-0")) {
+            PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class, () ->
+                    admin4.topics().setReplicatedSubscriptionStatus(name, subName, true));
+            assertThat(e.getStatusCode()).as("status code of: %s", e.getHttpError()).isEqualTo(405);
+            assertThat(e.getHttpError()).as("reason").contains("enableReplicatedSubscriptions");
+        }
+        admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, false);
         consumer4.close();
     }
 
