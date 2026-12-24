@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -27,11 +28,14 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
@@ -269,11 +273,76 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         }
     }
 
-    private PendingAckHandleImpl getPendingAckHandle(String topic, String subscriptionName) throws Exception {
+    @Test(timeOut = 60000)
+    public void testCommitDuringPendingCursorReset() throws Exception {
+        String topic = NAMESPACE1 + "/testCommitDuringPendingCursorReset";
+        var builder = pulsarClient.newConsumer().topic(topic).subscriptionName("test")
+                .subscriptionType(SubscriptionType.Shared)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).isAckReceiptEnabled(true);
+        @Cleanup
+        Consumer<byte[]> consumer = builder.subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(true)
+                .batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.MINUTES).create();
+        // A regular ACK opens the cursor ledger. The transaction only owns index 0 of the next batch.
+        producer.send(new byte[]{0});
+        producer.sendAsync(new byte[]{1});
+        producer.sendAsync(new byte[]{2});
+        producer.flush();
+        MessageIdAdv first = (MessageIdAdv) consumer.receive(10, TimeUnit.SECONDS).getMessageId();
+        consumer.acknowledge(first);
+        MessageIdAdv batch = (MessageIdAdv) consumer.receive(10, TimeUnit.SECONDS).getMessageId();
+        assertEquals(batch.getBatchSize(), 2);
+        assertEquals(batch.getBatchIndex(), 0);
+        MessageId last = consumer.receive(10, TimeUnit.SECONDS).getMessageId();
+        Transaction txn = getTxn();
+        consumer.acknowledgeAsync(batch, txn).get(10, TimeUnit.SECONDS);
+        consumer.close();
+
+        PersistentSubscription subscription = getSubscription(topic, "test");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) subscription.getCursor();
+        PendingAckHandleImpl handle = (PendingAckHandleImpl) subscription.getPendingAckHandle();
+        ManagedLedgerImpl pendingAckLog = (ManagedLedgerImpl) handle.getStoreManageLedger().get(10, TimeUnit.SECONDS);
+        Position beforeCommit = pendingAckLog.getLastConfirmedEntry();
+        long beforeReset = cursor.getCursorLedgerLastEntry();
+        assertThat(beforeReset).isNotNegative();
+        var gate = pulsarTestContexts.get(0).getMockBookKeeper().addEntryResponseGate();
+        try {
+            var reset = subscription.resetCursor(PositionFactory.create(first.getLedgerId(), first.getEntryId()));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> cursor.getCursorLedgerLastEntry() > beforeReset);
+            var commit = txn.commit();
+            // Drain the COMMIT append callback and the pending-ack task it enqueues while reset is still writing.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                    pendingAckLog.getLastConfirmedEntry().compareTo(beforeCommit) > 0);
+            CompletableFuture.runAsync(() -> { }, pendingAckLog.getExecutor()).get(5, TimeUnit.SECONDS);
+            handle.getInternalPinnedExecutor().submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(reset).isNotDone();
+            assertThat(commit).isNotDone();
+            gate.complete(null);
+            reset.get(10, TimeUnit.SECONDS);
+            commit.get(10, TimeUnit.SECONDS);
+        } finally {
+            gate.complete(null);
+        }
+
+        // Check the cursor itself too. A stale pending-ack mask could otherwise hide the same index.
+        Position position = PositionFactory.create(batch.getLedgerId(), batch.getEntryId());
+        assertThat(cursor.getBatchPositionAckSet(position)).containsExactly(2L);
+        @Cleanup
+        Consumer<byte[]> reconnected = builder.subscribe();
+        assertThat(List.of(reconnected.receive(10, TimeUnit.SECONDS).getMessageId(),
+                reconnected.receive(10, TimeUnit.SECONDS).getMessageId())).containsExactlyInAnyOrder(first, last);
+        assertNoMoreMessages(reconnected);
+    }
+
+    private PersistentSubscription getSubscription(String topic, String subscriptionName) throws Exception {
         Topic t = getPulsarServiceList().get(0).getBrokerService()
                 .getTopic("persistent://" + topic, false).get().orElseThrow();
-        PersistentSubscription subscription = (PersistentSubscription) t.getSubscription(subscriptionName);
-        return (PendingAckHandleImpl) subscription.getPendingAckHandle();
+        return (PersistentSubscription) t.getSubscription(subscriptionName);
+    }
+
+    private PendingAckHandleImpl getPendingAckHandle(String topic, String subscriptionName) throws Exception {
+        return (PendingAckHandleImpl) getSubscription(topic, subscriptionName).getPendingAckHandle();
     }
 
     private Transaction getTxn() throws Exception {

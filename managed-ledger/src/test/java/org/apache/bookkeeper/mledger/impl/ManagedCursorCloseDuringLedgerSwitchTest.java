@@ -1974,7 +1974,8 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         } finally {
             resetGate.complete(null);
         }
-        verify(ack, timeout(5000)).deleteFailed(any(ManagedLedgerException.class), eq(fourth));
+        verify(ack, timeout(5000)).deleteFailed(any(ManagedLedgerException.CursorResetInProgressException.class),
+                eq(fourth));
         verifyNoMoreInteractions(ack);
         assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
         assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);

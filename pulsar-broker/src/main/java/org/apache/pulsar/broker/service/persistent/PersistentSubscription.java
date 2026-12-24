@@ -1076,7 +1076,8 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
-    CompletableFuture<Void> getLastCursorResetFuture() {
+    /** The latest admitted reset, including after completion, or null if none was admitted. */
+    public CompletableFuture<Void> getLastCursorResetFuture() {
         return lastCursorResetFuture;
     }
 

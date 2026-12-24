@@ -45,6 +45,7 @@ import lombok.Getter;
 import org.apache.bookkeeper.client.api.BKException;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
@@ -860,18 +861,45 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private CompletableFuture<Void> individualAckCommitCommon(TxnID txnID,
                                                               Map<Position, MutablePair<Position, Integer>> currentTxn,
                                                               Map<String, Long> properties) {
-        if (currentTxn != null) {
-            // The cursor completes the ack on its own thread, while other transactions may be updating
-            // individualAckOfTransaction, so the removal must go back to the pinned executor and the lock.
-            return persistentSubscription.acknowledgeMessageAsync(new ArrayList<>(currentTxn.keySet()),
-                    AckType.Individual, properties).thenRunAsync(() -> {
-                        synchronized (PendingAckHandleImpl.this) {
-                            individualAckOfTransaction.remove(txnID);
-                        }
-                    }, internalPinnedExecutor);
-        } else {
+        if (currentTxn == null) {
             return CompletableFuture.completedFuture(null);
         }
+        // COMMIT is already in the pending-ack log. A reset rebuilds the masks of open transactions,
+        // so apply this ACK against the resulting cursor state, even if the reset fails.
+        CompletableFuture<Void> reset = persistentSubscription.getLastCursorResetFuture();
+        if (reset != null && !reset.isDone()) {
+            return commitIndividualAckAfterReset(txnID, properties, reset);
+        }
+        return persistentSubscription.acknowledgeMessageAsync(new ArrayList<>(currentTxn.keySet()),
+                AckType.Individual, properties).thenRunAsync(() -> {
+                    synchronized (PendingAckHandleImpl.this) {
+                        individualAckOfTransaction.remove(txnID);
+                    }
+                }, internalPinnedExecutor).exceptionallyCompose(error -> {
+                    // A new reset can start between the check and cursor admission. Only retry a
+                    // rejected ACK. A persistence failure may have already changed the cursor.
+                    if (FutureUtil.unwrapCompletionException(error) instanceof CursorResetInProgressException) {
+                        CompletableFuture<Void> latest = persistentSubscription.getLastCursorResetFuture();
+                        if (latest != null && latest != reset) {
+                            return commitIndividualAckAfterReset(txnID, properties, latest);
+                        }
+                    }
+                    return CompletableFuture.failedFuture(error);
+                });
+    }
+
+    private CompletableFuture<Void> commitIndividualAckAfterReset(TxnID txnID, Map<String, Long> properties,
+                                                                   CompletableFuture<Void> reset) {
+        return reset.handle((__, error) -> null).thenComposeAsync(__ -> {
+            synchronized (PendingAckHandleImpl.this) {
+                if (checkIfClose()) {
+                    return CompletableFuture.failedFuture(
+                            new ServiceUnitNotReadyException("Pending ack handle closed"));
+                }
+                // A duplicate commit may have finished, or another reset may have been admitted.
+                return individualAckCommitCommon(txnID, individualAckOfTransaction.get(txnID), properties);
+            }
+        }, internalPinnedExecutor);
     }
 
     private void handleIndividualAck(TxnID txnID, List<MutablePair<Position, Integer>> positions) {

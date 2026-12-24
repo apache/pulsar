@@ -3679,7 +3679,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         // position cannot join it. Alignment replaces the reset entry under this same write lock.
         if (resetWriteInProgress()) {
             lock.writeLock().unlock();
-            callback.deleteFailed(new ManagedLedgerException("Cursor reset is being persisted"), ctx);
+            callback.deleteFailed(new ManagedLedgerException.CursorResetInProgressException(), ctx);
             return;
         }
         AckContext admission = resetGeneration.withContext(null, lastMarkDeleteEntry);
