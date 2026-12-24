@@ -98,6 +98,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     // broken rather than slow, so values are clamped to keep HdrHistogram in range.
     private static final long MAX_LATENCY_MICROS = TimeUnit.HOURS.toMicros(1);
 
+    // The longest wait that is left to a rate limiter, which cannot be interrupted while it waits.
+    private static final long MAX_RATE_LIMITER_WAIT_MILLIS = 100;
+
     private final Recorder recorder =
             new Recorder(MAX_LATENCY_MICROS, LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
     private final Recorder cumulativeRecorder =
@@ -560,27 +563,17 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 }
                 for (int producerIndex = 0; producerIndex < producers.size(); producerIndex++) {
                     ProducerT producer = producers.get(producerIndex);
-                    if (arguments.testTime > 0) {
-                        if (System.nanoTime() > testEndTime) {
-                            log.info()
-                                    .attr("duration", arguments.testTime)
-                                    .log("------------- DONE (reached the maximum duration:"
-                                            + " [ seconds] of production) --------------");
-                            produceEnough = true;
-                            break;
-                        }
+                    produceEnough = isRunOver(testEndTime, numMessages, totalSent.get());
+                    // With a low rate per thread the next message can be many seconds away, and the rate
+                    // limiter ignores interrupts while it waits. Leave it only the last part of the wait.
+                    while (!produceEnough
+                            && !rateLimiter.tryAcquire(MAX_RATE_LIMITER_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
+                        Thread.sleep(MAX_RATE_LIMITER_WAIT_MILLIS);
+                        produceEnough = isRunOver(testEndTime, numMessages, totalSent.get());
                     }
-
-                    if (numMessages > 0) {
-                        if (totalSent.get() >= numMessages) {
-                            log.info()
-                                    .attr("number", numMessages)
-                                    .log("DONE (reached the maximum number: of production");
-                            produceEnough = true;
-                            break;
-                        }
+                    if (produceEnough) {
+                        break;
                     }
-                    rateLimiter.acquire();
                     //if transaction is disable, transaction will be null.
                     TxnT transaction = transactionAtomicReference.get();
                     final long sendTime = System.nanoTime();
@@ -693,6 +686,24 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 doneLatch.countDown();
             }
         }
+    }
+
+    /** Whether a test thread has reached the test duration, or its share of the message limit. */
+    private boolean isRunOver(long testEndTime, long numMessages, long totalSent) {
+        if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
+            log.info()
+                    .attr("duration", arguments.testTime)
+                    .log("------------- DONE (reached the maximum duration:"
+                            + " [ seconds] of production) --------------");
+            return true;
+        }
+        if (numMessages > 0 && totalSent >= numMessages) {
+            log.info()
+                    .attr("number", numMessages)
+                    .log("DONE (reached the maximum number: of production");
+            return true;
+        }
+        return false;
     }
 
     /**
