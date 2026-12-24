@@ -38,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -227,6 +228,7 @@ public class ManagedLedgerWriter extends CmdBase{
 
         Collections.shuffle(managedLedgers);
         AtomicBoolean isDone = new AtomicBoolean();
+        AtomicLong messagesStarted = new AtomicLong();
 
         Map<Integer, List<ManagedLedger>> managedLedgersPerThread = allocateToThreads(managedLedgers,
                 this.numThreads);
@@ -234,7 +236,6 @@ public class ManagedLedgerWriter extends CmdBase{
         for (int i = 0; i < this.numThreads; i++) {
             List<ManagedLedger> managedLedgersForThisThread = managedLedgersPerThread.get(i);
             int nunManagedLedgersForThisThread = managedLedgersForThisThread.size();
-            long numMessagesForThisThread = this.numMessages / this.numThreads;
             int maxOutstandingForThisThread = this.maxOutstanding;
 
             executor.submit(() -> {
@@ -242,8 +243,8 @@ public class ManagedLedgerWriter extends CmdBase{
                     final double msgRate = this.msgRate / (double) this.numThreads;
                     final RateLimiter rateLimiter = RateLimiter.create(msgRate);
 
-                    // Acquire 1 sec worth of messages to have a slower ramp-up
-                    rateLimiter.acquire((int) msgRate);
+                    // Acquire 1 sec worth of messages, but at least one, to have a slower ramp-up
+                    rateLimiter.acquire(Math.max(1, (int) msgRate));
                     final long startTime = System.nanoTime();
                     final long testEndTime = startTime + (long) (this.testTime * 1e9);
 
@@ -274,7 +275,6 @@ public class ManagedLedgerWriter extends CmdBase{
                     };
 
                     // Send messages on all topics/producers
-                    long totalSent = 0;
                     while (!Thread.currentThread().isInterrupted()) {
                         for (int j = 0; j < nunManagedLedgersForThisThread; j++) {
                             if (this.testTime > 0) {
@@ -290,10 +290,15 @@ public class ManagedLedgerWriter extends CmdBase{
                                 }
                             }
 
-                            if (numMessagesForThisThread > 0) {
-                                if (totalSent++ >= numMessagesForThisThread) {
+                            semaphore.acquire();
+                            rateLimiter.acquire();
+
+                            // Claimed right before the write, so that the threads together write exactly -m
+                            // messages, and only writes in flight are left when a thread ends the run.
+                            if (this.numMessages > 0) {
+                                if (messagesStarted.incrementAndGet() > this.numMessages) {
                                     log.info()
-                                            .attr("number", numMessagesForThisThread)
+                                            .attr("number", this.numMessages)
                                             .log("------------- DONE (reached the maximum"
                                                     + " number: [] of production)"
                                                     + " --------------");
@@ -302,9 +307,6 @@ public class ManagedLedgerWriter extends CmdBase{
                                     PerfClientUtils.exit(0);
                                 }
                             }
-
-                            semaphore.acquire();
-                            rateLimiter.acquire();
 
                             final long sendTime = System.nanoTime();
                             managedLedgersForThisThread.get(j).asyncAddEntry(payloadBuffer, addEntryCallback, sendTime);
