@@ -19,14 +19,17 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import org.apache.bookkeeper.client.api.WriteHandle;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo.CursorInfo;
+import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -38,6 +41,7 @@ import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.compaction.Compactor;
+import org.apache.pulsar.compaction.PulsarCompactionServiceFactory;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
@@ -112,6 +116,28 @@ public class DeleteUnloadedTopicLedgersTest extends ProducerConsumerBase {
     }
 
     @Test(timeOut = 60000)
+    public void testDeletesLedgerCompactedUnderShortTopicName() throws Exception {
+        String topic = newTopicName("short-name");
+        String shortName = topic.substring("persistent://".length());
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+            producer.newMessage().key("k").value(new byte[1]).send();
+            producer.newMessage().key("k").value(new byte[1]).send();
+        }
+        // As "bin/pulsar compact-topic -t <short name>" does.
+        long compactedLedger = ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor()
+                .compact(shortName).get();
+        Awaitility.await().untilAsserted(() -> assertThat(compactedLedger(topic)).isEqualTo(compactedLedger));
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgerMetadata(compactedLedger).get().getCustomMetadata()
+                .get(LedgerMetadataUtils.METADATA_PROPERTY_COMPACTEDTOPIC))
+                .as("topic name in the ledger metadata").isEqualTo(shortName.getBytes(StandardCharsets.UTF_8));
+        admin.topics().unload(topic);
+
+        deleteUnloadedTopic(topic);
+
+        assertThat(ledgers()).doesNotContain(compactedLedger);
+    }
+
+    @Test(timeOut = 60000)
     public void testDeletesTopicWithoutReadableCursorLedger() throws Exception {
         String topic = newTopicName("lost-cursor-ledger");
         keepCursorStateInLedger(true);
@@ -148,6 +174,12 @@ public class DeleteUnloadedTopicLedgersTest extends ProducerConsumerBase {
         String otherTopic = newTopicName("other");
         createCompactedTopic(otherTopic);
         long otherLedger = compactedLedger(otherTopic);
+        long ledgerWithInvalidTopicName;
+        try (WriteHandle ledger = pulsarTestContext.getMockBookKeeper().newCreateLedgerOp().withPassword(new byte[0])
+                .withCustomMetadata(LedgerMetadataUtils.buildMetadataForDelayedIndexBucket("key", "a/b", "sub"))
+                .execute().get()) {
+            ledgerWithInvalidTopicName = ledger.getId();
+        }
         String topic = newTopicName("wrong-references");
         createCompactedTopic(topic);
         admin.topics().createSubscription(topic, "sub", MessageId.earliest);
@@ -157,13 +189,14 @@ public class DeleteUnloadedTopicLedgersTest extends ProducerConsumerBase {
         String bucketKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX;
         cursor.putCursorProperty(bucketKey + "_1_2", String.valueOf(otherLedger)).get();
         cursor.putCursorProperty(bucketKey + "_3_4", "not a ledger ID").get();
+        cursor.putCursorProperty(bucketKey + "_5_6", String.valueOf(ledgerWithInvalidTopicName)).get();
         admin.topics().unload(topic);
         assertThat(compactionCursor(topic).properties)
                 .containsEntry(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, otherLedger);
 
         deleteUnloadedTopic(topic);
 
-        assertThat(ledgers()).contains(otherLedger);
+        assertThat(ledgers()).contains(otherLedger, ledgerWithInvalidTopicName);
     }
 
     private static String newTopicName(String name) {

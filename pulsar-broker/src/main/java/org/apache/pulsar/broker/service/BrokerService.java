@@ -2133,8 +2133,7 @@ public class BrokerService implements Closeable {
                                                                 String topicMetadataKey) {
         BookKeeper bookKeeper = pulsar.getBookKeeperClient();
         return bookKeeper.getLedgerMetadata(ledgerId).thenCompose(metadata -> {
-            byte[] createdFor = metadata.getCustomMetadata().get(topicMetadataKey);
-            if (createdFor == null || !topicName.toString().equals(new String(createdFor, StandardCharsets.UTF_8))) {
+            if (!isNameOfTopic(metadata.getCustomMetadata().get(topicMetadataKey), topicName)) {
                 log.warn().attr("topic", topicName).attr("ledgerId", ledgerId)
                         .log("Not deleting a ledger referenced by a deleted topic, it was not created for the topic");
                 return CompletableFuture.<Void>completedFuture(null);
@@ -2147,6 +2146,18 @@ public class BrokerService implements Closeable {
             }
             throw FutureUtil.wrapToCompletionException(error);
         });
+    }
+
+    /**
+     * Checks whether a topic name in the custom metadata of a ledger is the name of the given topic. It can be a short
+     * name, because the compact-topic command stores the name that it was called with.
+     */
+    private static boolean isNameOfTopic(byte[] storedName, TopicName topicName) {
+        if (storedName == null) {
+            return false;
+        }
+        String name = new String(storedName, StandardCharsets.UTF_8);
+        return TopicName.isValid(name) && topicName.equals(TopicName.get(name));
     }
 
     public CompletableFuture<ManagedLedgerFactory> getManagedLedgerFactoryForTopic(TopicName topicName) {
