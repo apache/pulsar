@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Map;
+import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.policies.data.CompactionStats;
 import org.apache.pulsar.common.policies.data.ResourceQuota;
 import org.apache.pulsar.common.policies.data.TopicStats;
@@ -55,6 +56,21 @@ public class ObjectMapperFactoryTest {
         } catch (Exception ex) {
             Assert.fail("shouldn't have thrown exception", ex);
         }
+    }
+
+    @Test
+    public void testResourcesMixIn() throws Exception {
+        assertThat(ObjectMapperFactory.getMapper().reader().readValue("{\"cpu\":2}", Resources.class))
+                .as("JSON with only cpu")
+                .isEqualTo(new Resources(2.0, null, null));
+        assertThat(ObjectMapperFactory.getYamlMapper().reader().readValue("ram: 2048", Resources.class))
+                .as("YAML with only ram")
+                .isEqualTo(new Resources(null, 2048L, null));
+        Resources resources = new Resources(2.0, 2048L, 4096L);
+        assertThat(ObjectMapperFactory.getMapper().reader().readValue(
+                ObjectMapperFactory.getMapper().writer().writeValueAsString(resources), Resources.class))
+                .as("all values after a round trip")
+                .isEqualTo(resources);
     }
 
     @Test

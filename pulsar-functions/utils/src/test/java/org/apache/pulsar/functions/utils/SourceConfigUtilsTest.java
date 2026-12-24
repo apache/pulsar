@@ -38,6 +38,7 @@ import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.io.BatchSourceConfig;
 import org.apache.pulsar.common.io.SourceConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.io.core.BatchSourceTriggerer;
@@ -247,6 +248,17 @@ public class SourceConfigUtilsTest {
                 new Gson().toJson(sourceConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        SourceConfig sourceConfig = createSourceConfig();
+        sourceConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        SourceConfig newSourceConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-source\","
+                        + "\"resources\":{\"disk\":8192}}", SourceConfig.class);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(1.0, 2048L, 8192L));
     }
 
     @Test
