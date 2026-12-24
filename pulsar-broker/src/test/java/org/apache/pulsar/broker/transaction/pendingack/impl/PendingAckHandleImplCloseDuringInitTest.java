@@ -1,0 +1,89 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.transaction.pendingack.impl;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import io.netty.util.concurrent.DefaultThreadFactory;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
+import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+/**
+ * The pending-ack handle future must complete exceptionally, not stay pending, when the handle is closed before its
+ * store has opened: the consumers that subscribe wait for that future.
+ */
+@Test(groups = "broker")
+public class PendingAckHandleImplCloseDuringInitTest {
+
+    @DataProvider(name = "storeRequested")
+    public Object[][] storeRequested() {
+        // Whether the handle has already requested its store when it is closed.
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "storeRequested")
+    public void testHandleFutureFailsWhenClosedBeforeStoreOpened(boolean storeRequested) throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pending-ack-pinned"));
+        try {
+            CompletableFuture<Boolean> initializedBefore = new CompletableFuture<>();
+            CompletableFuture<PendingAckStore> storeFuture = new CompletableFuture<>();
+            PendingAckStore store = mock(PendingAckStore.class);
+            when(store.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+            TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
+            PersistentSubscription subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
+            when(subscription.getTopicName()).thenReturn("persistent://public/default/pending-ack-close");
+            when(subscription.getName()).thenReturn("sub");
+            var pulsar = subscription.getTopic().getBrokerService().getPulsar();
+            when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
+                    .thenReturn(executor);
+            when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+            when(provider.checkInitializedBefore(subscription)).thenReturn(initializedBefore);
+            when(provider.newPendingAckStore(subscription)).thenReturn(storeFuture);
+
+            PendingAckHandleImpl handle = new PendingAckHandleImpl(subscription);
+            if (storeRequested) {
+                initializedBefore.complete(true);
+                verify(provider, timeout(5_000)).newPendingAckStore(subscription);
+            }
+            CompletableFuture<Void> closed = handle.closeAsync();
+            initializedBefore.complete(true);
+            storeFuture.complete(store);
+            assertThat(closed).as("close of the handle").succeedsWithin(5, TimeUnit.SECONDS);
+
+            assertThat(handle.pendingAckHandleFuture()).as("future that the consumers wait for")
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(ServiceUnitNotReadyException.class);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+}

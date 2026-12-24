@@ -1138,6 +1138,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     public CompletableFuture<Void> closeAsync() {
         changeToCloseState();
         handleStats.close();
+        // A closed handle doesn't continue its initialization, so nothing else may complete this future. The consumers
+        // that wait for it need the error to subscribe again once the topic is loaded.
+        pendingAckHandleCompletableFuture.completeExceptionally(
+                new ServiceUnitNotReadyException("PendingAckHandle have been closed!"));
         synchronized (PendingAckHandleImpl.this) {
             if (this.pendingAckStoreFuture != null) {
                 CompletableFuture<Void> closeFuture = new CompletableFuture<>();
