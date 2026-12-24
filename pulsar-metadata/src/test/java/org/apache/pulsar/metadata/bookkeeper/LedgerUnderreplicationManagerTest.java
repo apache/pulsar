@@ -2159,11 +2159,14 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
 
     @DataProvider(name = "connectedEvents")
     public Object[][] connectedEvents() {
-        return new Object[][]{{SessionEvent.Reconnected}, {SessionEvent.SessionReestablished}};
+        // The event, and how many times the check after it fails
+        return new Object[][]{
+                {SessionEvent.Reconnected, 0}, {SessionEvent.SessionReestablished, 0}, {SessionEvent.Reconnected, 2}};
     }
 
     @Test(timeOut = 60000, dataProvider = "connectedEvents")
-    public void testLedgerReplicationEnabledWhileDisconnected(SessionEvent connectedEvent) throws Exception {
+    public void testLedgerReplicationEnabledWhileDisconnected(SessionEvent connectedEvent, int failedChecks)
+            throws Exception {
         // ZooKeeper doesn't send the notifications that a client missed while it was disconnected
         AtomicBoolean connected = new AtomicBoolean(true);
         FaultInjectionMetadataStore faultInjectionStore = new FaultInjectionMetadataStore(MetadataStoreExtended.create(
@@ -2194,6 +2197,11 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         assertThat(ledgerToReplicate.isDone()).isFalse();
 
         lum.enableLedgerReplication();
+        for (int i = 0; i < failedChecks; i++) {
+            faultInjectionStore.failConditional(new MetadataStoreException("injected"),
+                    (op, path) -> op == FaultInjectionMetadataStore.OperationType.EXISTS
+                            && path.equals(basePath + '/' + BookKeeperConstants.DISABLE_NODE));
+        }
         faultInjectionStore.triggerSessionEvent(connectedEvent);
         assertThat(callback).succeedsWithin(10, TimeUnit.SECONDS);
         assertThat(ledgerToReplicate).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(ledgerId);

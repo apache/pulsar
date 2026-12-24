@@ -25,6 +25,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.net.UnknownHostException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -40,7 +41,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -64,8 +67,8 @@ import org.apache.bookkeeper.replication.ReplicationEnableCb;
 import org.apache.bookkeeper.replication.ReplicationException;
 import org.apache.bookkeeper.util.BookKeeperConstants;
 import org.apache.pulsar.common.migration.MigrationPhase;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.apache.pulsar.common.util.PulsarExecutors;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
@@ -134,9 +137,12 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
 
     // Registered callbacks can perform synchronous metadata-store reads, so run them on a dedicated
     // single-threaded executor instead of the metadata-store notification thread (and outside the lock).
-    private final ExecutorService notificationCallbackExecutor =
-            PulsarExecutors.newSingleThreadExecutor(
-                    new DefaultThreadFactory("pulsar-underreplication-notification"), false);
+    private final ScheduledExecutorService notificationCallbackExecutor =
+            Executors.newSingleThreadScheduledExecutor(
+                    new DefaultThreadFactory("pulsar-underreplication-notification"));
+
+    // Identifies the check that the last connected event started, so that an earlier one isn't retried anymore
+    private volatile Backoff replicationEnabledCheckBackoff;
 
     private static class PulsarUnderreplicatedLedger extends UnderreplicatedLedger {
         PulsarUnderreplicatedLedger(long ledgerId) {
@@ -288,7 +294,20 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
     }
 
     private void handleSessionEvent(SessionEvent event) {
-        if (!event.isConnected()) {
+        if (event.isConnected()) {
+            Backoff backoff = Backoff.builder()
+                    .initialDelay(Duration.ofSeconds(1)).maxBackoff(Duration.ofSeconds(30)).build();
+            replicationEnabledCheckBackoff = backoff;
+            checkReplicationEnabledWhileDisconnected(backoff);
+        }
+    }
+
+    /**
+     * The replication may have been enabled while disconnected, and ZooKeeper doesn't send the notifications that
+     * were missed, even if the session is still the same.
+     */
+    private void checkReplicationEnabledWhileDisconnected(Backoff backoff) {
+        if (backoff != replicationEnabledCheckBackoff) {
             return;
         }
         synchronized (replicationEnabledCallbacks) {
@@ -296,16 +315,21 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
                 return;
             }
         }
-        // The replication may have been enabled while disconnected, and ZooKeeper doesn't send the notifications that
-        // were missed, even if the session is still the same.
-        store.exists(replicationDisablePath).thenAccept(disabled -> {
-            if (!disabled) {
+        store.exists(replicationDisablePath).whenComplete((disabled, ex) -> {
+            if (ex != null) {
+                // Without a retry, the callbacks would wait until the next reconnection
+                long delayMillis = backoff.next().toMillis();
+                try {
+                    notificationCallbackExecutor.schedule(() -> checkReplicationEnabledWhileDisconnected(backoff),
+                            delayMillis, MILLISECONDS);
+                    log.warn().attr("retryInMillis", delayMillis).exception(ex)
+                            .log("Failed to check whether LedgerReplication was enabled while disconnected. Retrying.");
+                } catch (RejectedExecutionException closed) {
+                    // The manager was closed
+                }
+            } else if (!disabled) {
                 completeReplicationEnabledCallbacks();
             }
-        }).exceptionally(ex -> {
-            log.warn().attr("event", event).exception(ex)
-                    .log("Failed to check whether LedgerReplication was enabled while disconnected");
-            return null;
         });
     }
 
