@@ -460,7 +460,7 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
     }
 
     @Test
-    public void testWaitingProducerCanRetryWhenTheTopicClosesBeforeItsReplacementIsAdded() throws Exception {
+    public void testClosingTopicDoesNotMoveTheTopicEpochForWaitingProducers() throws Exception {
         AbstractTopic topic = spyTopic();
         Producer owner = mockProducer(topic, "owner", ProducerAccessMode.WaitForExclusive);
         Optional<Long> ownerEpoch = add(topic, owner).get(10, TimeUnit.SECONDS);
@@ -483,6 +483,7 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
                     .withThrowableOfType(ExecutionException.class)
                     .withCauseInstanceOf(BrokerServiceException.TopicFencedException.class);
         }
+        assertThat(topic.topicEpoch).as("topic epoch after the topic closed").isEqualTo(ownerEpoch);
     }
 
     @Test

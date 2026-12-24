@@ -1351,10 +1351,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             return;
         }
         Pair<Producer, CompletableFuture<Optional<Long>>> nextWaitingProducer = waitingExclusiveProducers.poll();
-        while (nextWaitingProducer != null && hasStaleTopicEpoch(nextWaitingProducer.getKey())) {
-            // Another producer took the topic over after this one lost it. If the topic is closing, that producer may
-            // not have been added, so the client of this one has to retry on the reloaded topic.
-            nextWaitingProducer.getValue().completeExceptionally(isFenced
+        // A fenced topic can't add a producer, so it must not move the topic epoch for one
+        boolean fenced = isFenced;
+        while (nextWaitingProducer != null && (fenced || hasStaleTopicEpoch(nextWaitingProducer.getKey()))) {
+            nextWaitingProducer.getValue().completeExceptionally(fenced
                     ? new BrokerServiceException.TopicFencedException("Topic is temporarily unavailable")
                     : staleTopicEpochException(nextWaitingProducer.getKey()));
             nextWaitingProducer = waitingExclusiveProducers.poll();
