@@ -18,19 +18,29 @@
  */
 package org.apache.pulsar.compaction;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.apache.bookkeeper.client.AsyncCallback.OpenCallback;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.common.api.proto.MessageIdData;
@@ -146,5 +156,83 @@ public class CompactedTopicImplTest {
         // Do verify.
         promise.join();
         assertEquals(loopCounter.get().intValue(), 2);
+    }
+
+    @DataProvider
+    public Object[][] trueFalse() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testCloseServiceClosesCompactedLedgerHandle(boolean openBeforeClose) throws Exception {
+        LedgerHandle ledger = mock(LedgerHandle.class);
+        CompletableFuture<LedgerHandle> open = new CompletableFuture<>();
+        PulsarTopicCompactionService service = newCompactionService(Map.of(1L, open));
+        service.getCompactedTopic().newCompactedLedger(PositionFactory.create(1, 0), 1L);
+
+        if (openBeforeClose) {
+            open.complete(ledger);
+            verify(ledger, never()).asyncClose(any(), any());
+        }
+        service.close();
+        if (!openBeforeClose) {
+            open.complete(ledger);
+        }
+
+        verify(ledger).asyncClose(any(), any());
+    }
+
+    @Test
+    public void testCompactedLedgerHandleOpenedAfterCloseIsClosed() throws Exception {
+        LedgerHandle ledger = mock(LedgerHandle.class);
+        PulsarTopicCompactionService service =
+                newCompactionService(Map.of(1L, CompletableFuture.completedFuture(ledger)));
+
+        service.close();
+        service.getCompactedTopic().newCompactedLedger(PositionFactory.create(1, 0), 1L);
+
+        verify(ledger).asyncClose(any(), any());
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testReplacedCompactedLedgerHandleIsClosed(boolean openReplacementFails) {
+        LedgerHandle replaced = mock(LedgerHandle.class);
+        LedgerHandle replacement = mock(LedgerHandle.class);
+        CompactedTopicImpl compactedTopic = newCompactionService(Map.of(
+                1L, CompletableFuture.completedFuture(replaced),
+                2L, openReplacementFails
+                        ? CompletableFuture.failedFuture(new BKException.BKReadException())
+                        : CompletableFuture.completedFuture(replacement))).getCompactedTopic();
+
+        compactedTopic.newCompactedLedger(PositionFactory.create(1, 0), 1L);
+        verify(replaced, never()).asyncClose(any(), any());
+        compactedTopic.newCompactedLedger(PositionFactory.create(1, 1), 2L);
+
+        verify(replaced).asyncClose(any(), any());
+        verify(replacement, never()).asyncClose(any(), any());
+    }
+
+    @Test
+    public void testResetClosesCompactedLedgerHandle() {
+        LedgerHandle ledger = mock(LedgerHandle.class);
+        CompactedTopicImpl compactedTopic =
+                newCompactionService(Map.of(1L, CompletableFuture.completedFuture(ledger))).getCompactedTopic();
+        compactedTopic.newCompactedLedger(PositionFactory.create(1, 0), 1L);
+
+        compactedTopic.reset();
+
+        verify(ledger).asyncClose(any(), any());
+    }
+
+    private static PulsarTopicCompactionService newCompactionService(Map<Long, CompletableFuture<LedgerHandle>> opens) {
+        BookKeeper bookKeeper = mock(BookKeeper.class);
+        doAnswer(invocation -> {
+            long ledgerId = invocation.getArgument(0);
+            OpenCallback callback = invocation.getArgument(3);
+            opens.get(ledgerId).whenComplete((ledger, error) -> callback.openComplete(
+                    error == null ? BKException.Code.OK : BKException.getExceptionCode(error), ledger, null));
+            return null;
+        }).when(bookKeeper).asyncOpenLedger(anyLong(), any(), any(), any(), any(), anyBoolean());
+        return new PulsarTopicCompactionService("persistent://public/default/topic", bookKeeper, () -> null);
     }
 }
