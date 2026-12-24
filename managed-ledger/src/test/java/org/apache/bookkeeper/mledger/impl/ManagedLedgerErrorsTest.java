@@ -392,6 +392,42 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void forceRecoveryReportsTheSkippedLedgerOnceTheLedgerListIsStored() throws Exception {
+        List<Long> skippedLedgers = new CopyOnWriteArrayList<>();
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setLedgerForceRecovery(true);
+        config.setNonRecoverableDataMetricsCallback(new NonRecoverableDataMetricsCallback() {
+            @Override
+            public void onSkipNonRecoverableLedger(long ledgerId) {
+                skippedLedgers.add(ledgerId);
+            }
+
+            @Override
+            public void onSkipNonRecoverableEntries(long entryCount) {
+            }
+        });
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry-1".getBytes(UTF_8));
+        ledger.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+
+        // Creating the ledger that replaces it fails too, so the ledger list isn't changed
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        bkc.failAfter(1, BKException.Code.NotEnoughBookiesException);
+        assertThatThrownBy(() -> factory2.open("my_test_ledger", config))
+                .isInstanceOf(ManagedLedgerException.class);
+        assertThat(skippedLedgers).isEmpty();
+
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory2.open("my_test_ledger", config);
+        assertThat(recovered.getLedgersInfo()).doesNotContainKey(first.getLedgerId());
+        assertThat(skippedLedgers).containsExactly(first.getLedgerId());
+    }
+
+    @Test
     public void forceRecoveryKeepsTheLedgersBeforeTheLastOne() throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
         config.setLedgerForceRecovery(true);

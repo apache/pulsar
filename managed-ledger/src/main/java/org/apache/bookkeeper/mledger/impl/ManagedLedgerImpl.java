@@ -233,6 +233,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private volatile boolean readHandlesReleased = false;
     protected final NavigableMap<Long, LedgerInfo> ledgers = new ConcurrentSkipListMap<>();
     protected volatile Stat ledgersStat;
+    // The last ledger skipped by managedLedgerForceRecovery, reported once the ledger list without it is stored
+    private volatile long skippedLastLedgerId = -1;
 
     // contains all cursors, where durable cursors are ordered by mark delete position
     private final ManagedCursorContainer cursors = new ManagedCursorContainerImpl();
@@ -664,15 +666,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                 ledgers.remove(id);
                                 initializeBookKeeper(callback);
                             } else if (shouldSkipUnrecoverableLastLedger(rc)) {
-                                log.error().attr("ledgerId", id)
+                                log.warn().attr("ledgerId", id)
                                         .attr("rc", BKException.getMessage(rc))
-                                        .log("Skipping the last ledger, which can't be recovered, because"
-                                                + " managedLedgerForceRecovery is enabled. Its entries are lost,"
-                                                + " and the ledger is left in BookKeeper");
+                                        .log("Failed to recover the last ledger, skipping it because"
+                                                + " managedLedgerForceRecovery is enabled");
                                 ledgers.remove(id);
-                                if (config.getNonRecoverableDataMetricsCallback() != null) {
-                                    config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(id);
-                                }
+                                skippedLastLedgerId = id;
                                 initializeBookKeeper(callback);
                             } else {
                                 log.error().attr("ledgerId", id)
@@ -753,6 +752,20 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return config.isLedgerForceRecovery() && ownsLedgerData() && rc == BKException.Code.LedgerRecoveryException;
     }
 
+    private void reportSkippedLastLedger() {
+        long ledgerId = skippedLastLedgerId;
+        if (ledgerId == -1) {
+            return;
+        }
+        skippedLastLedgerId = -1;
+        log.error().attr("ledgerId", ledgerId)
+                .log("Skipped the last ledger, which can't be recovered, because managedLedgerForceRecovery is"
+                        + " enabled. Its entries are lost, and the ledger is left in BookKeeper");
+        if (config.getNonRecoverableDataMetricsCallback() != null) {
+            config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(ledgerId);
+        }
+    }
+
     private boolean isLastLedgerDeletedFromBookKeeper() {
         LedgerInfo lastLedger = ledgers.lastEntry().getValue();
         return lastLedger.hasOffloadContext()
@@ -792,6 +805,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationComplete(Void v, Stat stat) {
                 ledgersStat = stat;
+                reportSkippedLastLedger();
                 emptyLedgersToBeDeleted.forEach(ledgerId -> {
                     long timestampOfDeletingEmptyLedgers = System.currentTimeMillis();
                     asyncDeleteLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
