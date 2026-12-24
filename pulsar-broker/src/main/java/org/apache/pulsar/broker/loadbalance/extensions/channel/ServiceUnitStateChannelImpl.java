@@ -1300,6 +1300,10 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     completionFuture.complete(null);
                 })
                 .exceptionally(ex -> {
+                    // The cached bundle ranges can be outdated, if this broker missed a metadata notification. Every
+                    // further attempt would fail with BadVersion, and no other broker takes over the split while this
+                    // broker is active. Drop them, so that the next attempt reads them again.
+                    bundleFactory.invalidateBundleCache(parentBundle.getNamespaceObject());
                     // Retry several times on BadVersion
                     Throwable throwable = FutureUtil.unwrapCompletionException(ex);
                     if ((throwable instanceof MetadataStoreException.BadVersionException)
