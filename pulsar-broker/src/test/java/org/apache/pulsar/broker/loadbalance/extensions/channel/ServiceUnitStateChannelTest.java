@@ -47,6 +47,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -2011,12 +2012,16 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 });
         ServiceUnitStateChannelImpl leader =
                 (ServiceUnitStateChannelImpl) (channel1.isChannelOwnerAsync().get() ? channel1 : channel2);
-        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
+        // The source broker is active, so the monitor leaves the split to it and does not use the selected broker
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
+        clearInvocations(channel2);
         leader.monitorOwnerships(List.of(brokerId1, brokerId2));
 
         waitUntilState(leader, bundle3, Init);
         waitUntilState(channel1, bundle3, Init);
         waitUntilState(channel2, bundle3, Init);
+        verify(((ServiceUnitStateChannelImpl) channel2), never())
+                .splitServiceUnitOnceAndRetry(any(), any(), any(), any(), any(), any(), any(), any(), anyLong(), any());
 
         waitUntilNewOwner(channel1, childBundle31, brokerId1);
         waitUntilNewOwner(channel1, childBundle32, brokerId1);
@@ -2223,8 +2228,9 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         // The split ends with the parent bundle Deleted, then removed
         waitUntilState(channel2, splittingBundle, Init);
         assertTrue(channel2.getOwnerAsync(splittingBundle).get().isEmpty());
-        waitUntilNewOwner(channel2, childBundle11, brokerId2);
-        waitUntilNewOwner(channel2, childBundle12, brokerId2);
+        // The source broker of the split is active, so it finishes the split instead of the selected broker
+        waitUntilNewOwner(channel2, childBundle11, broker);
+        waitUntilNewOwner(channel2, childBundle12, broker);
         waitUntilNewOwner(channel2, assigningBundle1, brokerId2);
         waitUntilNewOwner(channel2, assigningBundle2, brokerId2);
         assertTrue(channel2.getOwnerAsync(freeBundle).get().isEmpty());
