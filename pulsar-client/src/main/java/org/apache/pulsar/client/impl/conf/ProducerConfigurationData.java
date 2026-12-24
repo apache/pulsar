@@ -314,8 +314,8 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
 
     public void setSendTimeoutMs(int sendTimeout, TimeUnit timeUnit) {
         checkArgument(sendTimeout >= 0, "sendTimeout needs to be >= 0");
+        // Only an explicit zero should disable the send timeout.
         long timeoutMs = timeUnit.toMillis(sendTimeout);
-        // 0 disables the timeout, so keep a positive timeout below one millisecond enabled
         this.sendTimeoutMs = sendTimeout > 0 ? Math.max(1L, timeoutMs) : timeoutMs;
     }
 

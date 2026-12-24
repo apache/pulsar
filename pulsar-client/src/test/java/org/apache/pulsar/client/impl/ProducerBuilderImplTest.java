@@ -48,6 +48,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -280,19 +281,6 @@ public class ProducerBuilderImplTest {
                 .create();
     }
 
-    @Test
-    public void testPositiveSubMillisecondSendTimeoutStaysEnabled() {
-        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(null, Schema.BYTES);
-
-        builder.sendTimeout(500, TimeUnit.MICROSECONDS);
-        assertThat(builder.getConf().getSendTimeoutMs())
-                .as("a positive send timeout must not become 0, which disables it")
-                .isEqualTo(1);
-
-        builder.sendTimeout(0, TimeUnit.MICROSECONDS);
-        assertThat(builder.getConf().getSendTimeoutMs()).as("explicitly disabled").isZero();
-    }
-
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testProducerBuilderImplWhenMaxPendingMessagesIsNegative() throws PulsarClientException {
         producerBuilderImpl = new ProducerBuilderImpl<>(client, Schema.BYTES);
@@ -444,6 +432,25 @@ public class ProducerBuilderImplTest {
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testProducerBuilderImplWhenSendTimeoutPropertyIsNegative() {
         producerBuilderImpl.sendTimeout(-1, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public static Object[][] sendTimeoutValues() {
+        return new Object[][] {
+                {0, TimeUnit.MICROSECONDS, 0L},
+                {1, TimeUnit.NANOSECONDS, 1L},
+                {999, TimeUnit.MICROSECONDS, 1L},
+                {1000, TimeUnit.MICROSECONDS, 1L},
+                {1500, TimeUnit.MICROSECONDS, 1L},
+                {2, TimeUnit.SECONDS, 2000L}
+        };
+    }
+
+    @Test(dataProvider = "sendTimeoutValues")
+    public void testSendTimeoutInMilliseconds(int timeout, TimeUnit unit, long expectedMs) {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        builder.sendTimeout(timeout, unit);
+        assertThat(builder.getConf().getSendTimeoutMs()).isEqualTo(expectedMs);
     }
 
     @SuppressWarnings("deprecation")
