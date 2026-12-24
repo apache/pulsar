@@ -1154,6 +1154,8 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
     @Test(timeOut = 60000, dataProvider = "lockCleanup")
     public void testLockIsHeldWhenReplyToItsCreationIsLost(boolean explicit, boolean sentAgain) throws Exception {
         AtomicReference<String> lostReplyPath = new AtomicReference<>();
+        AtomicReference<String> staleReadPath = new AtomicReference<>();
+        AtomicBoolean syncFailed = new AtomicBoolean();
         ZKMetadataStore zkStore = new ZKMetadataStore(zks.getConnectionString(),
                 MetadataStoreConfig.builder().build(), true);
         methodSetup(new DualMetadataStore(zkStore, MetadataStoreConfig.builder().build()) {
@@ -1165,10 +1167,33 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
                     return created;
                 }
                 // When the connection drops before the reply arrives, ZKMetadataStore sends a batched create again,
-                // and reports the connection loss of a create that it has sent individually.
-                return created.thenCompose(ignored -> sentAgain ? super.put(path, data, expectedVersion, options)
-                        : CompletableFuture.failedFuture(new MetadataStoreException(
-                                KeeperException.create(KeeperException.Code.CONNECTIONLOSS, path))));
+                // and reports the connection loss of a create that it has sent individually. In the second case, the
+                // client can reconnect to a server that hasn't applied the create yet.
+                return created.thenCompose(ignored -> {
+                    if (sentAgain) {
+                        return super.put(path, data, expectedVersion, options);
+                    }
+                    staleReadPath.set(path);
+                    return connectionLoss(path);
+                });
+            }
+
+            @Override
+            public CompletableFuture<Optional<GetResult>> get(String path, Set<Option> options) {
+                return path.equals(staleReadPath.get()) ? CompletableFuture.completedFuture(Optional.empty())
+                        : super.get(path, options);
+            }
+
+            @Override
+            public CompletableFuture<Void> sync(String path) {
+                // ZKMetadataStore doesn't send a sync again when the connection drops
+                return path.equals(staleReadPath.get()) && syncFailed.compareAndSet(false, true) ? connectionLoss(path)
+                        : super.sync(path).thenRun(() -> staleReadPath.compareAndSet(path, null));
+            }
+
+            private <T> CompletableFuture<T> connectionLoss(String path) {
+                return CompletableFuture.failedFuture(new MetadataStoreException(
+                        KeeperException.create(KeeperException.Code.CONNECTIONLOSS, path)));
             }
         });
         long ledgerId = 123L;

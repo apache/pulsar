@@ -85,6 +85,8 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
 
     private static final byte[] LOCK_DATA = getLockData();
 
+    private static final long SYNC_RETRY_DELAY_MILLIS = 100;
+
     private static class Lock {
         private final String lockPath;
         private final Optional<Long> ledgerNodeVersion;
@@ -474,11 +476,32 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
     private CompletableFuture<Void> createLock(Lock lock) {
         return store.put(lock.getLockPath(), lock.lockData, Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral))
                 .<Void>thenApply(__ -> null)
-                .exceptionallyCompose(error -> store.get(lock.getLockPath()).thenAccept(node -> {
-                    if (node.isEmpty() || !lock.isCreatedAs(node.get())) {
-                        throw FutureUtil.wrapToCompletionException(error);
-                    }
-                }));
+                .exceptionallyCompose(error -> {
+                    // After a conflict, a read sees the node that is already there. After any other failure, the client
+                    // can have reconnected to a server that hasn't applied the create yet, so sync that server first.
+                    boolean conflict = FutureUtil.unwrapCompletionException(error)
+                            instanceof MetadataStoreException.BadVersionException;
+                    return (conflict ? CompletableFuture.<Void>completedFuture(null) : sync(lock.getLockPath()))
+                            .thenCompose(__ -> store.get(lock.getLockPath()))
+                            .thenAccept(node -> {
+                                if (node.isEmpty() || !lock.isCreatedAs(node.get())) {
+                                    throw FutureUtil.wrapToCompletionException(error);
+                                }
+                            });
+                });
+    }
+
+    // Unlike a read, the store doesn't send a sync again when the connection drops
+    private CompletableFuture<Void> sync(String path) {
+        return store.sync(path).exceptionallyCompose(error -> {
+            if (FutureUtil.unwrapCompletionException(error).getCause()
+                    instanceof KeeperException.ConnectionLossException) {
+                return CompletableFuture.runAsync(() -> { },
+                                CompletableFuture.delayedExecutor(SYNC_RETRY_DELAY_MILLIS, MILLISECONDS))
+                        .thenCompose(__ -> sync(path));
+            }
+            return CompletableFuture.failedFuture(error);
+        });
     }
 
     @Override
