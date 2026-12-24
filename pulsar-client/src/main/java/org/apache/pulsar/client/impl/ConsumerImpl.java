@@ -1751,7 +1751,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        if (conf.getPayloadProcessor() != null) {
+        // The processor can't read an encrypted payload, so a message that could not be decrypted is delivered below
+        if (conf.getPayloadProcessor() != null && !isMessageUndecryptable) {
             // uncompressedPayload is released in this method so we don't need to call release() again
             processPayloadByProcessor(brokerEntryMetadata, msgMetadata,
                     uncompressedPayload, msgId, schema, redeliveryCount, longArrayToList(ackSet), consumerEpoch);
