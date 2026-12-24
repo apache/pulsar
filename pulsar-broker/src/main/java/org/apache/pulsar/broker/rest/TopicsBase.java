@@ -41,9 +41,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumReader;
@@ -392,16 +395,22 @@ public class TopicsBase extends PersistentTopicsBase {
     private boolean findOwnerBrokerForTopic(TopicName topicName, boolean authoritative, AsyncResponse asyncResponse) {
         PartitionedTopicMetadata metadata = internalGetPartitionedMetadata(authoritative, false);
         List<CompletableFuture<Optional<LookupResult>>> lookupFutures = new ArrayList<>();
+        // A failed lookup only fails the request when no other lookup returns a broker.
+        Queue<Throwable> lookupFailures = new ConcurrentLinkedQueue<>();
+        Function<Throwable, Optional<LookupResult>> collectFailure = e -> {
+            lookupFailures.add(e);
+            return Optional.empty();
+        };
         if (!topicName.isPartitioned() && metadata.partitions > 0) {
             // Partitioned topic with multiple partitions, need to do look up for each partition.
             for (int index = 0; index < metadata.partitions; index++) {
                 lookupFutures.add(lookUpBrokerForTopic(topicName.getPartition(index), authoritative)
-                        .exceptionally(e -> Optional.empty()));
+                        .exceptionally(collectFailure));
             }
         } else {
             // Non-partitioned topic or specific topic partition.
             lookupFutures.add(lookUpBrokerForTopic(topicName, authoritative)
-                    .exceptionally(e -> Optional.empty()));
+                    .exceptionally(collectFailure));
         }
 
         try {
@@ -439,7 +448,22 @@ public class TopicsBase extends PersistentTopicsBase {
             }
             return true;
         }
-        return false;
+        // No lookup returned a broker, so this broker is not known to own the topic and must not publish to it.
+        asyncResponse.resume(toLookupFailure(topicName, lookupFailures.peek()));
+        return true;
+    }
+
+    // Answer a lookup that found no broker, with the same status as the topic lookup endpoint for a throttled lookup
+    // and for a lookup without an available broker.
+    private static RestException toLookupFailure(TopicName topicName, Throwable e) {
+        if (e == null) {
+            return new RestException(Status.SERVICE_UNAVAILABLE,
+                    "No broker was found available for topic " + topicName);
+        }
+        Throwable cause = FutureUtil.unwrapCompletionException(e);
+        return new RestException(cause instanceof BrokerServiceException.TooManyRequestsException
+                ? Status.SERVICE_UNAVAILABLE : Status.INTERNAL_SERVER_ERROR,
+                "Fail to look up the owner broker of topic " + topicName + ": " + cause.getMessage());
     }
 
     // Look up topic owner for non-partitioned topic or single topic partition.
@@ -447,7 +471,7 @@ public class TopicsBase extends PersistentTopicsBase {
                                                                            boolean authoritative) {
         Semaphore lookupRequestSemaphore = pulsar().getBrokerService().getLookupRequestSemaphore();
         if (!lookupRequestSemaphore.tryAcquire()) {
-            log.debug("Too many concurrent lookup request.");
+            log.debug().attr("topic", partitionedTopicName).log("Too many concurrent lookup request.");
             return FutureUtil.failedFuture(new BrokerServiceException.TooManyRequestsException("Too many "
                     + "concurrent lookup request"));
         }
@@ -462,6 +486,12 @@ public class TopicsBase extends PersistentTopicsBase {
         // release semaphore when lookup is complete
         lookupFuture.whenComplete((result, exception) -> {
             lookupRequestSemaphore.release();
+            if (exception != null) {
+                log.debug()
+                        .attr("topic", partitionedTopicName)
+                        .exception(exception)
+                        .log("Fail to look up the owner broker of topic for rest produce message request");
+            }
         });
 
         // Register the topic eagerly when this broker is the owner so that subsequent steps see it

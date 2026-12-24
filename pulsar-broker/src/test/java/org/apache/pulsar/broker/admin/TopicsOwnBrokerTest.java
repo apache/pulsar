@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -32,15 +34,18 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import java.net.URI;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationDataHttps;
+import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.rest.Topics;
@@ -53,10 +58,12 @@ import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.schema.StringSchema;
 import org.apache.pulsar.common.naming.TopicDomain;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.ProducerAcks;
+import org.apache.pulsar.websocket.data.ProducerMessage;
 import org.apache.pulsar.websocket.data.ProducerMessages;
 import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.InvocationOnMock;
@@ -64,6 +71,7 @@ import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -217,6 +225,109 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(responseCaptor.getValue().getStatusInfo(), Response.Status.TEMPORARY_REDIRECT);
         // Verify URI point to address of broker the topic was created on
         Assert.assertEquals(responseCaptor.getValue().getLocation().toString(), requestPath.toString());
+    }
+
+    @Test
+    public void testProduceWithThrottledOwnerLookup() throws Exception {
+        String partitionedTopic = "my-partitioned-topic";
+        String namespace = testTenant + "/" + testNamespace;
+        // The first broker owns the topics.
+        admin.topics().createNonPartitionedTopic("persistent://" + namespace + "/" + testTopicName);
+        admin.topics().createPartitionedTopic("persistent://" + namespace + "/" + partitionedTopic, 2);
+        // Produce with a stored schema version, as a new schema can only be added by the owner broker.
+        admin.schemas().createSchema("persistent://" + namespace + "/" + testTopicName,
+                Schema.STRING.getSchemaInfo());
+        admin.schemas().createSchema("persistent://" + namespace + "/" + partitionedTopic,
+                Schema.STRING.getSchemaInfo());
+        conf.setBrokerServicePort(Optional.of(0));
+        conf.setWebServicePort(Optional.of(0));
+        @Cleanup
+        PulsarTestContext pulsarTestContext2 = createAdditionalPulsarTestContext(conf);
+        PulsarService pulsar2 = pulsarTestContext2.getPulsarService();
+        topics.setPulsar(pulsar2);
+        pulsar2.getBrokerService().getLookupRequestSemaphore().drainPermits();
+
+        assertProduceRejected(response -> topics.produceOnPersistentTopic(response, testTenant, testNamespace,
+                testTopicName, false, createStringMessage()), 503, "Too many concurrent lookup request");
+        assertProduceRejected(response -> topics.produceOnPersistentTopic(response, testTenant, testNamespace,
+                partitionedTopic, false, createStringMessage()), 503, "Too many concurrent lookup request");
+        assertProduceRejected(response -> topics.produceOnPersistentTopicPartition(response, testTenant,
+                testNamespace, partitionedTopic, 0, false, createStringMessage()), 503,
+                "Too many concurrent lookup request");
+    }
+
+    @DataProvider
+    public Object[][] lookupsWithoutBroker() {
+        return new Object[][]{
+                {new BrokerServiceException("Fake lookup failure"), 500, "Fake lookup failure"},
+                // The lookup completes without a broker.
+                {null, 503, "No broker was found available"},
+        };
+    }
+
+    @Test(dataProvider = "lookupsWithoutBroker")
+    public void testProduceWithoutOwnerBroker(Throwable lookupFailure, int expectedStatus, String expectedMessage)
+            throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.schemas().createSchema(topicName, Schema.STRING.getSchemaInfo());
+        CompletableFuture<Optional<LookupResult>> lookup = lookupFailure == null
+                ? CompletableFuture.completedFuture(Optional.empty()) : CompletableFuture.failedFuture(lookupFailure);
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        doReturn(lookup).when(namespaceService).getBrokerServiceUrlAsync(eq(TopicName.get(topicName)), any());
+
+        assertProduceRejected(response -> topics.produceOnPersistentTopic(response, testTenant, testNamespace,
+                testTopicName, false, createStringMessage()), expectedStatus, expectedMessage);
+    }
+
+    @Test
+    public void testProduceRedirectsWhenOnePartitionLookupFails() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createPartitionedTopic(topicName, 2);
+        // The first broker owns the partitions.
+        admin.lookups().lookupPartitionedTopic(topicName);
+        URI requestPath = URI.create(pulsar.getWebServiceAddress() + "/topics/my-tenant/my-namespace/my-topic");
+        conf.setBrokerServicePort(Optional.of(0));
+        conf.setWebServicePort(Optional.of(0));
+        @Cleanup
+        PulsarTestContext pulsarTestContext2 = createAdditionalPulsarTestContext(conf);
+        PulsarService pulsar2 = pulsarTestContext2.getPulsarService();
+        NamespaceService namespaceService = pulsar2.getNamespaceService();
+        doReturn(CompletableFuture.failedFuture(new BrokerServiceException("Fake lookup failure")))
+                .when(namespaceService).getBrokerServiceUrlAsync(eq(TopicName.get(topicName).getPartition(0)), any());
+        topics.setPulsar(pulsar2);
+        doReturn(false).when(topics).isRequestHttps();
+        UriInfo uriInfo = mock(UriInfo.class);
+        doReturn(requestPath).when(uriInfo).getRequestUri();
+        FieldUtils.writeField(topics, "uri", uriInfo, true);
+
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName, false,
+                createStringMessage());
+
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        assertThat(responseCaptor.getValue().getStatusInfo()).isEqualTo(Response.Status.TEMPORARY_REDIRECT);
+        assertThat(responseCaptor.getValue().getLocation()).isEqualTo(requestPath);
+    }
+
+    private static ProducerMessages createStringMessage() {
+        ProducerMessage message = new ProducerMessage();
+        message.setPayload("RestProducer:1");
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setSchemaVersion(0);
+        producerMessages.setMessages(List.of(message));
+        return producerMessages;
+    }
+
+    private static void assertProduceRejected(Consumer<AsyncResponse> request, int expectedStatus,
+                                              String expectedMessage) {
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        request.accept(asyncResponse);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        assertThat(responseCaptor.getValue()).hasMessageContaining(expectedMessage);
+        assertThat(responseCaptor.getValue().getResponse().getStatus()).isEqualTo(expectedStatus);
     }
 
     @Test
