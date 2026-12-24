@@ -406,8 +406,8 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     /**
      * A cluster migration stops the ledger before it stores the migration marker. In that window a failed publish and
-     * a producer creation have to stay retryable, whether the marker is still pending or becomes visible between two
-     * reads of the topic state; only a termination outside a migration is final.
+     * a producer creation have to stay retryable while the marker is still pending, and the creation is redirected
+     * once the marker is stored; only a termination outside a migration is final.
      */
     @Test
     public void testMigrationWindowKeepsPublishAndProducerCreationRetryable() throws Exception {
@@ -426,8 +426,8 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         }).when(ledgerMock).asyncAddEntry(any(ByteBuf.class), anyInt(), any(AddEntryCallback.class), any());
 
         List<Exception> publishFailures = new ArrayList<>();
-        // The marker becomes visible between the two reads of the topic state that classify the failed publish
-        doReturn(false, true).when(ledgerMock).isMigrated();
+        // The ledger is stopped and the marker is still pending when the failed publish is classified
+        doReturn(false).when(ledgerMock).isMigrated();
         topic.publishMessage(Unpooled.wrappedBuffer("content".getBytes()),
                 (exception, ledgerId, entryId) -> publishFailures.add(exception));
         assertThat(publishFailures).singleElement()

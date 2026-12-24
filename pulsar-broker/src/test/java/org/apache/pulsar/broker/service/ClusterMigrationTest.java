@@ -656,8 +656,9 @@ public class ClusterMigrationTest extends TestRetrySupport {
 
             topic1.checkClusterMigration();
             Awaitility.await().untilAsserted(() -> {
-                assertTrue(((ManagedLedgerImpl) ((PersistentTopic) topic1).getManagedLedger()).isTerminated());
-                assertFalse(topic1.isMigrated());
+                assertThat(((ManagedLedgerImpl) ((PersistentTopic) topic1).getManagedLedger()).isTerminated())
+                        .as("ledger stopped for the migration").isTrue();
+                assertThat(topic1.isMigrated()).as("migration marker still held back").isFalse();
             });
 
             // Neither a publish nor a producer creation fails for good while the marker is pending
@@ -671,7 +672,8 @@ public class ClusterMigrationTest extends TestRetrySupport {
 
             // producer is disconnected from cluster-1
             Awaitility.await()
-                    .untilAsserted(() -> assertTrue(topic1.getProducers().isEmpty()));
+                    .untilAsserted(() -> assertThat(topic1.getProducers()).as("producers left the source cluster")
+                            .isEmpty());
             // The marker write follows the termination asynchronously; the gate has to be holding it before it is
             // closed, otherwise the marker reaches the store without ever being held and the release is never
             // exercised
@@ -680,8 +682,8 @@ public class ClusterMigrationTest extends TestRetrySupport {
 
         // The marker is stored with the backlog still there, so the disconnected producer is not redirected to
         // the replication cluster yet
-        Awaitility.await().untilAsserted(() -> assertTrue(topic1.isMigrated()));
-        assertEquals(topic2.getProducers().size(), 1);
+        Awaitility.await().untilAsserted(() -> assertThat(topic1.isMigrated()).as("migration marker stored").isTrue());
+        assertThat(topic2.getProducers()).as("no producer redirected while the backlog is still there").hasSize(1);
 
         // Restart the service in cluster "r3".
         broker3.restart();
@@ -701,7 +703,8 @@ public class ClusterMigrationTest extends TestRetrySupport {
         // the publish that hit the window went through. The reconnection uses exponential backoff, so it may take a
         // while.
         Awaitility.await().atMost(90, TimeUnit.SECONDS)
-                .untilAsserted(() -> assertEquals(topic2.getProducers().size(), 3));
+                .untilAsserted(() -> assertThat(topic2.getProducers())
+                        .as("both cluster-1 producers moved to cluster-2 next to cluster2-1").hasSize(3));
         sent.get(10, TimeUnit.SECONDS);
         created.get(10, TimeUnit.SECONDS);
 
