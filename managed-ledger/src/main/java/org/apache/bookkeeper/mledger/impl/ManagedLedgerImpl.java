@@ -665,6 +665,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             } else if (isNoSuchLedgerExistsException(rc)) {
                                 log.warn().attr("ledgerId", id).log("Ledger not found");
                                 ledgers.remove(id);
+                                if (managedLedgerInterceptor != null) {
+                                    managedLedgerInterceptor.onManagedLedgerLastLedgerLost(name);
+                                }
                                 initializeBookKeeper(callback);
                             } else {
                                 log.error().attr("ledgerId", id)

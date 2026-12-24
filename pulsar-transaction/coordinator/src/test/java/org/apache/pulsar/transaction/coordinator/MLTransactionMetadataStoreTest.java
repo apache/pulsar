@@ -20,6 +20,7 @@ package org.apache.pulsar.transaction.coordinator;
 
 import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.State.WriteFailed;
 import static org.apache.pulsar.transaction.coordinator.impl.DisabledTxnLogBufferedWriterMetricsStats.DISABLED_BUFFERED_WRITER_METRICS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -275,6 +276,33 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         Awaitility.await().until(transactionMetadataStore::checkIfReady);
         txnID = transactionMetadataStore.newTransaction(100000, null).get();
         assertEquals(txnID.getLeastSigBits(), 1);
+    }
+
+    @Test
+    public void testTxnIdsAreNotReusedAfterLastLedgerIsLost() throws Exception {
+        List<TxnID> txnIds = new ArrayList<>();
+        // The last ledger is lost twice, so that the third log continues from the IDs which the second one skipped to.
+        for (int i = 0; i < 3; i++) {
+            TransactionCoordinatorID transactionCoordinatorID = new TransactionCoordinatorID(1);
+            MLTransactionSequenceIdGenerator sequenceIdGenerator = new MLTransactionSequenceIdGenerator();
+            ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+            managedLedgerConfig.setManagedLedgerInterceptor(sequenceIdGenerator);
+            MLTransactionLogImpl transactionLog = new MLTransactionLogImpl(transactionCoordinatorID, factory,
+                    managedLedgerConfig, new TxnLogBufferedWriterConfig(), transactionTimer,
+                    DISABLED_BUFFERED_WRITER_METRICS);
+            transactionLog.initialize().get(10, TimeUnit.SECONDS);
+            MLTransactionMetadataStore transactionMetadataStore =
+                    new MLTransactionMetadataStore(transactionCoordinatorID, transactionLog,
+                            new TransactionTimeoutTrackerImpl(), sequenceIdGenerator, 0L);
+            transactionMetadataStore.init(new TransactionRecoverTrackerImpl()).get(10, TimeUnit.SECONDS);
+
+            txnIds.add(transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS));
+            txnIds.add(transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS));
+            long lastLedgerId = transactionLog.getManagedLedger().getLastConfirmedEntry().getLedgerId();
+            transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
+            bkc.deleteLedger(lastLedgerId);
+        }
+        assertThat(txnIds).as("transaction IDs issued by the coordinator").hasSize(6).doesNotHaveDuplicates();
     }
 
     /***
