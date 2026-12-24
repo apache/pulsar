@@ -84,8 +84,10 @@ public class ReplicationTopicGcTest extends OneWayReplicatorTestBase {
         // in turn, and a topic is used within milliseconds of its creation.
         config.setBrokerDeleteInactiveTopicsFrequencySeconds(1);
         config.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(2);
-        config.setReplicationPolicyCheckDurationSeconds(1);
         config.setBrokerReplicationInactiveThresholdSeconds(2);
+        // The periodic check also replaces terminated replicators. It must not run during the tests, otherwise they
+        // would pass even if a replicator only came back with the next check, by default up to 10 minutes later.
+        config.setReplicationPolicyCheckDurationSeconds(600);
     }
 
     @Test(dataProvider = "topicTypes")
