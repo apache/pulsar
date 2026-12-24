@@ -29,15 +29,18 @@ import static org.mockito.Mockito.when;
 import jakarta.ws.rs.container.AsyncResponse;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.admin.v2.NonPersistentTopics;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -45,9 +48,12 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ErrorData;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
@@ -57,7 +63,7 @@ public class PersistentTopicsPartitionedStatsTest {
     public void testFailedExistenceCheckResumesRequest() throws Exception {
         PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
         topics.requestStats(true);
-        topics.failPartitionStats();
+        topics.failPartitionStats(notFound());
 
         verify(topics.partitionedTopicResources).partitionedTopicExistsAsync(topics.statsTopicName);
         verifyNoInteractions(topics.response);
@@ -72,10 +78,10 @@ public class PersistentTopicsPartitionedStatsTest {
     }
 
     @Test
-    public void testExistingTopicReturnsPlaceholderWhenAllPartitionStatsFail() throws Exception {
+    public void testExistingTopicReturnsPlaceholderWhenAllPartitionsAreMissing() throws Exception {
         PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
         topics.requestStats(true);
-        topics.failPartitionStats();
+        topics.failPartitionStats(notFound());
         verifyNoInteractions(topics.response);
 
         topics.exists.complete(true);
@@ -88,10 +94,10 @@ public class PersistentTopicsPartitionedStatsTest {
     }
 
     @Test
-    public void testMissingTopicReturnsNotFoundWhenAllPartitionStatsFail() throws Exception {
+    public void testMissingTopicReturnsNotFoundWhenAllPartitionsAreMissing() throws Exception {
         PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
         topics.requestStats(true);
-        topics.failPartitionStats();
+        topics.failPartitionStats(notFound());
         verifyNoInteractions(topics.response);
 
         topics.exists.complete(false);
@@ -125,10 +131,10 @@ public class PersistentTopicsPartitionedStatsTest {
     }
 
     @Test
-    public void testAllPartitionStatsFailWithoutPerPartitionReturnsEmptyAggregate() throws Exception {
+    public void testAllPartitionsMissingWithoutPerPartitionReturnsEmptyAggregate() throws Exception {
         PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
         topics.requestStats(false);
-        topics.failPartitionStats();
+        topics.failPartitionStats(notFound());
 
         PartitionedTopicStatsImpl stats = resumedStats(topics.response);
         assertThat(stats.getMetadata().partitions).isEqualTo(2);
@@ -146,6 +152,90 @@ public class PersistentTopicsPartitionedStatsTest {
         verifyNoInteractions(topics.namespaceService, topics.adminTopics, topics.partitionedTopicResources);
     }
 
+    @DataProvider
+    public Object[][] perPartitionFlags() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "perPartitionFlags")
+    public void testPartitionFailureIsReturnedWhenAllPartitionStatsFail(boolean perPartition) throws Exception {
+        PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
+        topics.exists.complete(true);
+        topics.requestStats(perPartition);
+        topics.failPartitionStats(unavailable());
+
+        assertUnavailable(topics.response);
+        verifyNoInteractions(topics.partitionedTopicResources);
+    }
+
+    @Test(dataProvider = "perPartitionFlags")
+    public void testPartitionFailureIsReturnedWhenOtherPartitionsAreMissing(boolean perPartition) throws Exception {
+        PartitionedStatsTopics topics = new PartitionedStatsTopics(3);
+        topics.exists.complete(true);
+        topics.requestStats(perPartition);
+        topics.partitionStats.get(0).completeExceptionally(notFound());
+        topics.partitionStats.get(1).completeExceptionally(unavailable());
+        topics.partitionStats.get(2).completeExceptionally(notFound());
+
+        assertUnavailable(topics.response);
+        verifyNoInteractions(topics.partitionedTopicResources);
+    }
+
+    @Test(dataProvider = "perPartitionFlags")
+    public void testNonPersistentPartitionFailureIsReturnedWhenAllPartitionStatsFail(boolean perPartition)
+            throws Exception {
+        NonPersistentStatsTopics topics = new NonPersistentStatsTopics(3);
+        topics.requestStats(perPartition);
+        topics.partitionStats.get(0).completeExceptionally(notFound());
+        topics.partitionStats.get(1).completeExceptionally(unavailable());
+        topics.partitionStats.get(2).completeExceptionally(unavailable());
+
+        assertUnavailable(topics.response);
+    }
+
+    @Test(dataProvider = "perPartitionFlags")
+    public void testNonPersistentTopicReturnsEmptyStatsWhenAllPartitionsAreMissing(boolean perPartition)
+            throws Exception {
+        NonPersistentStatsTopics topics = new NonPersistentStatsTopics(2);
+        topics.requestStats(perPartition);
+        topics.partitionStats.forEach(stats -> stats.completeExceptionally(notFound()));
+
+        NonPersistentPartitionedTopicStatsImpl stats = resumedNonPersistentStats(topics.response);
+        assertThat(stats.getMetadata().partitions).as("partitions in the metadata").isEqualTo(2);
+        assertThat(stats.getPartitions().keySet()).as("placeholder only with perPartition")
+                .isEqualTo(perPartition ? Set.of(topics.statsTopicName.toString()) : Set.of());
+    }
+
+    @Test(dataProvider = "perPartitionFlags")
+    public void testNonPersistentStatsOfSuccessfulPartitionsAreReturned(boolean perPartition) throws Exception {
+        NonPersistentStatsTopics topics = new NonPersistentStatsTopics(2);
+        topics.requestStats(perPartition);
+        NonPersistentTopicStatsImpl partitionStats = new NonPersistentTopicStatsImpl();
+        partitionStats.msgRateIn = 3;
+        topics.partitionStats.get(0).completeExceptionally(unavailable());
+        topics.partitionStats.get(1).complete(partitionStats);
+
+        NonPersistentPartitionedTopicStatsImpl stats = resumedNonPersistentStats(topics.response);
+        assertThat(stats.msgRateIn).as("rate of the successful partition").isEqualTo(3);
+        assertThat(stats.getPartitions().keySet()).as("partitions only with perPartition")
+                .isEqualTo(perPartition ? Set.of(topics.statsTopicName.getPartition(1).toString()) : Set.of());
+    }
+
+    private static PulsarAdminException unavailable() {
+        return new PulsarAdminException(new IllegalStateException("HTTP 503"), "partition unavailable", 503);
+    }
+
+    private static PulsarAdminException notFound() {
+        return new PulsarAdminException.NotFoundException(new IllegalStateException("HTTP 404"),
+                "partition not found", 404);
+    }
+
+    private static void assertUnavailable(AsyncResponse response) {
+        RestException error = resumedError(response);
+        assertThat(error.getResponse().getStatus()).as("status of the failed partition").isEqualTo(503);
+        assertThat(error.getMessage()).as("reason of the failed partition").isEqualTo("partition unavailable");
+    }
+
     private static RestException resumedError(AsyncResponse response) {
         ArgumentCaptor<RestException> result = ArgumentCaptor.forClass(RestException.class);
         verify(response).resume(result.capture());
@@ -155,6 +245,14 @@ public class PersistentTopicsPartitionedStatsTest {
 
     private static PartitionedTopicStatsImpl resumedStats(AsyncResponse response) {
         ArgumentCaptor<PartitionedTopicStatsImpl> result = ArgumentCaptor.forClass(PartitionedTopicStatsImpl.class);
+        verify(response).resume(result.capture());
+        verifyNoMoreInteractions(response);
+        return result.getValue();
+    }
+
+    private static NonPersistentPartitionedTopicStatsImpl resumedNonPersistentStats(AsyncResponse response) {
+        ArgumentCaptor<NonPersistentPartitionedTopicStatsImpl> result =
+                ArgumentCaptor.forClass(NonPersistentPartitionedTopicStatsImpl.class);
         verify(response).resume(result.capture());
         verifyNoMoreInteractions(response);
         return result.getValue();
@@ -194,9 +292,71 @@ public class PersistentTopicsPartitionedStatsTest {
             internalGetPartitionedStats(response, false, perPartition, GetStatsOptions.builder().build());
         }
 
-        private void failPartitionStats() {
-            partitionStats.forEach(stats ->
-                    stats.completeExceptionally(new IllegalStateException("partition unavailable")));
+        private void failPartitionStats(Throwable failure) {
+            partitionStats.forEach(stats -> stats.completeExceptionally(failure));
+        }
+
+        @Override
+        protected PulsarService pulsar() {
+            return pulsarService;
+        }
+
+        @Override
+        protected NamespaceResources namespaceResources() {
+            return namespaceResources;
+        }
+
+        @Override
+        public CompletableFuture<Void> validateTopicOperationAsync(TopicName topic, TopicOperation operation) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        protected CompletableFuture<Void> validateGlobalNamespaceOwnershipAsync(NamespaceName namespace) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        protected CompletableFuture<PartitionedTopicMetadata> getPartitionedTopicMetadataAsync(
+                TopicName topic, boolean authoritative, boolean checkAllowAutoCreation) {
+            return CompletableFuture.completedFuture(metadata);
+        }
+    }
+
+    private static class NonPersistentStatsTopics extends NonPersistentTopics {
+        private final TopicName statsTopicName = TopicName.get("non-persistent://tenant/namespace/topic");
+        private final PulsarService pulsarService = mock(PulsarService.class);
+        private final NamespaceResources namespaceResources = mock(NamespaceResources.class);
+        private final AsyncResponse response = mock(AsyncResponse.class);
+        private final List<CompletableFuture<TopicStats>> partitionStats = new ArrayList<>();
+        private final PartitionedTopicMetadata metadata;
+
+        private NonPersistentStatsTopics(int partitions) throws Exception {
+            metadata = new PartitionedTopicMetadata(partitions);
+            PulsarAdmin admin = mock(PulsarAdmin.class);
+            Topics adminTopics = mock(Topics.class);
+            PartitionedTopicResources partitionedTopicResources = mock(PartitionedTopicResources.class);
+            when(pulsarService.getAdminClient()).thenReturn(admin);
+            when(admin.topics()).thenReturn(adminTopics);
+            when(namespaceResources.getPartitionedTopicResources()).thenReturn(partitionedTopicResources);
+            when(partitionedTopicResources.partitionedTopicExists(statsTopicName)).thenReturn(true);
+            for (int i = 0; i < partitions; i++) {
+                CompletableFuture<TopicStats> stats = new CompletableFuture<>();
+                partitionStats.add(stats);
+                when(adminTopics.getStatsAsync(eq(statsTopicName.getPartition(i).toString()), any()))
+                        .thenReturn(stats);
+            }
+        }
+
+        private void requestStats(boolean perPartition) {
+            getPartitionedStats(response, "tenant", "namespace", "topic", perPartition, false,
+                    false, false, false, false, false);
+        }
+
+        @Override
+        protected void validateTopicName(String tenant, String namespace, String encodedTopic) {
+            topicName = statsTopicName;
+            namespaceName = statsTopicName.getNamespaceObject();
         }
 
         @Override

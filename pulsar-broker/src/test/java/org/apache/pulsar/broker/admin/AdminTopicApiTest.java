@@ -67,6 +67,7 @@ import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ErrorData;
+import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
@@ -257,6 +258,21 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
             assertTrue(stats instanceof TopicStatsImpl);
         }
         assertTrue(stats.getSubscriptions().containsKey(subscriptionName));
+    }
+
+    @Test
+    public void testGetPartitionedStatsWhenAllPartitionsAreMissing() throws Exception {
+        String topic = newTopicName();
+        getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
+                .createPartitionedTopicAsync(TopicName.get(topic), new PartitionedTopicMetadata(2))
+                .get(5, TimeUnit.SECONDS);
+
+        PartitionedTopicStats stats = admin.topics().getPartitionedStats(topic, false);
+        assertThat(stats.getMetadata().partitions).as("partitions in the metadata").isEqualTo(2);
+        assertThat(stats.getPartitions()).as("partitions without perPartition").isEmpty();
+
+        assertThat(admin.topics().getPartitionedStats(topic, true).getPartitions())
+                .as("placeholder for the partitions that have not been created yet").containsOnlyKeys(topic);
     }
 
     @Test

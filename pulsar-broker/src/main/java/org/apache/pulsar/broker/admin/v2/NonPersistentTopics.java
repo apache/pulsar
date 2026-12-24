@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -319,6 +320,15 @@ public class NonPersistentTopics extends PersistentTopics {
                 }
 
                 FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                    Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                    if (failure.isPresent()) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exception(failure.get())
+                                .log("Failed to get partitioned stats");
+                        resumeAsyncResponseExceptionally(asyncResponse, failure.get());
+                        return null;
+                    }
                     CompletableFuture<TopicStats> statFuture = null;
                     for (int i = 0; i < topicStatsFutureList.size(); i++) {
                         statFuture = topicStatsFutureList.get(i);
