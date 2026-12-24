@@ -1451,7 +1451,7 @@ public class PersistentSubscription extends AbstractSubscription {
         IS_FENCED_UPDATER.set(this, TRUE);
 
         (dispatcher != null
-                ? dispatcher.close(disconnectConsumers, assignedBrokerLookupData)
+                ? FutureUtil.supplySafely(() -> dispatcher.close(disconnectConsumers, assignedBrokerLookupData))
                 : CompletableFuture.completedFuture(null))
                 // checkActiveConsumers is false since we just closed all of them if we wanted.
                 .thenCompose(__ -> closeCursor(false)).thenRun(() -> {

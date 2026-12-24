@@ -166,6 +166,21 @@ public class PersistentSubscriptionTest {
         Dispatcher testDispatcher = mock(Dispatcher.class);
         doReturn(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null))
                 .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseThrows() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doThrow(failure).doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    private void assertTopicCloseFailsAndCanBeRetried(Dispatcher testDispatcher, Throwable failure) {
         persistentSubscription.dispatcher = testDispatcher;
         topic.getSubscriptions().put(subName, persistentSubscription);
         doAnswer(invocation -> {
