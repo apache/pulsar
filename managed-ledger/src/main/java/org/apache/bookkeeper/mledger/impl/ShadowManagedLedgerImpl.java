@@ -427,8 +427,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
 
     /**
      * Deleting a managed ledger doesn't close its current ledger. Close the handle once the deletion is over, because
-     * an update of the source can still replace it before that. The managed ledger stays fenced when the deletion
-     * fails, so it doesn't need the handle then either.
+     * an update of the source can still replace it before that. When the deletion fails, the managed ledger doesn't
+     * need the handle either, unless such an update has opened it again.
      */
     @Override
     public void asyncDelete(AsyncCallbacks.DeleteLedgerCallback callback, Object ctx) {
@@ -441,8 +441,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
 
             @Override
             public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
-                closeCurrentLedgerHandle();
                 callback.deleteLedgerFailed(exception, ctx);
+                // An update of the source replaces the handle and then opens the managed ledger on this executor, so
+                // the check can't run between the two
+                executor.execute(() -> {
+                    if (state.isFenced()) {
+                        closeCurrentLedgerHandle();
+                    }
+                });
             }
         }, ctx);
     }
