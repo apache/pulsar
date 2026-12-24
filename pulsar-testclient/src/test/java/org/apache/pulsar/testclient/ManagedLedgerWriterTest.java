@@ -38,8 +38,8 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * How the writer threads of {@code managed-ledger} share the message limit and the rate, against a
- * mocked managed ledger whose writes complete at once.
+ * How the writer threads of {@code managed-ledger} share the message limit and the rate, and when they end
+ * the run, against a mocked managed ledger whose writes complete at once.
  */
 public class ManagedLedgerWriterTest {
 
@@ -70,8 +70,34 @@ public class ManagedLedgerWriterTest {
                 .as("time from the open to the last write in ms").isGreaterThanOrEqualTo(2000);
     }
 
-    /** Runs the command until it exits, or for 20 s if it does not. */
+    @DataProvider
+    public Object[][] runLimits() {
+        // The threads, the message limit, the test duration in seconds, the expected messages and the longest
+        // run time in ms, which includes the 5 to 10 s that the command leaves for writes in flight.
+        return new Object[][] {{6, 6, 0, 6, 14_000}, {10, 0, 1, 0, 9_000}};
+    }
+
+    /**
+     * At 1 msg/s in total, each thread writes one message every {@code numThreads} seconds. The run ends
+     * while the threads wait for their next message, without another message.
+     */
+    @Test(dataProvider = "runLimits", timeOut = 60000)
+    public void endsWhileTheThreadsWaitForTheirNextMessage(int numThreads, int numMessages, int testTime,
+                                                           int expectedMessages, long maxMillis) throws Exception {
+        long start = System.nanoTime();
+        runUntilExit(numMessages, numThreads, 1, testTime);
+
+        assertThat(writes).as("messages written").hasValue(expectedMessages);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                .as("run time in ms").isLessThan(maxMillis);
+    }
+
     private void runUntilExit(int numMessages, int numThreads, int msgRate) throws Exception {
+        runUntilExit(numMessages, numThreads, msgRate, 0);
+    }
+
+    /** Runs the command until it exits, or for 20 s if it does not. */
+    private void runUntilExit(int numMessages, int numThreads, int msgRate, int testTime) throws Exception {
         writes.set(0);
         ManagedLedger ledger = mock(ManagedLedger.class, withSettings().stubOnly());
         doAnswer(invocation -> {
@@ -87,6 +113,7 @@ public class ManagedLedgerWriterTest {
         writer.numMessages = numMessages;
         writer.numThreads = numThreads;
         writer.msgRate = msgRate;
+        writer.testTime = testTime;
 
         FutureTask<Void> run = new FutureTask<>(() -> {
             // A construction mock only applies to the thread that creates it.
