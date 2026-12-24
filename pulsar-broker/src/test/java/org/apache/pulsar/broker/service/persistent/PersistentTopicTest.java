@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -70,11 +71,13 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.Replicator;
 import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
@@ -93,7 +96,10 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
+import org.apache.pulsar.common.policies.data.RetentionPolicies;
+import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.util.Codec;
@@ -1012,6 +1018,98 @@ public class PersistentTopicTest extends BrokerTestBase {
         ManagedCursor cursor = topic.getSubscription(subscriptionName).getCursor();
         assertThat(cursor.isDurable()).isFalse();
         assertThat(ledger.getCursors().get(subscriptionName)).isSameAs(cursor);
+    }
+
+    @DataProvider
+    public Object[][] topicLoaded() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "topicLoaded")
+    public void testFailedDeletionKeepsPermissionsSchemaAndTopicPolicies(boolean loaded) throws Exception {
+        String topicName = createTopicWithPermissionsSchemaAndTopicPolicies(loaded);
+        String cursorPath = "/managed-ledgers/" + TopicName.get(topicName).getPersistenceNamingEncoding() + "/sub";
+        mockZooKeeper.failConditional(KeeperException.Code.BADVERSION,
+                (operation, path) -> operation == MockZooKeeper.Op.DELETE && path.equals(cursorPath));
+
+        assertThatThrownBy(() -> admin.topics().delete(topicName, true)).isInstanceOf(PulsarAdminException.class);
+        assertThat(persistentTopicExists(topicName)).isTrue();
+        assertPermissionsSchemaAndTopicPolicies(topicName, true);
+
+        admin.topics().delete(topicName, true);
+        assertThat(persistentTopicExists(topicName)).isFalse();
+        assertPermissionsSchemaAndTopicPolicies(topicName, false);
+    }
+
+    @Test(dataProvider = "topicLoaded")
+    public void testRepeatedDeletionFinishesAfterPermissionsRemovalFails(boolean loaded) throws Exception {
+        String topicName = createTopicWithPermissionsSchemaAndTopicPolicies(loaded);
+        mockZooKeeperGlobal.failConditional(KeeperException.Code.NOAUTH, (operation, path) ->
+                operation == MockZooKeeper.Op.SET && path.equals("/admin/policies/prop/ns-abc"));
+
+        assertThatThrownBy(() -> admin.topics().delete(topicName, true)).isInstanceOf(PulsarAdminException.class);
+        assertThat(persistentTopicExists(topicName)).isFalse();
+        assertPermissionsSchemaAndTopicPolicies(topicName, true);
+
+        if (loaded) {
+            admin.topics().delete(topicName, true);
+        } else {
+            // The topic itself is gone, but the deletion still has to finish.
+            assertThatThrownBy(() -> admin.topics().delete(topicName, true))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class);
+        }
+        assertThat(pulsar.getBrokerService().getTopicReference(topicName)).isEmpty();
+        assertPermissionsSchemaAndTopicPolicies(topicName, false);
+    }
+
+    @Test(dataProvider = "topicLoaded")
+    public void testTopicIsNotDeletedWhilePoliciesAreReadOnly(boolean loaded) throws Exception {
+        String topicName = createTopicWithPermissionsSchemaAndTopicPolicies(loaded);
+        pulsar.getConfigurationMetadataStore().put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0],
+                Optional.empty()).get(30, TimeUnit.SECONDS);
+        try {
+            assertThatThrownBy(() -> admin.topics().delete(topicName, true)).isInstanceOf(PulsarAdminException.class);
+        } finally {
+            pulsar.getConfigurationMetadataStore().delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH,
+                    Optional.empty()).get(30, TimeUnit.SECONDS);
+        }
+        assertThat(persistentTopicExists(topicName)).isTrue();
+        assertPermissionsSchemaAndTopicPolicies(topicName, true);
+    }
+
+    private String createTopicWithPermissionsSchemaAndTopicPolicies(boolean loaded) throws Exception {
+        String topicName = "persistent://prop/ns-abc/deletion-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, "sub", MessageId.earliest);
+        // Don't leave a producer open: it would reconnect after a failed deletion and register the schema again.
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create()) {
+            producer.send("message");
+        }
+        admin.topicPolicies().setRetention(topicName, new RetentionPolicies(100, 100));
+        admin.topics().grantPermission(topicName, "test-role", Set.of(AuthAction.consume));
+        assertPermissionsSchemaAndTopicPolicies(topicName, true);
+        if (!loaded) {
+            admin.topics().unload(topicName);
+        }
+        assertThat(pulsar.getBrokerService().getTopicReference(topicName).isPresent()).isEqualTo(loaded);
+        return topicName;
+    }
+
+    private void assertPermissionsSchemaAndTopicPolicies(String topicName, boolean exist) throws Exception {
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(admin.namespaces().getPolicies("prop/ns-abc").auth_policies.getTopicAuthentication()
+                .containsKey(topicName)).as("permissions").isEqualTo(exist);
+        softly.assertThat(admin.schemas().getAllSchemas(topicName)).as("schema").hasSize(exist ? 1 : 0);
+        softly.assertThat(pulsar.getTopicPoliciesService().getTopicPoliciesAsync(TopicName.get(topicName),
+                        TopicPoliciesService.GetType.LOCAL_ONLY).get(30, TimeUnit.SECONDS)
+                .map(TopicPolicies::getRetentionPolicies)).as("topic policies")
+                .isEqualTo(exist ? Optional.of(new RetentionPolicies(100, 100)) : Optional.empty());
+        softly.assertAll();
+    }
+
+    private boolean persistentTopicExists(String topicName) throws Exception {
+        return pulsar.getPulsarResources().getTopicResources().persistentTopicExists(TopicName.get(topicName))
+                .get(30, TimeUnit.SECONDS);
     }
 
     @Test

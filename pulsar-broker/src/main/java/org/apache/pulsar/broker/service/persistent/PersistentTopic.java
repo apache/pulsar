@@ -347,6 +347,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private boolean dispatchRateLimiterClosedOnDelete;
     private boolean subscribeRateLimiterClosedOnDelete;
     private boolean topicPolicyListenerUnregisteredOnDelete;
+    private boolean permissionsSchemaAndPoliciesDeletedOnDelete;
 
     @Getter
     private final PersistentTopicMetrics persistentTopicMetrics = new PersistentTopicMetrics();
@@ -1927,20 +1928,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 });
 
                 closeClientFuture.thenAccept(__ -> {
-                    CompletableFuture<Void> deleteTopicAuthenticationFuture = new CompletableFuture<>();
-                    checkAllowedCluster(brokerService.getPulsar().getConfig().getClusterName()).thenAccept(allow -> {
-                        if (!allow) {
-                            deleteTopicAuthenticationFuture.complete(null);
-                        } else {
-                            brokerService.deleteTopicAuthenticationWithRetry(topic, deleteTopicAuthenticationFuture, 5);
-                        }
-                    }).exceptionally(ex -> {
-                        deleteTopicAuthenticationFuture.completeExceptionally(ex);
-                        return null;
-                    });
-
-                        deleteTopicAuthenticationFuture.thenCompose(ignore -> deleteSchema())
-                                .thenCompose(ignore -> deleteTopicPolicies())
+                    checkAllowedCluster(brokerService.getPulsar().getConfig().getClusterName())
+                                .thenCompose(allow -> allow ? brokerService.checkPoliciesNotReadOnlyAsync()
+                                        : CompletableFuture.completedFuture(null))
                                 .thenCompose(ignore -> transactionBufferCleanupAndClose())
                                 .whenComplete((v, ex) -> {
                                     if (ex != null) {
@@ -2061,9 +2051,28 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // close() is idempotent, so a retried cleanup is safe.
             replicatedSubscriptionsController.ifPresent(ReplicatedSubscriptionsController::close);
             closeEntryFilters();
-            // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
-            return brokerService.removeTopicFromCache(PersistentTopic.this);
+            // Not before the managed ledger is deleted: a deletion that fails until then leaves the topic in use.
+            return deletePermissionsSchemaAndTopicPolicies()
+                    // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
+                    .thenCompose(__ -> brokerService.removeTopicFromCache(PersistentTopic.this));
         }).thenRun(() -> log.info("Topic deleted"));
+    }
+
+    private CompletableFuture<Void> deletePermissionsSchemaAndTopicPolicies() {
+        if (permissionsSchemaAndPoliciesDeletedOnDelete) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return checkAllowedCluster(brokerService.getPulsar().getConfig().getClusterName()).thenCompose(allow -> {
+            CompletableFuture<Void> deleteTopicAuthenticationFuture = new CompletableFuture<>();
+            if (!allow) {
+                deleteTopicAuthenticationFuture.complete(null);
+            } else {
+                brokerService.deleteTopicAuthenticationWithRetry(topic, deleteTopicAuthenticationFuture, 5);
+            }
+            return deleteTopicAuthenticationFuture;
+        }).thenCompose(__ -> deleteSchema())
+                .thenCompose(__ -> deleteTopicPolicies())
+                .thenRun(() -> permissionsSchemaAndPoliciesDeletedOnDelete = true);
     }
 
     public CompletableFuture<Void> close() {

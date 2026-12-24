@@ -104,6 +104,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.impl.NonAppendableLedgerOffloader;
 import org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheManagerImpl;
@@ -2012,17 +2013,7 @@ public class BrokerService implements Closeable {
         }
 
         CompletableFuture<Void> future = new CompletableFuture<>();
-        CompletableFuture<Void> deleteTopicAuthenticationFuture = new CompletableFuture<>();
-        deleteTopicAuthenticationWithRetry(topic, deleteTopicAuthenticationFuture, 5);
-        deleteTopicAuthenticationFuture
-        .thenCompose(__ -> deleteSchema(tn))
-        .thenCompose(__ -> {
-            if (tn.isPartitioned() || tn.isSegment()) {
-                return CompletableFuture.completedFuture(null);
-            }
-            return pulsar.getTopicPoliciesService().deleteTopicPoliciesAsync(tn);
-        })
-        .whenComplete((v, ex) -> {
+        checkPoliciesNotReadOnlyAsync().whenComplete((v, ex) -> {
             if (ex != null) {
                 future.completeExceptionally(ex);
                 return;
@@ -2061,7 +2052,39 @@ public class BrokerService implements Closeable {
             });
          });
 
-        return future;
+        return future.handle((__, ex) -> ex).thenCompose(ex -> {
+            boolean ledgerNotFound = ex instanceof MetadataNotFoundException || (ex instanceof ManagedLedgerException
+                    && ex.getCause() instanceof MetadataStoreException.NotFoundException);
+            // The topic still exists if its managed ledger couldn't be deleted, so it keeps its permissions, schema and
+            // topic policies. Without a managed ledger, an earlier deletion may have stopped before it deleted them.
+            if (ex != null && !ledgerNotFound) {
+                return CompletableFuture.failedFuture(ex);
+            }
+            CompletableFuture<Void> deleteTopicAuthenticationFuture = new CompletableFuture<>();
+            deleteTopicAuthenticationWithRetry(topic, deleteTopicAuthenticationFuture, 5);
+            return deleteTopicAuthenticationFuture
+                    .thenCompose(__ -> deleteSchema(tn))
+                    .thenCompose(__ -> {
+                        if (tn.isPartitioned() || tn.isSegment()) {
+                            return CompletableFuture.completedFuture(null);
+                        }
+                        return pulsar.getTopicPoliciesService().deleteTopicPoliciesAsync(tn);
+                    })
+                    .thenCompose(__ -> ex == null ? CompletableFuture.completedFuture(null)
+                            : CompletableFuture.failedFuture(ex));
+        });
+    }
+
+    /**
+     * Fails while the policies are read-only. The permissions of a topic can't be removed then, and a deletion removes
+     * them only after the managed ledger is deleted, so it has to check this before it deletes anything.
+     */
+    public CompletableFuture<Void> checkPoliciesNotReadOnlyAsync() {
+        return pulsar.getPulsarResources().getNamespaceResources().getPoliciesReadOnlyAsync().thenAccept(readOnly -> {
+            if (readOnly) {
+                throw new IllegalStateException("policies are in readonly mode");
+            }
+        });
     }
 
     public CompletableFuture<ManagedLedgerFactory> getManagedLedgerFactoryForTopic(TopicName topicName) {

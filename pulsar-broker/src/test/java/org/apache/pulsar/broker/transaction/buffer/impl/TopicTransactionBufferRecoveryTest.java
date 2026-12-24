@@ -21,10 +21,8 @@ package org.apache.pulsar.broker.transaction.buffer.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doCallRealMethod;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,8 +42,8 @@ import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
-import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
 import org.apache.pulsar.client.api.Consumer;
@@ -55,7 +53,6 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
-import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -125,16 +122,16 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
         String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tb-recovery-delete-failure");
         TopicName parsedTopicName = TopicName.get(topicName);
         CompletableFuture<Position> recoveryFuture = new CompletableFuture<>();
-        CompletableFuture<SchemaVersion> schemaDeleteFuture = new CompletableFuture<>();
-        SchemaRegistryService schemaRegistryService = spy(pulsar.getSchemaRegistryService());
-        doReturn(schemaDeleteFuture).when(schemaRegistryService).deleteSchemaStorage(parsedTopicName.getSchemaName());
+        // A deletion closes the subscriptions before it closes the transaction buffer.
+        CompletableFuture<Void> subscriptionCloseFuture = new CompletableFuture<>();
+        PersistentSubscription subscription = mock(PersistentSubscription.class);
+        when(subscription.close(anyBoolean(), any())).thenReturn(subscriptionCloseFuture);
         AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
         when(processor.recoverFromSnapshot()).thenReturn(recoveryFuture);
         when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         TransactionBufferProvider originalProvider = pulsar.getTransactionBufferProvider();
         pulsar.setTransactionBufferProvider(topic -> new TopicTransactionBuffer(
                 (PersistentTopic) topic, processor, AbortedTxnProcessor.SnapshotType.Single));
-        doReturn(schemaRegistryService).when(pulsar).getSchemaRegistryService();
         try {
             PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
                     .getTopic(topicName, true).get(5, TimeUnit.SECONDS).orElseThrow();
@@ -142,8 +139,9 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
                     pulsar.getTransactionExecutorProvider().getExecutor(topic.getTransactionBuffer());
             // Ensure the recovery continuation is registered before completing its future.
             transactionExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            topic.getSubscriptions().put("sub", subscription);
             CompletableFuture<Void> deleteFuture = topic.delete();
-            verify(schemaRegistryService, timeout(5_000)).deleteSchemaStorage(parsedTopicName.getSchemaName());
+            verify(subscription, timeout(5_000)).close(anyBoolean(), any());
             assertThat(topic.isClosingOrDeleting()).isTrue();
 
             recoveryFuture.complete(snapshotExists ? PositionFactory.EARLIEST : null);
@@ -152,14 +150,14 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
             pulsar.getTransactionSnapshotRecoverExecutorProvider().chooseThread(parsedTopicName.getNamespace())
                     .submit(() -> { }).get(5, TimeUnit.SECONDS);
 
-            schemaDeleteFuture.completeExceptionally(new IllegalStateException("schema deletion failed"));
+            subscriptionCloseFuture.completeExceptionally(new IllegalStateException("subscription close failed"));
             assertThatThrownBy(() -> deleteFuture.get(5, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(IllegalStateException.class);
+                    .hasRootCauseInstanceOf(IllegalStateException.class);
             assertThat(topic.isClosingOrDeleting()).isFalse();
+            topic.getSubscriptions().remove("sub");
             topic.getTransactionBuffer().checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS);
         } finally {
-            schemaDeleteFuture.completeExceptionally(new IllegalStateException("test finished"));
-            doCallRealMethod().when(pulsar).getSchemaRegistryService();
+            subscriptionCloseFuture.completeExceptionally(new IllegalStateException("test finished"));
             pulsar.setTransactionBufferProvider(originalProvider);
         }
     }
