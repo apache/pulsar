@@ -5177,6 +5177,40 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         if (lastDispatchablePosition != null) {
             return CompletableFuture.completedFuture(lastDispatchablePosition);
         }
+        return findLastDispatchablePosition().thenApply(position -> {
+            // Update lastDispatchablePosition to the given position
+            updateLastDispatchablePosition(position);
+            return position;
+        });
+    }
+
+    /**
+     * Get the last dispatchable position after the entry at the given position, which this topic returned as the last
+     * dispatchable one, turned out to be lost.
+     *
+     * <p>If the lost position is still cached, it's replaced with the result of a new search. It stays cached when the
+     * search fails.
+     *
+     * @param lostPosition the position of the lost entry
+     */
+    public CompletableFuture<Position> replaceLostLastDispatchablePosition(Position lostPosition) {
+        if (!lostPosition.equals(lastDispatchablePosition)) {
+            return getLastDispatchablePosition();
+        }
+        return findLastDispatchablePosition().thenApply(position -> {
+            synchronized (this) {
+                if (lostPosition.equals(lastDispatchablePosition)) {
+                    lastDispatchablePosition = position;
+                } else {
+                    // Changed during the search, for example by a new message
+                    updateLastDispatchablePosition(position);
+                }
+            }
+            return position;
+        });
+    }
+
+    private CompletableFuture<Position> findLastDispatchablePosition() {
         Position lastPosition;
         if (transactionBuffer instanceof TransactionBufferDisable) {
             lastPosition = getLastPosition();
@@ -5197,11 +5231,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 return !isTxnAborted(txnID, entry.getPosition());
             }
             return true;
-        }, lastPosition).thenApply(position -> {
-            // Update lastDispatchablePosition to the given position
-            updateLastDispatchablePosition(position);
-            return position;
-        });
+        }, lastPosition);
     }
 
     /**

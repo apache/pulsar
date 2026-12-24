@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -104,6 +105,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.UpdatePropertiesCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -112,6 +114,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarService;
@@ -182,6 +186,7 @@ import org.apache.pulsar.common.api.proto.CommandEndTxnOnPartitionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnSubscriptionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandError;
+import org.apache.pulsar.common.api.proto.CommandGetLastMessageIdResponse;
 import org.apache.pulsar.common.api.proto.CommandGetOrCreateSchemaResponse;
 import org.apache.pulsar.common.api.proto.CommandGetSchemaResponse;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
@@ -4014,6 +4019,116 @@ public class ServerCnxTest {
         });
         channel.finish();
     }
+
+    @Test(timeOut = 30000)
+    public void testGetLastMessageIdSearchesAgainWhenCachedLastPositionIsLost() throws Exception {
+        Position lostPosition = PositionFactory.create(4, 2);
+        Position readablePosition = PositionFactory.create(3, 5);
+        AtomicBoolean dataLost = setupGetLastMessageIdMocks(true, lostPosition);
+        doReturn(CompletableFuture.completedFuture(lostPosition), CompletableFuture.completedFuture(readablePosition))
+                .when(ledgerMock).getLastDispatchablePosition(any(), any());
+
+        // Caches the position
+        assertLastMessageId(getLastMessageIdResponse(2), lostPosition);
+        dataLost.set(true);
+        assertLastMessageId(getLastMessageIdResponse(3), readablePosition);
+        // The position that was found is cached instead of the lost one
+        assertLastMessageId(getLastMessageIdResponse(4), readablePosition);
+        verify(ledgerMock, times(2)).getLastDispatchablePosition(any(), any());
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testGetLastMessageIdRepliesWithErrorWhenSearchAfterDataLossFails() throws Exception {
+        Position lostPosition = PositionFactory.create(4, 2);
+        Position readablePosition = PositionFactory.create(3, 5);
+        AtomicBoolean dataLost = setupGetLastMessageIdMocks(true, lostPosition);
+        doReturn(CompletableFuture.completedFuture(lostPosition),
+                CompletableFuture.failedFuture(new ManagedLedgerException("injected failure")),
+                CompletableFuture.completedFuture(readablePosition))
+                .when(ledgerMock).getLastDispatchablePosition(any(), any());
+
+        assertLastMessageId(getLastMessageIdResponse(2), lostPosition);
+        dataLost.set(true);
+        assertLastEntryReadFailed(getLastMessageIdResponse(3), 3);
+        // The next request searches again
+        assertLastMessageId(getLastMessageIdResponse(4), readablePosition);
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testGetLastMessageIdFailsWhenCachedLastPositionIsLostWithoutAutoSkip() throws Exception {
+        Position lostPosition = PositionFactory.create(4, 2);
+        AtomicBoolean dataLost = setupGetLastMessageIdMocks(false, lostPosition);
+        doReturn(CompletableFuture.completedFuture(lostPosition))
+                .when(ledgerMock).getLastDispatchablePosition(any(), any());
+
+        assertLastMessageId(getLastMessageIdResponse(2), lostPosition);
+        dataLost.set(true);
+        assertLastEntryReadFailed(getLastMessageIdResponse(3), 3);
+        verify(ledgerMock, times(1)).getLastDispatchablePosition(any(), any());
+        channel.finish();
+    }
+
+    /**
+     * Subscribes to a topic with entries in the ledgers 3 and 4.
+     *
+     * @return set it to true to lose the ledger of the given position
+     */
+    private AtomicBoolean setupGetLastMessageIdMocks(boolean autoSkipNonRecoverableData, Position lostPosition)
+            throws Exception {
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setAutoSkipNonRecoverableData(autoSkipNonRecoverableData);
+        doReturn(config).when(ledgerMock).getConfig();
+        doReturn(new TreeMap<>(Map.of(3L, new LedgerInfo().setLedgerId(3), 4L, new LedgerInfo().setLedgerId(4))))
+                .when(ledgerMock).getLedgersInfo();
+        doReturn(PositionFactory.create(3, 0)).when(cursorMock).getMarkDeletedPosition();
+        AtomicBoolean dataLost = new AtomicBoolean();
+        doAnswer(invocation -> {
+            Position position = invocation.getArgument(0);
+            ReadEntryCallback callback = invocation.getArgument(1);
+            if (dataLost.get() && position.getLedgerId() == lostPosition.getLedgerId()) {
+                callback.readEntryFailed(new ManagedLedgerException.LedgerNotExistException("lost"), null);
+                return null;
+            }
+            MessageMetadata metadata = new MessageMetadata().setProducerName("producer").setSequenceId(0)
+                    .setPublishTime(1).setNumMessagesInBatch(3);
+            ByteBuf data = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata,
+                    Unpooled.EMPTY_BUFFER);
+            callback.readEntryComplete(EntryImpl.create(position.getLedgerId(), position.getEntryId(), data), null);
+            return null;
+        }).when(ledgerMock).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
+
+        resetChannel();
+        setChannelConnected();
+        channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, //
+                1 /* consumer id */, 1 /* request id */, SubType.Exclusive, 0, "test" /* consumer name */,
+                0 /* avoid reseting cursor */));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+        return dataLost;
+    }
+
+    private Object getLastMessageIdResponse(long requestId) throws Exception {
+        channel.writeInbound(Commands.newGetLastMessageId(1 /* consumer id */, requestId));
+        return getResponse();
+    }
+
+    private static void assertLastMessageId(Object response, Position expectedPosition) {
+        assertThat(response).isInstanceOfSatisfying(CommandGetLastMessageIdResponse.class, success -> {
+            assertThat(success.getLastMessageId().getLedgerId()).isEqualTo(expectedPosition.getLedgerId());
+            assertThat(success.getLastMessageId().getEntryId()).isEqualTo(expectedPosition.getEntryId());
+            assertThat(success.getLastMessageId().getBatchIndex()).isEqualTo(2);
+        });
+    }
+
+    private static void assertLastEntryReadFailed(Object response, long expectedRequestId) {
+        assertThat(response).isInstanceOfSatisfying(CommandError.class, error -> {
+            assertThat(error.getRequestId()).isEqualTo(expectedRequestId);
+            assertThat(error.getError()).isEqualTo(ServerError.MetadataError);
+            assertThat(error.getMessage()).startsWith("Failed to get batch size for entry");
+        });
+    }
+
     @SuppressWarnings("deprecation")
 
     @Test(timeOut = 30000)

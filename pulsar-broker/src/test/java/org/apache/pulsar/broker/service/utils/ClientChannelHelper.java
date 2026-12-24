@@ -39,6 +39,7 @@ import org.apache.pulsar.common.api.proto.CommandEndTxnOnSubscriptionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandError;
 import org.apache.pulsar.common.api.proto.CommandFlow;
+import org.apache.pulsar.common.api.proto.CommandGetLastMessageIdResponse;
 import org.apache.pulsar.common.api.proto.CommandGetOrCreateSchemaResponse;
 import org.apache.pulsar.common.api.proto.CommandGetSchemaResponse;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespaceResponse;
@@ -180,6 +181,11 @@ public class ClientChannelHelper {
         @Override
         protected void handleLookupResponse(CommandLookupTopicResponse connection) {
             queue.offer(new CommandLookupTopicResponse().copyFrom(connection));
+        }
+
+        @Override
+        protected void handleGetLastMessageIdSuccess(CommandGetLastMessageIdResponse response) {
+            queue.offer(new CommandGetLastMessageIdResponse().copyFrom(response));
         }
 
         @Override
