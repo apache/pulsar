@@ -74,7 +74,9 @@ public interface MessagePayloadContext {
      * @param payload the message payload
      * @param schema the schema of the message
      * @param <T>
-     * @return the created message
+     * @return the created message, or null if the consumer has to skip it, for example because it is before the
+     *   position that the consumer starts from. Like the result of {@link #getMessageAt}, a null message must still be
+     *   passed to the callback of {@link MessagePayloadProcessor#process}.
      */
     <T> Message<T> asSingleMessage(MessagePayload payload, Schema<T> schema);
 }

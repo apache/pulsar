@@ -2455,6 +2455,48 @@ public class ConsumerImplTest {
                 .containsExactlyInAnyOrder("4:40", "4:41", "4:42");
     }
 
+    @DataProvider
+    public static Object[][] startMessageIdInclusive() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "startMessageIdInclusive", timeOut = 30000)
+    public void testPayloadProcessorHonorsStartMessageId(boolean inclusive) throws Exception {
+        consumerConf.setPayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        consumerConf.setResetIncludeHead(inclusive);
+        consumer = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, consumerConf,
+                executorProvider, -1, false, new CompletableFuture<>(), new MessageIdImpl(1L, 2L, -1),
+                Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        deliverSingleMessage(cnx, 2L);
+        assertThat(consumer.getAvailablePermits())
+                .as("only a skipped message should return its permit before it is received")
+                .isEqualTo(inclusive ? 0 : 1);
+        deliverSingleMessage(cnx, 3L);
+
+        if (inclusive) {
+            assertThat(consumer.receive().getMessageId()).isEqualTo(new MessageIdImpl(1L, 2L, -1));
+        }
+        assertThat(consumer.receive().getMessageId())
+                .as("the message at the start position should be delivered only if the start is inclusive")
+                .isEqualTo(new MessageIdImpl(1L, 3L, -1));
+    }
+
+    private void deliverSingleMessage(ClientCnx cnx, long entryId) {
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(entryId).setPublishTime(System.currentTimeMillis());
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
+                Unpooled.EMPTY_BUFFER);
+        try {
+            consumer.messageReceived(chunkCommand(entryId), headersAndPayload, cnx);
+        } finally {
+            headersAndPayload.release();
+        }
+    }
+
     private void setupReadySharedConsumer(String topicName) {
         consumerConf = new ConsumerConfigurationData<>();
         consumerConf.setSubscriptionType(SubscriptionType.Shared);
