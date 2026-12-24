@@ -87,6 +87,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -1251,6 +1252,14 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         // See closeServiceUnit for why the close and the cleanup share one snapshot.
         Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
                 pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        // Leave the loaded topics that are not half-closed alone: the event can also come without a transfer, e.g. when
+        // the table view syncer writes the existing entries again. A topic that is still loading has to be closed,
+        // because the first phase may be waiting to half-close it.
+        topicFutures.values().removeIf(topicFuture ->
+                BrokerService.extractTopic(topicFuture).filter(topic -> !topic.isTransferring()).isPresent());
+        if (topicFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(0);
+        }
         return pulsar.getBrokerService().unloadServiceUnit(
                         bundle,
                         true,
@@ -1258,8 +1267,13 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
                         TimeUnit.MILLISECONDS,
                         topicFutures)
-                .whenComplete((__, ex) ->
-                        pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures));
+                .whenComplete((numClosedTopics, ex) -> {
+                    pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                    if (ex == null) {
+                        log.info().attr("bundle", bundle).attr("topicCount", numClosedTopics)
+                                .log("Closed the half-closed topics of a bundle that was given back to this broker");
+                    }
+                });
     }
 
     private CompletableFuture<Void> splitServiceUnit(String serviceUnit, ServiceUnitStateData data) {
