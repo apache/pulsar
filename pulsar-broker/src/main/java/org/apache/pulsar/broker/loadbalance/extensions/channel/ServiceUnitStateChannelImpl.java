@@ -1072,6 +1072,9 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         }
 
         if (isTargetBroker(data.sourceBroker())) {
+            // The bundle was split: its topics stay open in the child bundles, which were reported as owned before.
+            pulsar.getNamespaceService()
+                    .onNamespaceBundleUnload(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             stateChangeListeners.notifyOnCompletion(
                             tombstoneAsync(serviceUnit), serviceUnit, data)
                     .whenComplete((__, e) -> log(e, serviceUnit, data, null));

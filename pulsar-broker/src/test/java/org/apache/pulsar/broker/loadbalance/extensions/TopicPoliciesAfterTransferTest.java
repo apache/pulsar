@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateTableViewImpl;
 import org.apache.pulsar.broker.namespace.NamespaceBundleOwnershipListener;
+import org.apache.pulsar.broker.service.SystemTopicBasedTopicPoliciesService;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.common.naming.NamespaceBundle;
@@ -45,7 +46,7 @@ public class TopicPoliciesAfterTransferTest extends ExtensibleLoadManagerImplBas
     private void moveTo(PulsarService broker, String partition) throws Exception {
         if (!admin.lookups().lookupTopic(partition).equals(broker.getBrokerServiceUrl())) {
             NamespaceBundle bundle = getBundleAsync(pulsar1, TopicName.get(partition)).get();
-            admin.namespaces().unloadNamespaceBundle("public/policies", bundle.getBundleRange(),
+            admin.namespaces().unloadNamespaceBundle(bundle.getNamespaceObject().toString(), bundle.getBundleRange(),
                     broker.getBrokerId());
         }
         Awaitility.await().ignoreExceptions().untilAsserted(() ->
@@ -113,5 +114,39 @@ public class TopicPoliciesAfterTransferTest extends ExtensibleLoadManagerImplBas
                     .describedAs("bundles that broker 1 reported as unloaded")
                     .containsExactly(bundles.get(1)));
         }
+    }
+
+    @Test(timeOut = 120_000)
+    public void policyReaderIsClosedAfterBothHalvesOfSplitBundleAreTransferred() throws Exception {
+        NamespaceName namespace = NamespaceName.get("public/split-policies");
+        String topic = "persistent://" + namespace + "/topic";
+        admin.namespaces().createNamespace(namespace.toString(), 1);
+        moveTo(pulsar1, topic);
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topicPolicies().setMaxConsumers(topic, 5);
+        awaitMaxConsumers(pulsar1, topic, 5);
+        var readers = ((SystemTopicBasedTopicPoliciesService) pulsar1.getTopicPoliciesService()).getReaderCaches();
+        var reader = readers.get(namespace);
+        assertThat(reader).isNotNull();
+
+        NamespaceBundle parent = getBundleAsync(pulsar1, TopicName.get(topic)).get();
+        List<NamespaceBundle> unloadedBundles = recordUnloadedBundles(pulsar1, namespace);
+        admin.namespaces().splitNamespaceBundle(namespace.toString(), parent.getBundleRange(), false, null);
+        Awaitility.await().untilAsserted(() -> assertThat(unloadedBundles)
+                .describedAs("bundles that broker 1 reported as unloaded after the split")
+                .containsExactly(parent));
+        assertThat(readers.get(namespace)).describedAs("broker 1 owns both halves").isSameAs(reader);
+
+        List<NamespaceBundle> halves =
+                pulsar1.getNamespaceService().getNamespaceBundleFactory().getBundles(namespace).getBundles();
+        assertThat(halves).hasSize(2);
+        for (NamespaceBundle half : halves) {
+            assertThat(readers.get(namespace)).describedAs("broker 1 still owns %s", half).isSameAs(reader);
+            admin.namespaces().unloadNamespaceBundle(namespace.toString(), half.getBundleRange(),
+                    pulsar2.getBrokerId());
+            Awaitility.await().untilAsserted(() -> assertThat(unloadedBundles).contains(half));
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(readers).doesNotContainKey(namespace));
+        assertThat(unloadedBundles).containsExactly(parent, halves.get(0), halves.get(1));
     }
 }
