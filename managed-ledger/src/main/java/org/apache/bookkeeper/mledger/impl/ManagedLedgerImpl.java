@@ -756,7 +756,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (li.getEntries() > 0) {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
-            } else {
+            } else if (state != State.Terminated) {
+                // A terminated managed ledger keeps its empty ledgers in the list, as it did before it was reopened,
+                // because deleting the managed ledger only deletes the ledgers in this list.
                 iterator.remove();
                 emptyLedgersToBeDeleted.add(li.getLedgerId());
             }

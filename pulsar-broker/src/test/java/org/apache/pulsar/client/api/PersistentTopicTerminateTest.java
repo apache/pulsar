@@ -93,9 +93,12 @@ public class PersistentTopicTerminateTest extends SharedPulsarBaseTest {
         admin.topics().createNonPartitionedTopic(topicName);
         admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
         admin.topics().terminateTopic(topicName);
+        // Without its only ledger, the topic has an empty ledger list after the reload.
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        getPulsar().getBookKeeperClient().deleteLedger(topic.getLastPosition().getLedgerId());
         admin.topics().unload(topicName);
 
-        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        topic = (PersistentTopic) getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
         assertThat(topic.getManagedLedger().isTerminated()).isTrue();
         assertThat(topic.getManagedLedger().getLedgersInfo()).isEmpty();
         PersistentSubscription subscription = topic.getSubscription(subscriptionName);
@@ -109,5 +112,22 @@ public class PersistentTopicTerminateTest extends SharedPulsarBaseTest {
                     .withThrowableOfType(ExecutionException.class)
                     .withCauseInstanceOf(SubscriptionInvalidCursorPosition.class);
         }
+    }
+
+    @Test(timeOut = 30_000)
+    public void testReloadKeepsTimestampSearchResultsOfEmptyTerminatedTopic() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "seek-subscription";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
+        admin.topics().terminateTopic(topicName);
+
+        long timestamp = System.currentTimeMillis();
+        MessageId messageId = admin.topics().getMessageIdByTimestamp(topicName, timestamp);
+        admin.topics().resetCursor(topicName, subscriptionName, timestamp);
+        admin.topics().unload(topicName);
+
+        assertThat(admin.topics().getMessageIdByTimestamp(topicName, timestamp)).isEqualTo(messageId);
+        admin.topics().resetCursor(topicName, subscriptionName, timestamp);
     }
 }
