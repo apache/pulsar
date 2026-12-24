@@ -21,6 +21,7 @@ package org.apache.pulsar.compaction;
 import static org.apache.pulsar.broker.BrokerTestUtil.newUniqueName;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithoutRecordingInvocations;
 import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -63,11 +64,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -122,6 +125,8 @@ import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
@@ -140,6 +145,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     private PublishingOrderCompactor compactor;
     private volatile java.util.function.Consumer<org.apache.pulsar.broker.service.Consumer> consumerCreated = __ -> {};
     private int defaultCursorMaxEntriesPerLedger;
+    private double defaultMarkDeleteRateLimit;
 
     @Override
     protected void doInitConf() throws Exception {
@@ -153,6 +159,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     public void setup() throws Exception {
         super.internalSetup();
         defaultCursorMaxEntriesPerLedger = conf.getManagedLedgerCursorMaxEntriesPerLedger();
+        defaultMarkDeleteRateLimit = conf.getManagedLedgerDefaultMarkDeleteRateLimit();
         pulsar.getBrokerService().setInterceptor(new MockBrokerInterceptor() {
 
             @Override
@@ -189,6 +196,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     public void beforeMethod() throws Exception {
         admin.namespaces().removeRetention("my-tenant/my-ns");
         conf.setManagedLedgerCursorMaxEntriesPerLedger(defaultCursorMaxEntriesPerLedger);
+        conf.setManagedLedgerDefaultMarkDeleteRateLimit(defaultMarkDeleteRateLimit);
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {};
         AbstractTwoPhaseCompactor.injectionPhaseTwoSeek = RawReader::seekAsync;
         consumerCreated = __ -> {};
@@ -3113,6 +3121,131 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(BKException.class);
         assertThatThrownBy(() -> service.getLastMessagePosition().get(5, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(BKException.class);
+    }
+
+    /**
+     * Creates a compactor that runs {@code beforeAck} once the new compacted ledger is closed. The acknowledgment that
+     * publishes the ledger comes next.
+     */
+    private PublishingOrderCompactor newCompactorWithHookBeforeAck(
+            PulsarClient client, BiFunction<RawReader, LedgerHandle, CompletableFuture<Void>> beforeAck) {
+        return new PublishingOrderCompactor(conf, client, bk, compactionScheduler) {
+            private volatile RawReader compactionReader;
+
+            @Override
+            protected CompletableFuture<Long> doCompaction(RawReader reader, BookKeeper bk) {
+                compactionReader = reader;
+                return super.doCompaction(reader, bk);
+            }
+
+            @Override
+            protected CompletableFuture<Void> closeLedger(LedgerHandle ledger) {
+                return super.closeLedger(ledger).thenCompose(__ -> beforeAck.apply(compactionReader, ledger));
+            }
+        };
+    }
+
+    private void sendWithKey(String topic, String key, String value) throws PulsarClientException {
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key(key).value(value.getBytes()).send();
+        }
+    }
+
+    private void verifyCompactedValueAfterReload(String topic, String expectedValue) throws Exception {
+        admin.topics().unload(topic);
+        try (Reader<byte[]> reader = pulsarClient.newReader().topic(topic)
+                .startMessageId(MessageId.earliest).readCompacted(true).create()) {
+            assertThat(reader.hasMessageAvailable()).as("compacted data after the topic was reloaded").isTrue();
+            Message<byte[]> message = reader.readNext(10, TimeUnit.SECONDS);
+            assertThat(message).as("message read from the compacted ledger").isNotNull();
+            assertThat(new String(message.getValue())).isEqualTo(expectedValue);
+        }
+    }
+
+    @Test(timeOut = 90000)
+    public void testCompactedLedgerIsKeptWhenAckResponseIsLate() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compaction-ack-response-late");
+        // A throttled mark-delete is reported as successful without being persisted.
+        conf.setManagedLedgerDefaultMarkDeleteRateLimit(0);
+        sendWithKey(topic, "k1", "v1");
+        long previousLedger = compact(topic);
+        sendWithKey(topic, "k1", "v2");
+
+        @Cleanup
+        PulsarClient compactionClient = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl())
+                .operationTimeout(5, TimeUnit.SECONDS).build();
+        AtomicReference<CompletableFuture<Void>> responseGate = new AtomicReference<>();
+        PublishingOrderCompactor lateResponseCompactor =
+                newCompactorWithHookBeforeAck(compactionClient, (reader, ledger) -> {
+                    // The next write stores the acknowledgment in the cursor ledger.
+                    responseGate.set(pulsarTestContext.getMockBookKeeper().addEntryResponseGate());
+                    return CompletableFuture.completedFuture(null);
+                });
+        assertThatThrownBy(() -> lateResponseCompactor.compact(topic).get())
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(PulsarClientException.TimeoutException.class);
+
+        // The broker finishes the acknowledgment after the compactor gave up, and deletes the previous ledger.
+        responseGate.get().complete(null);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(pulsarTestContext.getMockBookKeeper().getLedgerMap()).doesNotContainKey(previousLedger));
+
+        verifyCompactedValueAfterReload(topic, "v2");
+    }
+
+    @Test(timeOut = 90000)
+    public void testCompactedLedgerIsKeptWhenAckIsNotPersisted() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compaction-ack-not-persisted");
+        String cursorPath = TopicName.get(topic).getPersistenceNamingEncoding() + "/" + COMPACTION_SUBSCRIPTION;
+        // A throttled mark-delete is reported as successful without being persisted.
+        conf.setManagedLedgerDefaultMarkDeleteRateLimit(0);
+        sendWithKey(topic, "k1", "v1");
+        compact(topic);
+        sendWithKey(topic, "k1", "v2");
+
+        AtomicLong keptLedger = new AtomicLong();
+        PublishingOrderCompactor failingCompactor =
+                newCompactorWithHookBeforeAck(pulsarClient, (reader, ledger) -> {
+                    keptLedger.set(ledger.getId());
+                    // Fail to store the acknowledgment in the cursor ledger and then in the metadata store.
+                    mockZooKeeper.failConditional(KeeperException.Code.SESSIONEXPIRED,
+                            (op, path) -> op == MockZooKeeper.Op.SET && path.endsWith(cursorPath));
+                    pulsarTestContext.getMockBookKeeper()
+                            .addEntryFailAfter(0, BKException.Code.NotEnoughBookiesException);
+                    return CompletableFuture.completedFuture(null);
+                });
+        assertThatThrownBy(() -> failingCompactor.compact(topic).get())
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(PulsarClientException.class);
+
+        // The cursor still holds the reference to the new ledger and stores it when the topic is closed.
+        verifyCompactedValueAfterReload(topic, "v2");
+
+        // The next successful compaction replaces the ledger that was kept.
+        sendWithKey(topic, "k1", "v3");
+        compact(topic);
+        Awaitility.await().untilAsserted(() -> assertThat(pulsarTestContext.getMockBookKeeper().getLedgerMap())
+                .doesNotContainKey(keptLedger.get()));
+        verifyCompactedValueAfterReload(topic, "v3");
+    }
+
+    @Test(timeOut = 60000)
+    public void testCompactedLedgerIsDeletedWhenReaderIsDisconnectedBeforeAck() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compaction-reader-disconnected");
+        sendWithKey(topic, "k1", "v1");
+
+        AtomicLong unusedLedger = new AtomicLong();
+        PublishingOrderCompactor disconnectingCompactor =
+                newCompactorWithHookBeforeAck(pulsarClient, (reader, ledger) -> {
+                    unusedLedger.set(ledger.getId());
+                    return reader.closeAsync();
+                });
+        assertThatThrownBy(() -> disconnectingCompactor.compact(topic).get())
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(PulsarClientException.class);
+
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgerMap())
+                .as("the broker never saw the new ledger").doesNotContainKey(unusedLedger.get());
     }
 
     @Test
