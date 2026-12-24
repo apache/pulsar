@@ -93,8 +93,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private record CompactedOutTail(Position firstPosition, Position lastPosition) {
     }
 
-    // The tail that is still to be handled, or null. Acknowledgments use it without the monitor of the dispatcher.
+    // The last tail that was read, or null. Acknowledgments use it without the monitor of the dispatcher.
     private final AtomicReference<CompactedOutTail> compactedOutTail = new AtomicReference<>();
+    // The mark-delete position of a cursor that may have been opened or reset after a trim, or null. It is at the start
+    // of the first retained ledger. Until it moves, it doesn't tell whether the compacted messages of the trimmed
+    // ledgers are acknowledged.
+    private volatile Position initialMarkDeletePosition;
 
     public PersistentDispatcherSingleActiveConsumer(ManagedCursor cursor, SubType subscriptionType, int partitionIndex,
                                                     PersistentTopic topic, Subscription subscription) {
@@ -205,6 +209,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .log("Got messages");
 
         havePendingRead = false;
+        if (isFirstRead && newCompactedOutTail != null) {
+            // Compaction kept no message for the consumer, so there is none to acknowledge before the tail
+            initialMarkDeletePosition = null;
+        }
         isFirstRead = false;
         if (originalLedgerReadPosition != null) {
             this.originalLedgerReadPosition = originalLedgerReadPosition;
@@ -297,19 +305,16 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
      */
     void handleCompactedOutTail() {
         CompactedOutTail tail = compactedOutTail.get();
-        if (tail == null) {
+        Consumer activeConsumer = getActiveConsumer();
+        if (tail == null || activeConsumer == null || !activeConsumer.readCompacted()) {
+            // A consumer that doesn't read compacted data gets the messages of the tail from the original ledger
             return;
         }
-        ManagedLedger ledger = cursor.getManagedLedger();
-        int comparison = cursor.getMarkDeletedPosition().getNext().compareTo(tail.firstPosition());
-        if (comparison < 0) {
-            // Some of the messages before the tail are not acknowledged
-            return;
-        }
-        if (comparison > 0 && ledger.getOptionalLedgerInfo(tail.firstPosition().getLedgerId()).isEmpty()) {
-            // A cursor that was opened after a trim starts after the trimmed ledgers, and acknowledgments in these
-            // ledgers don't move it. So its mark-delete position doesn't tell whether the compacted messages before the
-            // tail are acknowledged. Don't report the end of the topic too early.
+        Position markDeletePosition = cursor.getMarkDeletedPosition();
+        if (markDeletePosition.getNext().compareTo(tail.firstPosition()) < 0
+                || markDeletePosition.equals(initialMarkDeletePosition)) {
+            // Some of the messages before the tail are not acknowledged, or it isn't known whether they are. Don't
+            // report the end of the topic too early.
             return;
         }
         if (!cursor.isDurable()) {
@@ -321,15 +326,33 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         // Don't move a durable cursor. At the end of a ledger, its mark-delete position would become the start of the
         // next ledger, and the consumer would get all the compacted messages again after a reconnection.
+        ManagedLedger ledger = cursor.getManagedLedger();
         if (ledger.isTerminated()) {
             // The last confirmed entry has no entry ID when the topic was terminated with an empty ledger at the end
             Position lastMessagePosition = ledger.getPreviousPosition(ledger.getLastConfirmedEntry().getNext());
-            if (tail.lastPosition().compareTo(lastMessagePosition) >= 0
-                    && compactedOutTail.compareAndSet(tail, null)) {
-                // Only the tail is left in the backlog
-                checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+            if (tail.lastPosition().compareTo(lastMessagePosition) >= 0) {
+                // Only the tail is left in the backlog. Keep it, to notify the consumers that join later.
+                checkAndApplyReachedEndOfTopicOrTopicMigration(
+                        consumers.stream().filter(Consumer::readCompacted).toList());
             }
         }
+    }
+
+    private void updateInitialMarkDeletePosition() {
+        Position markDeletePosition = cursor.getMarkDeletedPosition();
+        Position initialPosition = null;
+        if (markDeletePosition != null && markDeletePosition.getEntryId() == -1) {
+            Position firstPosition = cursor.getManagedLedger().getFirstPosition();
+            if (firstPosition == null || markDeletePosition.compareTo(firstPosition) <= 0) {
+                initialPosition = markDeletePosition;
+            }
+        }
+        initialMarkDeletePosition = initialPosition;
+    }
+
+    @Override
+    public void cursorIsReset() {
+        updateInitialMarkDeletePosition();
     }
 
     private static CompactedOutTail newCompactedOutTail(ManagedLedger ledger, Position firstPosition,
@@ -522,10 +545,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
                 final AtomicReference<CompactedOutTail> compactedOutTailRead = new AtomicReference<>();
-                CompactedOutTail previousTail = compactedOutTail.get();
-                if (previousTail != null && cursor.getReadPosition().compareTo(previousTail.lastPosition()) <= 0) {
-                    // The cursor was rewound, so the messages before the tail are read again
-                    compactedOutTail.set(null);
+                if (isFirstRead) {
+                    updateInitialMarkDeletePosition();
                 }
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
@@ -679,6 +700,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+            } else {
+                // The backlog may only have messages that compaction dropped
+                handleCompactedOutTail();
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
                 || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {

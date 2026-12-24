@@ -42,7 +42,7 @@ public class CompactedTopicUtils {
             TopicCompactionService topicCompactionService, ManagedCursor cursor, int maxEntries,
             long bytesToRead, Position maxReadPosition, boolean readFromEarliest, boolean wait) {
         return asyncReadCompactedEntries(topicCompactionService, cursor, maxEntries, bytesToRead, maxReadPosition,
-                readFromEarliest, wait, null, null, null);
+                readFromEarliest, wait, null, null);
     }
 
     /**
@@ -60,6 +60,21 @@ public class CompactedTopicUtils {
      * @param onOriginalLedgerRead called with the position from which the reader moves on to the original ledger,
      *                             when a read finishes the compacted snapshot or reads the original ledger; may be
      *                             {@code null}
+     */
+    @Beta
+    public static CompletableFuture<List<Entry>> asyncReadCompactedEntries(
+            TopicCompactionService topicCompactionService, ManagedCursor cursor, int maxEntries,
+            long bytesToRead, Position maxReadPosition, boolean readFromEarliest, boolean wait,
+            @Nullable Position originalLedgerReadPosition, @Nullable Consumer<Position> onOriginalLedgerRead) {
+        return asyncReadCompactedEntries(topicCompactionService, cursor, maxEntries, bytesToRead, maxReadPosition,
+                readFromEarliest, wait, originalLedgerReadPosition, onOriginalLedgerRead, null);
+    }
+
+    /**
+     * Read the next entries of a compacted-topic reader, like {@link #asyncReadCompactedEntries(TopicCompactionService,
+     * ManagedCursor, int, long, Position, boolean, boolean, Position, Consumer)}, and also report the messages at the
+     * end of the compacted snapshot that compaction dropped.
+     *
      * @param onCompactedOutTail called with the read position of the cursor and the position it moves on to, when a
      *                           read finds no entries in the rest of the compacted snapshot. Compaction dropped the
      *                           messages in between, if any, so no consumer receives or acknowledges them; may be

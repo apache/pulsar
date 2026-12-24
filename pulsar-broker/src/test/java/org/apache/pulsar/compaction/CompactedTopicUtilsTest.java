@@ -96,7 +96,7 @@ public class CompactedTopicUtilsTest {
         // The transaction max read position still bounds the read.
         Position maxReadPosition = PositionFactory.create(1, 97);
         List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
-                maxReadPosition, false, false, PositionFactory.create(1, 91), null, null).get();
+                maxReadPosition, false, false, PositionFactory.create(1, 91), null).get();
 
         Assert.assertEquals(entries, List.of(tombstone));
         Mockito.verify(cursor).asyncReadEntries(Mockito.eq(10), Mockito.eq(1000L), Mockito.any(), Mockito.any(),
@@ -118,7 +118,7 @@ public class CompactedTopicUtilsTest {
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
 
         List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
-                PositionFactory.LATEST, false, false, originalLedgerReadPosition, null, null).get();
+                PositionFactory.LATEST, false, false, originalLedgerReadPosition, null).get();
 
         Assert.assertEquals(entries, List.of(before));
         Mockito.verify(after).release();
@@ -136,7 +136,7 @@ public class CompactedTopicUtilsTest {
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
 
         List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
-                PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null, null).get();
+                PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
 
         Assert.assertEquals(entries, List.of(compacted));
         Mockito.verify(cursor).seek(PositionFactory.create(2, 6), true);
@@ -153,7 +153,7 @@ public class CompactedTopicUtilsTest {
 
         AtomicReference<Position> reported = new AtomicReference<>();
         CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000, PositionFactory.LATEST, false,
-                false, null, reported::set, null).get();
+                false, null, reported::set).get();
         Assert.assertEquals(reported.get(), lastCompactedPosition.getNext());
 
         // No surviving entry left before the horizon: the cursor skips to the original ledger.
@@ -161,7 +161,7 @@ public class CompactedTopicUtilsTest {
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
         reported.set(null);
         CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000, PositionFactory.LATEST, false,
-                false, null, reported::set, null).get();
+                false, null, reported::set).get();
         Assert.assertEquals(reported.get(), lastCompactedPosition.getNext());
     }
 
