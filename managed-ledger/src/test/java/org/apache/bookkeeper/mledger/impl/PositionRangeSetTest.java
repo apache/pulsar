@@ -473,7 +473,7 @@ public class PositionRangeSetTest {
         set.remove(Range.open(pos(0, 99), pos(0, 105)));
 
         /**
-         * delete all keys from [2,27]->[4,15] : remaining [2,25..26,28], [4,16..20]
+         * delete all keys from [2,27]->[4,15] : remaining [2,25..26], [4,16..20]
          */
         set.remove(Range.closed(pos(2, 27), pos(4, 15)));
 
@@ -485,8 +485,32 @@ public class PositionRangeSetTest {
         assertEquals(ranges.get(count++), Range.openClosed(pos(2, -1), pos(2, 10)));
 
         assertEquals(ranges.get(count++), Range.openClosed(pos(2, 24), pos(2, 26)));
-        assertEquals(ranges.get(count++), Range.openClosed(pos(2, 27), pos(2, 28)));
         assertEquals(ranges.get(count++), Range.openClosed(pos(4, 15), pos(4, 20)));
+    }
+
+    @DataProvider
+    public static Object[][] removedRangesToTheEndOfLowerLedger() {
+        return new Object[][] {
+                {Range.closed(pos(1, 3), pos(3, 2)), "[(1:0..1:2],(3:2..3:5]]"},
+                {Range.atLeast(pos(1, 3)), "[(1:0..1:2]]"},
+                // only the last entry of the lower ledger is in the range
+                {Range.closed(pos(1, 10), pos(3, 2)), "[(1:0..1:9],(3:2..3:5]]"},
+                // all entries of the lower ledger are in the range
+                {Range.closed(pos(1, 1), pos(3, 2)), "[(3:2..3:5]]"},
+                // the lower bound is after the last entry of its ledger
+                {Range.closed(pos(1, 20), pos(3, 2)), "[(1:0..1:10],(3:2..3:5]]"},
+                {Range.atLeast(pos(1, 20)), "[(1:0..1:10]]"},
+                {Range.greaterThan(pos(1, 10)), "[(1:0..1:10]]"},
+        };
+    }
+
+    @Test(dataProvider = "removedRangesToTheEndOfLowerLedger")
+    public void testRemoveToTheEndOfLowerLedger(Range<Position> range, String expected) {
+        PositionRangeSet set = newSet();
+        set.addOpenClosed(1, 0, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(range);
+        assertEquals(set.toString(), expected);
     }
 
     @Test

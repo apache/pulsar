@@ -309,7 +309,7 @@ public class OpenLongPairRangeSetTest {
         set.remove(Range.open(new LongPair(0, 99), new LongPair(0, 105)));
 
         /**
-         * delete all keys from [2,27]->[4,15] : remaining [2,25..26,28], [4,16..20]
+         * delete all keys from [2,27]->[4,15] : remaining [2,25..26], [4,16..20]
          */
         set.remove(Range.closed(new LongPair(2, 27), new LongPair(4, 15)));
 
@@ -321,8 +321,41 @@ public class OpenLongPairRangeSetTest {
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, -1), new LongPair(2, 10))));
 
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, 24), new LongPair(2, 26))));
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, 27), new LongPair(2, 28))));
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(4, 15), new LongPair(4, 20))));
+    }
+
+    @DataProvider
+    public static Object[][] removedRangesToTheEndOfLowerKey() {
+        return new Object[][] {
+                {Range.closed(new LongPair(1, 3), new LongPair(3, 2)), "[(1:0..1:2],(3:2..3:5]]"},
+                {Range.atLeast(new LongPair(1, 3)), "[(1:0..1:2]]"},
+                // only the last value of the lower key is in the range
+                {Range.closed(new LongPair(1, 10), new LongPair(3, 2)), "[(1:0..1:9],(3:2..3:5]]"},
+                // all values of the lower key are in the range
+                {Range.closed(new LongPair(1, 1), new LongPair(3, 2)), "[(3:2..3:5]]"},
+                // the lower bound is after the last value of its key
+                {Range.closed(new LongPair(1, 20), new LongPair(3, 2)), "[(1:0..1:10],(3:2..3:5]]"},
+                {Range.atLeast(new LongPair(1, 20)), "[(1:0..1:10]]"},
+                {Range.greaterThan(new LongPair(1, 10)), "[(1:0..1:10]]"},
+        };
+    }
+
+    @Test(dataProvider = "removedRangesToTheEndOfLowerKey")
+    public void testRemoveToTheEndOfLowerKey(Range<LongPair> range, String expected) {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.addOpenClosed(1, 0, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @Test(dataProvider = "removedRangesToTheEndOfLowerKey")
+    public void testConcurrentRemoveToTheEndOfLowerKey(Range<LongPair> range, String expected) {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.addOpenClosed(1, 0, 1, 10);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(range);
+        assertEquals(set.toString(), expected);
     }
 
     @Test

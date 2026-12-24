@@ -495,7 +495,7 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
             lowerSet.remove(lowerEntryId, upperEntryId + 1);
         } else {
             if (lowerSet != null) {
-                lowerSet.remove(lowerEntryId, lastPresentValue(lowerSet));
+                lowerSet.remove(lowerEntryId, lastPresentValue(lowerSet) + 1);
             }
             if (upperSet != null) {
                 upperSet.remove(0, upperEntryId + 1);
