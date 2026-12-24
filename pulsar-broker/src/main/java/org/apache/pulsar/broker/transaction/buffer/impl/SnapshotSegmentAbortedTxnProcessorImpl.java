@@ -561,7 +561,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                     .getReferenceWriter(TopicName.get(topic.getName()).getNamespaceObject());
             this.snapshotSegmentsWriter.getFuture().exceptionally(ex -> {
                         log.error().log("Failed to create snapshot index writer");
-                        topic.close();
+                        topic.closeOnTransactionBufferFailure(ex, false);
                         return null;
                     });
             this.snapshotIndexWriter =  this.topic.getBrokerService().getPulsar()
@@ -570,7 +570,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                     .getReferenceWriter(TopicName.get(topic.getName()).getNamespaceObject());
             this.snapshotIndexWriter.getFuture().exceptionally((ex) -> {
                         log.error().log("Failed to create snapshot writer");
-                        topic.close();
+                        topic.closeOnTransactionBufferFailure(ex, false);
                         return null;
                     });
         }

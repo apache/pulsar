@@ -339,6 +339,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     private volatile CloseFutures closeFutures;
 
+    // Completed when the topic starts to initialize, or exceptionally if the transaction buffer fails before that.
+    private final CompletableFuture<Void> initializationStarted = new CompletableFuture<>();
+
     // Once the ledger is deleted, failures can only retry cleanup; clients must never resume on this instance.
     private volatile boolean managedLedgerDeleted;
     // Guarded by lock.writeLock(). Each attempt includes partitioned-topic deletion-marker cleanup.
@@ -533,6 +536,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public CompletableFuture<Void> initialize(@Nullable TopicLoadingContext loadingContext) {
+        initializationStarted.complete(null);
+        if (initializationStarted.isCompletedExceptionally()) {
+            return initializationStarted;
+        }
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         futures.add(brokerService.getPulsar().newTopicCompactionService(topic).thenAccept(service -> {
             PersistentTopic.this.topicCompactionService = service;
@@ -2073,6 +2080,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Override
     public CompletableFuture<Void> close(boolean closeWithoutWaitingClientDisconnect) {
         return close(true, closeWithoutWaitingClientDisconnect);
+    }
+
+    /**
+     * Close this topic because its transaction buffer failed.
+     *
+     * <p>The transaction buffer is created by the constructor of the topic, so it can fail, on any thread, before the
+     * topic can be closed. In that case the topic is not closed here. Instead, {@link #initialize()} fails with the
+     * given failure, and the broker closes the topic and removes it from its cache like after any other failed load.
+     *
+     * @param failure the failure of the transaction buffer
+     * @param closeWithoutWaitingClientDisconnect see {@link #close(boolean)}
+     */
+    public void closeOnTransactionBufferFailure(Throwable failure, boolean closeWithoutWaitingClientDisconnect) {
+        initializationStarted.completeExceptionally(
+                new PersistenceException(FutureUtil.unwrapCompletionException(failure)));
+        if (!initializationStarted.isCompletedExceptionally()) {
+            close(closeWithoutWaitingClientDisconnect);
+        }
     }
 
     private enum CloseTypes {

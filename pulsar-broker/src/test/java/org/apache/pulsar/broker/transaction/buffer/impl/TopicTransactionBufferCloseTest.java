@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.transaction.buffer.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -142,7 +143,7 @@ public class TopicTransactionBufferCloseTest {
             context.transactionBuffer.closeAsync().get(5, TimeUnit.SECONDS);
             context.awaitExecutorsIdle();
 
-            verify(context.topic, never()).close(true);
+            verify(context.topic, never()).closeOnTransactionBufferFailure(any(), anyBoolean());
             assertTrue(context.transactionBuffer.getTransactionBufferFuture().isCompletedExceptionally());
         }
     }

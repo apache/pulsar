@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction;
 
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -57,6 +58,7 @@ import org.apache.commons.lang3.RandomUtils;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.AbstractTopic;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService.ReferenceCountedWriter;
 import org.apache.pulsar.broker.service.Topic;
@@ -89,6 +91,7 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.events.EventType;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -668,6 +671,47 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
         doReturn(failedCountedWriter).when(systemTopicTxnBufferSnapshotService).getReferenceWriter(any());
         checkCloseTopic(pulsarClient, transactionBufferSnapshotServiceFactoryOriginal,
                 transactionBufferSnapshotServiceFactory, originalTopic, field, producer);
+    }
+
+    @Test(dataProvider = "enableSnapshotSegment", timeOut = 60 * 1000)
+    public void testLoadTopicWhenSnapshotWriterHasFailed(Boolean enableSnapshotSegment) throws Exception {
+        PulsarService pulsar = getPulsarServiceList().get(0);
+        BrokerService brokerService = pulsar.getBrokerService();
+        pulsar.getConfig().setTransactionBufferSegmentedSnapshotEnabled(enableSnapshotSegment);
+        // The snapshot writer of a new namespace has not been created yet.
+        NamespaceName namespace = NamespaceName.get(TENANT, "failed-writer-" + enableSnapshotSegment);
+        admin.namespaces().createNamespace(namespace.toString());
+        String topic = "persistent://" + namespace + "/test";
+        // Let the broker own the bundle of the topic.
+        admin.lookups().lookupTopic(topic);
+
+        TransactionBufferSnapshotServiceFactory serviceFactory = pulsar.getTransactionBufferSnapshotServiceFactory();
+        SystemTopicTxnBufferSnapshotService<?> snapshotService = enableSnapshotSegment
+                ? serviceFactory.getTxnBufferSnapshotIndexService() : serviceFactory.getTxnBufferSnapshotService();
+        ReferenceCountedWriter<?> writer = snapshotService.getReferenceWriter(namespace);
+        // This callback runs before the one that makes the service forget the failed writer, which was added earlier.
+        // So the topic is created with a writer that has already failed.
+        CompletableFuture<Throwable> loadFailureFuture = writer.getFuture().handle((__, writerError) ->
+                brokerService.getTopic(topic, true).handle((loadedTopic, loadError) -> loadError).join());
+        PulsarClientException writerFailure = new PulsarClientException("Mock writer creation failed");
+        assertThat(writer.getFuture().completeExceptionally(writerFailure))
+                .as("the writer fails before it is created").isTrue();
+        Throwable loadFailure = loadFailureFuture.get(30, TimeUnit.SECONDS);
+        boolean cachedAfterLoad = brokerService.getTopics().containsKey(topic);
+
+        // The service creates a new writer now, so the topic can be used.
+        PersistentTopic persistentTopic =
+                (PersistentTopic) brokerService.getTopic(topic, true).get(30, TimeUnit.SECONDS).orElseThrow();
+        assertThat(persistentTopic.isFenced()).as("the topic is still fenced").isFalse();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
+        producer.send("test".getBytes());
+
+        assertThat(FutureUtil.unwrapCompletionException(loadFailure))
+                .as("the load of a topic whose snapshot writer has failed")
+                .isInstanceOf(BrokerServiceException.PersistenceException.class)
+                .hasCause(writerFailure);
+        assertThat(cachedAfterLoad).as("the topic is still cached after its load failed").isFalse();
     }
 
     private void checkCloseTopic(PulsarClient pulsarClient,

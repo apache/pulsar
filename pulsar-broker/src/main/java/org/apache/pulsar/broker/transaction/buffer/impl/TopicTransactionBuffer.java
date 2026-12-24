@@ -273,7 +273,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                                 .exception(e)
                                 .log("Closing topic due to read transaction buffer snapshot while recovering the"
                                         + " transaction buffer throw exception");
-                        topic.close(true);
+                        topic.closeOnTransactionBufferFailure(e, true);
                     }
                 }, this.topic, this, snapshotAbortedTxnProcessor));
     }

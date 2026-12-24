@@ -59,7 +59,7 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
                 .getTxnBufferSnapshotService().getReferenceWriter(TopicName.get(topic.getName()).getNamespaceObject());
         this.takeSnapshotWriter.getFuture().exceptionally((ex) -> {
                     log.error().attr("topic", topic.getName()).log("Failed to create snapshot writer");
-                    topic.close();
+                    topic.closeOnTransactionBufferFailure(ex, false);
                     return null;
                 });
     }
