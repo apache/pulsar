@@ -5558,6 +5558,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
     }
 
+    @Override
+    protected boolean isFencedToClose() {
+        // A failed write fences the topic only until the pending writes are done
+        return isClosingOrDeleting;
+    }
+
     private void fenceTopicToCloseOrDelete() {
         isClosingOrDeleting = true;
         isFenced = true;
