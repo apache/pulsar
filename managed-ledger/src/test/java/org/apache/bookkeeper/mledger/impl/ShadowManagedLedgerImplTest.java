@@ -732,6 +732,34 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                 .succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of(lastPosition));
     }
 
+    @Test
+    public void testWaitingReadUpToMaxPositionIsNotWokenUpWithoutEntries() throws Exception {
+        ManagedLedgerImpl sourceML = openSourceForWaitingReads("source_ML_wait_max_position");
+        Position firstPosition = sourceML.addEntry(new byte[10]);
+        ShadowManagedLedgerImpl shadowML = openShadowForWaitingReads(factory, "source_ML_wait_max_position");
+        ManagedCursorImpl limitedCursor = (ManagedCursorImpl) shadowML.newNonDurableCursor(firstPosition);
+        ManagedCursor cursor = shadowML.newNonDurableCursor(firstPosition);
+        // The dispatchers limit their reads like this when the topic has a transaction buffer
+        CompletableFuture<List<Position>> limitedRead = readEntriesOrWait(limitedCursor, firstPosition);
+        CompletableFuture<List<Position>> waitingRead = readEntriesOrWait(cursor);
+
+        // This entry is not replicated to the shadow yet
+        Position lastPosition = sourceML.addEntry(new byte[10]);
+        assertEquals(sourceML.terminate(), lastPosition);
+        assertThat(waitingRead).as("a read without a max position").succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(lastPosition));
+        awaitExecutorTasks(shadowML);
+        assertThat(limitedCursor.hasPendingReadRequest())
+                .as("a read that can't get the new entry keeps waiting").isTrue();
+        assertThat(limitedRead).isNotDone();
+
+        // An add still wakes it up, so that the caller can read again with a new max position
+        replicate(shadowML, new byte[10], lastPosition);
+        assertThat(limitedRead).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of());
+        assertThat(readEntriesOrWait(limitedCursor, lastPosition)).succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(lastPosition));
+    }
+
     private ManagedLedgerImpl openSourceForWaitingReads(String name) throws Exception {
         return (ManagedLedgerImpl) factory.open(name, defaultConfig()
                 .setMaxEntriesPerLedger(3)
@@ -781,6 +809,10 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     private static CompletableFuture<List<Position>> readEntriesOrWait(ManagedCursor cursor) {
+        return readEntriesOrWait(cursor, PositionFactory.LATEST);
+    }
+
+    private static CompletableFuture<List<Position>> readEntriesOrWait(ManagedCursor cursor, Position maxPosition) {
         CompletableFuture<List<Position>> future = new CompletableFuture<>();
         cursor.asyncReadEntriesOrWait(10, new AsyncCallbacks.ReadEntriesCallback() {
             @Override
@@ -794,7 +826,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
                 future.completeExceptionally(exception);
             }
-        }, null, PositionFactory.LATEST);
+        }, null, maxPosition);
         return future;
     }
 }

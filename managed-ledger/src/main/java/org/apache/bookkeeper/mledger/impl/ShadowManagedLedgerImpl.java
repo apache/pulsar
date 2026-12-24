@@ -259,9 +259,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         if (currentLedger == null || lastConfirmedEntry.getLedgerId() > currentLedger.getId()) {
             return;
         }
-        // Without new entries, a read that is woken up would complete empty.
-        if (waitingCursors.stream().anyMatch(ManagedCursorImpl::hasMoreEntries)) {
-            notifyCursors();
+        for (ManagedCursorImpl cursor : waitingCursors) {
+            // A read that can't get the new entries keeps waiting for the next add. It would complete empty, and its
+            // caller would read again. This is the case for the reads of a topic with a transaction buffer: they are
+            // limited to its max read position, which only an add moves forward.
+            if (cursor.hasEntriesForWaitingRead()) {
+                removeWaitingCursor(cursor);
+                executor.execute(cursor::notifyEntriesAvailable);
+            }
         }
     }
 

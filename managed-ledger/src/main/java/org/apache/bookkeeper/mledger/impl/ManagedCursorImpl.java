@@ -176,10 +176,13 @@ public class ManagedCursorImpl implements ManagedCursor {
     static final class WaitingRead {
         final OpReadEntry op;
         final int opReadId;
+        // Copied, because the fields of the pooled op can only be accessed after claiming this registration
+        final Position maxPosition;
 
         WaitingRead(OpReadEntry op) {
             this.op = op;
             this.opReadId = op.id;
+            this.maxPosition = op.maxPosition;
         }
     }
 
@@ -4951,6 +4954,16 @@ public class ManagedCursorImpl implements ManagedCursor {
                 publication.rejected(e);
             }
         });
+    }
+
+    /**
+     * Whether a read is waiting and there are entries for it up to its max position. If not, it would complete empty
+     * when it is woken up.
+     */
+    boolean hasEntriesForWaitingRead() {
+        WaitingRead waitingRead = waitingReadOp;
+        return waitingRead != null && waitingRead != WAITING_READ_FOR_CLOSED_CURSOR
+                && waitingRead.maxPosition.compareTo(readPosition) >= 0 && hasMoreEntries();
     }
 
     /**
