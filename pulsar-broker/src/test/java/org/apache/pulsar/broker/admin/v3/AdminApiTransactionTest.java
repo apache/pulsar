@@ -245,8 +245,8 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         return new Object[][] {
                 {false, false, "Ready"},
                 {true, true, "Ready"},
-                // The single-snapshot reader cannot recover a segmented snapshot.
-                {true, false, "NoSnapshot"}
+                // Disabling segmented snapshots recovers from the segmented index and rebuilds a single snapshot.
+                {true, false, "Ready"}
         };
     }
 
