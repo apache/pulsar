@@ -66,6 +66,7 @@ import org.apache.pulsar.broker.service.scalable.SegmentTopicStatsBuilder;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
@@ -429,21 +430,30 @@ public class ScalableTopics extends AdminResource {
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
-        // For a partitioned topic, inspect per-partition stats rather than the aggregate:
-        // aggregation merges publishers by producer name into fresh stat objects that drop
-        // per-connection metadata, which would hide the V5-managed marker and make every
-        // V5 connection look like a legacy v4 one.
-        final CompletableFuture<Long> legacyCount = partitions > 0
-                ? admin.topics().getPartitionedStatsAsync(persistentBase.toString(), true)
-                        .thenApply(stats -> {
-                            long count = 0;
-                            for (TopicStats partitionStats : stats.getPartitions().values()) {
-                                count += countLegacyConnections(partitionStats);
-                            }
-                            return count;
-                        })
-                : admin.topics().getStatsAsync(persistentBase.toString())
-                        .thenApply(ScalableTopics::countLegacyConnections);
+        final CompletableFuture<Long> legacyCount;
+        if (partitions > 0) {
+            // Partitioned stats can silently omit failed partitions. Only an uncreated partition
+            // can safely be treated as having no connections.
+            List<CompletableFuture<Long>> counts = new ArrayList<>(partitions);
+            for (int i = 0; i < partitions; i++) {
+                String partition = persistentBase.getPartition(i).toString();
+                counts.add(admin.topics().getStatsAsync(partition).handle((stats, error) -> {
+                    if (error == null) {
+                        return countLegacyConnections(stats);
+                    }
+                    if (FutureUtil.unwrapCompletionException(error) instanceof PulsarAdminException.NotFoundException) {
+                        return 0L;
+                    }
+                    throw new RestException(Response.Status.SERVICE_UNAVAILABLE,
+                            "Could not check legacy connections on " + partition);
+                }));
+            }
+            legacyCount = FutureUtil.waitForAll(counts)
+                    .thenApply(__ -> counts.stream().mapToLong(CompletableFuture::join).sum());
+        } else {
+            legacyCount = admin.topics().getStatsAsync(persistentBase.toString())
+                    .thenApply(ScalableTopics::countLegacyConnections);
+        }
         return legacyCount.thenAccept(legacy -> {
             if (legacy > 0) {
                 throw new RestException(Response.Status.CONFLICT,
