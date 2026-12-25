@@ -373,7 +373,7 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
         LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
 
         long lowerValueOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(lowerEndpoint) - 1
+                ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
                 : getSafeEntry(lowerEndpoint);
         long upperValueClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
@@ -381,8 +381,10 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
 
         // #addOpenClosed doesn't create bitSet for lower-key because it avoids setting up values for non-exist items
         // into the key-ledger. so, create bitSet and initialize so, it can't be ignored at #addOpenClosed
-        rangeBitSetMap.computeIfAbsent(lowerEndpoint.getKey(), (key) -> createNewBitSet())
-                .set((int) lowerValueOpen + 1);
+        if (range.hasLowerBound()) {
+            rangeBitSetMap.computeIfAbsent(lowerEndpoint.getKey(), (key) -> createNewBitSet())
+                    .set((int) lowerValueOpen + 1);
+        }
         this.addOpenClosed(lowerEndpoint.getKey(), lowerValueOpen, upperEndpoint.getKey(), upperValueClosed);
     }
 
