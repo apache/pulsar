@@ -28,6 +28,7 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessagePayload;
 import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
 import org.apache.pulsar.common.api.proto.BrokerEntryMetadata;
 import org.apache.pulsar.common.api.proto.KeyValue;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -52,6 +53,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private ConsumerImpl<?> consumer;
     private int redeliveryCount;
     private BitSet ackSetInMessageId;
+    private DiscardedBatchIndexes discardedBatchIndexes;
+    private BitSet compactedOutIndexes;
     private BitSetRecyclable ackBitSet;
     private long consumerEpoch;
 
@@ -75,6 +78,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         context.consumer = consumer;
         context.redeliveryCount = redeliveryCount;
         context.ackSetInMessageId = BatchMessageIdImpl.newAckSet(context.getNumMessages());
+        context.discardedBatchIndexes = (consumer.conf != null && consumer.conf.isBatchIndexAckEnabled())
+                ? null : new DiscardedBatchIndexes();
         boolean isAckSetNotEmpty = ackSet != null && ackSet.size() > 0;
         long[] ackSetArray = SafeCollectionUtils.longListToArray(ackSet);
         if (isAckSetNotEmpty) {
@@ -95,6 +100,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         redeliveryCount = 0;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         ackSetInMessageId = null;
+        discardedBatchIndexes = null;
+        compactedOutIndexes = null;
         if (ackBitSet != null) {
             ackBitSet.recycle();
             ackBitSet = null;
@@ -117,6 +124,25 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         return messageMetadata.getNumMessagesInBatch();
     }
 
+    int getUnackedMessageCount() {
+        return ackSetInMessageId.cardinality();
+    }
+
+    BitSet getAckSetInMessageId() {
+        return ackSetInMessageId;
+    }
+
+    DiscardedBatchIndexes getDiscardedBatchIndexes() {
+        return discardedBatchIndexes;
+    }
+
+    /**
+     * @return the indexes of the messages that compaction dropped from the batch, or null if there are none
+     */
+    BitSet getCompactedOutIndexes() {
+        return compactedOutIndexes;
+    }
+
     @Override
     public boolean isBatch() {
         return consumer.isBatch(messageMetadata);
@@ -130,7 +156,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                                        Schema<T> schema) {
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
-            return consumer.newSingleMessage(index,
+            final Message<T> message = consumer.newSingleMessage(index,
                     numMessages,
                     brokerEntryMetadata,
                     messageMetadata,
@@ -141,9 +167,17 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                     containMetadata,
                     ackBitSet,
                     ackSetInMessageId,
+                    discardedBatchIndexes,
                     redeliveryCount,
                     consumerEpoch,
                     false);
+            if (message == null && singleMessageMetadata.isCompactedOut()) {
+                if (compactedOutIndexes == null) {
+                    compactedOutIndexes = new BitSet();
+                }
+                compactedOutIndexes.set(index);
+            }
+            return message;
         } finally {
             payloadBuffer.release();
         }
