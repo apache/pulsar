@@ -29,9 +29,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import lombok.Cleanup;
 import org.apache.pulsar.cli.ClientApi;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.testng.annotations.Test;
 import picocli.CommandLine;
 
@@ -214,6 +217,29 @@ public class PulsarPerfTestToolTest {
         // A conf-file value is not an option typed on the command line, so it never trips the check.
         PerformanceReader confTls = parse("useTls=true\n", "read", "topic://public/default/t");
         assertThat(confTls.v4.useTls).isTrue();
+    }
+
+    @Test(timeOut = 60000)
+    public void testManagedLedgerWithZooKeeper() throws Exception {
+        @Cleanup("stop")
+        LocalBookkeeperEnsemble ensemble = new LocalBookkeeperEnsemble(1, 0);
+        ensemble.start();
+        ManagedLedgerWriter writer = parse("", "managed-ledger", "--metadata-store",
+                "zk:127.0.0.1:" + ensemble.getZookeeperPort(), "-m", "1");
+        List<Integer> exitCodes = new CopyOnWriteArrayList<>();
+        PerfClientUtils.setExitProcedure(code -> {
+            exitCodes.add(code);
+            if (code == 0) {
+                // Stop the writer from sending another message when exit returns in the test.
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            writer.run();
+            assertThat(exitCodes).containsExactly(0);
+        } finally {
+            PerfClientUtils.setExitProcedure(System::exit);
+        }
     }
 
     /** A rejected command line exits with picocli's usage-error code rather than a stack trace. */
