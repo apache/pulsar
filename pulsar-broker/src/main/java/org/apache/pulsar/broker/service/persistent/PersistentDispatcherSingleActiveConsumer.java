@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -476,12 +477,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
                 if (consumer.readCompacted()) {
-                    boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
-                            && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                            || hasValidMarkDeletePosition(cursor));
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
-                            cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
-                            originalLedgerReadPosition, originalLedgerRead::set);
+                            cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(),
+                            readFromEarliest(consumer), true, originalLedgerReadPosition, originalLedgerRead::set);
                 } else {
                     // The continuation below dispatches to our executor. With inline read completion enabled,
                     // cache hits skip the managed-ledger executor handoff and its unrelated publishing work.
@@ -500,6 +498,27 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         } else {
             log.debug().attr("consumer", consumer).log("Consumer buffer is full, pause reading");
         }
+    }
+
+    boolean hasCompactedBacklog() {
+        Consumer consumer = getActiveConsumer();
+        if (consumer == null || !consumer.readCompacted()) {
+            return false;
+        }
+        // Trimming can remove all original entries while the reader is still in the compacted ledger.
+        var horizon = topic.getTopicCompactionService().getLastCompactedPosition();
+        if (horizon.state() != Future.State.SUCCESS) {
+            // Defer deletion without waiting for the compacted ledger to open.
+            return true;
+        }
+        Position last = horizon.resultNow();
+        return last != null && (readFromEarliest(consumer) || cursor.getReadPosition().compareTo(last) <= 0);
+    }
+
+    private boolean readFromEarliest(Consumer consumer) {
+        return isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
+                && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
+                || hasValidMarkDeletePosition(cursor));
     }
 
     private boolean hasValidMarkDeletePosition(ManagedCursor cursor) {

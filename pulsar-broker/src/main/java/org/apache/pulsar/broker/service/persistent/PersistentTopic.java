@@ -1845,10 +1845,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     return FutureUtil.failedFuture(new TopicBusyException("Topic has subscriptions: "
                             + subscriptions.keySet().stream().toList()));
                 } else if (failIfHasBacklogs) {
-                    if (hasBacklogs(false)) {
+                    if (subscriptions.values().stream().anyMatch(this::hasBacklogForInactiveTopicDeletion)) {
                         List<String> backlogSubs =
                                 subscriptions.values().stream()
-                                        .filter(sub -> sub.hasBacklog(false))
+                                        .filter(this::hasBacklogForInactiveTopicDeletion)
                                         .map(PersistentSubscription::getName).toList();
                         return FutureUtil.failedFuture(
                                 new TopicBusyException("Topic has subscriptions did not catch up: " + backlogSubs));
@@ -3886,13 +3886,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
                 break;
             case delete_when_subscriptions_caught_up:
-                if (hasBacklogs(false)) {
+                if (subscriptions.values().stream().anyMatch(this::hasBacklogForInactiveTopicDeletion)) {
                     return true;
                 }
                 break;
         }
         // no local producers
         return hasProducersActive() || hasActiveReplicators();
+    }
+
+    private boolean hasBacklogForInactiveTopicDeletion(PersistentSubscription sub) {
+        return sub.hasBacklog(false)
+                || (sub.getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer dispatcher
+                && dispatcher.hasCompactedBacklog());
     }
 
     private boolean hasBacklogs(boolean getPreciseBacklog) {

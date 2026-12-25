@@ -131,6 +131,8 @@ import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
+import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
@@ -3022,6 +3024,51 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
         assertFalse(reader.hasReachedEndOfTopic(), "The message inside of the range is not read yet");
         assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
+    }
+
+    @Test(timeOut = 60000)
+    public void testInactiveTopicWithCompactedReader() throws Exception {
+        String ns = newUniqueName("my-tenant/gc");
+        admin.namespaces().createNamespace(ns, Set.of(configClusterName));
+        var mode = InactiveTopicDeleteMode.delete_when_subscriptions_caught_up;
+        admin.namespaces().setInactiveTopicPolicies(ns, new InactiveTopicPolicies(mode, 0, true));
+        String topic = "persistent://" + ns + "/compacted";
+        PersistentTopic persistentTopic;
+        try (var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create()) {
+            persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+            for (int i = 0; i < 4; i++) {
+                producer.newMessage().key("key-" + i).value("value-" + i).send();
+            }
+            var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+            ml.getConfig().setMaxEntriesPerLedger(4);
+            ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            ml.rollCurrentLedgerIfFull();
+            Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+            triggerAndWaitCompaction(topic);
+            Awaitility.await().untilAsserted(() -> {
+                var trimmed = new CompletableFuture<Void>();
+                ml.trimConsumedLedgersInBackground(trimmed);
+                trimmed.get();
+                assertEquals(ml.getNumberOfEntries(), 0L);
+            });
+        }
+        Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        try (var reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                    .startMessageId(MessageId.earliest).receiverQueueSize(1).create()) {
+            assertEquals(reader.readNext(5, TimeUnit.SECONDS).getValue(), "value-0");
+            persistentTopic.checkGC();
+            assertFalse(persistentTopic.isFenced());
+            assertTrue(persistentTopic.isActive(mode));
+            // Simulate an inactivity scan that ran before the reader connected.
+            var staleScan = spy(persistentTopic);
+            Mockito.doReturn(false).when(staleScan).isActive(mode);
+            staleScan.checkGC();
+            assertFalse(staleScan.isFenced());
+            for (int i = 1; i < 4; i++) {
+                assertEquals(reader.readNext(5, TimeUnit.SECONDS).getValue(), "value-" + i);
+            }
+            Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        }
     }
 
     private ManagedCursorInfo readCursorInfo(String ledgerName, String cursorName) throws InterruptedException {

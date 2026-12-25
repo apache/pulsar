@@ -76,7 +76,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
             AtomicIntegerFieldUpdater.newUpdater(AbstractDispatcherSingleActiveConsumer.class, "isClosed");
     private volatile int isClosed = FALSE;
 
-    protected boolean isFirstRead = true;
+    protected volatile boolean isFirstRead = true;
     // For compacted reads: the position from which the subscription has been reading the original ledger, after its
     // compacted snapshot. Later compactions must not move it back to the compacted ledger past that point.
     protected Position originalLedgerReadPosition;
