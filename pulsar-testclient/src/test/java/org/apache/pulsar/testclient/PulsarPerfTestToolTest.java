@@ -258,6 +258,16 @@ public class PulsarPerfTestToolTest {
         assertThat(distributed.producersForWorker(0)).isEqualTo(3);
         assertThat(distributed.producersForWorker(1)).isEqualTo(2);
 
+        // No worker is left without a producer.
+        PerformanceProducer fewProducers = parse("", "produce", "--isolated-clients", "3", "--num-producers", "2",
+                "my-topic");
+        PerformanceProducerV4 capped = new PerformanceProducerV4(fewProducers);
+        assertThat(capped.workerCount()).isEqualTo(2);
+        assertThat(capped.producersForWorker(0)).isEqualTo(1);
+        assertThat(capped.producersForWorker(1)).isEqualTo(1);
+        assertThat(capped.producerIdForWorker(0, 0)).isEqualTo(0);
+        assertThat(capped.producerIdForWorker(1, 0)).isEqualTo(1);
+
         PerformanceConsumer consumer = parse("", "consume", "--isolated-clients", "3", "my-topic");
         assertThat(new PerformanceConsumerV4(consumer).isolatedClientCount()).isEqualTo(3);
     }

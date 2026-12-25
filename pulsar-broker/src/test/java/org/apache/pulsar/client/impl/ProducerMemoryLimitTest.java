@@ -241,6 +241,7 @@ public class ProducerMemoryLimitTest extends ProducerConsumerBase {
         int msgSize = 100;
         int msgCount = 6;
         int memoryLimit = msgSize * msgCount;
+        @Cleanup
         PulsarClientSharedResources sharedResources = PulsarClientSharedResources.builder()
                 .configureMemoryLimitController(
                         memoryLimitConfig -> memoryLimitConfig.memoryLimit(memoryLimit, SizeUnit.BYTES)).build();

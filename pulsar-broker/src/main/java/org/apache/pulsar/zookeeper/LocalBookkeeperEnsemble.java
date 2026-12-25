@@ -28,6 +28,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.DEFAULT_STREAM_CONF;
 import static org.apache.commons.io.FileUtils.cleanDirectory;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
@@ -64,6 +65,7 @@ import org.apache.bookkeeper.proto.BookieServer;
 import org.apache.bookkeeper.server.conf.BookieConfiguration;
 import org.apache.bookkeeper.server.service.BookieService;
 import org.apache.bookkeeper.stats.NullStatsLogger;
+import org.apache.bookkeeper.stats.StatsProvider;
 import org.apache.bookkeeper.stream.proto.NamespaceConfiguration;
 import org.apache.bookkeeper.stream.proto.NamespaceProperties;
 import org.apache.bookkeeper.stream.server.StreamStorageLifecycleComponent;
@@ -71,6 +73,7 @@ import org.apache.bookkeeper.stream.storage.api.cluster.ClusterInitializer;
 import org.apache.bookkeeper.stream.storage.impl.cluster.ZkClusterInitializer;
 import org.apache.commons.configuration2.CompositeConfiguration;
 import org.apache.commons.io.FileUtils;
+import org.apache.pulsar.metadata.bookkeeper.BookieStatsProviders;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.KeeperException.NoNodeException;
@@ -87,6 +90,8 @@ import org.apache.zookeeper.server.ZooKeeperServer;
 @CustomLog
 public class LocalBookkeeperEnsemble {
     public static final int CONNECTION_TIMEOUT = 30000;
+    private static final int MAX_DELETE_ATTEMPTS = 5;
+    private static final long DELETE_RETRY_DELAY_MS = 100;
 
     int numberOfBookies;
     private final boolean clearOldData;
@@ -146,6 +151,7 @@ public class LocalBookkeeperEnsemble {
     // BookKeeper variables
     String bkDataDirName;
     LifecycleComponentStack[] bookieComponents;
+    StatsProvider[] bookieStatsProviders;
     ServerConfiguration[] bsConfs;
 
     // Stream/Table Storage
@@ -264,6 +270,7 @@ public class LocalBookkeeperEnsemble {
         // Create Bookie Servers (B1, B2, B3)
 
         bookieComponents = new LifecycleComponentStack[numberOfBookies];
+        bookieStatsProviders = new StatsProvider[numberOfBookies];
         bsConfs = new ServerConfiguration[numberOfBookies];
 
         for (int i = 0; i < numberOfBookies; i++) {
@@ -328,8 +335,10 @@ public class LocalBookkeeperEnsemble {
         // stream storage port
         conf.setProperty("storageserver.grpc.port", streamStoragePort);
 
-        // storage server settings
-        conf.setProperty("storage.range.store.dirs", bkDataDirName + "/ranges/data");
+        // Temporary ensembles must not share a RocksDB range store.
+        String rangeStoreDir = isNotBlank(bkDataDirName)
+                ? bkDataDirName + "/ranges/data" : createTempDirectory("bk-ranges").getPath();
+        conf.setProperty("storage.range.store.dirs", rangeStoreDir);
 
         // initialize the stream storage metadata
         ClusterInitializer initializer = new ZkClusterInitializer(zkServers);
@@ -342,9 +351,12 @@ public class LocalBookkeeperEnsemble {
 
         this.streamStorage = new StreamStorageLifecycleComponent(bkConf, NullStatsLogger.INSTANCE);
         this.streamStorage.start();
-        log.debug().attr("port", streamStoragePort).log("Local BK stream storage started (port: )");
+        log.info().attr("port", streamStoragePort).attr("rangeStoreDir", rangeStoreDir)
+                .log("Looking up the default Stream Storage namespace");
+        initializeDefaultNamespace();
+    }
 
-        // create a default namespace
+    private void initializeDefaultNamespace() throws Exception {
         try (StorageAdminClient admin = StorageClientBuilder.newBuilder()
              .withSettings(StorageClientSettings.newBuilder()
                  .serviceUri("bk://localhost:" + streamStoragePort)
@@ -433,23 +445,40 @@ public class LocalBookkeeperEnsemble {
     }
 
     public void stopBK(int i) {
-        bookieComponents[i].close();
+        // Both slots are null for a bookie whose start failed; startBK(i) already tore that attempt down.
+        try {
+            if (bookieComponents[i] != null) {
+                bookieComponents[i].close();
+            }
+        } finally {
+            if (bookieStatsProviders[i] != null) {
+                bookieStatsProviders[i].stop();
+            }
+        }
     }
 
     public void stopBK() {
         log.debug("Local ZK/BK stopping ...");
-        for (LifecycleComponent bookie : bookieComponents) {
-            bookie.close();
+        for (int i = 0; i < bookieComponents.length; i++) {
+            stopBK(i);
         }
     }
 
+    /**
+     * Starts bookie {@code i} around a stats provider of its own. With Pulsar's provider that is a private
+     * Prometheus registry, so a bookie running in the broker's JVM (standalone) stays out of the registry the
+     * broker's /metrics reads. {@code EmbeddedServer} neither starts nor stops an injected provider, so the
+     * provider is started here and stopped in {@link #stopBK(int)}.
+     */
     public void startBK(int i) throws Exception {
         File bkDataDir = new File(bsConfs[i].getLedgerDirNames()[0]);
+        // A failed (re)start must not leave the slot pointing at a bookie that stop() would close again.
+        bookieComponents[i] = null;
+        bookieStatsProviders[i] = null;
 
+        RunningBookie bookie;
         try {
-            bookieComponents[i] = org.apache.bookkeeper.server.Main
-                    .buildBookieServer(new BookieConfiguration(bsConfs[i]));
-            bookieComponents[i].start();
+            bookie = startBookie(bsConfs[i]);
         } catch (BookieException.InvalidCookieException ice) {
             log.warn().attr("bookie", i).exception(ice).log("Invalid cookie found for bookie");
 
@@ -467,16 +496,48 @@ public class LocalBookkeeperEnsemble {
             log.info().attr("directory", bkDataDir).log("Recursively deleting data directory");
             FileUtils.deleteDirectory(bkDataDir);
 
-            bookieComponents[i] = org.apache.bookkeeper.server.Main
-                    .buildBookieServer(new BookieConfiguration(bsConfs[i]));
-            bookieComponents[i].start();
+            bookie = startBookie(bsConfs[i]);
         }
+        bookieComponents[i] = bookie.server();
+        bookieStatsProviders[i] = bookie.statsProvider();
 
         log.info()
                 .attr("bk", i)
                 .attr("port", bsConfs[i].getBookiePort())
                 .attr("directory", bkDataDir.getAbsolutePath())
                 .log("Local BK started");
+    }
+
+    private record RunningBookie(LifecycleComponentStack server, StatsProvider statsProvider) {
+    }
+
+    /**
+     * Builds and starts a bookie around a provider of its own. The provider is fresh for every attempt: the
+     * first build already bound gauges (ledger directory usage, writable directory counts) to the components it
+     * created, and the stats logger keeps the first registration, so the cookie retry must not reuse it. On
+     * failure the built bookie is closed and the provider stopped before the exception is rethrown. That
+     * includes a provider whose own start failed part way, which may already have bound its endpoint.
+     */
+    private static RunningBookie startBookie(ServerConfiguration conf) throws Exception {
+        StatsProvider statsProvider = BookieStatsProviders.create(conf);
+        LifecycleComponentStack server = null;
+        try {
+            statsProvider.start(conf);
+            server = BookieStatsProviders.buildBookieServer(conf, statsProvider);
+            server.start();
+            return new RunningBookie(server, statsProvider);
+        } catch (Exception e) {
+            try {
+                if (server != null) {
+                    server.close();
+                }
+            } catch (Exception closeException) {
+                e.addSuppressed(closeException);
+            } finally {
+                statsProvider.stop();
+            }
+            throw e;
+        }
     }
 
     public void startBK() throws Exception {
@@ -497,11 +558,9 @@ public class LocalBookkeeperEnsemble {
 
         log.debug("Local ZK/BK stopping ...");
         if (bookieComponents != null) {
-            for (LifecycleComponent bookie : bookieComponents) {
+            for (int i = 0; i < bookieComponents.length; i++) {
                 try {
-                    if (bookie != null) {
-                        bookie.close();
-                    }
+                    stopBK(i);
                 } catch (Exception e) {
                     log.warn().exception(e).log("failed to shutdown bookie");
                 }
@@ -536,13 +595,42 @@ public class LocalBookkeeperEnsemble {
         log.debug("Local ZK/BK stopped");
         for (File managedDir : temporaryDirectories) {
             log.info().attr("directory", managedDir).log("deleting test directory");
-            try {
-                FileUtils.deleteDirectory(managedDir);
-            } catch (Exception e) {
-                log.warn().attr("directory", managedDir).exception(e).log("failed to delete test directory");
-            }
+            deleteTemporaryDirectory(managedDir);
         }
         temporaryDirectories.clear();
+    }
+
+    /**
+     * Closing the stream storage does not wait for its range stores, and each store deletes its own files when it
+     * closes. A delete that overlaps with that can fail, so it is retried before the directory is given up.
+     */
+    private void deleteTemporaryDirectory(File directory) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                deleteDirectory(directory);
+                return;
+            } catch (Exception e) {
+                if (attempt == MAX_DELETE_ATTEMPTS || !sleepBeforeNextDelete()) {
+                    log.warn().attr("directory", directory).exception(e).log("failed to delete test directory");
+                    return;
+                }
+            }
+        }
+    }
+
+    private static boolean sleepBeforeNextDelete() {
+        try {
+            Thread.sleep(DELETE_RETRY_DELAY_MS);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    @VisibleForTesting
+    void deleteDirectory(File directory) throws IOException {
+        FileUtils.deleteDirectory(directory);
     }
 
     /* Watching SyncConnected event from ZooKeeper */

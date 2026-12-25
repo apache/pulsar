@@ -480,6 +480,9 @@ public class FunctionConfigUtils {
         functionConfig.setSubscriptionPosition(
                 convertFromFunctionDetailsSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition()));
 
+        if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
+            functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
+        }
         if (functionDetails.getSource().getTimeoutMs() != 0) {
             functionConfig.setTimeoutMs(functionDetails.getSource().getTimeoutMs());
         }
@@ -491,6 +494,9 @@ public class FunctionConfigUtils {
         }
         if (!isEmpty(functionDetails.getSink().getSchemaType())) {
             functionConfig.setOutputSchemaType(functionDetails.getSink().getSchemaType());
+        }
+        if (!isEmpty(functionDetails.getSink().getTypeClassName())) {
+            functionConfig.setOutputTypeClassName(functionDetails.getSink().getTypeClassName());
         }
         functionConfig.setProducerConfig(
                 convertProducerSpecToProducerConfig(functionDetails.getSink().getProducerSpec()));
@@ -1054,54 +1060,45 @@ public class FunctionConfigUtils {
             mergedConfig.setJar(newConfig.getJar());
         }
 
-        if (newConfig.getInputSpecs() == null) {
-            newConfig.setInputSpecs(new HashMap<>());
-        }
+        Map<String, ConsumerConfig> inputSpecs = newConfig.getInputSpecs() == null
+                ? new HashMap<>() : new HashMap<>(newConfig.getInputSpecs());
 
         if (mergedConfig.getInputSpecs() == null) {
             mergedConfig.setInputSpecs(new HashMap<>());
         }
 
-        if (newConfig.getInputs() != null) {
-            newConfig.getInputs().forEach((topicName -> {
-                newConfig.getInputSpecs().put(topicName,
-                        ConsumerConfig.builder().isRegexPattern(false).build());
-            }));
+        if (isNotEmpty(newConfig.getTopicsPattern())) {
+            // topicsPattern supplies the regex flag even when the explicit spec omits it.
+            inputSpecs.merge(newConfig.getTopicsPattern(), ConsumerConfig.builder().isRegexPattern(true).build(),
+                    (spec, pattern) -> mergeInputSpec(pattern, spec));
         }
-        if (newConfig.getTopicsPattern() != null && !newConfig.getTopicsPattern().isEmpty()) {
-            newConfig.getInputSpecs().put(newConfig.getTopicsPattern(),
-                    ConsumerConfig.builder()
-                            .isRegexPattern(true)
-                            .build());
+        if (newConfig.getInputs() != null) {
+            newConfig.getInputs().forEach(topicName ->
+                    inputSpecs.putIfAbsent(topicName, ConsumerConfig.builder().isRegexPattern(false).build()));
         }
         if (newConfig.getCustomSerdeInputs() != null) {
-            newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
-                newConfig.getInputSpecs().put(topicName,
-                        ConsumerConfig.builder()
-                                .serdeClassName(serdeClassName)
-                                .isRegexPattern(false)
-                                .build());
-            });
+            newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) ->
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName).build(),
+                            FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, schemaClassname) -> {
-                newConfig.getInputSpecs().put(topicName,
-                        ConsumerConfig.builder()
-                                .schemaType(schemaClassname)
-                                .isRegexPattern(false)
-                                .build());
-            });
+            newConfig.getCustomSchemaInputs().forEach((topicName, conf) ->
+                    inputSpecs.merge(topicName, parseCustomSchemaInput(topicName, conf),
+                            FunctionConfigUtils::mergeInputEncoding));
         }
-        if (!newConfig.getInputSpecs().isEmpty()) {
-            newConfig.getInputSpecs().forEach((topicName, consumerConfig) -> {
-                if (!existingConfig.getInputSpecs().containsKey(topicName)) {
+        if (!inputSpecs.isEmpty()) {
+            // toBuilder() shares the map with the existing config used to detect changes.
+            mergedConfig.setInputSpecs(new HashMap<>(mergedConfig.getInputSpecs()));
+            inputSpecs.forEach((topicName, consumerConfig) -> {
+                ConsumerConfig existing = mergedConfig.getInputSpecs().get(topicName);
+                if (existing == null) {
                     throw new IllegalArgumentException("Input Topics cannot be altered");
                 }
-                if (consumerConfig.isRegexPattern() != existingConfig.getInputSpecs().get(topicName).isRegexPattern()) {
+                if (consumerConfig.isRegexPattern() != existing.isRegexPattern()) {
                     throw new IllegalArgumentException(
                             "isRegexPattern for input topic " + topicName + " cannot be altered");
                 }
-                mergedConfig.getInputSpecs().put(topicName, consumerConfig);
+                mergedConfig.getInputSpecs().put(topicName, mergeInputSpec(existing, consumerConfig));
             });
         }
         if (!StringUtils.isEmpty(newConfig.getOutputSerdeClassName()) && !newConfig.getOutputSerdeClassName()
@@ -1111,6 +1108,15 @@ public class FunctionConfigUtils {
         if (!StringUtils.isEmpty(newConfig.getOutputSchemaType()) && !newConfig.getOutputSchemaType()
                 .equals(existingConfig.getOutputSchemaType())) {
             throw new IllegalArgumentException("Output Schema mismatch");
+        }
+        // The types of a Java function always come from its package, as at registration.
+        if (existingConfig.getRuntime() != FunctionConfig.Runtime.JAVA) {
+            if (!StringUtils.isEmpty(newConfig.getInputTypeClassName())) {
+                mergedConfig.setInputTypeClassName(newConfig.getInputTypeClassName());
+            }
+            if (!StringUtils.isEmpty(newConfig.getOutputTypeClassName())) {
+                mergedConfig.setOutputTypeClassName(newConfig.getOutputTypeClassName());
+            }
         }
         if (!StringUtils.isEmpty(newConfig.getLogTopic())) {
             mergedConfig.setLogTopic(newConfig.getLogTopic());
@@ -1142,8 +1148,11 @@ public class FunctionConfigUtils {
         if (newConfig.getRuntime() != null && !newConfig.getRuntime().equals(existingConfig.getRuntime())) {
             throw new IllegalArgumentException("Runtime cannot be altered");
         }
+        // inferMissingArguments always stores autoAck as false for a windowed function, whatever it is set to, because
+        // the windowing framework does the acknowledging. Another value changes nothing, so keep the existing one.
         @SuppressWarnings("deprecation")
-        boolean autoAckChanged = newConfig.getAutoAck() != null
+        boolean autoAckChanged = existingConfig.getWindowConfig() == null
+                && newConfig.getAutoAck() != null
                 && !newConfig.getAutoAck().equals(existingConfig.getAutoAck());
         if (autoAckChanged) {
             throw new IllegalArgumentException("AutoAck cannot be altered");
@@ -1187,5 +1196,75 @@ public class FunctionConfigUtils {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    /**
+     * Parses a custom schema input of an update: either the JSON-encoded {@link ConsumerConfig} that registration
+     * takes, or a plain schema type or class name.
+     */
+    private static ConsumerConfig parseCustomSchemaInput(String topicName, String conf) {
+        String value = StringUtils.trimToEmpty(conf);
+        if (!value.startsWith("{") && !value.startsWith("\"")) {
+            return ConsumerConfig.builder().schemaType(conf).isRegexPattern(false).build();
+        }
+        ConsumerConfig parsed;
+        try {
+            parsed = OBJECT_MAPPER.readValue(value, ConsumerConfig.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info", topicName), e);
+        }
+        // Registration rejects a missing schema type too, but accepts an empty one
+        if (parsed.getSchemaType() == null) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info: schemaType is missing", topicName));
+        }
+        // Keep only the settings that registration takes from a custom schema input
+        ConsumerConfig consumerConfig =
+                ConsumerConfig.builder().schemaType(parsed.getSchemaType()).isRegexPattern(false).build();
+        if (parsed.getSchemaProperties() != null) {
+            consumerConfig.setSchemaProperties(parsed.getSchemaProperties());
+        }
+        if (parsed.getConsumerProperties() != null) {
+            consumerConfig.setConsumerProperties(parsed.getConsumerProperties());
+        }
+        return consumerConfig;
+    }
+
+    private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {
+        // Custom mappings define a literal topic and take precedence over the spec's encoding.
+        return mergeInputSpec(encoding, spec, encoding);
+    }
+
+    private static ConsumerConfig mergeInputSpec(ConsumerConfig existing, ConsumerConfig update) {
+        boolean changeEncoding = isNotBlank(update.getSchemaType()) || isNotBlank(update.getSerdeClassName());
+        return mergeInputSpec(existing, update, changeEncoding ? update : existing);
+    }
+
+    private static ConsumerConfig mergeInputSpec(ConsumerConfig existing, ConsumerConfig update,
+                                                 ConsumerConfig encoding) {
+        return ConsumerConfig.builder()
+                .isRegexPattern(existing.isRegexPattern())
+                .schemaType(encoding.getSchemaType())
+                .serdeClassName(encoding.getSerdeClassName())
+                .receiverQueueSize(update.getReceiverQueueSize() != null
+                        ? update.getReceiverQueueSize() : existing.getReceiverQueueSize())
+                .cryptoConfig(update.getCryptoConfig() != null ? update.getCryptoConfig() : existing.getCryptoConfig())
+                .messagePayloadProcessorConfig(update.getMessagePayloadProcessorConfig() != null
+                        ? update.getMessagePayloadProcessorConfig() : existing.getMessagePayloadProcessorConfig())
+                .schemaProperties(mergeProperties(existing.getSchemaProperties(), update.getSchemaProperties()))
+                .consumerProperties(mergeProperties(existing.getConsumerProperties(), update.getConsumerProperties()))
+                // ConsumerConfig uses a primitive boolean, so false can also mean the field was omitted.
+                .poolMessages(existing.isPoolMessages() || update.isPoolMessages())
+                .build();
+    }
+
+    private static Map<String, String> mergeProperties(Map<String, String> existing, Map<String, String> update) {
+        if (update == null || update.isEmpty()) {
+            return existing;
+        }
+        Map<String, String> merged = existing == null ? new HashMap<>() : new HashMap<>(existing);
+        merged.putAll(update);
+        return merged;
     }
 }

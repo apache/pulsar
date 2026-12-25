@@ -35,14 +35,22 @@ public enum SizeUnit {
     }
 
     public long toKiloBytes(long value) {
-        return toBytes(value) / KILO_BYTES.bytes;
+        return convert(value, KILO_BYTES);
     }
 
     public long toMegaBytes(long value) {
-        return toBytes(value) / MEGA_BYTES.bytes;
+        return convert(value, MEGA_BYTES);
     }
 
     public long toGigaBytes(long value) {
-        return toBytes(value) / GIGA_BYTES.bytes;
+        return convert(value, GIGA_BYTES);
+    }
+
+    private long convert(long value, SizeUnit target) {
+        // All units are powers of two, so we can scale directly without overflowing an intermediate byte count.
+        if (bytes >= target.bytes) {
+            return value * (bytes / target.bytes);
+        }
+        return value / (target.bytes / bytes);
     }
 }

@@ -19,6 +19,8 @@
 package org.apache.bookkeeper.mledger.offload.jcloud.impl;
 
 import static org.apache.bookkeeper.client.api.BKException.Code.NoSuchLedgerExistsException;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -29,6 +31,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -41,9 +44,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
@@ -53,14 +60,18 @@ import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
 import org.apache.bookkeeper.mledger.impl.LedgerOffloaderStatsImpl;
+import org.apache.bookkeeper.mledger.offload.jcloud.OffloadIndexBlock;
+import org.apache.bookkeeper.mledger.offload.jcloud.OffloadIndexBlockBuilder;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.JCloudBlobStoreProvider;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration;
 import org.apache.pulsar.common.naming.TopicName;
 import org.jclouds.blobstore.BlobStore;
+import org.jclouds.blobstore.domain.MultipartPart;
 import org.jclouds.blobstore.options.CopyOptions;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Maps;
 
@@ -95,8 +106,15 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
         return getOffloader(BUCKET, mockedBlobStore);
     }
 
+    // Data blocks of DEFAULT_BLOCK_SIZE, for which buildReadHandle sizes the ledgers
+    private TieredStorageConfiguration getOffloaderConfiguration(String bucket) {
+        return getConfiguration(bucket, Map.of(
+                TieredStorageConfiguration.OFFLOADER_PROPERTY_PREFIX + "MaxBlockSizeInBytes",
+                Integer.toString(DEFAULT_BLOCK_SIZE)));
+    }
+
     private BlobStoreManagedLedgerOffloader getOffloader(String bucket) throws IOException {
-        mockedConfig = mock(TieredStorageConfiguration.class, delegatesTo(getConfiguration(bucket)));
+        mockedConfig = mock(TieredStorageConfiguration.class, delegatesTo(getOffloaderConfiguration(bucket)));
         Mockito.doReturn(blobStore).when(mockedConfig).getBlobStore(); // Use the REAL blobStore
         BlobStoreManagedLedgerOffloader offloader = BlobStoreManagedLedgerOffloader.create(mockedConfig,
                 new HashMap<String, String>(), scheduler, scheduler, this.offloaderStats,
@@ -105,7 +123,7 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
     }
 
     private BlobStoreManagedLedgerOffloader getOffloader(String bucket, BlobStore mockedBlobStore) throws IOException {
-        mockedConfig = mock(TieredStorageConfiguration.class, delegatesTo(getConfiguration(bucket)));
+        mockedConfig = mock(TieredStorageConfiguration.class, delegatesTo(getOffloaderConfiguration(bucket)));
         Mockito.doReturn(mockedBlobStore).when(mockedConfig).getBlobStore();
         BlobStoreManagedLedgerOffloader offloader = BlobStoreManagedLedgerOffloader.create(mockedConfig,
                 new HashMap<String, String>(), scheduler, scheduler, this.offloaderStats,
@@ -148,6 +166,13 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
 
         UUID uuid = UUID.randomUUID();
         offloader.offload(toWrite, uuid, new HashMap<>()).get();
+
+        // The ledger was offloaded in three data blocks
+        try (InputStream indexStream = blobStore.getBlob(BUCKET,
+                DataBlockUtils.indexBlockOffloadKey(toWrite.getId(), uuid)).getPayload().openStream();
+             OffloadIndexBlock index = (OffloadIndexBlock) OffloadIndexBlockBuilder.create().fromStream(indexStream)) {
+            assertEquals(index.getEntryCount(), 3);
+        }
 
         @Cleanup
         ReadHandle toTest = offloader.readOffloaded(toWrite.getId(), uuid, Collections.emptyMap()).get();
@@ -211,7 +236,7 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
 
         assertEquals(offloaderStats.getOffloadError(topic), 0);
         assertTrue(offloaderStats.getOffloadBytes(topic) > 0);
-        assertTrue(offloaderStats.getReadLedgerLatency(topic).count > 0);
+        assertTrue(offloaderStats.getReadLedgerLatency(topic).getCount() > 0);
         assertEquals(offloaderStats.getWriteStorageError(topic), 0);
 
         Map<String, String> map = new HashMap<>();
@@ -228,8 +253,8 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
 
         assertEquals(offloaderStats.getReadOffloadError(topic), 0);
         assertTrue(offloaderStats.getReadOffloadBytes(topic) > 0);
-        assertTrue(offloaderStats.getReadOffloadDataLatency(topic).count > 0);
-        assertTrue(offloaderStats.getReadOffloadIndexLatency(topic).count > 0);
+        assertTrue(offloaderStats.getReadOffloadDataLatency(topic).getCount() > 0);
+        assertTrue(offloaderStats.getReadOffloadIndexLatency(topic).getCount() > 0);
     }
 
     @Test
@@ -321,6 +346,29 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
             Assert.assertFalse(blobStore.blobExists(BUCKET,
                     DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)));
         }
+    }
+
+    @Test
+    public void testOffloadFailsWhenDataObjectMissesAPart() throws Exception {
+        @Cleanup
+        ReadHandle readHandle = buildReadHandle(DEFAULT_BLOCK_SIZE, 2);
+        UUID uuid = UUID.randomUUID();
+
+        BlobStore blobStoreDroppingLastPart = mock(BlobStore.class, delegatesTo(blobStore));
+        Mockito.doAnswer(invocation -> {
+            List<MultipartPart> parts = invocation.getArgument(1);
+            return blobStore.completeMultipartUpload(invocation.getArgument(0), parts.subList(0, parts.size() - 1));
+        }).when(blobStoreDroppingLastPart).completeMultipartUpload(any(), any());
+
+        @Cleanup
+        BlobStoreManagedLedgerOffloader offloader = getOffloader(blobStoreDroppingLastPart);
+        assertThatThrownBy(() -> offloader.offload(readHandle, uuid, new HashMap<>()).get(60, TimeUnit.SECONDS))
+                .as("offload of a data object that is shorter than the uploaded parts")
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IOException.class);
+        assertThat(blobStore.blobExists(BUCKET, DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)))
+                .as("index object of the failed offload exists")
+                .isFalse();
     }
 
     @Test
@@ -510,6 +558,99 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
         } catch (ExecutionException e) {
             assertEquals(e.getCause().getClass(), IllegalArgumentException.class);
         }
+    }
+
+    // BookKeeper can close a ledger with length 0 in the metadata although the ledger has entries
+    private static ReadHandle withZeroLength(ReadHandle readHandle) {
+        ReadHandle zeroLength = mock(ReadHandle.class, delegatesTo(readHandle));
+        Mockito.doReturn(0L).when(zeroLength).getLength();
+        return zeroLength;
+    }
+
+    private static void assertSameEntries(ReadHandle expected, ReadHandle actual) throws Exception {
+        assertThat(actual.getLastAddConfirmed()).as("last entry").isEqualTo(expected.getLastAddConfirmed());
+        try (LedgerEntries expectedEntries = expected.read(0, expected.getLastAddConfirmed());
+             LedgerEntries actualEntries = actual.read(0, actual.getLastAddConfirmed())) {
+            Iterator<LedgerEntry> actualIter = actualEntries.iterator();
+            for (LedgerEntry expectedEntry : expectedEntries) {
+                assertThat(actualIter.hasNext()).as("has entry %d", expectedEntry.getEntryId()).isTrue();
+                LedgerEntry actualEntry = actualIter.next();
+                assertThat(actualEntry.getEntryId()).as("entry id").isEqualTo(expectedEntry.getEntryId());
+                assertThat(actualEntry.getEntryBuffer()).as("payload of entry %d", expectedEntry.getEntryId())
+                        .isEqualTo(expectedEntry.getEntryBuffer());
+            }
+            assertThat(actualIter.hasNext()).as("has an entry after the last entry").isFalse();
+        }
+    }
+
+    @DataProvider
+    public static Object[][] blockCounts() {
+        return new Object[][] {{1}, {3}};
+    }
+
+    @Test(timeOut = 600000, dataProvider = "blockCounts")
+    public void testOffloadAndReadZeroLengthLedger(int blockCount) throws Exception {
+        @Cleanup
+        ReadHandle toWrite = buildReadHandle(DEFAULT_BLOCK_SIZE, blockCount);
+        @Cleanup
+        LedgerOffloader offloader = getOffloader();
+
+        UUID uuid = UUID.randomUUID();
+        offloader.offload(withZeroLength(toWrite), uuid, new HashMap<>()).get();
+
+        // The same data blocks as with the real length of the ledger. S3 rejects a multipart upload that has a part
+        // smaller than 5 MiB before its last part, so the blocks before the last have the maximum block size
+        try (InputStream indexStream = blobStore.getBlob(BUCKET,
+                DataBlockUtils.indexBlockOffloadKey(toWrite.getId(), uuid)).getPayload().openStream();
+             OffloadIndexBlock index = (OffloadIndexBlock) OffloadIndexBlockBuilder.create().fromStream(indexStream)) {
+            assertThat(index.getEntryCount()).as("data blocks").isEqualTo(blockCount);
+            assertThat(index.getIndexEntryForEntry(toWrite.getLastAddConfirmed()).getOffset())
+                    .as("offset of the last data block").isEqualTo((blockCount - 1L) * DEFAULT_BLOCK_SIZE);
+        }
+
+        @Cleanup
+        ReadHandle toTest = offloader.readOffloaded(toWrite.getId(), uuid, Collections.emptyMap()).get();
+        assertSameEntries(toWrite, toTest);
+    }
+
+    @Test
+    public void testOffloadAndReadZeroLengthLedgerWithOneEntry() throws Exception {
+        LedgerHandle lh = bk.createLedger(1, 1, 1, BookKeeper.DigestType.CRC32, "foobar".getBytes());
+        lh.addEntry(new byte[ENTRY_SIZE]);
+        lh.close();
+        @Cleanup
+        ReadHandle toWrite = bk.newOpenLedgerOp().withLedgerId(lh.getId())
+                .withPassword("foobar".getBytes()).withDigestType(DigestType.CRC32).execute().get();
+        @Cleanup
+        LedgerOffloader offloader = getOffloader();
+
+        UUID uuid = UUID.randomUUID();
+        offloader.offload(withZeroLength(toWrite), uuid, new HashMap<>()).get();
+
+        @Cleanup
+        ReadHandle toTest = offloader.readOffloaded(toWrite.getId(), uuid, Collections.emptyMap()).get();
+        assertSameEntries(toWrite, toTest);
+    }
+
+    @Test
+    public void testOffloadFailsWhenLedgerLengthIsTooSmall() throws Exception {
+        @Cleanup
+        ReadHandle readHandle = buildReadHandle();
+        ReadHandle tooShort = mock(ReadHandle.class, delegatesTo(readHandle));
+        Mockito.doReturn(readHandle.getLength() - 2 * ENTRY_SIZE).when(tooShort).getLength();
+
+        UUID uuid = UUID.randomUUID();
+        @Cleanup
+        LedgerOffloader offloader = getOffloader();
+
+        assertThatThrownBy(() -> offloader.offload(tooShort, uuid, new HashMap<>()).get())
+                .as("offload of a ledger whose last two entries do not fit into the data blocks")
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IOException.class);
+        assertThat(blobStore.blobExists(BUCKET, DataBlockUtils.dataBlockOffloadKey(readHandle.getId(), uuid)))
+                .as("has a data object").isFalse();
+        assertThat(blobStore.blobExists(BUCKET, DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)))
+                .as("has an index object").isFalse();
     }
 
     @Test

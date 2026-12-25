@@ -189,25 +189,30 @@ public class PulsarAdminToolTest {
 
         CmdBrokerStats brokerStats = new CmdBrokerStats(() -> admin);
 
-        doReturn("null").when(mockBrokerStats).getTopics();
+        doReturn("null").when(mockBrokerStats).getTopics(null);
         brokerStats.run(split("topics"));
-        verify(mockBrokerStats).getTopics();
+        verify(mockBrokerStats).getTopics(null);
 
-        doReturn(null).when(mockBrokerStats).getLoadReport();
+        doReturn(null).when(mockBrokerStats).getLoadReport(null);
         brokerStats.run(split("load-report"));
-        verify(mockBrokerStats).getLoadReport();
+        verify(mockBrokerStats).getLoadReport(null);
 
-        doReturn("null").when(mockBrokerStats).getMBeans();
+        doReturn("null").when(mockBrokerStats).getMBeans(null);
         brokerStats.run(split("mbeans"));
-        verify(mockBrokerStats).getMBeans();
+        verify(mockBrokerStats).getMBeans(null);
 
-        doReturn("null").when(mockBrokerStats).getMetrics();
+        doReturn("null").when(mockBrokerStats).getMetrics(null);
         brokerStats.run(split("monitoring-metrics"));
-        verify(mockBrokerStats).getMetrics();
+        verify(mockBrokerStats).getMetrics(null);
 
-        doReturn(null).when(mockBrokerStats).getAllocatorStats("default");
+        doReturn(null).when(mockBrokerStats).getAllocatorStats(null, "default");
         brokerStats.run(split("allocator-stats default"));
-        verify(mockBrokerStats).getAllocatorStats("default");
+        verify(mockBrokerStats).getAllocatorStats(null, "default");
+
+        brokerStats.run(split("load-report --broker-id host:8080"));
+        verify(mockBrokerStats).getLoadReport("host:8080");
+        brokerStats.run(split("allocator-stats default -b host:8080"));
+        verify(mockBrokerStats).getAllocatorStats("host:8080", "default");
     }
 
     @Test
@@ -393,7 +398,7 @@ public class PulsarAdminToolTest {
           "set-offload-policies myprop/ns2 -d filesystem -oat 100M -oats 1h -oae 1h -orp bookkeeper-first"));
         verify(mockNamespaces).setOffloadPolicies("myprop/ns2",
           OffloadPoliciesImpl.create("filesystem", null, null,
-            null, null, null, null, null, 64 * 1024 * 1024, 1024 * 1024,
+            null, null, null, null, null, null, null,
             100 * 1024 * 1024L, 3600L, 3600 * 1000L, OffloadedReadPriority.BOOKKEEPER_FIRST));
 
         // S3 offload
@@ -1577,7 +1582,7 @@ public class PulsarAdminToolTest {
         cmdTopics.run(split("set-offload-policies persistent://myprop/ns1/ds1 -d filesystem -oat 100M "
                 + "-oats 1h -oae 1h -orp bookkeeper-first"));
         OffloadPoliciesImpl offloadPolicies = OffloadPoliciesImpl.create("filesystem", null, null,
-                null, null, null, null, null, 64 * 1024 * 1024, 1024 * 1024,
+                null, null, null, null, null, null, null,
           100 * 1024 * 1024L, 3600L, 3600 * 1000L,
                 OffloadedReadPriority.BOOKKEEPER_FIRST);
         verify(mockTopics).setOffloadPolicies("persistent://myprop/ns1/ds1", offloadPolicies);

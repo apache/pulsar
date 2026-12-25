@@ -20,14 +20,22 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import java.time.Clock;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.Position;
@@ -39,6 +47,7 @@ import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.persistent.PersistentMessageExpiryMonitor;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -58,14 +67,54 @@ public class PersistentMessageExpiryMonitorMockTest {
         mockManagedLedger = mock(ManagedLedger.class);
         mockBrokerService = mock(BrokerService.class);
 
+        when(mockBrokerService.getClock()).thenReturn(Clock.systemUTC());
         when(mockTopic.getName()).thenReturn("test-topic");
         when(mockTopic.getBrokerService()).thenReturn(mockBrokerService);
+        when(mockCursor.getName()).thenReturn("test-cursor");
         when(mockCursor.getManagedLedger()).thenReturn(mockManagedLedger);
 
         PulsarService mockPulsarService = mock(PulsarService.class);
         ServiceConfiguration config = new ServiceConfiguration();
         when(mockBrokerService.pulsar()).thenReturn(mockPulsarService);
         when(mockPulsarService.getConfig()).thenReturn(config);
+    }
+
+    @DataProvider
+    public Object[][] ttlBoundary() {
+        return new Object[][] {{0, false}, {1, true}};
+    }
+
+    @Test(dataProvider = "ttlBoundary")
+    public void testLedgerAndEntryExpireAtTheSameCutoff(int millisPastTtl, boolean expired) throws Exception {
+        int ttlSeconds = 1;
+        long timestamp = 10_000;
+        Clock clock = mock(Clock.class);
+        when(clock.millis()).thenReturn(timestamp + TimeUnit.SECONDS.toMillis(ttlSeconds) + millisPastTtl);
+        when(mockBrokerService.getClock()).thenReturn(clock);
+
+        Position before = PositionFactory.create(2, -1);
+        Position last = PositionFactory.create(2, 0);
+        when(mockCursor.getMarkDeletedPosition()).thenReturn(before);
+        when(mockManagedLedger.getNextValidPosition(before)).thenReturn(last);
+        when(mockManagedLedger.getLastConfirmedEntry()).thenReturn(last);
+        NavigableMap<Long, ManagedLedgerInfo.LedgerInfo> ledgers = new TreeMap<>();
+        ledgers.put(2L, new ManagedLedgerInfo.LedgerInfo().setLedgerId(2).setEntries(1).setTimestamp(timestamp));
+        when(mockManagedLedger.getLedgersInfo()).thenReturn(ledgers);
+        Entry entry = mock(Entry.class);
+        when(entry.getEntryTimestamp()).thenReturn(timestamp);
+        doAnswer(call -> {
+            Predicate<Entry> matches = call.getArgument(1);
+            assertEquals(matches.test(entry), expired);
+            AsyncCallbacks.FindEntryCallback callback = call.getArgument(4);
+            callback.findEntryComplete(null, call.getArgument(5));
+            return null;
+        }).when(mockCursor).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+
+        PersistentMessageExpiryMonitor monitor = new PersistentMessageExpiryMonitor(mockTopic, "sub", mockCursor, null);
+        assertTrue(monitor.expireMessages(ttlSeconds));
+        verify(entry).getEntryTimestamp();
+        verify(mockCursor, times(expired ? 1 : 0)).asyncMarkDelete(eq(last), isNull(), any(), any());
+        verify(clock).millis();
     }
 
     /**
@@ -79,7 +128,6 @@ public class PersistentMessageExpiryMonitorMockTest {
 
         when(mockCursor.getMarkDeletedPosition()).thenReturn(markDeletedPosition);
         when(mockCursor.getManagedLedger()).thenReturn(mockManagedLedger);
-        when(mockCursor.getName()).thenReturn("test-cursor");
 
         // Mock the asyncFindNewestMatching call to return positionToExpire
         doAnswer(invocation -> {

@@ -52,6 +52,7 @@ public class AutoCloseUselessClientConTopicsPatternConsumerTest extends AutoClos
                 .statsInterval(0, TimeUnit.SECONDS)
                 .connectionsPerBroker(Integer.MAX_VALUE);
         AtomicInteger connectionCreationCounter = new AtomicInteger(0);
+        @Cleanup
         PulsarClientImpl pulsarClient = InjectedClientCnxClientBuilder.create(clientBuilder, (conf, eventLoopGroup) -> {
             connectionCreationCounter.incrementAndGet();
             return new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup);

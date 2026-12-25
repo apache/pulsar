@@ -124,6 +124,12 @@ public interface PendingAckHandle {
     void clearIndividualPosition(Position position);
 
     /**
+     * After the cursor was reset, drop the cached individual ack positions of committed transactions and keep
+     * only the positions and batch indexes still reserved by ongoing transactions.
+     */
+    void rebuildIndividualAckPositionsAfterReset();
+
+    /**
      * Pending ack recover whether ready future.
      *
      * @return the future of result.

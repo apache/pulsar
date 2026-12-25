@@ -242,6 +242,18 @@ public class CmdClientApiRoutingTest {
     }
 
     @Test
+    public void testProduceRejectsMessageCountBeyondIntegerRange() {
+        CmdProduce cmd = produceCommand("-m", "one,two", "-n", String.valueOf(Integer.MAX_VALUE), "my-topic");
+        cmd.updateV4Config(() -> {
+            throw new AssertionError("The message limit must be checked before creating the client");
+        });
+
+        assertThatThrownBy(cmd::run)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("4294967294 messages");
+    }
+
+    @Test
     public void testKeyValueEncodingTypeValidation() {
         assertThatCode(() -> produceCommand("-kvet", "separated", "-m", "a", "my-topic")
                 .validateKeyValueEncodingType()).doesNotThrowAnyException();

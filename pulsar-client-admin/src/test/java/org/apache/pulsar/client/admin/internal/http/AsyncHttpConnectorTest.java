@@ -38,17 +38,25 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.Cleanup;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.tls.impl.TlsContextAcquisition;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.tls.PulsarTlsFactory;
+import org.apache.pulsar.tls.TlsFactoryInitContext;
+import org.apache.pulsar.tls.TlsHandle;
+import org.apache.pulsar.tls.TlsPurpose;
 import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.Response;
@@ -63,6 +71,7 @@ import org.glassfish.jersey.internal.MapPropertiesDelegate;
 import org.glassfish.jersey.internal.PropertiesDelegate;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AsyncHttpConnectorTest {
@@ -259,6 +268,75 @@ public class AsyncHttpConnectorTest {
                 .cause()
                 .isInstanceOf(TimeoutException.class)
                 .hasMessage("Request timeout");
+    }
+
+    @DataProvider
+    public static Object[][] pathsWithDotSegments() {
+        return new Object[][]{
+                {"/."}, {"/.."}, {"/admin/v2/./clusters"}, {"/admin/v2/../clusters"}, {"/admin/v2/clusters/."},
+                {"/admin/v2/clusters/.."}, {"/admin/v2/clusters/./"}, {"/admin/v2/clusters/../"},
+                {"/admin/v2/a//../b"},
+        };
+    }
+
+    @Test(dataProvider = "pathsWithDotSegments")
+    public void testRequestPathWithDotSegmentIsRejected(String path) {
+        assertThatThrownBy(() -> AsyncHttpConnector.validateRequestPath(URI.create("http://localhost:8080" + path)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(path);
+    }
+
+    @DataProvider
+    public static Object[][] pathsWithoutDotSegments() {
+        return new Object[][]{
+                {""}, {"/"}, {"/admin/v2/clusters"}, {"/admin/v2/clusters/"}, {"/admin/v2/a.b/c"}, {"/admin/v2/.a/b."},
+                {"/admin/v2/.../b"}, {"/admin/v2/..a/a.."}, {"/admin/v2/%2e/%2E%2E"}, {"/admin/v2//clusters"},
+                {"/admin/v2/clusters?path=../a"}, {"/admin/v2/clusters?."},
+        };
+    }
+
+    @Test(dataProvider = "pathsWithoutDotSegments")
+    public void testRequestPathWithoutDotSegmentIsAccepted(String path) {
+        AsyncHttpConnector.validateRequestPath(URI.create("http://localhost:8080" + path));
+    }
+
+    @Test
+    public void testRequestWithDotSegmentIsNotSent() throws IOException {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("http://localhost:" + server.port());
+
+        AtomicInteger attempts = new AtomicInteger();
+        @Cleanup
+        AsyncHttpConnector connector = new AsyncHttpConnector(5000, 5000, 5000, 0, conf, false, null) {
+            @Override
+            protected CompletableFuture<Response> oneShot(InetSocketAddress host, ClientRequest request) {
+                attempts.incrementAndGet();
+                return super.oneShot(host, request);
+            }
+        };
+
+        @Cleanup
+        JerseyClient jerseyClient = JerseyClientBuilder.createClient();
+        URI requestUri = URI.create("http://localhost:" + server.port() + "/admin/v2/clusters/a/../b");
+        ClientRequest request = new TestClientRequest(requestUri, jerseyClient.getConfiguration(),
+                new MapPropertiesDelegate());
+        request.setMethod("GET");
+        CompletableFuture<ClientResponse> future = new CompletableFuture<>();
+        connector.apply(request, new AsyncConnectorCallback() {
+            @Override
+            public void response(ClientResponse response) {
+                future.complete(response);
+            }
+
+            @Override
+            public void failure(Throwable failure) {
+                future.completeExceptionally(failure);
+            }
+        });
+        assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(attempts.get()).as("attempts sent for the request").isZero();
     }
 
     @Test
@@ -528,6 +606,58 @@ public class AsyncHttpConnectorTest {
             }
             AsyncHttpClientConfigHelper.reloadProperties();
         }
+    }
+
+    @Test
+    void testResolveNewTlsFactoryShutdownExecutorOnFailure() throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("https://localhost:" + server.port());
+
+        AtomicReference<Thread> executorThread = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        PulsarTlsFactory failingFactory = new PulsarTlsFactory() {
+            @Override
+            public CompletableFuture<Void> initialize(TlsFactoryInitContext context) {
+                context.scheduler().execute(() -> {
+                    executorThread.set(Thread.currentThread());
+                    latch.countDown();
+                });
+                try {
+                    latch.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.failedFuture(new RuntimeException("Simulated TLS factory failure"));
+            }
+
+            @Override
+            public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(
+                    TlsPurpose purpose, Class<T> instanceClass) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+
+            @Override
+            public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(
+                    TlsPurpose purpose, Class<T> instanceClass, Consumer<T> onLoadOrReload) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        conf.setTlsFactory(failingFactory);
+
+        assertThatThrownBy(() -> new AsyncHttpConnector(conf, 0, false))
+                .hasMessageContaining("Simulated TLS factory failure");
+
+        Thread thread = executorThread.get();
+        assertThat(thread).isNotNull();
+        assertThat(thread.getName()).startsWith("pulsar-admin-tls-factory");
+        thread.join(1000);
+        assertThat(thread.isAlive())
+                .as("Thread %s should be terminated after resolution failure", thread.getName())
+                .isFalse();
     }
 
     private Request request(String path) {

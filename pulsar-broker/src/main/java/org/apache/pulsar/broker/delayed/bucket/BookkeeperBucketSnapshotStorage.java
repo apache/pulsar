@@ -34,6 +34,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
+import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
@@ -68,7 +69,13 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                 .thenCompose(ledgerHandle -> addEntry(ledgerHandle, metadataByteBuf)
                         .thenCompose(__ -> addSnapshotSegments(ledgerHandle, bucketSnapshotSegments))
                         .thenCompose(__ -> closeLedger(ledgerHandle))
-                        .thenApply(__ -> ledgerHandle.getId()));
+                        .thenApply(__ -> ledgerHandle.getId())
+                        .whenComplete((__, ex) -> {
+                            if (ex != null) {
+                                // The caller does not get the ledger id, so the ledger can only be deleted here.
+                                deleteLedgerOfFailedSnapshot(ledgerHandle.getId());
+                            }
+                        }));
     }
 
     @Override
@@ -215,7 +222,7 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                 BookKeeper.DigestType.fromApiDigestType(config.getManagedLedgerDigestType()),
                 LedgerPassword,
                 (rc, handle, ctx) -> {
-                    if (rc == BKException.Code.NoSuchLedgerExistsException) {
+                    if (Errors.isNoSuchLedgerExistsException(rc)) {
                         // If the ledger does not exist, throw BucketNotExistException
                         future.completeExceptionally(noSuchLedgerException("Open ledger", ledgerId));
                     } else if (rc != BKException.Code.OK) {
@@ -252,12 +259,7 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                     }
                 }, null
         );
-
-        return future.whenComplete((__, ex) -> {
-            if (ex != null) {
-                deleteLedger(ledgerHandle.getId());
-            }
-        });
+        return future;
     }
 
     CompletableFuture<Enumeration<LedgerEntry>> getLedgerEntry(LedgerHandle ledger,
@@ -275,10 +277,18 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
         return future;
     }
 
+    private void deleteLedgerOfFailedSnapshot(long ledgerId) {
+        deleteLedger(ledgerId).exceptionally(ex -> {
+            log.warn().attr("ledgerId", ledgerId).exception(ex)
+                    .log("Failed to delete the ledger of a bucket snapshot that could not be created");
+            return null;
+        });
+    }
+
     private CompletableFuture<Void> deleteLedger(long ledgerId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         bookKeeper.asyncDeleteLedger(ledgerId, (int rc, Object cnx) -> {
-            if (rc == BKException.Code.NoSuchLedgerExistsException || rc == BKException.Code.OK) {
+            if (Errors.isNoSuchLedgerExistsException(rc) || rc == BKException.Code.OK) {
                 // If the ledger does not exist or has been deleted, we can treat it as success
                 future.complete(null);
             } else  {

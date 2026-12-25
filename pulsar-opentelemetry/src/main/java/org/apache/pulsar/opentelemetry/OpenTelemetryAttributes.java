@@ -103,6 +103,11 @@ public interface OpenTelemetryAttributes {
     AttributeKey<String> PULSAR_PRODUCER_ACCESS_MODE = AttributeKey.stringKey("pulsar.producer.access_mode");
 
     /**
+     * The protocol error returned for a failed producer creation request.
+     */
+    AttributeKey<String> PULSAR_PRODUCER_CREATE_ERROR = AttributeKey.stringKey("pulsar.producer.create.error");
+
+    /**
      * The address of the Pulsar client.
      */
     AttributeKey<String> PULSAR_CLIENT_ADDRESS = AttributeKey.stringKey("pulsar.client.address");
@@ -237,6 +242,24 @@ public interface OpenTelemetryAttributes {
         FAILURE;
         public final Attributes attributes = Attributes.of(PULSAR_CONNECTION_CREATE_STATUS, name().toLowerCase());
     }
+
+    /**
+     * The outcome of a partitioned topic metadata request: success or failure.
+     */
+    AttributeKey<String> PULSAR_PARTITIONED_METADATA_RESPONSE =
+            AttributeKey.stringKey("pulsar.partitioned_metadata.response");
+    enum PartitionedMetadataResponse {
+        SUCCESS,
+        FAILURE;
+        public final Attributes attributes =
+                Attributes.of(PULSAR_PARTITIONED_METADATA_RESPONSE, name().toLowerCase());
+    }
+
+    /**
+     * The protocol error returned for a failed partitioned topic metadata request.
+     */
+    AttributeKey<String> PULSAR_PARTITIONED_METADATA_ERROR =
+            AttributeKey.stringKey("pulsar.partitioned_metadata.error");
 
     // Managed Ledger Attributes
 

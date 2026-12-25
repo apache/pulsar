@@ -26,6 +26,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,10 +44,10 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.impl.auth.AuthenticationTls;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.WorkerInfo;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.util.ClassLoaderUtils;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
-import org.apache.pulsar.common.util.PortManager;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
@@ -103,11 +104,7 @@ public class PulsarFunctionTlsTest {
             config.setBrokerShutdownTimeoutMs(0L);
             config.setLoadBalancerOverrideBrokerNicSpeedGbps(Optional.of(1.0d));
             config.setWebServicePort(enablePlaintextListeners() ? Optional.of(0) : Optional.empty());
-            // Pre-allocate the TLS web port: PulsarService.initializeWorkerConfigFromBrokerConfig
-            // builds workerId = "c-{cluster}-fw-{host}-{port}" from the CONFIGURED port. Two
-            // brokers configured with port 0 would end up with the same workerId and the
-            // function-worker membership manager would never elect a leader.
-            config.setWebServicePortTls(Optional.of(PortManager.nextLockedFreePort()));
+            config.setWebServicePortTls(Optional.of(0));
             config.setBrokerServicePort(enablePlaintextListeners() ? Optional.of(0) : Optional.empty());
             config.setBrokerServicePortTls(Optional.of(0));
             config.setClusterName("my-cluster");
@@ -132,6 +129,9 @@ public class PulsarFunctionTlsTest {
                 "tlsCertFile:" + TLS_CLIENT_CERT_FILE_PATH + ",tlsKeyFile:" + TLS_CLIENT_KEY_FILE_PATH);
             config.setFunctionsWorkerEnabled(true);
             config.setTlsEnabled(true);
+            // The function workers elect their leader through a Failover subscription: don't delay the election by
+            // the default 1 s
+            config.setActiveConsumerFailoverDelayTimeMillis(0);
 
             WorkerConfig workerConfig = PulsarService.initializeWorkerConfigFromBrokerConfig(config, null);
             tempDirectories[i] = PulsarFunctionTestTemporaryDirectory.create(getClass().getSimpleName());
@@ -188,7 +188,15 @@ public class PulsarFunctionTlsTest {
         }
         leaderPulsar = pulsarServices[0];
         leaderAdmin = pulsarAdmins[0];
-        Thread.sleep(1000);
+        // Wait until the worker that won the leader election has finished becoming the leader, which serves the
+        // function updates of both workers
+        Awaitility.await().until(() -> {
+            WorkerInfo leader = ((PulsarWorkerService) fnWorkerServices[0]).getMembershipManager().getLeader();
+            return leader != null && Arrays.stream(fnWorkerServices)
+                    .map(PulsarWorkerService.class::cast)
+                    .anyMatch(worker -> worker.getWorkerConfig().getWorkerId().equals(leader.getWorkerId())
+                            && worker.getLeaderService().isLeader());
+        });
 
         TenantInfo tenantInfo = TenantInfo.builder()
                 .allowedClusters(Collections.singleton(testCluster))
@@ -223,8 +231,6 @@ public class PulsarFunctionTlsTest {
             }
             for (int i = 0; i < BROKER_COUNT; i++) {
                 if (pulsarServices[i] != null) {
-                    pulsarServices[i].getConfiguration()
-                            .getWebServicePortTls().ifPresent(PortManager::releaseLockedPort);
                     pulsarServices[i].close();
                     pulsarServices[i] = null;
                 }

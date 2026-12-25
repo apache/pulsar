@@ -95,6 +95,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                 Optional.empty(), EnumSet.of(CreateOption.Ephemeral)).join();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -149,6 +150,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         long sourceVersion = sourceResult.get().getStat().getVersion();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -174,6 +176,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         String targetUrl = getOxiaServerConnectString();
 
         // Start migration with empty metadata
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -209,6 +212,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         long startTime = System.currentTimeMillis();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -254,6 +258,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                 "value3".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -294,6 +299,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         sourceStore.put(key, "value1".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
 
         // Run the migration through the DualMetadataStore, like the broker admin endpoint does
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -324,6 +330,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         String targetUrl = getOxiaServerConnectString();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -374,6 +381,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                 Optional.empty()).join();
 
         // Re-running the migration must overwrite the leftover FAILED flag and complete
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -404,6 +412,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                             .writeValueAsBytes(new MigrationState(phase, targetUrl)),
                     Optional.empty()).join();
 
+            @Cleanup
             MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
             expectThrows(MetadataStoreException.class, coordinator::startMigration);
 
@@ -428,6 +437,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
 
         String targetUrl = getOxiaServerConnectString();
 
+        @Cleanup
         MigrationCoordinator coordinator =
                 new MigrationCoordinator(sourceStore, targetUrl, Duration.ofSeconds(2));
         expectThrows(MetadataStoreException.class, coordinator::startMigration);

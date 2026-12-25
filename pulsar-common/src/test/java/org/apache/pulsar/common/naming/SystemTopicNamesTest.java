@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.common.naming;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.AssertJUnit.assertEquals;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -43,5 +44,27 @@ public class SystemTopicNamesTest {
         assertEquals(expectedResult, SystemTopicNames.isTopicPoliciesSystemTopic(topicName));
         assertEquals(expectedResult, SystemTopicNames.isSystemTopic(TopicName.get(topicName)));
         assertEquals(expectedResult, SystemTopicNames.isEventSystemTopic(TopicName.get(topicName)));
+    }
+
+    @Test
+    public void testPendingAckStoreForTopicPartition() {
+        TopicName store = TopicName.get("persistent://public/default/orders-partition-3-sub"
+                + SystemTopicNames.PENDING_ACK_STORE_SUFFIX);
+
+        assertThat(SystemTopicNames.isTransactionInternalName(store)).isTrue();
+        assertThat(SystemTopicNames.isTransactionBufferOrPendingAckSystemTopicName(store)).isTrue();
+        assertThat(SystemTopicNames.isSystemTopic(store)).isTrue();
+        assertThat(SystemTopicNames.isEventSystemTopic(store)).isFalse();
+        assertThat(SystemTopicNames.isTopicPoliciesSystemTopic(store.toString())).isFalse();
+    }
+
+    @Test
+    public void testPendingAckSuffixInMiddleOfUserTopicName() {
+        TopicName topic = TopicName.get("persistent://public/default/orders"
+                + SystemTopicNames.PENDING_ACK_STORE_SUFFIX + "-archive-partition-0");
+
+        assertThat(SystemTopicNames.isTransactionInternalName(topic)).isFalse();
+        assertThat(SystemTopicNames.isTransactionBufferOrPendingAckSystemTopicName(topic)).isFalse();
+        assertThat(SystemTopicNames.isSystemTopic(topic)).isFalse();
     }
 }

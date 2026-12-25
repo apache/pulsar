@@ -25,6 +25,8 @@ import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.transaction.exception.TransactionException.TransactionSealedException;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException.TransactionNotFoundException;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -75,6 +77,21 @@ public interface TransactionBuffer {
      * @throws TransactionSealedException if the transaction has been sealed.
      */
     CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer);
+
+    /** Carry a native SEND through providers that support publish tracing. */
+    default CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer,
+                                                           PublishContext context) {
+        PublishTrace trace = PublishTrace.from(context);
+        if (trace != null) {
+            trace.path("custom_txn");
+        }
+        return appendBufferToTxn(txnId, sequenceId, buffer);
+    }
+
+    /** Also identifies a duplicate transactional SEND, which never reaches append admission. */
+    default String publishTracePath() {
+        return "custom_txn";
+    }
 
     /**
      * Add the entry of a non-transactional message to the topic's managed ledger, after the entries of the

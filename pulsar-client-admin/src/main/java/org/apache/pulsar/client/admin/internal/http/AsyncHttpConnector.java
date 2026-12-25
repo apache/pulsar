@@ -107,6 +107,9 @@ import org.glassfish.jersey.client.spi.Connector;
  */
 @CustomLog
 public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
+    /** Jersey request property for operations whose caller must resolve an uncertain outcome before retrying. */
+    public static final String DISABLE_RETRIES = AsyncHttpConnector.class.getName() + ".disableRetries";
+
     private static final TimeoutException REQUEST_TIMEOUT_EXCEPTION =
             FutureUtil.createTimeoutException("Request timeout", AsyncHttpConnector.class, "retryOrTimeout(...)");
     private static final int DEFAULT_MAX_QUEUE_SIZE_PER_HOST = 10000;
@@ -313,6 +316,40 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
     }
 
     /**
+     * Checks that the raw path of a request URI has no "." or ".." segment. AsyncHttpClient resolves such
+     * segments when it parses a URL, so the request would be sent to a different path than the one built
+     * from its path parameters. The connector checks the requests of the Jersey client before the first attempt,
+     * and the admin resources check the requests that they build directly with AsyncHttpClient.
+     *
+     * @param uri the request URI
+     * @throws IllegalArgumentException if a segment of the raw path is "." or ".."
+     */
+    public static void validateRequestPath(URI uri) {
+        String path = uri.getRawPath();
+        if (path != null && path.indexOf('.') >= 0 && hasDotSegment(path)) {
+            throw new IllegalArgumentException("Request path must not contain '.' or '..' segments: " + path);
+        }
+    }
+
+    private static boolean hasDotSegment(String path) {
+        int length = path.length();
+        int start = 0;
+        while (start <= length) {
+            int end = path.indexOf('/', start);
+            if (end < 0) {
+                end = length;
+            }
+            int segmentLength = end - start;
+            if ((segmentLength == 1 || segmentLength == 2) && path.charAt(start) == '.'
+                    && path.charAt(end - 1) == '.') {
+                return true;
+            }
+            start = end + 1;
+        }
+        return false;
+    }
+
+    /**
      * Resolve the new-SPI TLS factory for an https admin URL (the only path since the PIP-337 removal):
      * a {@link PulsarTlsFactory} adopted through the {@code tlsFactory} seam (the broker's admin-client
      * attach — see {@code PulsarService.getCreateAdminClientBuilder}), or the built-in file-based factory
@@ -360,10 +397,15 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         // both (there is no shared client scheduler here, unlike the PulsarClientImpl funnel).
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(
                 new DefaultThreadFactory("pulsar-admin-tls-factory"));
-        PulsarTlsFactory factory = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor,
-                executor, conf.getOpenTelemetry());
-        this.tlsFactoryOwnership = TlsFactoryOwnership.owning(factory, executor);
-        return factory;
+        try {
+            PulsarTlsFactory factory = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor,
+                    executor, conf.authAndTlsTelemetry());
+            this.tlsFactoryOwnership = TlsFactoryOwnership.owning(factory, executor);
+            return factory;
+        } catch (Throwable t) {
+            executor.shutdownNow();
+            throw t;
+        }
     }
 
     /**
@@ -499,6 +541,11 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
     }
 
     private CompletableFuture<Response> retryOrTimeOut(ClientRequest request) {
+        try {
+            validateRequestPath(request.getUri());
+        } catch (IllegalArgumentException e) {
+            return FutureUtil.failedFuture(e);
+        }
         final CompletableFuture<Response> resultFuture = new CompletableFuture<>();
         // The deadline and the timeout start before the first attempt, which can block this thread, e.g. to resolve
         // the host name. AsyncHttpClient times out each attempt after the same duration, on its own timer, which can
@@ -511,7 +558,8 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         } else {
             requestTimedOut = () -> false;
         }
-        retryOperation(resultFuture, () -> oneShot(serviceNameResolver.resolveHost(), request), maxRetries,
+        int retries = retriesDisabled(request) ? 0 : maxRetries;
+        retryOperation(resultFuture, () -> oneShot(serviceNameResolver.resolveHost(), request), retries,
                 requestTimedOut);
         return resultFuture;
     }
@@ -592,12 +640,25 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         }
     }
 
+    private static boolean retriesDisabled(ClientRequest request) {
+        return Boolean.TRUE.equals(request.getProperty(DISABLE_RETRIES));
+    }
+
     protected CompletableFuture<Response> oneShot(InetSocketAddress host, ClientRequest request) {
         Request preparedRequest;
         try {
             preparedRequest = prepareRequest(host, request);
         } catch (IOException e) {
             return FutureUtil.failedFuture(e);
+        }
+        if (retriesDisabled(request)) {
+            // AsyncHttpClient also retries below Jersey. Its onRetry hook can veto a transport replay.
+            return executeRequest(preparedRequest, () -> new AsyncCompletionHandlerBase() {
+                @Override
+                public void onRetry() {
+                    throw new IllegalStateException("Transport retries disabled for this request");
+                }
+            });
         }
         return executeRequest(preparedRequest);
     }
@@ -701,8 +762,7 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         CompletableFuture<Response> completableFuture = responseFuture.toCompletableFuture();
         completableFuture.whenComplete((response, throwable) -> {
             throwable = FutureUtil.unwrapCompletionException(throwable);
-            if (throwable != null && (throwable instanceof CancellationException
-                    || throwable instanceof TimeoutException)) {
+            if (throwable instanceof CancellationException || throwable instanceof TimeoutException) {
                 // abort the request if the future is cancelled or timed out
                 responseFuture.abort(throwable);
             }

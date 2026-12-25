@@ -19,19 +19,26 @@
 package org.apache.pulsar.broker.service.scalable;
 
 import io.opentelemetry.api.OpenTelemetry;
-import io.prometheus.client.CollectorRegistry;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.GetStatsOptions;
+import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.TopicDomain;
@@ -71,6 +78,7 @@ public class ScalableTopicService {
     private final ScalableTopicResources resources;
     private final CoordinationService coordinationService;
     private final ScalableTopicControllerMetrics metrics;
+    private final Set<TopicName> controllerStatsInFlight = ConcurrentHashMap.newKeySet();
 
     /**
      * Active controllers for topics this broker coordinates. The value is a future so
@@ -130,7 +138,7 @@ public class ScalableTopicService {
         }
         try {
             consumerMetrics = new ScalableTopicConsumerMetrics(
-                    brokerService.getPulsar().getOpenTelemetry().getMeter(), CollectorRegistry.defaultRegistry,
+                    brokerService.getPulsar().getOpenTelemetry().getMeter(), PrometheusRegistry.defaultRegistry,
                     brokerService.getPulsar().getConfiguration().getClusterName(), this::consumerStats);
         } catch (RuntimeException e) {
             log.warn().exceptionMessage(e)
@@ -179,6 +187,56 @@ public class ScalableTopicService {
     }
 
     // --- Controller management ---
+
+    /** Check once per successful segment load so a producer-only topic can acquire a controller. */
+    public void scheduleControllerOwnerCheck(TopicName segment, PersistentTopic loadedTopic) {
+        // A delayed task must not keep an unloaded topic alive or act on a later load of the same name.
+        var reference = new WeakReference<>(loadedTopic);
+        var pulsar = brokerService.getPulsar();
+        BooleanSupplier stillLoaded = () -> {
+            PersistentTopic topic = reference.get();
+            return topic != null && !topic.isClosingOrDeleting() && pulsar.isRunning()
+                    && brokerService.getTopicReference(segment.toString()).orElse(null) == topic;
+        };
+        TopicName parent = SegmentTopicName.getParentTopicName(segment);
+        try {
+            pulsar.getExecutor().schedule(() -> {
+                if (stillLoaded.getAsBoolean()) {
+                    checkControllerOwner(parent, stillLoaded).exceptionally(error -> {
+                        log.warn().attr("segment", segment).attr("topic", parent).exceptionMessage(error)
+                                .log("Failed to check or start the scalable topic controller");
+                        return null;
+                    });
+                }
+            }, 5, TimeUnit.MINUTES);
+        } catch (RejectedExecutionException e) {
+            log.debug().attr("segment", segment).exceptionMessage(e).log("Controller check was not scheduled");
+        }
+    }
+
+    private CompletableFuture<?> checkControllerOwner(TopicName parent, BooleanSupplier stillLoaded) {
+        return FutureUtil.supplySafely(() -> resources.getStore().get(resources.controllerLockPath(parent)))
+                .thenCompose(owner -> {
+                    if (owner.isPresent() || !stillLoaded.getAsBoolean()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return requestControllerStats(parent);
+                });
+    }
+
+    private CompletableFuture<ScalableTopicStats> requestControllerStats(TopicName parent) {
+        // A single stats request already fans out to every segment of this parent.
+        if (!controllerStatsInFlight.add(parent)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return FutureUtil.supplySafely(() -> {
+            try {
+                return brokerService.getPulsar().getAdminClient().scalableTopics().getStatsAsync(parent.toString());
+            } catch (PulsarServerException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }).whenComplete((__, ___) -> controllerStatsInFlight.remove(parent));
+    }
 
     /**
      * Get or create a controller for a scalable topic. The controller will attempt
@@ -264,6 +322,20 @@ public class ScalableTopicService {
     // --- Admin operations ---
 
     /**
+     * Rejects a scalable topic name ending with {@code -partition-<index>}. {@link TopicName} parses that
+     * suffix as a partition index in every domain, so the topic's {@code segment://} topics would be resolved
+     * as partitions of a partitioned topic that does not exist, and they could never be created.
+     *
+     * @throws IllegalArgumentException if the name ends with {@code -partition-<index>}
+     */
+    public static void validateScalableTopicName(TopicName topic) {
+        if (topic.isPartitioned()) {
+            throw new IllegalArgumentException("Scalable topic name must not end with '"
+                    + TopicName.PARTITIONED_TOPIC_SUFFIX + "<index>': " + topic);
+        }
+    }
+
+    /**
      * Create a new scalable topic with the given number of initial segments.
      */
     public CompletableFuture<Void> createScalableTopic(TopicName topic, int numInitialSegments) {
@@ -279,6 +351,11 @@ public class ScalableTopicService {
         if (numInitialSegments < 1) {
             return CompletableFuture.failedFuture(
                     new IllegalArgumentException("numInitialSegments must be >= 1"));
+        }
+        try {
+            validateScalableTopicName(topic);
+        } catch (IllegalArgumentException e) {
+            return CompletableFuture.failedFuture(e);
         }
 
         ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(
@@ -442,13 +519,15 @@ public class ScalableTopicService {
 
     /**
      * Called when a scalable consumer's transport connection drops. Forwards to the
-     * controller which marks the session disconnected and starts its grace timer.
+     * controller which marks the session disconnected and starts its grace timer, unless the
+     * consumer is attached to another connection than {@code cnx}, the one that dropped.
      * No-op if the controller is not held locally.
      */
-    public void onConsumerDisconnect(TopicName topic, String subscription, String consumerName) {
+    public void onConsumerDisconnect(TopicName topic, String subscription, String consumerName,
+                                     TransportCnx cnx) {
         CompletableFuture<ScalableTopicController> future = controllers.get(topic.toString());
         if (future != null) {
-            future.thenAccept(c -> c.onConsumerDisconnect(subscription, consumerName))
+            future.thenAccept(c -> c.onConsumerDisconnect(subscription, consumerName, cnx))
                     .exceptionally(ex -> null);
         }
     }
