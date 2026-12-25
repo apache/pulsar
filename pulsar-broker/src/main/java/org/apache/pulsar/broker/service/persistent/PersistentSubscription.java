@@ -33,7 +33,6 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1228,15 +1227,17 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug()
                                     .attr("finalPosition", finalPosition)
                                     .log("Successfully reset subscription to position");
-                            if (dispatcher != null) {
-                                dispatcher.cursorIsReset();
-                                // Resuming a paused dispatcher may reject the read after persistence has completed.
-                                try {
+                            try {
+                                pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
+                                if (dispatcher != null) {
+                                    dispatcher.cursorIsReset();
                                     dispatcher.afterAckMessages(null, finalPosition);
-                                } catch (RejectedExecutionException e) {
-                                    failCursorReset(future, e);
-                                    return;
                                 }
+                            } catch (RuntimeException e) {
+                                // The cursor has already persisted the reset. Release the fence even if
+                                // rebuilding pending acks or resuming the dispatcher fails.
+                                failCursorReset(future, e);
+                                return;
                             }
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
@@ -1442,29 +1443,31 @@ public class PersistentSubscription extends AbstractSubscription {
             return fenceFuture;
         }
 
-        fenceFuture = new CompletableFuture<>();
+        // If the close fails immediately, resumeAfterFence() clears the field before this method returns.
+        CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+        fenceFuture = closeFuture;
 
         // block any further consumers on this subscription
         IS_FENCED_UPDATER.set(this, TRUE);
 
         (dispatcher != null
-                ? dispatcher.close(disconnectConsumers, assignedBrokerLookupData)
+                ? FutureUtil.supplySafely(() -> dispatcher.close(disconnectConsumers, assignedBrokerLookupData))
                 : CompletableFuture.completedFuture(null))
                 // checkActiveConsumers is false since we just closed all of them if we wanted.
                 .thenCompose(__ -> closeCursor(false)).thenRun(() -> {
                     log.info()
                             .log("Successfully closed the subscription");
-                    fenceFuture.complete(null);
+                    closeFuture.complete(null);
                 }).exceptionally(exception -> {
                     log.error()
                             .exception(exception)
                             .log("Error closing the subscription");
-                    fenceFuture.completeExceptionally(exception);
+                    closeFuture.completeExceptionally(exception);
                     resumeAfterFence();
                     return null;
                 });
 
-        return fenceFuture;
+        return closeFuture;
     }
 
     /**
@@ -1567,6 +1570,10 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
+            if (closeIfConsumersConnected) {
+                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                resumeAfterFence();
+            }
             IS_FENCED_UPDATER.set(this, FALSE);
             logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);

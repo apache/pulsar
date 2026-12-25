@@ -375,6 +375,58 @@ public class FunctionConfigUtilsTest {
         assertThat(mergedConfig).isEqualTo(existingConfig);
     }
 
+    @DataProvider
+    public Object[][] customSchemaInputs() {
+        ConsumerConfig string = ConsumerConfig.builder().schemaType("STRING").receiverQueueSize(5).build();
+        return new Object[][] {
+                {"{\"schemaType\":\"AVRO\",\"schemaProperties\":{\"a\":\"1\"},\"consumerProperties\":{\"b\":\"2\"}}",
+                        ConsumerConfig.builder().schemaType("AVRO").schemaProperties(Map.of("a", "1"))
+                                .consumerProperties(Map.of("b", "2")).receiverQueueSize(5).build()},
+                // registration ignores the other consumer settings
+                {" {\"schemaType\":\"STRING\",\"serdeClassName\":\"test-serde\",\"receiverQueueSize\":10}", string},
+                {"\"STRING\"", string},
+                // registration accepts an empty schema type, an update then keeps the existing one
+                {"{\"schemaType\":\"\"}", ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(5).build()},
+                {"STRING", string},
+                {"org.example.TestSchema",
+                        ConsumerConfig.builder().schemaType("org.example.TestSchema").receiverQueueSize(5).build()},
+        };
+    }
+
+    @Test(dataProvider = "customSchemaInputs")
+    public void testMergeCustomSchemaInputs(String customSchemaInput, ConsumerConfig expected) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.getInputSpecs().put("test-input",
+                ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(5).build());
+        FunctionConfig newFunctionConfig = createFunctionConfig();
+        newFunctionConfig.setInputSpecs(null);
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+
+        assertThat(mergedConfig.getInputSpecs()).containsExactlyEntriesOf(Map.of("test-input", expected));
+    }
+
+    @DataProvider
+    public Object[][] malformedCustomSchemaInputs() {
+        return new Object[][] {
+                {"{\"schemaType\":\"STRING\""},
+                {"{}"},
+                {"{\"schemaType\":null}"},
+                {"{\"serdeClassName\":\"test-serde\"}"},
+        };
+    }
+
+    @Test(dataProvider = "malformedCustomSchemaInputs", expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Topic test-input has an incorrect schema Info.*")
+    public void testMergeRejectsMalformedCustomSchemaInput(String customSchemaInput) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        FunctionConfig newFunctionConfig = createFunctionConfig();
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
+
+        FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+    }
+
     @Test
     public void testMergeDifferentLogTopic() {
         FunctionConfig functionConfig = createFunctionConfig();
@@ -481,6 +533,33 @@ public class FunctionConfigUtilsTest {
         FunctionConfig functionConfig = createFunctionConfig();
         FunctionConfig newFunctionConfig = createUpdatedFunctionConfig("autoAck", false);
         FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testMergeAutoAckForWindowFunction() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setClassName(WordCountWindowFunction.class.getName());
+        functionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+        functionConfig.setAutoAck(true);
+        // the worker infers the missing arguments before it stores the function
+        FunctionConfigUtils.inferMissingArguments(functionConfig, false);
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        // the registered value, the stored value, and an update that omits the field
+        for (Boolean testcase : Arrays.asList(true, false, null)) {
+            FunctionConfig newFunctionConfig = createUpdatedFunctionConfig("autoAck", testcase);
+            newFunctionConfig.setClassName(WordCountWindowFunction.class.getName());
+            newFunctionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+            newFunctionConfig.setParallelism(2);
+            FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newFunctionConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getAutoAck(), existingConfig.getAutoAck());
+            FunctionConfigUtils.inferMissingArguments(mergedConfig, false);
+            assertFalse(FunctionConfigUtils.convert(mergedConfig).isAutoAck());
+        }
     }
 
     @Test
@@ -1032,6 +1111,41 @@ public class FunctionConfigUtilsTest {
 
         assertThat(functionDetails.getClientApi()).isEqualTo(FunctionDetails.ClientApi.UNRECOGNIZED);
         assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getClientApi()).isNull();
+    }
+
+    @DataProvider(name = "nonJavaRuntimes")
+    public Object[][] nonJavaRuntimes() {
+        return new Object[][] {{PYTHON}, {GO}};
+    }
+
+    @Test(dataProvider = "nonJavaRuntimes")
+    public void testMergeTypeClassNames(FunctionConfig.Runtime runtime) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setRuntime(runtime);
+        functionConfig.setInputTypeClassName("old.Input");
+        functionConfig.setOutputTypeClassName("old.Output");
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+        assertThat(existingConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(existingConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        FunctionConfig update = createFunctionConfig();
+        update.setRuntime(runtime);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setInputTypeClassName("new.Input");
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("new.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setOutputTypeClassName("new.Output");
+        FunctionDetails functionDetails =
+                FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
+        assertThat(functionDetails.getSource().getTypeClassName()).isEqualTo("new.Input");
+        assertThat(functionDetails.getSink().getTypeClassName()).isEqualTo("new.Output");
     }
 
     @Test
