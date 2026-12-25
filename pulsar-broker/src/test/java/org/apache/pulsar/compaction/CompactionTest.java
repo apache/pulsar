@@ -2984,6 +2984,48 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 PositionFactory.create(emptyLedgerId, -1L));
     }
 
+    @Test(timeOut = 60000)
+    public void testNoEarlyEndOfTopicForKeyHashRangeReaderWhenLedgerIsTrimmed() throws Exception {
+        final var topic = "persistent://my-tenant/my-ns/key-hash-range-reader-trimmed-ledger";
+        final var range = Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
+        final var keysByInside = IntStream.range(0, 100).mapToObj(i -> "key-" + i).collect(Collectors.partitioningBy(
+                key -> Murmur3_32Hash.getInstance().makeHash(key.getBytes())
+                        % StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE <= range.getEnd()));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var insideId = (MessageIdAdv) producer.newMessage().key(keysByInside.get(true).get(0)).value("inside")
+                .send();
+        // Put the message outside of the range into a second ledger, and keep only this ledger after the compaction.
+        final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
+                .orElseThrow();
+        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(1);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ml.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+        admin.topics().createSubscription(topic, "keep-second-ledger", MessageId.earliest);
+        final var outsideId = (MessageIdAdv) producer.newMessage().key(keysByInside.get(false).get(0)).value("outside")
+                .send();
+        triggerAndWaitCompaction(topic);
+        persistentTopic.getSubscription("keep-second-ledger").getCursor()
+                .markDelete(PositionFactory.create(insideId.getLedgerId(), insideId.getEntryId()));
+        Awaitility.await().untilAsserted(() -> {
+            final var trimFuture = new CompletableFuture<Void>();
+            ml.trimConsumedLedgersInBackground(trimFuture);
+            trimFuture.get();
+            assertFalse(ml.getLedgersInfo().containsKey(insideId.getLedgerId()));
+        });
+        assertTrue(ml.getLedgersInfo().containsKey(outsideId.getLedgerId()));
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).readCompacted(true).topic(topic)
+                .startMessageId(MessageId.earliest).keyHashRange(range).create();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
+        assertFalse(reader.hasReachedEndOfTopic(), "The message inside of the range is not read yet");
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
+    }
+
     @DataProvider(name = "maxReadBatchSize")
     public Object[][] maxReadBatchSize() {
         return new Object[][]{{1}, {100}};
