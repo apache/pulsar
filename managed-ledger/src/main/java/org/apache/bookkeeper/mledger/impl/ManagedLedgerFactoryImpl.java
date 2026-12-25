@@ -1615,8 +1615,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 });
     }
 
-    private CompletableFuture<NavigableMap<Long, LedgerInfo>> getManagedLedgersInfoAsync(
-            TopicName topicName, BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request) {
+    private CompletableFuture<ManagedLedgerInfo> readManagedLedgerInfoAsync(TopicName topicName,
+            CompletableFuture<?> request) {
         CompletableFuture<ManagedLedgerInfo> metadata = new CompletableFuture<>();
         try {
             checkOfflineBacklogRequest(request);
@@ -1641,7 +1641,29 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         } catch (Exception e) {
             metadata.completeExceptionally(e);
         }
-        return metadata.thenCompose(info -> {
+        return metadata;
+    }
+
+    /**
+     * Reads the info that has the current ledger list of the topic. A shadow topic uses the ledgers of its source and
+     * stores their list only when it is loaded, so for a shadow topic this is the info of the source.
+     */
+    private CompletableFuture<ManagedLedgerInfo> readLedgerListOwnerInfoAsync(TopicName topicName,
+            CompletableFuture<?> request) {
+        return readManagedLedgerInfoAsync(topicName, request).thenCompose(info -> {
+            for (int i = 0; i < info.getPropertiesCount(); i++) {
+                KeyValue property = info.getPropertyAt(i);
+                if (ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY.equals(property.getKey())) {
+                    return readManagedLedgerInfoAsync(TopicName.get(property.getValue()), request);
+                }
+            }
+            return CompletableFuture.completedFuture(info);
+        });
+    }
+
+    private CompletableFuture<NavigableMap<Long, LedgerInfo>> getManagedLedgersInfoAsync(
+            TopicName topicName, BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request) {
+        return readLedgerListOwnerInfoAsync(topicName, request).thenCompose(info -> {
             checkOfflineBacklogRequest(request);
             NavigableMap<Long, LedgerInfo> ledgers = new TreeMap<>();
             for (int i = 0; i < info.getLedgerInfosCount(); i++) {

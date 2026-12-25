@@ -47,6 +47,7 @@ import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -55,9 +56,13 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -632,5 +637,76 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    private ShadowManagedLedgerImpl openShadowTopic(TopicName shadowTopic, TopicName sourceTopic) throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(sourceTopic.getPersistenceNamingEncoding());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, sourceTopic.toString()));
+        return (ShadowManagedLedgerImpl) factory.open(shadowTopic.getPersistenceNamingEncoding(), config);
+    }
+
+    private PersistentOfflineTopicStats estimateOfflineBacklog(TopicName topicName) throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        return new ManagedLedgerOfflineBacklog(config.getDigestType(), config.getPassword(), "broker", false)
+                .estimateUnloadedTopicBacklog(factory, topicName);
+    }
+
+    @Test
+    public void testOfflineBacklogAfterSourceAddsLedgers() throws Exception {
+        TopicName sourceTopic = TopicName.get("persistent://tenant/namespace/source_add_ledgers");
+        TopicName shadowTopic = TopicName.get("persistent://tenant/namespace/shadow_add_ledgers");
+        ManagedLedgerImpl source =
+                openSourceManagedLedgerWithClosedLedgers(sourceTopic.getPersistenceNamingEncoding());
+        ShadowManagedLedgerImpl shadow = openShadowTopic(shadowTopic, sourceTopic);
+        shadow.openCursor("no-acks", InitialPosition.Earliest);
+        ManagedCursor lastFourLeft = shadow.openCursor("last-four-left", InitialPosition.Earliest);
+
+        List<Position> addedPositions = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            addedPositions.add(source.addEntry(new byte[10]));
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIds(source)));
+        lastFourLeft.markDelete(addedPositions.get(1));
+        shadow.close();
+
+        PersistentOfflineTopicStats stats = estimateOfflineBacklog(shadowTopic);
+        assertEquals(stats.totalMessages, 11);
+        assertEquals(stats.storageSize, 110);
+        assertEquals(stats.cursorDetails.get("no-acks").cursorBacklog, 11);
+        assertEquals(stats.cursorDetails.get("last-four-left").cursorBacklog, 4);
+        assertEquals(stats.messageBacklog, 15);
+    }
+
+    @DataProvider(name = "shadowLoaded")
+    public Object[][] shadowLoaded() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "shadowLoaded")
+    public void testOfflineBacklogAfterSourceDeletesLedgers(boolean shadowLoaded) throws Exception {
+        TopicName sourceTopic = TopicName.get("persistent://tenant/namespace/source_delete_ledgers");
+        TopicName shadowTopic = TopicName.get("persistent://tenant/namespace/shadow_delete_ledgers");
+        ManagedLedgerImpl source =
+                openSourceManagedLedgerWithClosedLedgers(sourceTopic.getPersistenceNamingEncoding());
+        ShadowManagedLedgerImpl shadow = openShadowTopic(shadowTopic, sourceTopic);
+        shadow.openCursor("no-acks", InitialPosition.Earliest);
+        if (!shadowLoaded) {
+            shadow.close();
+        }
+
+        // Only the last ledger, which has one entry, is left.
+        source.asyncTruncate().get(10, TimeUnit.SECONDS);
+        assertEquals(source.getNumberOfEntries(), 1);
+        if (shadowLoaded) {
+            Awaitility.await().untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIds(source)));
+            shadow.close();
+        }
+
+        PersistentOfflineTopicStats stats = estimateOfflineBacklog(shadowTopic);
+        assertEquals(stats.totalMessages, 1);
+        assertEquals(stats.storageSize, 10);
+        assertEquals(stats.cursorDetails.get("no-acks").cursorBacklog, 1);
+        assertEquals(stats.messageBacklog, 1);
     }
 }
