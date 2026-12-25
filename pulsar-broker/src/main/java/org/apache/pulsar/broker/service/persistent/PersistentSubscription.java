@@ -1195,6 +1195,8 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
+                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();

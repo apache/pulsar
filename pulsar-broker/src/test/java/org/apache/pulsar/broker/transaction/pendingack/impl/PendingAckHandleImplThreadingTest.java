@@ -218,6 +218,32 @@ public class PendingAckHandleImplThreadingTest {
         verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
     }
 
+    @Test
+    public void testResetCoversReplayedCommitBeforeCursorCallback() throws Exception {
+        TxnID committed = new TxnID(1, 1);
+        TxnID open = new TxnID(1, 2);
+        var reset = new CompletableFuture<Void>();
+        var cursorAck = new CompletableFuture<Void>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(reset);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck);
+        pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(committed, positions(5, 1));
+            handle.handleIndividualAckRecover(open, positions(5, 2));
+            handle.handleCommit(committed, AckType.Individual, Map.of());
+        }).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(List.of(PositionFactory.create(5, 1)), AckType.Individual, null);
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        reset.complete(null);
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+
+        cursorAck.complete(null);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
+        verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
     @DataProvider
     public Object[][] replayMutations() {
         return new Object[][]{{PendingAckOp.ACK}, {PendingAckOp.ABORT}};

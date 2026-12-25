@@ -34,7 +34,7 @@ public class InMemoryPendingAckStore implements PendingAckStore {
 
     @Override
     public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService scheduledExecutorService) {
-        pendingAckHandle.changeToReadyState();
+        new MLPendingAckReplyCallBack(pendingAckHandle).replayComplete();
     }
 
     @Override
