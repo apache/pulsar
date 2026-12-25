@@ -29,6 +29,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -36,7 +39,9 @@ import org.apache.pulsar.broker.resources.ScalableTopicResources.MetadataPathLis
 import org.apache.pulsar.broker.resources.ScalableTopicResources.NamespaceListener;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
@@ -170,6 +175,27 @@ public class ScalableTopicResourcesTest {
         fixture.resources().deregisterMetadataListener(second);
 
         verify(fixture.store(), times(1)).registerCancellableListener(any());
+    }
+
+    @Test
+    public void testConsumerRegistrationPreservesWrappedFailures() throws Exception {
+        MetadataStore store = mock(MetadataStore.class);
+        MetadataCache<ConsumerRegistration> cache = mock();
+        when(store.getMetadataCache(ConsumerRegistration.class)).thenReturn(cache);
+        var resources = new ScalableTopicResources(store, 30);
+
+        // Rewrapping the same cause would lose the stack trace of the original cache failure.
+        var failure = new CompletionException(new MetadataStoreException("store unavailable"));
+        when(cache.create(any(), any())).thenReturn(CompletableFuture.failedFuture(failure));
+        when(cache.delete(any())).thenReturn(CompletableFuture.failedFuture(failure));
+
+        Throwable registerError = resources.registerConsumerAsync(TOPIC, "sub", "consumer")
+                .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+        assertThat(registerError).as("registerConsumerAsync").isSameAs(failure);
+
+        Throwable unregisterError = resources.unregisterConsumerAsync(TOPIC, "sub", "consumer")
+                .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+        assertThat(unregisterError).as("unregisterConsumerAsync").isSameAs(failure);
     }
 
     @DataProvider
