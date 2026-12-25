@@ -63,6 +63,7 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -673,6 +674,11 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                         .execute());
             }
         }).when(shadowBk).newOpenLedgerOp();
+        return openShadow(shadowFactory, name, sourceName);
+    }
+
+    private static ShadowManagedLedgerImpl openShadow(ManagedLedgerFactoryImpl shadowFactory, String name,
+                                                      String sourceName) throws Exception {
         ManagedLedgerConfig config = defaultConfig()
                 .setRetentionTime(-1, TimeUnit.DAYS)
                 .setRetentionSizeInMB(-1);
@@ -750,6 +756,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         gate.complete(null);
         Awaitility.await().atMost(5, TimeUnit.SECONDS)
                 .until(() -> ledgerIds(shadow).equals(Set.of(newLedgerId)));
+        awaitExecutorTasks(shadow);
         assertEquals(cursor.getMarkDeletedPosition(), PositionFactory.create(newLedgerId, -1));
         assertEquals(cursor.getReadPosition(), positions.get(10));
         assertEquals(shadow.getLastConfirmedEntry(), positions.get(10));
@@ -792,6 +799,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         gate.complete(null);
         Awaitility.await().atMost(5, TimeUnit.SECONDS)
                 .until(() -> ledgerIds(shadow).equals(Set.of(newLedgerId)));
+        awaitExecutorTasks(shadow);
         assertEquals(cursor.getMarkDeletedPosition(), PositionFactory.create(newLedgerId, -1));
         assertBacklog(cursor, 1);
     }
@@ -825,5 +833,46 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertBacklog(cursor, 1);
         addReplicatedEntry(shadow, source.addEntry(new byte[10]));
         assertBacklog(cursor, 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSourceClosesAndDeletesLedgerInOneUpdate() throws Exception {
+        ManagedLedgerImpl source = openSourceWithFiveEntriesPerLedger("source_close_and_delete");
+        String sourcePath = "/managed-ledgers/" + source.getName();
+        AtomicReference<CompletableFuture<Void>> readGate =
+                new AtomicReference<>(CompletableFuture.completedFuture(null));
+        FaultInjectionMetadataStore shadowStore = spy(metadataStore);
+        doAnswer(inv -> readGate.get().thenCompose(__ -> metadataStore.get(sourcePath)))
+                .when(shadowStore).get(sourcePath);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(shadowStore, bkc);
+        ShadowManagedLedgerImpl shadow = openShadow(shadowFactory, "shadow_close_and_delete", source.getName());
+        ManagedCursor cursor = shadow.openCursor("sub", CommandSubscribe.InitialPosition.Earliest);
+
+        // The shadow doesn't see the source's ledger list until the source has closed and deleted the ledger
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        readGate.set(gate);
+        List<Position> positions = addEntries(source, 5);
+        for (Position position : positions) {
+            addReplicatedEntry(shadow, position);
+        }
+        cursor.markDelete(positions.get(4));
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> source.ledgers.size() == 2);
+        source.asyncTruncate().get(5, TimeUnit.SECONDS);
+        long newLedgerId = source.ledgers.firstKey();
+        assertEquals(ledgerIds(source), Set.of(newLedgerId));
+        assertEquals(ledgerIds(shadow), Set.of(positions.get(0).getLedgerId()));
+        assertBacklog(cursor, 0);
+
+        gate.complete(null);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> ledgerIds(shadow).equals(Set.of(newLedgerId)));
+        awaitExecutorTasks(shadow);
+        assertBacklog(cursor, 0);
+
+        Position position = source.addEntry(new byte[10]);
+        addReplicatedEntry(shadow, position);
+        assertBacklog(cursor, 1);
+        cursor.markDelete(position);
+        assertBacklog(cursor, 0);
     }
 }

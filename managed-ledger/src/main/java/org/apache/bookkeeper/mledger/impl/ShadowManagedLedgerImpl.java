@@ -379,10 +379,12 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             currentLedger = lh;
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
+                            // Must be first: if the source closed and deleted a ledger in one update, its entry count
+                            // here is outdated, and the calls below must not use it to move the cursors.
+                            removeLedgersDeletedInSource();
                             initLastConfirmedEntry();
                             updateLedgersIdsComplete(null);
                             maybeUpdateCursorBeforeTrimmingConsumedLedger();
-                            removeLedgersDeletedInSource();
                         } else if (isNoSuchLedgerExistsException(rc)) {
                             log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
                             ledgers.remove(lastLedgerId);
