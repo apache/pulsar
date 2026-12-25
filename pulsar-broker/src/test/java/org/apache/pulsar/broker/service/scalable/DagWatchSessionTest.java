@@ -34,22 +34,28 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.lookup.LookupResult;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.lookup.data.LookupData;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.apache.pulsar.common.scalable.SegmentState;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.mockito.ArgumentCaptor;
@@ -408,6 +414,38 @@ public class DagWatchSessionTest {
         }
         assertEquals(brokerAddrs.get(2L), "pulsar://broker-a:6650");
         assertEquals(brokerAddrs.get(3L), "pulsar://broker-b:6650");
+    }
+
+    @Test
+    public void testTlsOnlyBrokerAddresses() throws Exception {
+        PulsarService pulsar = mock(PulsarService.class);
+        NamespaceService namespace = mock(NamespaceService.class);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        when(pulsar.getNamespaceService()).thenReturn(namespace);
+        var metadata = ScalableTopicController.createInitialMetadata(1, 4, Map.of());
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(metadata)));
+        when(resources.controllerLockPath(TOPIC)).thenReturn("/controller");
+        var leader = new GetResult("\"broker-1\"".getBytes(StandardCharsets.UTF_8), null);
+        when(resources.getStore().get("/controller"))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(leader)));
+        String tlsUrl = "pulsar+ssl://broker-1:6651";
+        LookupResult lookup = mock(LookupResult.class);
+        when(lookup.getLookupData()).thenReturn(new LookupData("broker-1", null, tlsUrl, null, null));
+        when(namespace.getBrokerServiceUrlAsync(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(lookup)));
+        when(namespace.createLookupResult("broker-1", false, null))
+                .thenReturn(CompletableFuture.completedFuture(lookup));
+
+        session.start().thenAccept(session::pushInitialResponse).get();
+
+        var captor = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(ctx).writeAndFlush(captor.capture());
+        var dag = parseFrame(captor.getValue()).getScalableTopicUpdate().getDag();
+        assertEquals(dag.getSegmentsCount(), 1);
+        assertEquals(dag.getSegmentBrokersCount(), 0);
+        assertTrue(!dag.hasControllerBrokerUrl());
+        assertEquals(dag.getControllerBrokerUrlTls(), tlsUrl);
     }
 
     @Test
