@@ -21,8 +21,12 @@ package org.apache.pulsar.broker.service;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.pulsar.common.protocol.Commands.serializeMetadataAndPayload;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import io.netty.buffer.ByteBuf;
@@ -31,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.Position;
@@ -48,9 +53,12 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -68,6 +76,64 @@ public class AbstractBaseDispatcherTest {
         when(svcConfig.isDispatchThrottlingForFilteredEntriesEnabled()).thenReturn(true);
         this.subscriptionMock = mock(PersistentSubscription.class);
         this.helper = new AbstractBaseDispatcherTestHelper(this.subscriptionMock, this.svcConfig, null);
+    }
+
+    @Test
+    public void testMigrationUrlFailureDoesNotNotifyConsumers() {
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
+        when(topic.isMigrated()).thenReturn(true);
+        CompletableFuture<Optional<ClusterUrl>> lookup = new CompletableFuture<>();
+        when(topic.getMigratedClusterUrlAsync()).thenReturn(lookup);
+        Consumer a = mock(Consumer.class, "A");
+        Consumer b = mock(Consumer.class, "B");
+        Consumer c = mock(Consumer.class, "C");
+
+        AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, List.of(a, b, c));
+        lookup.completeExceptionally(new CompletionException(new IllegalStateException("URL lookup failed")));
+
+        verify(topic.getBrokerService().getPulsar().getExecutor(), never()).execute(any());
+        verifyNoInteractions(a, b, c);
+    }
+
+    @DataProvider
+    public Object[][] successfulConsumerNotifications() {
+        return new Object[][]{
+                {true, Optional.of(new ClusterUrl(null, null, "pulsar://target:6650", null))},
+                {true, Optional.empty()},
+                {false, Optional.empty()}
+        };
+    }
+
+    @Test(dataProvider = "successfulConsumerNotifications")
+    public void testSuccessfulConsumerNotifications(boolean migrated, Optional<ClusterUrl> url) {
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
+        when(topic.isMigrated()).thenReturn(migrated);
+        when(topic.getMigratedClusterUrlAsync()).thenReturn(CompletableFuture.completedFuture(url));
+        when(subscriptionMock.getTopic()).thenReturn(topic);
+        List<Consumer> consumers = List.of(mock(Consumer.class), mock(Consumer.class), mock(Consumer.class));
+
+        synchronized (helper) {
+            helper.checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+        }
+        if (migrated) {
+            verifyNoInteractions(consumers.toArray());
+            runMigrationNotification(topic);
+        }
+
+        for (Consumer consumer : consumers) {
+            if (migrated) {
+                verify(consumer).topicMigrated(url);
+            } else {
+                verify(consumer).reachedEndOfTopic();
+            }
+            verifyNoMoreInteractions(consumer);
+        }
+    }
+
+    private static void runMigrationNotification(PersistentTopic topic) {
+        ArgumentCaptor<Runnable> notification = ArgumentCaptor.forClass(Runnable.class);
+        verify(topic.getBrokerService().getPulsar().getExecutor()).execute(notification.capture());
+        notification.getValue().run();
     }
 
     @Test

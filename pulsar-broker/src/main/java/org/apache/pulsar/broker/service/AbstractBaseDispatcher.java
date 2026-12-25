@@ -541,8 +541,10 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
 
     public static void checkAndApplyReachedEndOfTopicOrTopicMigration(PersistentTopic topic, List<Consumer> consumers) {
         if (topic.isMigrated()) {
+            // Disconnect takes the subscription lock, so never run it inline under the dispatcher lock.
             topic.getMigratedClusterUrlAsync()
-                    .thenAccept(clusterUrl -> consumers.forEach(c -> c.topicMigrated(clusterUrl)));
+                    .thenAcceptAsync(clusterUrl -> consumers.forEach(c -> c.topicMigrated(clusterUrl)),
+                            topic.getBrokerService().getPulsar().getExecutor());
         } else {
             consumers.forEach(Consumer::reachedEndOfTopic);
         }
