@@ -185,7 +185,7 @@ public class ResourceLockImplTest {
                     stale.getModificationTimestamp(), true, false);
             doReturn(CompletableFuture.completedFuture(Optional.of(
                     new GetResult(SERDE.serialize(PATH, OWNER), earlierSession))))
-                    .when(store).get(PATH);
+                    .doCallRealMethod().when(store).get(PATH);
             // Apply the deletion of the stale node, but hold back its outcome until release has started
             CompletableFuture<Void> staleDeleteApplied = new CompletableFuture<>();
             CompletableFuture<Void> staleDeleteOutcome = new CompletableFuture<>();
