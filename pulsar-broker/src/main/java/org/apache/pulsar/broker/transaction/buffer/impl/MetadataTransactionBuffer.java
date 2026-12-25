@@ -783,14 +783,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * watermark CAS.
      */
     private void enqueueApplyTerminal(String txnIdKey, TxnState newState) {
+        // A completed stateTail would run applyTerminalNow inline and take the topic monitor under lock.
+        CompletableFuture<Void> unlocked = new CompletableFuture<>();
         synchronized (lock) {
-            stateTail = stateTail.thenCompose(__ -> applyTerminalNow(txnIdKey, newState))
+            stateTail = CompletableFuture.allOf(stateTail, unlocked)
+                    .thenCompose(__ -> applyTerminalNow(txnIdKey, newState))
                     .exceptionally(err -> {
                         log.warn().attr("segment", segmentName).attr("txnId", txnIdKey)
                                 .exception(err).log("Apply-terminal failed; will retry on next reconcile");
                         return null;
                     });
         }
+        unlocked.complete(null);
     }
 
     private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState newState) {
@@ -830,6 +834,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // aborted txn stays there, a committed/unknown one correctly reads as visible). The
             // positions needed for the durable side-effects below were already captured above.
             txns.remove(txnIdKey);
+        }
+        if (!alreadyTerminal) {
+            // Both commit and abort can unblock later entries. Let the next lookup skip aborted ones.
+            topic.updateLastDispatchablePosition(null);
         }
         if (deleted) {
             // The segment is being deleted along with its state: skip the durable side effects. Should the topic
@@ -1012,7 +1020,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         if (isMarkerMessage) {
             return;
         }
-        topic.updateLastDispatchablePosition(position);
         synchronized (lock) {
             recomputeMaxReadPositionLocked();
             // Persist the new watermark if it advanced as a result of the non-txn append.
@@ -1023,6 +1030,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                         return null;
                     });
         }
+        topic.updateLastDispatchablePosition(position);
     }
 
     @Override

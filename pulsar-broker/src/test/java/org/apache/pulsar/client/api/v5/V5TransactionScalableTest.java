@@ -36,6 +36,7 @@ import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -377,6 +378,38 @@ public class V5TransactionScalableTest extends V5ClientBaseTest {
         // sub-b is independent and must still see everything.
         assertEquals(receiveValues(subB, n, Duration.ofSeconds(5)), produced,
                 "the other subscription must be unaffected by sub-a's transactional acks");
+    }
+
+    @DataProvider
+    public Object[][] commitOrAbort() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "commitOrAbort")
+    public void testLastDispatchablePositionAfterCommitAndAbort(boolean commit) throws Exception {
+        var client = newTxnClient();
+        String topic = newScalableTopic(1);
+        try (var producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            producer.newMessage().value("initial").send();
+            String segmentName = admin.scalableTopics().getStats(topic).getLayout().getSegments().get(0L).getName();
+            var segment = getTopicReference(segmentName).orElseThrow();
+            var initial = segment.getLastPosition();
+
+            var txn = client.newTransaction();
+            producer.newMessage().transaction(txn).value("txn-1").send();
+            producer.newMessage().value("plain").send();
+            var plain = segment.getLastPosition();
+            producer.newMessage().transaction(txn).value("txn-2").send();
+            assertEquals(segment.getLastDispatchablePosition().get(), initial);
+
+            if (commit) {
+                txn.commit();
+            } else {
+                txn.abort();
+            }
+            var expected = commit ? segment.getLastPosition() : plain;
+            Awaitility.await().untilAsserted(() -> assertEquals(segment.getLastDispatchablePosition().get(), expected));
+        }
     }
 
     @Test

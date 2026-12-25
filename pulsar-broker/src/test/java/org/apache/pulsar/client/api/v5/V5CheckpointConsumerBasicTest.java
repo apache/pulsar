@@ -76,6 +76,11 @@ public class V5CheckpointConsumerBasicTest extends V5ClientBaseTest {
                 .topic(topic)
                 .create();
 
+        // Prime the segment's last message ID cache before publishing more messages.
+        producer.newMessage().value("initial").send();
+        v5Client.newCheckpointConsumer(Schema.string()).topic(topic)
+                .startPosition(Checkpoint.latest()).create().close();
+
         // Pre-existing data — should not be visible to a LATEST consumer.
         for (int i = 0; i < 5; i++) {
             producer.newMessage().value("pre-" + i).send();
