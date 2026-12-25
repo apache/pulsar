@@ -32,6 +32,7 @@ import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPair;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPairConsumer;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.RangeBoundConsumer;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class OpenLongPairRangeSetTest {
@@ -532,5 +533,29 @@ public class OpenLongPairRangeSetTest {
 
         assertEquals(size.intValue(), set.size());
         assertEquals(size.intValue(), defaultRangeSet.size());
+    }
+
+    @DataProvider
+    public Object[][] longPairRangeSets() {
+        return new Object[][] {
+                {new OpenLongPairRangeSet<LongPair>(CONSUMER)},
+                {new ConcurrentOpenLongPairRangeSet<LongPair>(CONSUMER)}
+        };
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testContainsNegativeValue(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, -1, 1, 5);
+        assertFalse(set.contains(1, -1));
+        assertFalse(set.contains(1, -2));
+        assertTrue(set.contains(1, 0));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testRangeContainingNegativeValue(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, -1, 1, 5);
+        assertNull(set.rangeContaining(1, -1));
+        assertNull(set.rangeContaining(1, -2));
+        assertEquals(set.rangeContaining(1, 0), Range.closed(new LongPair(1, 0), new LongPair(1, 5)));
     }
 }
