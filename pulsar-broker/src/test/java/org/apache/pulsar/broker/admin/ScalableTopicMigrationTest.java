@@ -23,6 +23,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -39,6 +40,46 @@ public class ScalableTopicMigrationTest extends SharedPulsarBaseTest {
 
     private String baseName(String suffix) {
         return getNamespace() + "/" + suffix + "-" + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    @Test
+    public void testPartitionChangesDuringMigration() throws Exception {
+        String topic = baseName("concurrent");
+        admin.topics().createPartitionedTopic(topic, 2);
+        var resources = getPulsar().getPulsarResources().getScalableTopicResources();
+        var acquired = new CompletableFuture<Void>();
+        var release = new CompletableFuture<Void>();
+        var migration = resources.runWithCreationLock(TopicName.get("topic://" + topic), lock -> {
+            acquired.complete(null);
+            return release;
+        });
+        try {
+            CompletableFuture.anyOf(acquired, migration).get();
+            assertEquals(expectThrows(PulsarAdminException.class,
+                    () -> admin.topics().updatePartitionedTopic(topic, 3, true, true)).getStatusCode(), 409);
+            assertEquals(expectThrows(PulsarAdminException.class,
+                    () -> admin.topics().createMissedPartitions(topic)).getStatusCode(), 409);
+        } finally {
+            release.complete(null);
+            migration.get();
+        }
+        assertEquals(admin.topics().getPartitionedTopicMetadata(topic).partitions, 2);
+    }
+
+    @Test
+    public void testPartitionChangesAfterMigration() throws Exception {
+        String topic = baseName("expand");
+        admin.topics().createPartitionedTopic(topic, 1);
+        admin.topics().updatePartitionedTopic(topic, 2);
+        admin.scalableTopics().migrateToScalable(topic, true);
+
+        assertEquals(expectThrows(PulsarAdminException.class,
+                () -> admin.topics().updatePartitionedTopic(topic, 3)).getStatusCode(), 409);
+        assertEquals(expectThrows(PulsarAdminException.class,
+                () -> admin.topics().updatePartitionedTopic(topic, 3, true, true)).getStatusCode(), 409);
+        assertEquals(expectThrows(PulsarAdminException.class,
+                () -> admin.topics().createMissedPartitions(topic)).getStatusCode(), 409);
+        assertEquals(admin.topics().getPartitionedTopicMetadata(topic).partitions, 2);
     }
 
     @Test

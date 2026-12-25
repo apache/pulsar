@@ -520,7 +520,7 @@ public class PersistentTopicsBase extends AdminResource {
                 } else {
                     checkFuture = CompletableFuture.completedFuture(null);
                 }
-                return checkFuture.thenCompose(ignored -> {
+                return checkFuture.thenCompose(ignored -> runPartitionChange(() -> {
                     CompletableFuture<Void> metadataFuture;
                     if (expectPartitions == currentMetadataPartitions) {
                         // Repair uses a fresh read and leaves the parent metadata untouched.
@@ -545,7 +545,7 @@ public class PersistentTopicsBase extends AdminResource {
                             .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
                             .thenCompose(__ -> copySubscriptionsAsync(admin, topicName.getPartition(0),
                                     IntStream.range(0, expectPartitions).mapToObj(topicName::getPartition).toList()));
-                }).thenCompose(__ -> {
+                })).thenCompose(__ -> {
                     if (updateLocal) {
                         return CompletableFuture.completedFuture(null);
                     }
@@ -589,6 +589,29 @@ public class PersistentTopicsBase extends AdminResource {
                             });
                 });
             });
+    }
+
+    // Serialize local partition creation with migration. Release before forwarding to replication
+    // clusters, which can include this cluster and acquire the same lock again.
+    private CompletableFuture<Void> runPartitionChange(Supplier<CompletableFuture<Void>> change) {
+        var resources = pulsar().getPulsarResources().getScalableTopicResources();
+        if (!topicName.isPersistent() || resources == null) {
+            return change.get();
+        }
+        TopicName scalableName = topicName.toScalableTopic();
+        return resources.runWithCreationLock(scalableName, lock ->
+                resources.getScalableTopicMetadataAsync(scalableName, true).thenCompose(existing -> {
+                    if (existing.isPresent()) {
+                        throw new RestException(Status.CONFLICT, "Topic is already scalable: " + scalableName);
+                    }
+                    return lock.checkHeld().thenCompose(__ -> change.get());
+                })).exceptionallyCompose(ex -> {
+                    if (FutureUtil.unwrapCompletionException(ex) instanceof MetadataStoreException.LockBusyException) {
+                        return CompletableFuture.failedFuture(new RestException(Status.CONFLICT,
+                                "Concurrent creation or migration of " + scalableName));
+                    }
+                    return CompletableFuture.failedFuture(ex);
+                });
     }
 
     private void validatePartitionedTopicUpdate(PartitionedTopicMetadata metadata, int expectPartitions) {
@@ -707,11 +730,11 @@ public class PersistentTopicsBase extends AdminResource {
                             NamespaceOperation.CREATE_TOPIC)
                             .thenCompose(__ -> {
                                 validatePartitionedTopicNotBeingDeleted(metadata);
-                                return getMissedPartitionsAsync(metadata.partitions);
+                                return runPartitionChange(() -> getMissedPartitionsAsync(metadata.partitions)
+                                        .thenCompose(missed -> tryCreatePartitionsAsync(metadata.partitions)
+                                                .thenCompose(v -> copySubscriptionsToMissedPartitionsAsync(
+                                                        metadata.partitions, missed))));
                             })
-                            .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
-                                    .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
-                                            missedPartitions)))
                             .thenAccept(v -> {
                                 asyncResponse.resume(Response.noContent().build());
                             }).exceptionally(e -> {

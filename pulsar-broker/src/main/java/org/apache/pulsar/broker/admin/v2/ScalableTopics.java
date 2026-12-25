@@ -381,15 +381,20 @@ public class ScalableTopics extends AdminResource {
                 throw new RestException(Response.Status.CONFLICT,
                         "Topic is already scalable: " + scalableName);
             }
-            return pulsar().getNamespaceService().checkTopicExistsAsync(persistentBase);
-        }).thenCompose(existsInfo -> {
-            boolean exists = existsInfo.isExists();
-            int partitions = existsInfo.getPartitions();
-            existsInfo.recycle();
-            if (!exists) {
-                throw new RestException(Response.Status.NOT_FOUND,
-                        "Topic does not exist: " + persistentBase);
+            // An expansion on another broker may have completed just before we acquired the lock.
+            return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(persistentBase, true);
+        }).thenCompose(metadata -> {
+            if (metadata.partitions > 0) {
+                return CompletableFuture.completedFuture(metadata.partitions);
             }
+            return pulsar().getNamespaceService().checkNonPartitionedTopicExists(persistentBase).thenApply(exists -> {
+                if (!exists) {
+                    throw new RestException(Response.Status.NOT_FOUND,
+                            "Topic does not exist: " + persistentBase);
+                }
+                return 0;
+            });
+        }).thenCompose(partitions -> {
             CompletableFuture<Void> precheck = force
                     ? CompletableFuture.completedFuture(null)
                     : checkNoLegacyConnectionsAsync(persistentBase, partitions);
