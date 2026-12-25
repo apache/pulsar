@@ -22,6 +22,7 @@ import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowabl
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.EventLoopGroup;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -35,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
@@ -96,6 +98,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     @VisibleForTesting
     volatile ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> pendingIndividualBatchIndexAcks;
 
+    // fails the receipts of the acks that were not sent before the close
+    private final EventExecutor eventLoop;
     private final ScheduledFuture<?> scheduledTask;
     private final boolean batchIndexAckEnabled;
     private final boolean ackReceiptEnabled;
@@ -113,8 +117,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         this.currentIndividualAckFuture = new TimedCompletableFuture<>();
         this.currentCumulativeAckFuture = new TimedCompletableFuture<>();
 
+        this.eventLoop = eventLoopGroup.next();
         if (acknowledgementGroupTimeMicros > 0) {
-            scheduledTask = eventLoopGroup.next().scheduleWithFixedDelay(catchingAndLoggingThrowables(this::flush),
+            scheduledTask = eventLoop.scheduleWithFixedDelay(catchingAndLoggingThrowables(this::flush),
                     acknowledgementGroupTimeMicros,
                     acknowledgementGroupTimeMicros, TimeUnit.MICROSECONDS);
         } else {
@@ -627,6 +632,37 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         if (scheduledTask != null && !scheduledTask.isCancelled()) {
             scheduledTask.cancel(true);
         }
+        if (ackReceiptEnabled) {
+            // Without a connection the flush sent nothing, and no other flush follows. The consumer closes under
+            // its lock, which must not be held while the application's callbacks run: fail the receipts on the
+            // event loop, where the broker's responses complete them too.
+            try {
+                eventLoop.execute(this::failUnsentAckReceipts);
+            } catch (RejectedExecutionException e) {
+                // the event loop is shut down
+                failUnsentAckReceipts();
+            }
+        }
+    }
+
+    private void failUnsentAckReceipts() {
+        final CompletableFuture<Void> individualAckReceipt;
+        final CompletableFuture<Void> cumulativeAckReceipt;
+        // Waits for a concurrent flush to hand the receipts of the acks it sends to their requests. acquireWriteLock()
+        // doesn't lock without a connection.
+        lock.writeLock().lock();
+        try {
+            // They are not replaced, so that an ack that is added while the consumer closes fails as well.
+            individualAckReceipt = currentIndividualAckFuture;
+            cumulativeAckReceipt = currentCumulativeAckFuture;
+        } finally {
+            lock.writeLock().unlock();
+        }
+        PulsarClientException.AlreadyClosedException e = new PulsarClientException.AlreadyClosedException(
+                String.format("The consumer which subscribes the topic %s with subscription name %s was closed before "
+                        + "the acknowledgment was sent", consumer.getTopic(), consumer.getSubscription()));
+        individualAckReceipt.completeExceptionally(e);
+        cumulativeAckReceipt.completeExceptionally(e);
     }
 
     private CompletableFuture<Void> newImmediateAckAndFlush(long consumerId, MessageIdAdv msgId,

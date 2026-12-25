@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
@@ -274,6 +275,51 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
             assertTrue(consumer.isConnected());
             assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0);
         });
+    }
+
+    @DataProvider
+    public Object[][] closeClient() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closeClient")
+    public void testAckReceiptFailsWhenClosedWhileDisconnected(boolean closeClient) throws Exception {
+        final String topic = newTopicName();
+        // Keeps the consumer without a connection after the unload
+        @Cleanup
+        PulsarClient slowReconnectClient = PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .startingBackoffInterval(60, TimeUnit.SECONDS)
+                .maxBackoffInterval(60, TimeUnit.SECONDS)
+                .build();
+        @Cleanup
+        ConsumerImpl<String> consumer = (ConsumerImpl<String>) slowReconnectClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(1, TimeUnit.HOURS)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        producer.send("msg");
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        CompletableFuture<Void> receipt = consumer.acknowledgeAsync(message);
+
+        admin.topics().unload(topic);
+        Awaitility.await().until(() -> !consumer.isConnected());
+        assertThat(receipt).isNotDone();
+        if (closeClient) {
+            slowReconnectClient.close();
+        } else {
+            consumer.close();
+        }
+
+        assertThat(receipt).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
     // Send 1 non-batched message, then send N-1 messages that are in the same batch
