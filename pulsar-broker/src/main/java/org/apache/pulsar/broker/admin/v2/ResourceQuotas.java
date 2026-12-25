@@ -127,6 +127,7 @@ public class ResourceQuotas extends ResourceQuotasBase {
             @ApiResponse(responseCode = "204", description = "Operation successful"),
             @ApiResponse(responseCode = "307", description = "Current broker doesn't serve the namespace"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
+            @ApiResponse(responseCode = "404", description = "Namespace does not exist"),
             @ApiResponse(responseCode = "409", description = "Concurrent modification") })
     public void setNamespaceBundleResourceQuota(
             @Suspended AsyncResponse response,
@@ -164,6 +165,7 @@ public class ResourceQuotas extends ResourceQuotasBase {
             @ApiResponse(responseCode = "204", description = "Operation successful"),
             @ApiResponse(responseCode = "307", description = "Current broker doesn't serve the namespace"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
+            @ApiResponse(responseCode = "404", description = "Namespace does not exist"),
             @ApiResponse(responseCode = "409", description = "Concurrent modification") })
     public void removeNamespaceBundleResourceQuota(
             @Suspended AsyncResponse response,
