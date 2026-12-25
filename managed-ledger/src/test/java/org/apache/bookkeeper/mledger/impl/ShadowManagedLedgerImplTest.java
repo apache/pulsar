@@ -95,6 +95,39 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertEquals(factory.getManagedLedgerInfo(shadowName).version, originalInfo.version);
     }
 
+    @Test(timeOut = 20000)
+    public void testLateCursorLedgerIsDeletedAfterCreationTimeout() throws Exception {
+        ManagedLedgerImpl sourceLedger = (ManagedLedgerImpl) factory.open("source_late_cursor");
+        sourceLedger.addEntry(new byte[1]);
+        ShadowManagedLedgerImpl shadowLedger = openShadowManagedLedger("shadow_late_cursor", "source_late_cursor",
+                defaultConfig().setMetadataOperationsTimeoutSeconds(1));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) shadowLedger.openCursor("cursor");
+        assertTrue(cursorLedgerIds().isEmpty());
+
+        // Hold the creation of the cursor ledger until the cursor has given up on it.
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        cursor.startCreatingNewMetadataLedger();
+        Awaitility.await().untilAsserted(() -> assertEquals(cursor.state, ManagedCursorImpl.State.NoLedger));
+        assertTrue(cursorLedgerIds().isEmpty());
+
+        // Hold the next BookKeeper operation (the expected deletion), so the late ledger can be observed.
+        CompletableFuture<Void> deleteGate = bkc.promiseAfter(0);
+        createGate.complete(null);
+        Awaitility.await().untilAsserted(() -> assertEquals(cursorLedgerIds().size(), 1));
+        deleteGate.complete(null);
+
+        Awaitility.await().untilAsserted(() -> assertEquals(cursorLedgerIds(), List.of(),
+                "late cursor ledger must be deleted"));
+        assertLedgersRemainInBookKeeper(ledgerIds(sourceLedger));
+    }
+
+    private List<Long> cursorLedgerIds() {
+        return bkc.getLedgerMap().entrySet().stream()
+                .filter(e -> e.getValue().getLedgerMetadata().getCustomMetadata().containsKey("pulsar/cursor"))
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+    }
+
     @Test
     public void testForceRecoveryDoesNotSkipTheLastLedgerOfTheSource() throws Exception {
         ManagedLedger sourceML = factory.open("source_force_recovery", defaultConfig());
