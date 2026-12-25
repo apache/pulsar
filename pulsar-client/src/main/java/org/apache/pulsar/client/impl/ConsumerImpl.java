@@ -1287,7 +1287,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    public synchronized CompletableFuture<Void> closeAsync() {
+    public CompletableFuture<Void> closeAsync() {
+        CompletableFuture<Void> closeFuture = closeConsumerAsync();
+        // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection, which a
+        // closed consumer never makes. Complete it outside the consumer's lock, since this runs the application's
+        // callbacks. Closing a child consumer directly does not need this: its seek never waits for a reconnection.
+        CompletableFuture<Void> seekFuture = this.seekFuture;
+        if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
+            seekFuture.complete(null);
+        }
+        return closeFuture;
+    }
+
+    private synchronized CompletableFuture<Void> closeConsumerAsync() {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
         ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
@@ -3042,7 +3054,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 clearIncomingMessages();
                 CompletableFuture<Void> future = null;
                 synchronized (this) {
-                    if (!hasParentConsumer && cnx() == null) {
+                    if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
                         // It's during reconnection, complete the seek future after connection is established
                         seekStatus.set(SeekStatus.COMPLETED);
                     } else {
