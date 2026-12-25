@@ -843,14 +843,18 @@ public abstract class NamespacesBase extends AdminResource {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     //The IllegalArgumentException and the IllegalStateException were historically thrown by the
                     // grantPermissionAsync method, so we catch them here to ensure backwards compatibility.
-                    if (realCause.getCause() instanceof IllegalArgumentException) {
+                    if (realCause instanceof MetadataStoreException.NotFoundException
+                            || realCause instanceof IllegalArgumentException) {
                         log.warn()
                                 .attr("namespace", namespaceName)
+                                .exceptionMessage(realCause)
                                 .log("Failed to set permissions for namespace : does not exist");
                         throw new RestException(Status.NOT_FOUND, "Namespace does not exist");
-                    } else if (realCause.getCause() instanceof IllegalStateException) {
+                    } else if (realCause instanceof MetadataStoreException.BadVersionException
+                            || realCause instanceof IllegalStateException) {
                         log.warn()
                                 .attr("namespace", namespaceName)
+                                .exceptionMessage(realCause)
                                 .log("Failed to set permissions for namespace : concurrent modification");
                         throw new RestException(Status.CONFLICT, "Concurrent modification");
                     } else {
