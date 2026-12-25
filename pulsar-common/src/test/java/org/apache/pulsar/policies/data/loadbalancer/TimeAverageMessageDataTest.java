@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.policies.data.loadbalancer;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -40,5 +41,21 @@ public class TimeAverageMessageDataTest {
         // this would throw "java.lang.IllegalArgumentException: Comparison method violates its general contract!"
         // if compareTo() is not implemented correctly.
         list.sort(TimeAverageMessageData::compareTo);
+    }
+
+    @Test
+    public void testCompareToIsTransitiveAcrossThroughputBuckets() {
+        // Adjacent inbound rates differ by less than 100 KB/s, but the endpoints differ by more.
+        // Breaking only the adjacent ties by outbound throughput would create a cycle.
+        TimeAverageMessageData low = new TimeAverageMessageData(1);
+        low.update(75_000, 400_000, 0, 0);
+        TimeAverageMessageData middle = new TimeAverageMessageData(1);
+        middle.update(150_000, 200_000, 0, 0);
+        TimeAverageMessageData high = new TimeAverageMessageData(1);
+        high.update(225_000, 0, 0, 0);
+
+        assertThat(low).isLessThan(middle);
+        assertThat(middle).isLessThan(high);
+        assertThat(low).isLessThan(high);
     }
 }
