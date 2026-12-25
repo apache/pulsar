@@ -57,6 +57,7 @@ import org.apache.pulsar.functions.proto.Function.FunctionDetails;
 import org.json.JSONException;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.skyscreamer.jsonassert.JSONCompareMode;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -840,5 +841,40 @@ public class FunctionConfigUtilsTest {
         functionConfig.setMaxMessageRetries(3);
 
         FunctionConfigUtils.validateNonJavaFunction(functionConfig);
+    }
+
+    @DataProvider(name = "nonJavaRuntimes")
+    public Object[][] nonJavaRuntimes() {
+        return new Object[][] {{PYTHON}, {GO}};
+    }
+
+    @Test(dataProvider = "nonJavaRuntimes")
+    public void testMergeTypeClassNames(FunctionConfig.Runtime runtime) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setRuntime(runtime);
+        functionConfig.setInputTypeClassName("old.Input");
+        functionConfig.setOutputTypeClassName("old.Output");
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+        assertEquals(existingConfig.getInputTypeClassName(), "old.Input");
+        assertEquals(existingConfig.getOutputTypeClassName(), "old.Output");
+
+        FunctionConfig update = createFunctionConfig();
+        update.setRuntime(runtime);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertEquals(mergedConfig.getInputTypeClassName(), "old.Input");
+        assertEquals(mergedConfig.getOutputTypeClassName(), "old.Output");
+
+        update.setInputTypeClassName("new.Input");
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertEquals(mergedConfig.getInputTypeClassName(), "new.Input");
+        assertEquals(mergedConfig.getOutputTypeClassName(), "old.Output");
+
+        update.setOutputTypeClassName("new.Output");
+        FunctionDetails functionDetails =
+                FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
+        assertEquals(functionDetails.getSource().getTypeClassName(), "new.Input");
+        assertEquals(functionDetails.getSink().getTypeClassName(), "new.Output");
     }
 }
