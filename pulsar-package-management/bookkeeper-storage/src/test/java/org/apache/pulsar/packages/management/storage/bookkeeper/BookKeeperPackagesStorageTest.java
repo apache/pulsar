@@ -19,6 +19,7 @@
 package org.apache.pulsar.packages.management.storage.bookkeeper;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.io.ByteArrayInputStream;
@@ -185,6 +186,7 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
         } catch (Exception e) {
             assertTrue(e.getCause() instanceof ZKException);
         }
+        assertFalse(storage.deleteIfExistsAsync("non-existent").get());
     }
 
     @Test(timeOut = 60000)

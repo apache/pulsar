@@ -27,6 +27,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -146,6 +147,15 @@ public class FileSystemPackagesStorage implements PackagesStorage {
                 return f;
             }
         } catch (IOException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @Override
+    public CompletableFuture<Boolean> deleteIfExistsAsync(String path) {
+        try {
+            return CompletableFuture.completedFuture(Files.deleteIfExists(getPath(path).toPath()));
+        } catch (IOException | RuntimeException e) {
             return CompletableFuture.failedFuture(e);
         }
     }
