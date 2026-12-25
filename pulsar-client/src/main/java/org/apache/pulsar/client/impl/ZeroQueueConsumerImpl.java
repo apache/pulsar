@@ -143,13 +143,13 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                     throw new PulsarClientException(new InterruptedException("Queue is terminated"));
                 }
                 decreaseIncomingMessageSize(message);
-                lastDequeuedMessageId = message.getMessageId();
                 ClientCnx msgCnx = ((MessageImpl<?>) message).getCnx();
                 // synchronized need to prevent race between connectionOpened and the check "msgCnx == cnx()"
                 synchronized (this) {
                     // if message received due to an old flow - discard it and wait for the message from the
                     // latest flow command
                     if (msgCnx == cnx()) {
+                        lastDequeuedMessageId = message.getMessageId();
                         waitingOnReceiveForZeroQueueSize = false;
                         break;
                     }

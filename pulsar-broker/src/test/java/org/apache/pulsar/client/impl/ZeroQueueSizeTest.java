@@ -62,6 +62,7 @@ import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
@@ -1019,6 +1020,38 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
         assertThat(getBrokerAvailablePermits(topic)).isZero();
         assertThat(consumer.receive().getValue()).isEqualTo("m2");
+    }
+
+    @Test(timeOut = 30000)
+    public void testDisconnectedReceiveDoesNotAdvanceNonDurablePosition() throws Exception {
+        String topic = newTopicName();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").subscriptionMode(SubscriptionMode.NonDurable)
+                .receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        MessageId delivered = producer.send("first");
+        assertThat(consumer.receive().getMessageId()).isEqualTo(delivered);
+        CompletableFuture<Message<String>> cancelled = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isEqualTo(1));
+        assertThat(cancelled.cancel(false)).isTrue();
+        producer.send("queued");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+
+        // Hold the disconnected window open while receive discards the old connection's message.
+        @Cleanup("shutdownNow") ExecutorService executor = Executors.newSingleThreadExecutor();
+        ClientCnx connection = consumer.cnx();
+        consumer.getConnectionHandler().setClientCnx(null);
+        try {
+            Future<Message<String>> receive = executor.submit(() -> consumer.receive());
+            Awaitility.await().until(() -> consumer.numMessagesInQueue() == 0);
+            assertThat(receive.cancel(true)).isTrue();
+            executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(consumer.lastDequeuedMessageId).isEqualTo(delivered);
+        } finally {
+            consumer.getConnectionHandler().setClientCnx(connection);
+        }
     }
 
     @Test(timeOut = 30000)
