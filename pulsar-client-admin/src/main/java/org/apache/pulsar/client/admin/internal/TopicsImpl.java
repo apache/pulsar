@@ -1134,14 +1134,34 @@ public class TopicsImpl extends BaseResource implements Topics {
         String encodedSubName = Codec.encode(subscriptionName);
         WebTarget path = topicPath(tn, "subscription", encodedSubName);
         path = path.queryParam("replicated", replicated);
-        Object payload = messageId;
+        Object payload;
         if (properties != null && !properties.isEmpty()) {
-            ResetCursorData resetCursorData = messageId != null
-                    ? new ResetCursorData(messageId) : new ResetCursorData(MessageId.latest);
+            ResetCursorData resetCursorData = startingAt(messageId != null ? messageId : MessageId.latest);
             resetCursorData.setProperties(properties);
             payload = resetCursorData;
+        } else {
+            MessageIdAdv firstChunkMessageId = getFirstChunkMessageId(messageId);
+            payload = firstChunkMessageId != null ? firstChunkMessageId : messageId;
         }
         return asyncPutRequest(path, Entity.entity(payload, MediaType.APPLICATION_JSON));
+    }
+
+    /**
+     * Create the {@link ResetCursorData} to start at the given message, including it. The position of a chunked
+     * message is that of its last chunk, so it has to start at the first chunk instead.
+     */
+    private static ResetCursorData startingAt(MessageId messageId) {
+        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        MessageIdAdv firstChunkMessageId = getFirstChunkMessageId(messageId);
+        if (firstChunkMessageId != null) {
+            resetCursorData.setLedgerId(firstChunkMessageId.getLedgerId());
+            resetCursorData.setEntryId(firstChunkMessageId.getEntryId());
+        }
+        return resetCursorData;
+    }
+
+    private static MessageIdAdv getFirstChunkMessageId(MessageId messageId) {
+        return messageId instanceof MessageIdAdv messageIdAdv ? messageIdAdv.getFirstChunkMessageId() : null;
     }
 
     @Override
@@ -1222,7 +1242,7 @@ public class TopicsImpl extends BaseResource implements Topics {
         TopicName tn = validateTopic(topic);
         String encodedSubName = Codec.encode(subName);
         final WebTarget path = topicPath(tn, "subscription", encodedSubName, "resetcursor");
-        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        ResetCursorData resetCursorData = isExcluded ? new ResetCursorData(messageId) : startingAt(messageId);
         resetCursorData.setExcluded(isExcluded);
         return asyncPostRequest(path, Entity.entity(resetCursorData, MediaType.APPLICATION_JSON));
     }
@@ -1669,7 +1689,7 @@ public class TopicsImpl extends BaseResource implements Topics {
         final CompletableFuture<AnalyzeSubscriptionBacklogResult> future = new CompletableFuture<>();
         Entity entity = null;
         if (startPosition.isPresent()) {
-            ResetCursorData resetCursorData = new ResetCursorData(startPosition.get());
+            ResetCursorData resetCursorData = startingAt(startPosition.get());
             entity = Entity.entity(resetCursorData, MediaType.APPLICATION_JSON);
         } else {
             entity = null;
