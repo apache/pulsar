@@ -812,7 +812,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         internalConsumerConfig.setMessageListener(null);
         internalConsumerConfig.setDecryptFailListener(null);
         if (internalConsumerConfig.getCryptoFailureAction() == null) {
-            internalConsumerConfig.setCryptoFailureAction(ConsumerCryptoFailureAction.FAIL);
+            // Forward undecryptable messages to the parent's listener.
+            internalConsumerConfig.setCryptoFailureAction(decryptFailListener != null
+                    ? ConsumerCryptoFailureAction.CONSUME : ConsumerCryptoFailureAction.FAIL);
         }
         return internalConsumerConfig;
     }
