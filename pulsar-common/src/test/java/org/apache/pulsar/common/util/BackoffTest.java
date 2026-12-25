@@ -206,6 +206,50 @@ public class BackoffTest {
     }
 
     @Test
+    public void initialDelayAboveMaxIsLimitedToMax() {
+        Backoff backoff = new BackoffBuilder()
+                .setInitialTime(60, TimeUnit.SECONDS)
+                .setMax(1, TimeUnit.SECONDS)
+                .create();
+        assertEquals(backoff.next(), 1000);
+        assertEquals(backoff.next(), 1000);
+
+        backoff.reduceToHalf();
+        assertEquals(backoff.next(), 1000);
+
+        backoff.reset();
+        assertEquals(backoff.next(), 1000);
+        // only the second delay after a reset comes from the value that reset() sets
+        assertEquals(backoff.next(), 1000);
+
+        // the configured value is still reported
+        assertEquals(backoff.getInitial(), 60_000);
+    }
+
+    @Test
+    public void initialDelayAboveMaxIsLimitedToMaxAtMandatoryStop() {
+        Backoff backoff = new BackoffBuilder()
+                .setInitialTime(60, TimeUnit.SECONDS)
+                .setMax(1, TimeUnit.SECONDS)
+                .setMandatoryStop(500, TimeUnit.MILLISECONDS)
+                .create();
+        assertEquals(backoff.next(), 1000);
+        assertTrue(backoff.isMandatoryStopMade());
+    }
+
+    @Test
+    public void maxBelowOneMillisecondDoesNotRemoveInitialDelay() {
+        for (long maxNanos : new long[] {0, 500_000}) {
+            Backoff backoff = new BackoffBuilder()
+                    .setInitialTime(100, TimeUnit.MILLISECONDS)
+                    .setMax(maxNanos, TimeUnit.NANOSECONDS)
+                    .create();
+            assertEquals(backoff.next(), 100);
+            assertEquals(backoff.next(), 100);
+        }
+    }
+
+    @Test
     public void mandatoryStopTest() {
         Clock mockClock = Mockito.mock(Clock.class);
 
