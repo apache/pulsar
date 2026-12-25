@@ -4175,6 +4175,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             cursorPropertiesSnapshot = this.cursorProperties;
         }
         final long lastActiveToPersist = lastActive;
+        // A close waits for a write that is in progress, and its own write then needs the version that this one leaves.
+        // Nothing follows the closing write itself.
+        final boolean startedBeforeClose = !state.isClosed();
 
         // When closing we store the last mark-delete position in the z-node itself, so we won't need the cursor ledger,
         // hence we write it as -1. The cursor ledger is deleted once the z-node write is confirmed.
@@ -4213,7 +4216,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                                 @Override
                                                 public void operationComplete(ManagedCursorInfo info, Stat stat) {
                                                     if (ledger.mlOwnershipChecker != null
-                                                            || (isWrittenByThisCursor(info) && !state.isClosed())) {
+                                                            || (startedBeforeClose && isWrittenByThisCursor(info))) {
                                                         updateCursorLedgerStat(info, stat, lastCursorLedgerStat);
                                                     }
                                                     // fail the top level call so that the caller can retry

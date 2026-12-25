@@ -6691,6 +6691,78 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testCloseDuringConflictingFallbackWriteWithoutOwnershipCheckerPersistsThePosition() throws Exception {
+        String ledgerName = "cursor_close_during_conflicting_fallback_write";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 2);
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        failNextRead.set(true);
+        failNextPut.set(true);
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write response was lost");
+        assertThat(committed.get()).as("the publication committed before its response failed").isNotNull();
+
+        // The fallback write conflicts, and the cursor closes before it has read the stored record.
+        CountDownLatch readStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            readStarted.countDown();
+            return releaseRead.thenCompose(ignored -> real);
+        }).when(spyStore).get(eq(path));
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        CompletableFuture<Void> acknowledgment = new CompletableFuture<>();
+        cursor.asyncMarkDelete(positions.get(1), new AsyncCallbacks.MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object context) {
+                acknowledgment.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException error, Object context) {
+                acknowledgment.completeExceptionally(error);
+            }
+        }, null);
+        assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the conflicting write must read the stored record");
+        CompletableFuture<Void> closing = new CompletableFuture<>();
+        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object context) {
+                closing.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException error, Object context) {
+                closing.completeExceptionally(error);
+            }
+        }, null);
+        releaseRead.complete(null);
+
+        assertThat(acknowledgment).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+        // The closing write waits for the fallback write, so it uses the refreshed version.
+        assertThat(closing).succeedsWithin(5, TimeUnit.SECONDS);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(positions.get(1));
+    }
+
+    @Test(timeOut = 20000)
     public void testNewCursorWithoutOwnershipCheckerPublishesAfterItsWriteHasAnUnknownResult() throws Exception {
         String ledgerName = "new_cursor_own_write_unknown_result";
         String cursorName = "c1";
