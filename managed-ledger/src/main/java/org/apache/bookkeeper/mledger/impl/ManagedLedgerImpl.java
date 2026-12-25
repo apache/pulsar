@@ -2534,9 +2534,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (lh != null) {
                 log.warn().attr("rc", rc)
                         .attr("ledgerId", lh != null ? lh.getId() : -1)
-                        .log("Ledger create completed after the managed ledger is closed,"
-                                + " so just close this ledger handle");
-                lh.closeAsync();
+                        .log("Ledger create completed after the managed ledger is closed, deleting the ledger");
+                // The ledger was not added to the ledgers list, so nothing else would delete it
+                discardUnpublishedLedger(lh);
             }
             return;
         }
