@@ -165,15 +165,12 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         }
         // set resourcegroup in namespace
         admin.namespaces().setNamespaceResourceGroup(testNameSpace, "test-resourcegroup-three");
-        // try deleting the resourcegroup, should fail
-        try {
-            resourcegroups.deleteResourceGroup("test-resourcegroup-three");
-        } catch (RestException e) {
-            //Ok
-        }
+        PulsarAdminException.ConflictException error = expectThrows(PulsarAdminException.ConflictException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three"));
+        assertEquals(error.getStatusCode(), 409);
         // remove resourcegroup from namespace
         admin.namespaces().removeNamespaceResourceGroup(testNameSpace);
-        resourcegroups.deleteResourceGroup("test-resourcegroup-three");
+        admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
 
     }
 
