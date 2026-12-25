@@ -61,14 +61,19 @@ public class ResourceUsageTransportManagerInvalidIntervalTest extends MockedPuls
 
     @Test
     public void testNonPositiveStoredInterval() throws Exception {
-        for (int interval : new int[] {0, -1}) {
-            conf.setResourceUsageTransportPublishIntervalInSecs(interval);
-            ResourceUsageTopicTransportManager mgr = new ResourceUsageTopicTransportManager(pulsar);
-            try {
-                assertFreshReportAccepted(mgr);
-            } finally {
-                mgr.close();
+        int originalInterval = conf.getResourceUsageTransportPublishIntervalInSecs();
+        try {
+            for (int interval : new int[] {0, -1}) {
+                conf.setResourceUsageTransportPublishIntervalInSecs(interval);
+                ResourceUsageTopicTransportManager mgr = new ResourceUsageTopicTransportManager(pulsar);
+                try {
+                    assertFreshReportAccepted(mgr);
+                } finally {
+                    mgr.close();
+                }
             }
+        } finally {
+            conf.setResourceUsageTransportPublishIntervalInSecs(originalInterval);
         }
     }
 
