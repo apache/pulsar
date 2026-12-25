@@ -1153,7 +1153,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         log.info("Subscribing to topic");
 
         long requestId = client.newRequestId();
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             acknowledgmentsGroupingTracker.flushAndClean();
         }
 
@@ -1410,9 +1410,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         currentMessageQueue.forEach(this::discardIncomingMessage);
 
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        MessageIdAdv seekMessageId = this.seekMessageId;
 
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             if (updateStartMessageId) {
                 startMessageId = seekMessageId;
             }
@@ -1489,7 +1488,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> closeAsync() {
-        return closeAsync(true);
+        CompletableFuture<Void> closeFuture = closeAsync(true);
+        // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection, which a
+        // closed consumer never makes. Complete it outside the consumer's lock, since this runs the application's
+        // callbacks. Closing a child consumer directly does not need this: its seek never waits for a reconnection.
+        CompletableFuture<Void> seekFuture = this.seekFuture;
+        if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
+            seekFuture.complete(null);
+        }
+        return closeFuture;
     }
 
     // A parent retaining another child with this schema owns its eventual close.
@@ -1975,12 +1982,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             }
 
-            // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
-                // We need to discard entries that were prior to startMessageId
-                log.debug().attr("startMessageId", startMessageId)
-                        .log("Ignoring message from before the startMessageId");
-
+            if (isEntryBeforeStart(msgId)) {
                 uncompressedPayload.release();
                 // This message is dropped instead of being delivered to the application, so its
                 // outstanding flow-control permit is never returned via messageProcessed(). Refund
@@ -2487,6 +2489,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 ackSetInMessageId.andNot(compactedOutIndexes);
             }
         }
+    }
+
+    /**
+     * Whether an entry that is delivered as a single message has to be discarded because it is prior to
+     * {@link #startMessageId}.
+     */
+    boolean isEntryBeforeStart(MessageIdImpl messageId) {
+        // If the topic is non-persistent, we should not ignore any messages.
+        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
+            log.debug().attr("startMessageId", startMessageId)
+                    .log("Ignoring message from before the startMessageId");
+            return true;
+        }
+        return false;
     }
 
     private boolean isPriorEntryIndex(long idx) {
@@ -3634,7 +3650,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.PENDING)) {
             final String message = String.format(
                     "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
                     topic, subscription, seekBy);
@@ -3700,8 +3716,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
                           boolean byTimestamp, String seekBy) {
-        MessageIdAdv originSeekMessageId = seekMessageId;
+        // Set the position before the status: a reconnection that sees the seek as sent subscribes at this position.
         seekMessageId = seekId;
+        seekStatus.set(SeekStatus.IN_PROGRESS);
         log.info().attr("seekBy", seekBy)
                 .log("Seeking subscription to");
 
@@ -3724,7 +3741,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             CompletableFuture<Void> future = null;
             synchronized (this) {
-                if (!hasParentConsumer && cnx() == null) {
+                if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
                     // It's during reconnection, complete the seek future after connection is established
                     seekStatus.set(SeekStatus.COMPLETED);
                 } else {
@@ -3737,7 +3754,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 future.complete(null);
             }
         }).exceptionally(e -> {
-            seekMessageId = originSeekMessageId;
             hasSoughtByTimestamp = originalHasSoughtByTimestamp;
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
@@ -3752,9 +3768,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void failSeek(Throwable throwable) {
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+        if (seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.NOT_STARTED)
+                || seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
             seekFuture.completeExceptionally(throwable);
         }
+    }
+
+    /**
+     * Whether the broker may have moved the subscription to {@link #seekMessageId}. Until the seek is sent, the
+     * consumer is still at its previous position.
+     */
+    private boolean isSeekSent() {
+        SeekStatus status = seekStatus.get();
+        return status == SeekStatus.IN_PROGRESS || status == SeekStatus.COMPLETED;
     }
 
     long getSeekCount() {
@@ -4628,7 +4654,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     enum SeekStatus {
         NOT_STARTED,
+        // Waiting for a connection, the seek command has not been sent
+        PENDING,
+        // The seek command has been sent
         IN_PROGRESS,
+        // The seek succeeded while the consumer was disconnected
         COMPLETED
     }
 

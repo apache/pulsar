@@ -53,6 +53,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private ConsumerImpl<?> consumer;
     private int redeliveryCount;
     private BitSet ackSetInMessageId;
+    private boolean ackSetSizedByProcessor;
     private DiscardedBatchIndexes discardedBatchIndexes;
     private BitSet compactedOutIndexes;
     private BitSetRecyclable ackBitSet;
@@ -100,6 +101,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         redeliveryCount = 0;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         ackSetInMessageId = null;
+        ackSetSizedByProcessor = false;
         discardedBatchIndexes = null;
         compactedOutIndexes = null;
         if (ackBitSet != null) {
@@ -125,7 +127,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     }
 
     int getUnackedMessageCount() {
-        return ackSetInMessageId.cardinality();
+        // The broker counts all indexes of the ack set it sent, also those beyond the number in the metadata.
+        return ackBitSet != null ? ackBitSet.cardinality() : ackSetInMessageId.cardinality();
     }
 
     BitSet getAckSetInMessageId() {
@@ -154,6 +157,17 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                                        MessagePayload payload,
                                        boolean containMetadata,
                                        Schema<T> schema) {
+        if (!ackSetSizedByProcessor) {
+            // All message ids of the entry share this ack set. It must cover the number of messages that the processor
+            // reports, because the metadata only has the right number for the Pulsar format. It can be changed in place
+            // here because no message id refers to it yet.
+            ackSetInMessageId.clear();
+            ackSetInMessageId.set(0, numMessages);
+            if (ackBitSet != null) {
+                ackSetInMessageId.and(BitSet.valueOf(ackBitSet.toLongArray()));
+            }
+            ackSetSizedByProcessor = true;
+        }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
             final Message<T> message = consumer.newSingleMessage(index,
@@ -185,6 +199,9 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
 
     @Override
     public <T> Message<T> asSingleMessage(MessagePayload payload, Schema<T> schema) {
+        if (consumer.isEntryBeforeStart(messageId)) {
+            return null;
+        }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
             return consumer.newMessage(messageId, brokerEntryMetadata,
