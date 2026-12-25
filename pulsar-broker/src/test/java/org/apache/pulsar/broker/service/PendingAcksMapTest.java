@@ -31,10 +31,80 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Random;
+import java.util.TreeMap;
 import org.testng.annotations.Test;
 
 public class PendingAcksMapTest {
+
+    @Test
+    public void mixedOperationsAgreeWithPendingAckModel() {
+        record Key(long ledger, long entry) { }
+        record Ack(Key key, int remaining, int hash) { }
+
+        Comparator<Key> order = Comparator.comparingLong(Key::ledger).thenComparingLong(Key::entry);
+        long[] ledgers = {0, 1, 2, 1L << 32, (1L << 32) + 1};
+        long[] entries = {0, 1, 2, 63, 64, 65, (1L << 32) - 1, 1L << 32, Long.MAX_VALUE};
+        Consumer consumer = createMockConsumer("model");
+        for (long seed : new long[]{1L, 42L, 0x5eedL, 20261226L}) {
+            Random random = new Random(seed);
+            PendingAcksMap acks = new PendingAcksMap(consumer, () -> null, () -> null);
+            TreeMap<Key, Ack> model = new TreeMap<>(order);
+            for (int step = 0; step < 1000; step++) {
+                Key key = new Key(ledgers[random.nextInt(ledgers.length)], entries[random.nextInt(entries.length)]);
+                if (!model.isEmpty() && random.nextInt(3) == 0) {
+                    key = random.nextBoolean() ? model.firstKey() : model.lastKey();
+                }
+                long ledger = key.ledger();
+                long entry = key.entry();
+                int operation = random.nextInt(10);
+                String context = "seed=" + seed + ", step=" + step + ", operation=" + operation + ", key=" + key;
+                Ack before = model.get(key);
+                switch (operation) {
+                    case 0, 1, 2, 3, 4 -> {
+                        int remaining = 1 + random.nextInt(8);
+                        int hash = 1 + random.nextInt(4);
+                        int replaced = acks.addPendingAckAndGetReplaced(ledger, entry, remaining, hash);
+                        assertEquals(replaced, before == null ? PendingAcksMap.PENDING_ACK_NOT_FOUND
+                                : before.remaining(), context);
+                        model.put(key, new Ack(key, remaining, hash));
+                    }
+                    case 5, 6 -> {
+                        int delta = 1 + random.nextInt(8);
+                        boolean valid = before != null && delta <= before.remaining();
+                        assertEquals(acks.updateRemainingUnacked(ledger, entry, delta), valid, context);
+                        if (valid) {
+                            model.put(key, new Ack(key, before.remaining() - delta, before.hash()));
+                        }
+                    }
+                    case 7 -> assertEquals(acks.remove(ledger, entry), model.remove(key) != null, context);
+                    case 8, 9 -> {
+                        List<Ack> removed = new ArrayList<>();
+                        acks.removeAllUpTo(ledger, entry, (l, e, n, h) -> removed.add(new Ack(new Key(l, e), n, h)));
+                        assertEquals(removed, new ArrayList<>(model.headMap(key, true).values()), context);
+                        model.headMap(key, true).clear();
+                    }
+                    default -> throw new AssertionError(context);
+                }
+                List<Ack> actual = new ArrayList<>();
+                acks.forEach((l, e, n, h) -> actual.add(new Ack(new Key(l, e), n, h)));
+                assertEquals(acks.size(), (long) model.size(), context);
+                assertEquals(actual, new ArrayList<>(model.values()), context);
+                Ack after = model.get(key);
+                assertEquals(acks.contains(ledger, entry), after != null, context);
+                assertEquals(acks.getRemainingUnacked(ledger, entry),
+                        after == null ? PendingAcksMap.PENDING_ACK_NOT_FOUND : after.remaining(), context);
+            }
+            List<Ack> closed = new ArrayList<>();
+            acks.forEachAndClose((l, e, n, h) -> closed.add(new Ack(new Key(l, e), n, h)));
+            assertEquals(closed, new ArrayList<>(model.values()), "close, seed=" + seed);
+            assertEquals(acks.size(), 0L);
+            assertFalse(acks.addPendingAckIfAllowed(0, 1, 1, 1));
+        }
+    }
+
     @Test
     public void addPendingAckIfAllowed_AddsAckWhenAllowed() {
         Consumer consumer = createMockConsumer("consumer1");
