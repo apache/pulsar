@@ -1133,8 +1133,11 @@ public class FunctionConfigUtils {
         if (newConfig.getRuntime() != null && !newConfig.getRuntime().equals(existingConfig.getRuntime())) {
             throw new IllegalArgumentException("Runtime cannot be altered");
         }
+        // inferMissingArguments always stores autoAck as false for a windowed function, whatever it is set to, because
+        // the windowing framework does the acknowledging. Another value changes nothing, so keep the existing one.
         @SuppressWarnings("deprecation")
-        boolean autoAckChanged = newConfig.getAutoAck() != null
+        boolean autoAckChanged = existingConfig.getWindowConfig() == null
+                && newConfig.getAutoAck() != null
                 && !newConfig.getAutoAck().equals(existingConfig.getAutoAck());
         if (autoAckChanged) {
             throw new IllegalArgumentException("AutoAck cannot be altered");
