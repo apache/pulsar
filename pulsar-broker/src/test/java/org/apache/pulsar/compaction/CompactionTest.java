@@ -1352,24 +1352,27 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
             .readCompacted(true).subscribe().close();
 
-        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
-                .addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader())
+        ProducerBuilder<byte[]> builder = pulsarClient.newProducer().topic(topic)
                 .maxPendingMessages(3)
+                .blockIfQueueFull(true)
                 .enableBatching(true)
                 .batchingMaxMessages(3)
-                .batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
-            producer.newMessage()
-                    .key("key1")
-                    .value("my-message-1".getBytes())
-                    .sendAsync();
-            producer.newMessage()
-                    .key("key2")
-                    .value("my-message-2".getBytes())
-                    .sendAsync();
-            producer.newMessage()
-                    .key("key2")
-                    .value("my-message-3".getBytes())
-                    .send();
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS);
+        try (Producer<byte[]> producer = builder.create()) {
+            for (int i = 0; i < 3; i++) {
+                producer.newMessage().key("A").value(("plain-" + i).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            }
+            producer.flush();
+        }
+        try (Producer<byte[]> producer = builder.addEncryptionKey("client-ecdsa.pem")
+                .cryptoKeyReader(new EncKeyReader()).create()) {
+            // The first two batches start with the same key, and the last batch starts with no key.
+            String[] keys = {"A", "B", "C", "A", "A", "A", null, "D", "E"};
+            for (int i = 0; i < keys.length; i++) {
+                producer.newMessage().key(keys[i]).value(("encrypted-" + i).getBytes(StandardCharsets.UTF_8))
+                        .sendAsync();
+            }
+            producer.flush();
         }
 
         // compact the topic
@@ -1377,26 +1380,11 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
                 .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
-                .readCompacted(true).subscribe()){
-            Message<byte[]> message1 = consumer.receive();
-            assertEquals(message1.getKey(), "key1");
-            assertEquals(new String(message1.getData()), "my-message-1");
-
-            if (getCompactor() instanceof StrategicTwoPhaseCompactor) {
-                Message<byte[]> message3 = consumer.receive();
-                assertEquals(message3.getKey(), "key2");
-                assertEquals(new String(message3.getData()), "my-message-3");
-            } else {
-                // with encryption, all messages are passed through compaction as it doesn't
-                // have the keys to decrypt the batch payload
-                Message<byte[]> message2 = consumer.receive();
-                assertEquals(message2.getKey(), "key2");
-                assertEquals(new String(message2.getData()), "my-message-2");
-
-                Message<byte[]> message3 = consumer.receive();
-                assertEquals(message3.getKey(), "key2");
-                assertEquals(new String(message3.getData()), "my-message-3");
-            }
+                .readCompacted(true).subscribe()) {
+            assertThat(receiveUntilMarker(consumer))
+                    .extracting(message -> new String(message.getData(), StandardCharsets.UTF_8))
+                    .containsExactly("plain-2", "encrypted-0", "encrypted-1", "encrypted-2", "encrypted-3",
+                            "encrypted-4", "encrypted-5", "encrypted-6", "encrypted-7", "encrypted-8");
         }
     }
 

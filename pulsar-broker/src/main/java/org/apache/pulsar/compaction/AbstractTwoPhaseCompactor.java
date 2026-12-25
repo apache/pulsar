@@ -158,9 +158,10 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           deletedMessage = true;
         } else if (RawBatchConverter.isReadableBatch(metadata)) {
           deletedMessage = compactBatchMessage(reader.getTopic(), latestForKey, m, metadata, id);
-        } else {
+        } else if (!metadata.hasNumMessagesInBatch()) {
           deletedMessage = compactMessage(reader.getTopic(), latestForKey, m, metadata, id);
         }
+        // Keep encrypted batches in the compaction range without indexing their first key.
         MessageId first = firstMessageId.orElse(deletedMessage ? null : id);
         MessageId to = deletedMessage ? toMessageId.orElse(null) : id;
         if (id.compareTo(lastMessageId) == 0) {
@@ -316,6 +317,8 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
                     .log("Error decoding batch for message . Whole batch will be included in output");
             messageToAdd = Optional.of(m);
           }
+        } else if (metadata.hasNumMessagesInBatch()) {
+          messageToAdd = Optional.of(m);
         } else {
           Pair<String, Integer> keyAndSize = extractKeyAndSize(m, metadata);
           MessageId msg;
