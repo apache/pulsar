@@ -770,7 +770,7 @@ public class PerformanceProducer extends PerformanceTopicListArguments{
         if (this.isEnableTransaction) {
             totalTxnSuccess = totalEndTxnOpSuccessNum.sum();
             totalTxnFail = totalEndTxnOpFailNum.sum();
-            rateOpenTxn = elapsed / (totalTxnFail + totalTxnSuccess);
+            rateOpenTxn = (totalTxnSuccess + totalTxnFail) / elapsed;
             numTransactionOpenFailed = totalNumTxnOpenTxnFail.sum();
             numTransactionOpenSuccess = totalNumTxnOpenTxnSuccess.sum();
             log.info("--- Transaction : {} transaction end successfully --- {} transaction end failed "
