@@ -79,6 +79,10 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
 
     @Override
     public DelayedDeliveryTracker newTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+        // A non-durable cursor loses the only references to snapshot ledgers when it closes.
+        if (!dispatcher.getCursor().isDurable()) {
+            return newInMemoryTracker(dispatcher);
+        }
         String topicName = dispatcher.getTopic().getName();
         String subscriptionName = dispatcher.getSubscription().getName();
         BrokerService brokerService = dispatcher.getTopic().getBrokerService();
@@ -90,10 +94,15 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
             log.warn("Failed to recover BucketDelayedDeliveryTracker, fallback to InMemoryDelayedDeliveryTracker."
                     + " topic {}, subscription {}", topicName, subscriptionName, ex);
             // If failed to create BucketDelayedDeliveryTracker, fallback to InMemoryDelayedDeliveryTracker
-            brokerService.initializeFallbackDelayedDeliveryTrackerFactory();
-            tracker = brokerService.getFallbackDelayedDeliveryTrackerFactory().newTracker(dispatcher);
+            tracker = newInMemoryTracker(dispatcher);
         }
         return tracker;
+    }
+
+    private DelayedDeliveryTracker newInMemoryTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+        BrokerService brokerService = dispatcher.getTopic().getBrokerService();
+        brokerService.initializeFallbackDelayedDeliveryTrackerFactory();
+        return brokerService.getFallbackDelayedDeliveryTrackerFactory().newTracker(dispatcher);
     }
 
     @VisibleForTesting
