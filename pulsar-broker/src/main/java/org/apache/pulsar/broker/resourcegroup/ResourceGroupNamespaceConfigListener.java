@@ -122,6 +122,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
             }
             if (current != null && !policy.resource_group_name.equals(current.resourceGroupName)) {
                 delete = true;
+                add = true;
             }
         }
         try {
