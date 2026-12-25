@@ -21,6 +21,7 @@ package org.apache.pulsar.common.policies.data;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PublisherStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
@@ -29,6 +30,38 @@ import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.testng.annotations.Test;
 
 public class PartitionedTopicStatsTest {
+
+    private static TopicStatsImpl partitionWithConsumer(String name, int unackedMessages, boolean blocked) {
+        ConsumerStatsImpl consumer = new ConsumerStatsImpl();
+        consumer.consumerName = name;
+        consumer.unackedMessages = unackedMessages;
+        consumer.blockedConsumerOnUnackedMsgs = blocked;
+        SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+        subscription.consumers.add(consumer);
+        TopicStatsImpl partition = new TopicStatsImpl();
+        partition.subscriptions.put("sub", subscription);
+        return partition;
+    }
+
+    @Test
+    public void testConsumerChunkedMessageRateAndByteCountersAcrossPartitions() {
+        TopicStatsImpl first = partitionWithConsumer("c", 0, false);
+        first.subscriptions.get("sub").consumers.get(0).chunkedMessageRate = 0.25;
+        first.bytesOutInternalCounter = 10;
+        first.systemTopicBytesInCounter = 20;
+        TopicStatsImpl second = partitionWithConsumer("c", 0, false);
+        second.subscriptions.get("sub").consumers.get(0).chunkedMessageRate = 0.5;
+        second.bytesOutInternalCounter = 30;
+        second.systemTopicBytesInCounter = 40;
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        aggregate.add(second);
+
+        assertEquals(aggregate.subscriptions.get("sub").consumers.get(0).chunkedMessageRate, 0.75);
+        assertEquals(aggregate.bytesOutInternalCounter, 40L);
+        assertEquals(aggregate.systemTopicBytesInCounter, 60L);
+    }
 
     @Test
     public void testMsgChunkPublishedAcrossPartitions() {
@@ -52,6 +85,8 @@ public class PartitionedTopicStatsTest {
         partitionedTopicStats.msgThroughputIn = 1;
         partitionedTopicStats.msgRateOut = 1;
         partitionedTopicStats.msgThroughputOut = 1;
+        partitionedTopicStats.bytesOutInternalCounter = 1;
+        partitionedTopicStats.systemTopicBytesInCounter = 1;
         partitionedTopicStats.averageMsgSize = 1;
         partitionedTopicStats.msgChunkPublished = true;
         partitionedTopicStats.storageSize = 1;
@@ -65,6 +100,8 @@ public class PartitionedTopicStatsTest {
         assertEquals(partitionedTopicStats.msgThroughputIn, 0.0);
         assertEquals(partitionedTopicStats.msgRateOut, 0.0);
         assertEquals(partitionedTopicStats.msgThroughputOut, 0.0);
+        assertEquals(partitionedTopicStats.bytesOutInternalCounter, 0L);
+        assertEquals(partitionedTopicStats.systemTopicBytesInCounter, 0L);
         assertEquals(partitionedTopicStats.averageMsgSize, 0.0);
         assertFalse(partitionedTopicStats.isMsgChunkPublished());
         assertEquals(partitionedTopicStats.storageSize, 0);
