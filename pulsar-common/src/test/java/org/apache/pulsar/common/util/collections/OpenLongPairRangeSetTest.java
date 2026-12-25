@@ -89,6 +89,37 @@ public class OpenLongPairRangeSetTest {
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, -1), new LongPair(2, 10))));
     }
 
+    @DataProvider
+    public Object[][] rangesStartingAtZero() {
+        LongPair upper = new LongPair(1, 5);
+        return new Object[][] {
+                {Range.closed(new LongPair(1, -1), upper)},
+                {Range.atMost(upper)}
+        };
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testAddRangeStartingAtZero(Range<LongPair> range) {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertOnlyRange(set, Range.openClosed(new LongPair(1, -1), new LongPair(1, 5)));
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testConcurrentAddRangeStartingAtZero(Range<LongPair> range) {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertOnlyRange(set, Range.openClosed(new LongPair(1, -1), new LongPair(1, 5)));
+    }
+
+    private static void assertOnlyRange(LongPairRangeSet<LongPair> set, Range<LongPair> expected) {
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.size(), 1);
+        assertEquals(set.firstRange(), expected);
+        assertEquals(set.lastRange(), expected);
+        assertEquals(set.span(), expected);
+    }
+
     @Test
     public void testAddCompareCompareWithGuava() {
         OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
