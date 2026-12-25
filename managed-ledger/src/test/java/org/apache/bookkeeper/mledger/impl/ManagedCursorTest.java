@@ -2109,6 +2109,37 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertRecoveredCheckpoint(ledger, first, add ? withFlag : withoutFlag);
     }
 
+    @Test(dataProvider = "markDeletePropertyEdits", timeOut = 20000)
+    public void testFlushPersistsPropertyEditsWithoutNewAck(boolean add) throws Exception {
+        ManagedLedger ledger = factory.open("edit-without-ack", defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = ledger.addEntry(new byte[] {1});
+        ledger.addEntry(new byte[] {2});
+        Map<String, Long> withoutFlag = Map.of("version", 1L);
+        Map<String, Long> withFlag = Map.of("version", 1L, "flag", 1L);
+        cursor.markDelete(first, add ? withoutFlag : withFlag);
+
+        assertThat(add ? cursor.putProperty("flag", 1L) : cursor.removeProperty("flag")).isTrue();
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> cursor.inProgressMarkDeletePersistPosition == null);
+        assertThat(cursor.isDirty()).isFalse();
+        assertRecoveredCheckpoint(ledger, first, add ? withFlag : withoutFlag);
+    }
+
+    @Test(timeOut = 20000)
+    public void testUnchangedPropertiesDoNotMakeCursorDirty() throws Exception {
+        ManagedLedger ledger = factory.open("edit-without-change", defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        cursor.markDelete(ledger.addEntry(new byte[] {1}), Map.of("flag", 1L));
+
+        // The broker sets the property of a replicated subscription again each time it loads the topic.
+        // This must not cost a cursor ledger write.
+        assertThat(cursor.putProperty("flag", 1L)).isTrue();
+        assertThat(cursor.removeProperty("missing")).isTrue();
+        assertThat(cursor.isDirty()).isFalse();
+        assertThat(cursor.getProperties()).isEqualTo(Map.of("flag", 1L));
+    }
+
     private ManagedLedgerImpl openLedgerForFlushDuringRollover(String name, double throttle) throws Exception {
         ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(throttle);
         config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
