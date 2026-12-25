@@ -535,6 +535,33 @@ public class FunctionConfigUtilsTest {
         FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
     }
 
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testMergeAutoAckForWindowFunction() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setClassName(WordCountWindowFunction.class.getName());
+        functionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+        functionConfig.setAutoAck(true);
+        // the worker infers the missing arguments before it stores the function
+        FunctionConfigUtils.inferMissingArguments(functionConfig, false);
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        // the registered value, the stored value, and an update that omits the field
+        for (Boolean testcase : Arrays.asList(true, false, null)) {
+            FunctionConfig newFunctionConfig = createUpdatedFunctionConfig("autoAck", testcase);
+            newFunctionConfig.setClassName(WordCountWindowFunction.class.getName());
+            newFunctionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+            newFunctionConfig.setParallelism(2);
+            FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newFunctionConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getAutoAck(), existingConfig.getAutoAck());
+            FunctionConfigUtils.inferMissingArguments(mergedConfig, false);
+            assertFalse(FunctionConfigUtils.convert(mergedConfig).isAutoAck());
+        }
+    }
+
     @Test
     public void testMergeDifferentMaxMessageRetries() {
         FunctionConfig functionConfig = createFunctionConfig();
