@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -105,6 +106,7 @@ import org.apache.pulsar.functions.sink.PulsarSinkConfig;
 import org.apache.pulsar.functions.sink.PulsarSinkDisable;
 import org.apache.pulsar.functions.source.MultiConsumerPulsarSource;
 import org.apache.pulsar.functions.source.MultiConsumerPulsarSourceConfig;
+import org.apache.pulsar.functions.source.PulsarRecord;
 import org.apache.pulsar.functions.source.PulsarSource;
 import org.apache.pulsar.functions.source.PulsarSourceConfig;
 import org.apache.pulsar.functions.source.SingleConsumerPulsarSource;
@@ -388,8 +390,15 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             Consumer<Throwable> asyncErrorHandler = throwable -> currentThread.interrupt();
             AsyncResultConsumer asyncResultConsumer = this::handleResult;
 
+            Semaphore pending = new Semaphore(instanceConfig.getMaxPendingAsyncRequests());
             while (!stopRequested) {
                 currentRecord = readInput();
+                // Deferred publishes have not reached the producer's pending message limit yet.
+                if (currentRecord instanceof PulsarRecord<?> input && input.getCompletion() != null
+                        && sink instanceof PulsarSink) {
+                    pending.acquire();
+                    input.getCompletion().whenComplete((ignored, error) -> pending.release());
+                }
 
                 // increment number of records received from source
                 stats.incrTotalReceived();

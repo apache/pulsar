@@ -168,11 +168,15 @@ class PythonInstance(object):
   def actual_execution(self):
     Log.debug("Started Thread for executing the function")
 
+    failed = False
     while True:
       try:
         msg = self.queue.get(True)
         if isinstance(msg, InternalQuitMessage):
           break
+        if failed:
+          # Drain the listener queue until join() posts the quit message. Leave inputs for replay.
+          continue
         Log.debug("Got a message from topic %s" % msg.topic)
         input_object = msg.message.value()
         if not msg.use_schema:
@@ -203,6 +207,8 @@ class PythonInstance(object):
         except Exception as e:
           Log.exception("Exception while executing user method")
           self.stats.incr_total_user_exceptions(e)
+          if self.effectively_once:
+            raise
           # If function throws exception then send neg ack for input message back to broker
           msg.consumer.negative_acknowledge(msg.message)
 
@@ -216,12 +222,15 @@ class PythonInstance(object):
       except Exception as e:
         Log.error("Uncaught exception in Python instance: %s" % e);
         self.stats.incr_total_sys_exceptions(e)
-        if msg:
+        if self.effectively_once:
+          failed = True
+          os.kill(os.getpid(), signal.SIGTERM)
+        elif msg:
           msg.consumer.negative_acknowledge(msg.message)
 
   def done_producing(self, consumer, orig_message, topic, result, sent_message):
     if result == pulsar.Result.Ok:
-      if self.auto_ack and self.atleast_once or self.effectively_once:
+      if self.auto_ack and self.atleast_once:
         consumer.acknowledge(orig_message)
     else:
       error_msg = "Failed to publish to topic [%s] with error [%s] with src message id [%s]" % (topic, result, orig_message.message_id())
@@ -257,16 +266,18 @@ class PythonInstance(object):
       if self.output_schema == DEFAULT_SCHEMA:
         output_object = self.output_serde.serialize(output)
 
+      if self.effectively_once and output_object is None:
+        raise ValueError("Serializer returned None for a non-empty function result")
       if output_object is not None:
         props = {}
         if self.instance_config.function_details.sink.forwardSourceMessageProperty:
           props = msg.message.properties()
         props.update({"__pfn_input_topic__" : str(msg.topic), "__pfn_input_msg_id__" : base64ify(msg.message.message_id().serialize())})
         if self.effectively_once:
-          self.producer.send_async(output_object,
-                                   partial(self.done_producing, msg.consumer, msg.message, self.producer.topic()),
-                                   properties=props,
-                                   sequence_id=self.contextimpl.get_message_sequence_id())
+          # Do not advance the producer sequence or acknowledge a later None result before this send succeeds.
+          self.producer.send(output_object, properties=props,
+                             sequence_id=self.contextimpl.get_message_sequence_id())
+          msg.consumer.acknowledge_cumulative(msg.message)
           Log.debug("Send message with sequence ID [%s] using the producer [%s] in effectively_once mode." %
                     (self.contextimpl.get_message_sequence_id(), self.producer.producer_name()))
         else:

@@ -31,7 +31,7 @@ sys.modules['bookkeeper.proto'] = Mock()
 sys.modules['bookkeeper.proto.stream_pb2'] = Mock()
 
 from contextimpl import ContextImpl
-from python_instance import PythonInstance, InstanceConfig
+from python_instance import PythonInstance, InstanceConfig, InternalQuitMessage
 from pulsar import Message
 
 import Function_pb2
@@ -121,6 +121,32 @@ class TestPropertiesForwarding(unittest.TestCase):
     instance.effectively_once = False
     
     return instance, mock_producer
+
+  @patch('python_instance.os.kill')
+  def test_effectively_once_publish_failure(self, kill):
+    instance, producer = self._setup_mock_instance(False)
+    instance.effectively_once = True
+    instance.contextimpl.get_message_partition_index.return_value = -1
+    instance.contextimpl.get_message_sequence_id.return_value = 7
+    instance.function_class = Mock()
+    instance.function_class.process.side_effect = ["result", None]
+    first, second = Mock(), Mock()
+    first.message.message_id().serialize.return_value = b'id'
+    instance.queue = Mock()
+    instance.queue.get.side_effect = [first, second, InternalQuitMessage(True)]
+    producer.send.side_effect = RuntimeError("publish failed")
+    instance.actual_execution()
+    kill.assert_called_once()
+    first.consumer.acknowledge_cumulative.assert_not_called()
+    second.consumer.acknowledge_cumulative.assert_not_called()
+
+    # Replay uses the original sequence id. A filtered input can now advance the cursor.
+    producer.send.side_effect = None
+    instance.process_result("result", first)
+    instance.process_result(None, second)
+    self.assertEqual([call[1]['sequence_id'] for call in producer.send.call_args_list], [7, 7])
+    first.consumer.acknowledge_cumulative.assert_called_once_with(first.message)
+    second.consumer.acknowledge_cumulative.assert_called_once_with(second.message)
 
   def test_forwards_properties(self):
     instance, mock_producer = self._setup_mock_instance(forward_property=True)

@@ -23,11 +23,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -231,9 +229,14 @@ public class PulsarSink<T> implements Sink<T> {
 
             // assign sequence id to output message for idempotent producing
             msg.sequenceId(record.getRecordSequence().get());
-            CompletableFuture<MessageId> future = msg.sendAsync();
-
-            future.thenAccept(messageId -> record.ack()).exceptionally(getPublishErrorHandler(record, true));
+            // A higher sequence id persisted first would cause deduplication to discard the replay.
+            Runnable publish = () -> msg.sendAsync().thenAccept(messageId -> record.ack())
+                    .exceptionally(getPublishErrorHandler(record, true));
+            if (record.getSourceRecord() instanceof PulsarRecord<?> input) {
+                input.runAfterPrevious(publish);
+            } else {
+                publish.run();
+            }
         }
     }
 
