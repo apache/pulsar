@@ -186,7 +186,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
                 consumerConf.getSubscriptionName(),
                 perTopicConsumerName(topicName),
                 ScalableConsumerType.STREAM,
-                /* createIfMissing= */ false);
+                /* createIfMissing= */ false, consumerConf.isReadCompacted());
 
         // Per-topic message sink: each delivered message arrives with its
         // single-topic positionVector (computed by ScalableStreamConsumer). Update

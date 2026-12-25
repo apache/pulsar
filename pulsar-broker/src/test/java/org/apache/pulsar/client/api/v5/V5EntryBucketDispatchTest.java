@@ -52,6 +52,30 @@ import org.testng.annotations.Test;
 public class V5EntryBucketDispatchTest extends V5ClientBaseTest {
 
     @Test
+    public void testReadCompactedTakeover() throws Exception {
+        String topic = newScalableTopic(1);
+        admin.scalableTopics().setAutoScalePolicy(topic,
+                AutoScalePolicyOverride.builder().enabled(false).build());
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        StreamConsumer<String> first = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic).subscriptionName("compacted").consumerName("a").readCompacted(true).subscribe();
+        @Cleanup
+        StreamConsumer<String> second = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic).subscriptionName("compacted").consumerName("b").readCompacted(true).subscribe();
+
+        producer.newMessage().key("k").value("before").send();
+        Message<String> message = first.receive(Duration.ofSeconds(5));
+        assertEquals(message.value(), "before");
+        first.acknowledgeCumulative(message.id());
+        assertNull(second.receive(Duration.ofMillis(300)));
+        first.close();
+        producer.newMessage().key("k").value("after").send();
+        assertEquals(second.receive(Duration.ofSeconds(10)).value(), "after");
+    }
+
+    @Test
     public void testBucketedSegmentPreservesPerKeyOrderAndDeliversAll() throws Exception {
         String topic = newScalableTopic(1);
 

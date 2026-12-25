@@ -80,6 +80,7 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
      *  (multi-topic) consumers set this false so a deleted topic isn't resurrected by a per-topic
      *  attach or reconnect. */
     private final boolean createIfMissing;
+    private final boolean readCompacted;
     private final Backoff reconnectBackoff;
 
     private final AtomicReference<List<ActiveSegment>> currentAssignment =
@@ -112,7 +113,7 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
                            String subscription,
                            String consumerName,
                            ScalableConsumerType consumerType) {
-        this(v4Client, topicName, subscription, consumerName, consumerType, true);
+        this(v4Client, topicName, subscription, consumerName, consumerType, true, false);
     }
 
     ScalableConsumerClient(PulsarClientImpl v4Client,
@@ -120,7 +121,8 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
                            String subscription,
                            String consumerName,
                            ScalableConsumerType consumerType,
-                           boolean createIfMissing) {
+                           boolean createIfMissing, boolean readCompacted) {
+        this.readCompacted = readCompacted;
         this.v4Client = v4Client;
         this.topicName = topicName;
         this.subscription = subscription;
@@ -237,7 +239,7 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
                                             subscription,
                                             consumerName,
                                             consumerId,
-                                            consumerType),
+                                            consumerType, readCompacted),
                                     requestId)
                             .whenComplete((assignment, ex) -> {
                                 if (ex != null) {

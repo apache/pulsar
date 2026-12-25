@@ -124,6 +124,9 @@ public interface StreamConsumerBuilder<T> {
     /**
      * Whether to read from the compacted topic (only latest value per key).
      *
+     * <p>While any consumer on the subscription reads compacted data, each segment is assigned
+     * to a single consumer. Extra consumers stay idle until a segment becomes available.
+     *
      * @param readCompacted {@code true} to read from the compacted topic
      * @return this builder instance for chaining
      */

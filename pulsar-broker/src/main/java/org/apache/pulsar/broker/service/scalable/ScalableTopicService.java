@@ -510,11 +510,17 @@ public class ScalableTopicService {
                                                                    String consumerName, long consumerId,
                                                                    ScalableConsumerType
                                                                            consumerType,
-                                                                   org.apache.pulsar.broker.service.TransportCnx cnx) {
+                                                                   TransportCnx cnx) {
+        return registerConsumer(topic, subscription, consumerName, consumerId, consumerType, cnx, false);
+    }
+
+    public CompletableFuture<ConsumerAssignment> registerConsumer(
+            TopicName topic, String subscription, String consumerName, long consumerId,
+            ScalableConsumerType consumerType, TransportCnx cnx, boolean readCompacted) {
         return getOrCreateController(topic)
                 .thenCompose(controller ->
                         controller.registerConsumer(subscription, consumerName, consumerId,
-                                consumerType, cnx));
+                                consumerType, cnx, readCompacted));
     }
 
     /**

@@ -1455,6 +1455,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final long consumerId = commandScalableTopicSubscribe.getConsumerId();
         final ScalableConsumerType consumerType =
                 commandScalableTopicSubscribe.getConsumerType();
+        final boolean readCompacted = commandScalableTopicSubscribe.isReadCompacted();
 
         log.debug().attr("topic", topicStr).attr("subscription", subscription)
                 .attr("consumerName", consumerName).attr("requestId", requestId)
@@ -1515,7 +1516,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     scalableConsumerRegistrations.put(consumerId, ref);
                     FutureUtil.completeAfter(registration, FutureUtil.supplySafely(() ->
                             registerScalableConsumer(scalableTopicService, topicName, subscription,
-                                    consumerName, consumerId, consumerType)));
+                                    consumerName, consumerId, consumerType, readCompacted)));
                     registration.whenCompleteAsync((assignment, ex) -> {
                         // Normally answered already, by the push of the consumer's assignment
                         // the coordinator makes while registering it.
@@ -1561,7 +1562,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     @VisibleForTesting
     protected CompletableFuture<ConsumerAssignment> registerScalableConsumer(
             ScalableTopicService scalableTopicService, TopicName topicName, String subscription,
-            String consumerName, long consumerId, ScalableConsumerType consumerType) {
+            String consumerName, long consumerId, ScalableConsumerType consumerType, boolean readCompacted) {
+        if (readCompacted) {
+            return scalableTopicService.registerConsumer(topicName, subscription, consumerName,
+                    consumerId, consumerType, this, true);
+        }
         return scalableTopicService.registerConsumer(topicName, subscription, consumerName,
                 consumerId, consumerType, this);
     }
