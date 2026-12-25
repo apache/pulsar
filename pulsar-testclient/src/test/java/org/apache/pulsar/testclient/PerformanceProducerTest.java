@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.testclient;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Range;
@@ -31,6 +32,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -72,6 +74,23 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         if (exitCode != 0) {
             fail("Unexpected JVM exit code " + exitCode);
         }
+    }
+
+    @Test(timeOut = 60000)
+    public void testProduceWithChunking() throws Exception {
+        String topic = "topic://" + myNamespace + "/test-" + UUID.randomUUID();
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        admin.scalableTopics().createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        PerformanceProducer args = new PerformanceProducer();
+        args.parse(new String[]{"--chunking", "-u", pulsar.getBrokerServiceUrl(), topic});
+        args.validate();
+
+        PerformanceProducerV5 perf = new PerformanceProducerV5(args);
+        try (var client = perf.createClient();
+             var producer = perf.createProducerBuilder(client, 0, topic).create()) {
+            producer.newMessage().value(new byte[conf.getMaxMessageSize() + 1]).send();
+        }
+        assertThat(admin.scalableTopics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog()).isEqualTo(2);
     }
 
     @Test(timeOut = 20000)
