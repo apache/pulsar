@@ -143,6 +143,7 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public void put(T e) {
+        Objects.requireNonNull(e);
         long stamp = tailLock.writeLock();
 
         boolean wasEmpty = false;

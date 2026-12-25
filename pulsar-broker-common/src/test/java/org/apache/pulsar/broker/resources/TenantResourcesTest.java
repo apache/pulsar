@@ -25,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.metadata.api.MetadataCache;
@@ -70,7 +71,8 @@ public class TenantResourcesTest {
 
             Throwable failure = resources.hasActiveNamespace(tenant)
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
-            assertThat(failure).isInstanceOf(AlreadyClosedException.class);
+            assertThat(failure).isInstanceOf(CompletionException.class)
+                    .hasCauseInstanceOf(AlreadyClosedException.class);
         }
     }
 }

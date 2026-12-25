@@ -30,7 +30,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -143,7 +145,8 @@ public class NamespaceResourcesTest {
             Throwable failure = resources
                     .runWithMarkDeleteAsync(topic, () -> CompletableFuture.completedFuture(null))
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
-            assertThat(failure).isInstanceOf(AlreadyClosedException.class);
+            assertThat(failure).isInstanceOf(CompletionException.class)
+                    .hasCauseInstanceOf(AlreadyClosedException.class);
         }
     }
 
@@ -155,11 +158,13 @@ public class NamespaceResourcesTest {
             long versionBeforeMark = store.get(PARTITIONED_TOPIC_PATH).get(5, TimeUnit.SECONDS)
                     .orElseThrow().getStat().getVersion();
 
+            var deleteFailure = new AtomicReference<Throwable>();
             Throwable failure = resources.runWithMarkDeleteAsync(PARTITIONED_TOPIC,
-                    () -> store.delete(PARTITIONED_TOPIC_PATH, Optional.of(versionBeforeMark)))
+                    () -> store.delete(PARTITIONED_TOPIC_PATH, Optional.of(versionBeforeMark))
+                            .whenComplete((ignored, error) -> deleteFailure.set(error)))
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
 
-            assertThat(failure).isInstanceOf(BadVersionException.class);
+            assertThat(failure).isSameAs(deleteFailure.get()).hasCauseInstanceOf(BadVersionException.class);
             assertThat(resources.getPartitionedTopicMetadataAsync(PARTITIONED_TOPIC, true).get(5, TimeUnit.SECONDS))
                     .as("the partitioned topic remains and its deletion mark is cleared")
                     .map(metadata -> metadata.deleted).contains(false);
@@ -174,15 +179,33 @@ public class NamespaceResourcesTest {
             long versionBeforeMark = store.get(PARTITIONED_TOPIC_PATH).get(5, TimeUnit.SECONDS)
                     .orElseThrow().getStat().getVersion();
 
+            var deleteFailure = new AtomicReference<Throwable>();
             Throwable failure = resources.runWithMarkDeleteAsync(PARTITIONED_TOPIC, () -> {
                 CompletableFuture<Void> delete = store.delete(PARTITIONED_TOPIC_PATH, Optional.of(versionBeforeMark));
                 // A competing deletion removes the marked node before rollback sees the version conflict.
-                return delete.exceptionallyCompose(error ->
-                        resources.deletePartitionedTopicAsync(PARTITIONED_TOPIC).thenCompose(ignored -> delete));
+                return delete.exceptionallyCompose(error -> {
+                    deleteFailure.set(error);
+                    return resources.deletePartitionedTopicAsync(PARTITIONED_TOPIC).thenCompose(ignored -> delete);
+                });
             }).handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
 
-            assertThat(failure).isInstanceOf(BadVersionException.class);
+            assertThat(failure).isSameAs(deleteFailure.get()).hasCauseInstanceOf(BadVersionException.class);
             assertThat(resources.partitionedTopicExists(PARTITIONED_TOPIC)).isFalse();
+        }
+    }
+
+    @Test
+    public void testDeletePreservesFailureWhenMetadataIsMissing() throws Exception {
+        try (MetadataStore store = newMemoryStore(); Closer caches = Closer.create()) {
+            PartitionedTopicResources resources = newNamespaceResources(store, caches).getPartitionedTopicResources();
+            // Without a deletion mark, the supplier's wrapper must survive the path that skips rollback.
+            var deleteFailure = new CompletionException(new AlreadyClosedException());
+
+            Throwable failure = resources.runWithMarkDeleteAsync(PARTITIONED_TOPIC,
+                    () -> CompletableFuture.failedFuture(deleteFailure))
+                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+
+            assertThat(failure).isSameAs(deleteFailure);
         }
     }
 
