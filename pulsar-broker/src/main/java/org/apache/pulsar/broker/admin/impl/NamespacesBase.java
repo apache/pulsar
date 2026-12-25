@@ -3018,12 +3018,9 @@ public abstract class NamespacesBase extends AdminResource {
         internalSetPolicies("resource_group_name", rgName);
     }
 
-    protected void internalScanOffloadedLedgers(OffloaderObjectsScannerUtils.ScannerResultSink sink)
+    protected void internalScanOffloadedLedgers(Policies policies, OffloaderObjectsScannerUtils.ScannerResultSink sink)
             throws Exception {
         log.info("internalScanOffloadedLedgers {}", namespaceName);
-        validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.READ);
-
-        Policies policies = getNamespacePolicies(namespaceName);
         OffloadPoliciesImpl nsLevelOffloadPolicies = (OffloadPoliciesImpl) policies.offload_policies;
         OffloadPoliciesImpl offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null,
                 OffloadPoliciesImpl.oldPoliciesCompatible(nsLevelOffloadPolicies, policies),
