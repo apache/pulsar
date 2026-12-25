@@ -630,6 +630,14 @@ public class ShadowTopicTest extends BrokerTestBase {
             assertThat(ledger.getLedgersInfo()).hasSize(2);
             assertThat(ledger.getCurrentLedger().getId()).isEqualTo(ledger.getLedgersInfo().lastKey());
         });
+
+        // A second reload replaces the empty ledger while the subscription is still behind.
+        long emptyLedgerId = ledger.getCurrentLedger().getId();
+        admin.topics().unload(source);
+        pulsar.getBrokerService().getTopicIfExists(source).get().orElseThrow();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(ledger.getCurrentLedger().getId()).isGreaterThan(emptyLedgerId));
+        assertThat(ledger.getLedgersInfo()).doesNotContainKey(emptyLedgerId);
         if (reloadShadow) {
             admin.topics().unload(shadow);
             topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(shadow).get().orElseThrow();

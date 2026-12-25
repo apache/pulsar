@@ -377,6 +377,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                                     .setSize(lh.getLength())
                                     .setTimestamp(entries == 0 ? 0 : clock.millis());
                             ledgers.put(lastLedgerId, info);
+                            // A source reload can replace an empty ledger without closing it in the metadata.
+                            if (currentLedger != null) {
+                                long previousId = currentLedger.getId();
+                                if (previousId < lastLedgerId && !newLedgerInfos.containsKey(previousId)) {
+                                    ledgers.computeIfPresent(previousId,
+                                            (id, old) -> old.getEntries() == 0 ? null : old);
+                                }
+                            }
                             currentLedger = lh;
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
