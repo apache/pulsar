@@ -75,6 +75,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
@@ -1553,6 +1554,41 @@ public class ConsumerImplTest {
         } finally {
             payload0.release();
             payload1.release();
+            context.recycle();
+        }
+    }
+
+    @DataProvider
+    public static Object[][] numMessagesInBatchMetadata() {
+        return new Object[][] {{null}, {2}, {5}};
+    }
+
+    @Test(dataProvider = "numMessagesInBatchMetadata")
+    public void testGetMessageAtSizesAckSetWithNumMessagesOfProcessor(Integer numMessagesInBatch) {
+        // Only the Pulsar format is required to have the number of messages in the metadata
+        final int numMessages = 3;
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(0)
+                .setPublishTime(System.currentTimeMillis());
+        if (numMessagesInBatch != null) {
+            messageMetadata.setNumMessagesInBatch(numMessagesInBatch);
+        }
+
+        MessagePayloadContextImpl context = MessagePayloadContextImpl.get(null, messageMetadata,
+                new MessageIdImpl(1L, 2L, -1), consumer, 0, null, DEFAULT_CONSUMER_EPOCH);
+        MessagePayload payload = MessagePayloadImpl.create(Unpooled.wrappedBuffer(new byte[]{0}));
+        try {
+            for (int i = 0; i < numMessages; i++) {
+                MessageIdAdv messageId = (MessageIdAdv) context
+                        .getMessageAt(i, numMessages, payload, false, Schema.BYTES).getMessageId();
+                assertThat(messageId.getAckSet().stream()).as("outstanding messages of the entry")
+                        .containsExactly(IntStream.range(i, numMessages).boxed().toArray(Integer[]::new));
+                assertThat(MessageIdAdvUtils.acknowledge(messageId, true)).as("entry fully acknowledged")
+                        .isEqualTo(i == numMessages - 1);
+            }
+        } finally {
+            payload.release();
             context.recycle();
         }
     }
@@ -3054,6 +3090,64 @@ public class ConsumerImplTest {
         assertThat(writtenCommands).as("application ack completes the entry").hasSize(1);
         assertThat(writtenCommands.get(0).getType()).isEqualTo(BaseCommand.Type.ACK);
         assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 17L, 75L);
+    }
+
+    @DataProvider
+    public static Object[][] failedCustomPayloadCases() {
+        return new Object[][] {
+                // ack set sent by the broker, unacknowledged indexes after the discard, returned permits
+                {"first delivery, 1 permit charged", new long[0], 0x03L, 0},
+                {"redelivery of indexes 1 and 2, 2 permits charged", new long[] {0x06L}, 0x02L, 1}
+        };
+    }
+
+    @Test(dataProvider = "failedCustomPayloadCases", timeOut = 10000)
+    public void testFailedCustomPayloadProcessorKeepsDeliveredMessagesOutstanding(
+            String description, long[] ackSet, long expectedAckSet, int expectedReturnedPermits) throws Exception {
+        // The entry has three messages, but its metadata does not have that number
+        final int numMessages = 3;
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setBatchIndexAckEnabled(true);
+        conf.setAcknowledgementsGroupTimeMicros(0);
+        conf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    // Qualified because org.apache.pulsar.client.api.Consumer is imported above.
+                                    java.util.function.Consumer<Message<T>> messageConsumer) {
+                for (int i = 0; i < numMessages - 1; i++) {
+                    messageConsumer.accept(context.getMessageAt(i, numMessages, payload, false, schema));
+                }
+                throw new IllegalStateException("corrupted custom tail");
+            }
+        });
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        int initialPermits = consumer.getAvailablePermits();
+
+        deliverBatchFrameAndAssertReleased(cnx, 17L, 76L, 1, "custom".getBytes(StandardCharsets.UTF_8), description,
+                ackSet);
+
+        assertThat(writtenCommands).as("partial discard ack written (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK);
+        assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 17L, 76L, expectedAckSet);
+        assertThat(consumer.getAvailablePermits() - initialPermits)
+                .as("only charged permits of undelivered messages returned (%s)", description)
+                .isEqualTo(expectedReturnedPermits);
+
+        for (int i = 0; i < Long.bitCount(expectedAckSet); i++) {
+            Message<byte[]> delivered = receiveAndAssertPayload("custom", description);
+            try {
+                consumer.acknowledge(delivered);
+            } finally {
+                delivered.release();
+            }
+        }
+        assertThat(writtenCommands).as("one ack per delivered message (%s)", description)
+                .hasSize(1 + Long.bitCount(expectedAckSet));
+        assertWholeEntryIndividualAck(writtenCommands.get(writtenCommands.size() - 1).getAck(), 17L, 76L);
     }
 
     @Test(dataProvider = "truncatedBatchModes", timeOut = 10000)
