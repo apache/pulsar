@@ -633,11 +633,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     .attr("rc", BKException.getMessage(rc))
                                     .log("Opened ledger");
                             if (rc == BKException.Code.OK) {
-                                boolean retainHandle = State.Terminated.equals(state);
-                                if (retainHandle) {
-                                    currentLedger = lh;
-                                }
-                                ledgers.compute(id, (ledgerId, oldInfo) -> {
+                                LedgerInfo recoveredInfo = ledgers.compute(id, (ledgerId, oldInfo) -> {
                                     LedgerInfo info = new LedgerInfo();
                                     if (oldInfo != null) {
                                         info.copyFrom(oldInfo);
@@ -651,6 +647,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     return info.setEntries(entries).setSize(lh.getLength())
                                             .setTimestamp(entries > 0 ? clock.millis() : 0);
                                 });
+                                // If recovery previously dropped an empty terminal ledger, its predecessor
+                                // is a historical ledger and must keep using its own entry count.
+                                boolean retainHandle = state == State.Terminated
+                                        && id == lastConfirmedEntry.getLedgerId();
+                                if (retainHandle) {
+                                    currentLedgerEntries = recoveredInfo.getEntries();
+                                    currentLedgerSize = recoveredInfo.getSize();
+                                    currentLedger = lh;
+                                }
                                 if (managedLedgerInterceptor != null) {
                                     CompletableFuture<Void> interceptorResult = FutureUtil.supplySafely(
                                             () -> managedLedgerInterceptor.onManagedLedgerLastLedgerInitialize(
@@ -6422,8 +6427,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     currentEntryId = totalEntriesInCurrentLedger;
                     break;
                 }
-                Long lid = ledgers.ceilingKey(currentLedgerId + 1);
-                currentLedgerId = lid != null ? lid : ledgers.lastKey();
+                Long nextLedgerId = ledgers.higherKey(currentLedgerId);
+                if (nextLedgerId == null) {
+                    // Recovery may leave no current handle. Do not count the last retained ledger twice.
+                    Position last = lastConfirmedEntry;
+                    if (last.getEntryId() >= 0 && ledgerExists(last.getLedgerId())) {
+                        return last;
+                    }
+                    Position previous = getPreviousPosition(PositionFactory.create(last.getLedgerId(), -1));
+                    return previous.getEntryId() >= 0 ? previous : last;
+                }
+                currentLedgerId = nextLedgerId;
                 currentEntryId = 0;
             }
         }
@@ -7547,8 +7561,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 && currentLedgerEntries > 0
                 && inactiveLedgerRollOverTimeMs > 0
                 && System.currentTimeMillis() > (lastAddEntryTimeMs + inactiveLedgerRollOverTimeMs)) {
-            log.info().attr("lastAddEntryTimeMs", lastAddEntryTimeMs).log("Closing inactive ledger");
             if (STATE_UPDATER.compareAndSet(this, State.LedgerOpened, State.ClosingLedger)) {
+                log.info().attr("lastAddEntryTimeMs", lastAddEntryTimeMs).log("Closing inactive ledger");
                 LedgerHandle currentLedger = this.currentLedger;
                 currentLedger.asyncClose((rc, lh, o) -> {
                     checkArgument(currentLedger.getId() == lh.getId(), "ledgerId %s doesn't match with "
