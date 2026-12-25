@@ -1762,7 +1762,9 @@ public class BrokerService implements Closeable {
                     topicEventsDispatcher.notify(topicName.toString(), TopicEvent.LOAD, EventStage.BEFORE);
                 }
                 if (topicName.isPartitioned() || createIfMissing) {
-                    return topics.computeIfAbsent(topicName.toString(), (name) -> {
+                    final var inserted = new MutableBoolean(false);
+                    var cachedFuture = topics.computeIfAbsent(topicName.toString(), (name) -> {
+                        inserted.setTrue();
                         topicEventsDispatcher
                                 .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
 
@@ -1774,6 +1776,11 @@ public class BrokerService implements Closeable {
                                 .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
                         return res;
                     });
+                    // Initialization can finish inline before computeIfAbsent publishes the future.
+                    if (inserted.isTrue()) {
+                        cachedFuture.thenAccept(result -> result.ifPresent(t -> addTopicToStatsMaps(topicName, t)));
+                    }
+                    return cachedFuture;
                 }
                 CompletableFuture<Optional<Topic>> topicFuture = topics.get(topicName.toString());
                 if (topicFuture == null) {
@@ -2140,7 +2147,6 @@ public class BrokerService implements Closeable {
                         log.info().attr("nonPersistentTopic", nonPersistentTopic).log("Created topic");
                         long topicLoadLatencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) - topicCreateTimeMs;
                         pulsarStats.recordTopicLoadTimeValue(topic, topicLoadLatencyMs);
-                        addTopicToStatsMaps(TopicName.get(topic), nonPersistentTopic);
                         topicFuture.complete(Optional.of(nonPersistentTopic));
                     }).exceptionally(ex -> {
                 log.warn()
@@ -3207,7 +3213,14 @@ public class BrokerService implements Closeable {
         pulsar.getNamespaceService().getBundleAsync(topicName)
                 .thenAccept(namespaceBundle -> {
                     if (namespaceBundle != null) {
+                        var future = topics.get(topicName.toString());
                         synchronized (multiLayerTopicsMap) {
+                            // Unload removes stats before evicting the future. Check both in that order.
+                            if (future == null || topicCacheRemovalsInProgress.contains(future)
+                                    || topics.get(topicName.toString()) != future
+                                    || extractTopic(future).orElse(null) != topic) {
+                                return;
+                            }
                             String serviceUnit = namespaceBundle.toString();
                             multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
                                     __ -> new ConcurrentHashMap<>()

@@ -37,7 +37,6 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.google.common.collect.Sets;
 import com.google.common.hash.Hashing;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -56,8 +55,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedLedger;
-import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
-import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.loadbalance.LoadData;
@@ -69,7 +66,6 @@ import org.apache.pulsar.broker.loadbalance.impl.SimpleResourceUnit;
 import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.broker.service.Topic;
-import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
@@ -201,10 +197,6 @@ public class NamespaceServiceTest extends BrokerTestBase {
 
         OwnershipCache mockOwnershipCache = spy(pulsar.getNamespaceService().getOwnershipCache());
 
-        ManagedLedger ledger = mock(ManagedLedger.class);
-        when(ledger.getCursors()).thenReturn(new ArrayList<>());
-        when(ledger.getConfig()).thenReturn(new ManagedLedgerConfig());
-
         doReturn(CompletableFuture.completedFuture(null)).when(mockOwnershipCache)
                 .disableOwnership(any(NamespaceBundle.class));
         Field ownership = NamespaceService.class.getDeclaredField("ownershipCache");
@@ -217,16 +209,11 @@ public class NamespaceServiceTest extends BrokerTestBase {
         NamespaceBundles bundles = namespaceService.getNamespaceBundleFactory().getBundles(nsname);
         NamespaceBundle originalBundle = bundles.findBundle(topicName);
 
-        PersistentTopic topic = new PersistentTopic(topicName.toString(), ledger, pulsar.getBrokerService());
-        topic.initialize().join();
-        Method method = pulsar.getBrokerService().getClass().getDeclaredMethod("addTopicToStatsMaps",
-                TopicName.class, Topic.class);
-        method.setAccessible(true);
-        method.invoke(pulsar.getBrokerService(), topicName, topic);
+        admin.lookups().lookupTopic(topicName.toString());
+        Topic topic = pulsar.getBrokerService().getTopic(topicName.toString(), true).get().orElseThrow();
         String nspace = originalBundle.getNamespaceObject().toString();
-        List<Topic> list = this.pulsar.getBrokerService().getAllTopicsFromNamespaceBundle(nspace,
-                originalBundle.toString());
-        assertNotNull(list);
+        Awaitility.await().untilAsserted(() -> assertTrue(pulsar.getBrokerService()
+                .getAllTopicsFromNamespaceBundle(nspace, originalBundle.toString()).contains(topic)));
 
         // Split bundle and take ownership of split bundles
         CompletableFuture<Void> result = namespaceService.splitAndOwnBundle(
@@ -241,14 +228,13 @@ public class NamespaceServiceTest extends BrokerTestBase {
         }
 
         // old bundle should be removed from status-map
-        list = this.pulsar.getBrokerService().getAllTopicsFromNamespaceBundle(nspace, originalBundle.toString());
+        List<Topic> list = pulsar.getBrokerService().getAllTopicsFromNamespaceBundle(nspace, originalBundle.toString());
         assertTrue(list.isEmpty());
 
         // status-map should be updated with new split bundles
         NamespaceBundle splitBundle = pulsar.getNamespaceService().getBundle(topicName);
-        assertFalse(CollectionUtils.isEmpty(
-            this.pulsar.getBrokerService()
-                .getAllTopicsFromNamespaceBundle(nspace, splitBundle.toString())));
+        Awaitility.await().untilAsserted(() -> assertTrue(pulsar.getBrokerService()
+                .getAllTopicsFromNamespaceBundle(nspace, splitBundle.toString()).contains(topic)));
 
     }
 

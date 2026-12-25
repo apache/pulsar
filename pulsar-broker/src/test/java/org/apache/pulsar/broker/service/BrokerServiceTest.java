@@ -3272,6 +3272,45 @@ public class BrokerServiceTest extends BrokerTestBase {
                 "stale cleanup wrongly evicted the newer generation's topic from the cache");
     }
 
+    @DataProvider
+    public Object[][] reloadBeforeStatsUpdate() {
+        return new Object[][] {{"persistent", false}, {"persistent", true}, {"non-persistent", true}};
+    }
+
+    @Test(dataProvider = "reloadBeforeStatsUpdate")
+    public void testDelayedTopicStatsUpdateAfterUnload(String domain, boolean reload) throws Exception {
+        TopicName name = TopicName.get(domain + "://prop/ns-abc/delayed-stats-" + UUID.randomUUID());
+        admin.lookups().lookupTopic(name.toString());
+        String topic = name.toString();
+        BrokerService broker = pulsar.getBrokerService();
+        NamespaceService namespaces = pulsar.getNamespaceService();
+        NamespaceBundle bundle = namespaces.getBundle(name);
+        CompletableFuture<NamespaceBundle> delayed = new CompletableFuture<>();
+        AtomicBoolean started = new AtomicBoolean();
+        // Delay only the first stats lookup after the topic is published.
+        doAnswer(invocation -> {
+            if (broker.getTopicReference(topic).isPresent() && started.compareAndSet(false, true)) {
+                return delayed;
+            }
+            return invocation.callRealMethod();
+        }).when(namespaces).getBundleAsync(name);
+
+        Topic first = broker.getTopic(topic, true).get().orElseThrow();
+        Awaitility.await().until(() -> delayed.getNumberOfDependents() > 0);
+        first.close(false).get();
+        if (reload) {
+            Topic current = broker.getTopic(topic, true).get().orElseThrow();
+            Awaitility.await().untilAsserted(() -> assertThat(broker.getAllTopicsFromNamespaceBundle(
+                    name.getNamespace(), bundle.toString())).contains(current));
+            delayed.complete(bundle);
+            assertThat(broker.getAllTopicsFromNamespaceBundle(name.getNamespace(), bundle.toString()))
+                    .contains(current);
+        } else {
+            delayed.complete(bundle);
+            assertFalse(broker.getTopicStats(bundle).containsKey(topic));
+        }
+    }
+
     @Test
     public void testCleanUnloadedTopicFromCacheIsGenerationSafeForBookkeeping() throws Exception {
         final String topicName = "persistent://prop/ns-abc/staleCleanupBookkeepingTest-" + UUID.randomUUID();
