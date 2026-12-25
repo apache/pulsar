@@ -107,6 +107,22 @@ public class PerformanceTransactionEndTest {
         assertThat(exitCodes).containsExactly(0);
     }
 
+    @Test(timeOut = 10000)
+    public void stopsAtTheTestDurationWhenNoMessagesArrive() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(5), () -> later(50));
+        workers.standbyConsumer = 0;
+        workers.arguments.testTime = 1;
+        workers.arguments.transactionTimeout = 30;
+
+        long start = System.nanoTime();
+        workers.run();
+
+        assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(1));
+        assertThat(workers.ended).containsExactly(1);
+        assertThat(workers.endsCountedWhenClientClosed).isEqualTo(1);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
     /**
      * With a Failover subscription, the second test thread's consumer is a standby that never
      * receives a message, so it never finishes its transaction. The run must still stop once the

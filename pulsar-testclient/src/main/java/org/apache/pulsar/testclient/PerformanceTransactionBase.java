@@ -271,7 +271,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
 
             while (!Thread.currentThread().isInterrupted()) {
                 try {
-                    if (runEnded.await(10, TimeUnit.SECONDS)) {
+                    if (runEnded.await(waitNanos(10, testEndTime), NANOSECONDS)) {
                         break;
                     }
                 } catch (InterruptedException e) {
@@ -279,6 +279,11 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                     break;
                 }
                 long now = System.nanoTime();
+                // All workers may be blocked in receive() and unable to check the deadline.
+                if (arguments.testTime > 0 && now >= testEndTime) {
+                    runEnded.countDown();
+                    break;
+                }
                 double elapsed = (now - oldTime) / 1e9;
                 long total = totalNumEndTxnOpFailed.sum() + totalNumTxnOpenTxnSuccess.sum();
                 double rate = numTxnOpSuccess.sumThenReset() / elapsed;
@@ -320,7 +325,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             if (runEnded.getCount() == 0) {
                 // The exit ends the process, and where it does not (in tests), closing the client
                 // would cut off the transaction ends still in flight.
-                stopWorkers(executorService);
+                stopWorkers(executorService, testEndTime);
                 PerfClientUtils.awaitTransactionEnds(log, pendingTxnEnds, arguments.transactionTimeout);
                 log.info("------------------- DONE -----------------------");
                 PerfClientUtils.exit(0);
@@ -331,17 +336,22 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         }
     }
 
+    private long waitNanos(long timeoutSeconds, long testEndTime) {
+        long timeoutNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        return arguments.testTime > 0 ? Math.min(timeoutNanos, testEndTime - System.nanoTime()) : timeoutNanos;
+    }
+
     /**
      * Stop the test threads once the run has reached its end. Each finishes the transaction it is in
      * and stops before opening another. A thread blocked receiving, such as the standby consumer of a
-     * Failover subscription, never gets there, so after {@code --txn-timeout}, by when its transaction
-     * would time out on the broker anyway, the threads are interrupted, and each ends the transaction
-     * it is in on its way out.
+     * Failover subscription, never gets there. Interrupt it at the test deadline or after
+     * {@code --txn-timeout}, whichever comes first, so it ends its transaction on its way out.
      */
-    private void stopWorkers(ExecutorService executorService) {
+    private void stopWorkers(ExecutorService executorService, long testEndTime) {
         executorService.shutdown();
         try {
-            if (!executorService.awaitTermination(arguments.transactionTimeout, TimeUnit.SECONDS)) {
+            long graceNanos = waitNanos(arguments.transactionTimeout, testEndTime);
+            if (!executorService.awaitTermination(graceNanos, NANOSECONDS)) {
                 executorService.shutdownNow();
                 if (!executorService.awaitTermination(arguments.transactionTimeout, TimeUnit.SECONDS)) {
                     log.warn("Test threads did not stop within the transaction timeout");
@@ -377,6 +387,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         } catch (Exception e) {
             if (PerfClientUtils.hasInterruptedException(e)) {
                 Thread.currentThread().interrupt();
+                if (runEnded.getCount() == 0) {
+                    return;
+                }
             } else {
                 log.error().exception(e).log("Failed to build Producer/Consumer with exception");
             }
