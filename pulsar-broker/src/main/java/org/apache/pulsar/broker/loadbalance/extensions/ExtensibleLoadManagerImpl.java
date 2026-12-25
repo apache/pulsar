@@ -340,7 +340,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
         if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)
                 && config.isLoadBalancerMultiPhaseBundleUnload()) {
             var topicName = TopicName.get(topic);
-            try {
+            return FutureUtil.supplySafely(() -> {
                 return pulsar.getNamespaceService().getBundleAsync(topicName)
                         .thenCompose(bundle -> {
                                     var loadManager = ExtensibleLoadManagerImpl.get(pulsar);
@@ -353,10 +353,10 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                                     }
                                 }
                         );
-            } catch (Throwable e) {
+            }).exceptionally(e -> {
                 log.error().attr("topic", topic).exception(e).log("Failed to lookup destination broker for topic");
-                return CompletableFuture.completedFuture(Optional.empty());
-            }
+                return Optional.empty();
+            });
         }
         return CompletableFuture.completedFuture(Optional.empty());
     }

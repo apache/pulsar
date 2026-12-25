@@ -46,6 +46,7 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SinkConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.ConsumerSpec;
@@ -504,6 +505,29 @@ public class SinkConfigUtilsTest {
         SinkConfigUtils.validateUpdate(sinkConfig, newSinkConfig);
     }
 
+    @Test
+    public void testMergeRetainOrderingForEffectivelyOnceSink() throws IOException {
+        SinkConfig sinkConfig = createUpdatedSinkConfig("processingGuarantees", EFFECTIVELY_ONCE);
+        sinkConfig.setRetainOrdering(false);
+        SinkConfig existingConfig = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null)));
+
+        // the registered value, the value that is read back, and an update that omits the field
+        List<Boolean> testcases = Lists.newArrayList(false, true, null);
+        for (Boolean testcase : testcases) {
+            SinkConfig newSinkConfig = createUpdatedSinkConfig("processingGuarantees", EFFECTIVELY_ONCE);
+            newSinkConfig.setRetainOrdering(testcase);
+            newSinkConfig.setParallelism(2);
+            SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(existingConfig, newSinkConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getRetainOrdering(), existingConfig.getRetainOrdering());
+            FunctionDetails functionDetails = SinkConfigUtils.convert(mergedConfig,
+                    new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+            assertEquals(functionDetails.getSource().getSubscriptionType(), SubscriptionType.FAILOVER);
+        }
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class,
             expectedExceptionsMessageRegExp = "Retain Key Ordering cannot be altered")
     public void testMergeDifferentRetainKeyOrdering() {
@@ -598,6 +622,17 @@ public class SinkConfigUtilsTest {
                 new Gson().toJson(sinkConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        SinkConfig sinkConfig = createSinkConfig();
+        sinkConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        SinkConfig newSinkConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-sink\","
+                        + "\"resources\":{\"ram\":8192}}", SinkConfig.class);
+        SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(sinkConfig, newSinkConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(1.0, 8192L, 4096L));
     }
 
     @Test

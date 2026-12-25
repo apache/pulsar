@@ -50,6 +50,7 @@ import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.functions.WindowConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
@@ -535,6 +536,33 @@ public class FunctionConfigUtilsTest {
         FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
     }
 
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testMergeAutoAckForWindowFunction() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setClassName(WordCountWindowFunction.class.getName());
+        functionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+        functionConfig.setAutoAck(true);
+        // the worker infers the missing arguments before it stores the function
+        FunctionConfigUtils.inferMissingArguments(functionConfig, false);
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        // the registered value, the stored value, and an update that omits the field
+        for (Boolean testcase : Arrays.asList(true, false, null)) {
+            FunctionConfig newFunctionConfig = createUpdatedFunctionConfig("autoAck", testcase);
+            newFunctionConfig.setClassName(WordCountWindowFunction.class.getName());
+            newFunctionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+            newFunctionConfig.setParallelism(2);
+            FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newFunctionConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getAutoAck(), existingConfig.getAutoAck());
+            FunctionConfigUtils.inferMissingArguments(mergedConfig, false);
+            assertFalse(FunctionConfigUtils.convert(mergedConfig).isAutoAck());
+        }
+    }
+
     @Test
     public void testMergeDifferentMaxMessageRetries() {
         FunctionConfig functionConfig = createFunctionConfig();
@@ -609,6 +637,17 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        FunctionConfig newFunctionConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-function\","
+                        + "\"resources\":{\"cpu\":2}}", FunctionConfig.class);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(2.0, 2048L, 4096L));
     }
 
     @Test
@@ -1084,6 +1123,41 @@ public class FunctionConfigUtilsTest {
 
         assertThat(functionDetails.getClientApi()).isEqualTo(FunctionDetails.ClientApi.UNRECOGNIZED);
         assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getClientApi()).isNull();
+    }
+
+    @DataProvider(name = "nonJavaRuntimes")
+    public Object[][] nonJavaRuntimes() {
+        return new Object[][] {{PYTHON}, {GO}};
+    }
+
+    @Test(dataProvider = "nonJavaRuntimes")
+    public void testMergeTypeClassNames(FunctionConfig.Runtime runtime) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setRuntime(runtime);
+        functionConfig.setInputTypeClassName("old.Input");
+        functionConfig.setOutputTypeClassName("old.Output");
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+        assertThat(existingConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(existingConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        FunctionConfig update = createFunctionConfig();
+        update.setRuntime(runtime);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setInputTypeClassName("new.Input");
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("new.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setOutputTypeClassName("new.Output");
+        FunctionDetails functionDetails =
+                FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
+        assertThat(functionDetails.getSource().getTypeClassName()).isEqualTo("new.Input");
+        assertThat(functionDetails.getSink().getTypeClassName()).isEqualTo("new.Output");
     }
 
     @Test

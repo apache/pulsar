@@ -148,7 +148,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
     /** Producer identifier for a producer assigned to a worker. */
     protected int producerIdForWorker(int workerIndex, int producerIndex) {
-        return workerIndex;
+        return workerIndex + producerIndex * workerCount();
     }
 
     /** Prepare resources used by the run before worker clients are created. */
@@ -160,8 +160,8 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     }
 
     /**
-     * Create one producer on {@code topic}. {@code producerId} identifies the test thread and is
-     * only used to derive a unique producer name from {@code --producer-name}.
+     * Create one producer on {@code topic}. {@code producerId} is only used to derive a unique
+     * producer name from {@code --producer-name}.
      */
     protected abstract CompletableFuture<ProducerT> createProducerAsync(ClientT client, int producerId,
                                                                         String topic);
@@ -770,7 +770,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         if (arguments.isEnableTransaction) {
             totalTxnSuccess = totalEndTxnOpSuccessNum.sum();
             totalTxnFail = totalEndTxnOpFailNum.sum();
-            rateOpenTxn = elapsed / (totalTxnFail + totalTxnSuccess);
+            rateOpenTxn = (totalTxnSuccess + totalTxnFail) / elapsed;
             numTransactionOpenFailed = totalNumTxnOpenTxnFail.sum();
             numTransactionOpenSuccess = totalNumTxnOpenTxnSuccess.sum();
             log.infof("--- Transaction: %d transaction end successfully"
