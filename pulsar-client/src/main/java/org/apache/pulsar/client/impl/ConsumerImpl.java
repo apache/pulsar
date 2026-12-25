@@ -132,6 +132,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.EncryptionKeys;
 import org.apache.pulsar.common.api.proto.KeyValue;
@@ -1762,10 +1763,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                            final Schema<T> schema,
                                            final int redeliveryCount,
                                            final List<Long> ackSet,
-                                           long consumerEpoch) {
+                                           long consumerEpoch,
+                                           final ClientCnx cnx) {
         final MessagePayloadImpl payload = MessagePayloadImpl.create(byteBuf);
         MessagePayloadContextImpl entryContext = null;
         final AtomicInteger skippedMessages = new AtomicInteger(0);
+        // Sending an entry to the dead letter topic acknowledges all of it, so its messages are held back here until
+        // the processor has emitted the last one. They count as delivered if the processor fails.
+        final List<MessageImpl<T>> possibleToDeadLetter = deadLetterPolicy != null
+                && redeliveryCount >= deadLetterPolicy.getMaxRedeliverCount() ? new ArrayList<>() : null;
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
         final BitSet deliveredIndexes = new BitSet();
         int chargedPermits = 0;
@@ -1781,7 +1787,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
                     // handed off to the pinned executor.
                     MessageId deliveredMessageId = msgImpl.getMessageId();
-                    executeNotifyCallback(msgImpl);
+                    if (possibleToDeadLetter == null) {
+                        executeNotifyCallback(msgImpl);
+                    } else if (acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
+                        // Acknowledged already, but the acknowledgment has not been sent to the broker yet. Clear it in
+                        // the ack set of this delivery too, or acknowledging the rest would not complete the entry.
+                        MessageIdAdvUtils.acknowledge((MessageIdAdv) deliveredMessageId, true);
+                        msgImpl.release();
+                        skippedMessages.incrementAndGet();
+                        return;
+                    } else {
+                        possibleToDeadLetter.add(msgImpl);
+                    }
                     if (deliveredMessageId instanceof MessageIdAdv msgIdAdv
                             && MessageIdAdvUtils.isBatch(msgIdAdv)
                             && msgIdAdv.getAckSet() == sharedAckSet) {
@@ -1817,11 +1834,39 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             payload.release(); // byteBuf.release() is called in this method
         }
 
-        if (!failed && skippedMessages.get() > 0) {
-            increaseAvailablePermits(cnx(), skippedMessages.get());
+        // The permits of the messages skipped before a failure have been returned already
+        int permits = failed ? 0 : skippedMessages.get();
+        if (possibleToDeadLetter != null) {
+            permits += processPossibleDeadLetterMessages(messageId, possibleToDeadLetter, redeliveryCount, cnx);
+        }
+        if (permits > 0) {
+            increaseAvailablePermits(cnx(), permits);
         }
 
         tryTriggerListener();
+    }
+
+    /**
+     * Applies the dead letter policy to the messages that the payload processor emitted for an entry that has reached
+     * the maximum redelivery count.
+     *
+     * @return the number of messages that are not delivered because the entry is above the maximum redelivery count
+     */
+    private int processPossibleDeadLetterMessages(MessageIdImpl entryId, List<MessageImpl<T>> messages,
+                                                  int redeliveryCount, ClientCnx cnx) {
+        final Deque<MessageImpl<T>> pendingDeliveries = new ArrayDeque<>(messages);
+        try {
+            // The application may release a pooled message before it is sent to the DLQ
+            final List<MessageImpl<T>> possibleToDeadLetter = new ArrayList<>(messages.size());
+            for (MessageImpl<T> message : messages) {
+                possibleToDeadLetter.add(message.unpooledCopy());
+            }
+            cacheAndDeliverPossibleDeadLetterMessages(entryId, possibleToDeadLetter, pendingDeliveries,
+                    redeliveryCount, cnx);
+        } finally {
+            pendingDeliveries.forEach(MessageImpl::release);
+        }
+        return redeliveryCount > deadLetterPolicy.getMaxRedeliverCount() ? messages.size() : 0;
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
@@ -1897,7 +1942,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (conf.getPayloadProcessor() != null) {
             // uncompressedPayload is released in this method so we don't need to call release() again
             processPayloadByProcessor(brokerEntryMetadata, msgMetadata,
-                    uncompressedPayload, msgId, schema, redeliveryCount, longArrayToList(ackSet), consumerEpoch);
+                    uncompressedPayload, msgId, schema, redeliveryCount, longArrayToList(ackSet), consumerEpoch, cnx);
             return;
         }
 
@@ -2410,21 +2455,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             }
             if (!failed && possibleToDeadLetter != null) {
-                // Publish the complete batch before an application callback can acknowledge it or close the consumer.
-                boolean cached = cachePossibleDeadLetterMessages(batchMessage, possibleToDeadLetter, cnx);
-                if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
-                    if (cached) {
-                        redeliverUnacknowledgedMessages(Collections.singleton(batchMessage));
-                    }
-                } else if (cached) {
-                    while (!pendingDeadLetterDeliveries.isEmpty()) {
-                        if (cnx != cnx() || getState() == State.Closing || getState() == State.Closed) {
-                            break;
-                        }
-                        executeNotifyCallback(pendingDeadLetterDeliveries.peekFirst());
-                        pendingDeadLetterDeliveries.removeFirst();
-                    }
-                }
+                cacheAndDeliverPossibleDeadLetterMessages(batchMessage, possibleToDeadLetter,
+                        pendingDeadLetterDeliveries, redeliveryCount, cnx);
             }
         } finally {
             if (pendingDeadLetterDeliveries != null) {
@@ -2441,6 +2473,32 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (!failed && skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
+        }
+    }
+
+    /**
+     * Caches the messages of an entry that has reached the maximum redelivery count. Then sends them to the dead letter
+     * topic if the entry is above the maximum, otherwise delivers {@code pendingDeliveries} to the application.
+     * Delivered messages are removed from {@code pendingDeliveries}; the caller releases the remaining ones.
+     */
+    private void cacheAndDeliverPossibleDeadLetterMessages(MessageIdImpl entryId,
+                                                           List<MessageImpl<T>> possibleToDeadLetter,
+                                                           Deque<MessageImpl<T>> pendingDeliveries,
+                                                           int redeliveryCount, ClientCnx cnx) {
+        // Publish the complete batch before an application callback can acknowledge it or close the consumer.
+        if (!cachePossibleDeadLetterMessages(entryId, possibleToDeadLetter, cnx)) {
+            return;
+        }
+        if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
+            redeliverUnacknowledgedMessages(Collections.singleton(entryId));
+            return;
+        }
+        while (!pendingDeliveries.isEmpty()) {
+            if (cnx != cnx() || getState() == State.Closing || getState() == State.Closed) {
+                break;
+            }
+            executeNotifyCallback(pendingDeliveries.peekFirst());
+            pendingDeliveries.removeFirst();
         }
     }
 
@@ -3118,8 +3176,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        if (conf.getSubscriptionType() != SubscriptionType.Shared
-                && conf.getSubscriptionType() != SubscriptionType.Key_Shared) {
+        // The retry letter topic is subscribed as Shared whatever the configured subscription type is
+        final SubType subType = getSubType();
+        if (subType != SubType.Shared && subType != SubType.Key_Shared) {
             // We cannot redeliver single messages if subscription type is not Shared
             redeliverUnacknowledgedMessages();
             return;
