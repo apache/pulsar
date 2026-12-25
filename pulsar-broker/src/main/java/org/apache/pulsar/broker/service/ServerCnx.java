@@ -844,10 +844,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final long requestId = lookup.getRequestId();
         final boolean authoritative = lookup.isAuthoritative();
 
-        // use the connection-specific listener name by default.
-        final String advertisedListenerName =
-                lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())
-                        ? lookup.getAdvertisedListenerName() : this.listenerName;
+        final String advertisedListenerName;
+        if (lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())) {
+            advertisedListenerName = lookup.getAdvertisedListenerName();
+        } else if (ServiceConfiguration.DEFAULT_INTERNAL_LISTENER_NAME.equals(listenerName)
+                && StringUtils.isBlank(conf.getBindAddresses())
+                && StringUtils.isBlank(conf.getAdvertisedListeners())) {
+            // Default bindings must be able to look up older brokers that publish only their default URLs.
+            advertisedListenerName = null;
+        } else {
+            advertisedListenerName = listenerName;
+        }
         log.debug()
                 .attr("topic", lookup.getTopic())
                 .attr("requestId", requestId)
