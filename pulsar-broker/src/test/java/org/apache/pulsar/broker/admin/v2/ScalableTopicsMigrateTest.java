@@ -72,6 +72,11 @@ public class ScalableTopicsMigrateTest {
         }
 
         @Override
+        public CompletableFuture<Void> validatePoliciesReadOnlyAccessAsync() {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
         public CompletableFuture<Void> validateTopicOperationAsync(TopicName topicName,
                                                                    TopicOperation operation) {
             this.authorizedTopic = topicName;
