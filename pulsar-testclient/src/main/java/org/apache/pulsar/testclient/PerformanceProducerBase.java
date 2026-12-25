@@ -87,6 +87,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     private final LongAdder messagesSent = new LongAdder();
     private final LongAdder messagesFailed = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
+    private final AtomicReference<Throwable> firstStartupFailure = new AtomicReference<>();
 
     private final LongAdder totalNumTxnOpenTxnFail = new LongAdder();
     private final LongAdder totalNumTxnOpenTxnSuccess = new LongAdder();
@@ -389,6 +390,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
         PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
         closeResources();
+
+        Throwable failure = firstStartupFailure.getAndSet(null);
+        if (failure != null) {
+            throw failure instanceof Exception e ? e : new RuntimeException(failure);
+        }
     }
 
     private void executorShutdownNow(ExecutorService executor) {
@@ -489,6 +495,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                      byte[] payloadBytes,
                      CountDownLatch doneLatch) {
         ClientT client = null;
+        boolean producersCreated = false;
         boolean produceEnough = false;
         // Ends of the transactions this thread has ended, which may still be in flight. They are
         // awaited before the client is closed, which would cut them off and lose their outcome.
@@ -521,6 +528,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             for (CompletableFuture<ProducerT> future : futures) {
                 producers.add(future.get());
             }
+            producersCreated = true;
             Collections.shuffle(producers);
 
             log.info().attr("created", producers.size()).log("Created producers");
@@ -675,6 +683,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             if (PerfClientUtils.hasInterruptedException(t)) {
                 Thread.currentThread().interrupt();
             } else {
+                if (!producersCreated) {
+                    firstStartupFailure.compareAndSet(null, t);
+                }
                 log.error().exception(t).log("Got error");
             }
         } finally {

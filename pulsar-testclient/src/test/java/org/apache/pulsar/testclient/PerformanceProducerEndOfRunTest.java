@@ -19,6 +19,7 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +59,18 @@ public class PerformanceProducerEndOfRunTest {
         assertThat(elapsedMillis).as("run time in ms").isBetween(1000L, 5000L);
     }
 
+    @Test(timeOut = 30000)
+    public void failsAfterBothClientsCloseWhenOneProducerCannotStart() {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 10;
+        producer.firstProducerFailure = new IllegalStateException("Producer creation failed");
+
+        assertThatThrownBy(producer::run).hasRootCause(producer.firstProducerFailure);
+        assertThat(producer.sends).as("messages sent by the other thread").hasValue(5);
+        assertThat(producer.clientsClosed).hasValue(2);
+        assertThat(producer.closesInterrupted).hasValue(0);
+    }
+
     private static long timeRun(FakeProducer producer) throws Exception {
         long start = System.nanoTime();
         producer.run();
@@ -72,6 +85,7 @@ public class PerformanceProducerEndOfRunTest {
         private final AtomicInteger sends = new AtomicInteger();
         private final AtomicInteger clientsClosed = new AtomicInteger();
         private final AtomicInteger closesInterrupted = new AtomicInteger();
+        private Throwable firstProducerFailure;
 
         FakeProducer() {
             super(new PerformanceProducer());
@@ -98,6 +112,9 @@ public class PerformanceProducerEndOfRunTest {
 
         @Override
         protected CompletableFuture<Object> createProducerAsync(Object client, int producerId, String topic) {
+            if (producerId == 0 && firstProducerFailure != null) {
+                return CompletableFuture.failedFuture(firstProducerFailure);
+            }
             return CompletableFuture.completedFuture(new Object());
         }
 
