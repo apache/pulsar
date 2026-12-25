@@ -133,6 +133,7 @@ import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.authorization.PulsarAuthorizationProvider;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerWrapper;
+import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.lookup.TopicLookupBase;
 import org.apache.pulsar.broker.namespace.LookupOptions;
@@ -175,6 +176,7 @@ import org.apache.pulsar.common.api.proto.CommandAckResponse;
 import org.apache.pulsar.common.api.proto.CommandAddPartitionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAddSubscriptionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAuthChallenge;
+import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
 import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
@@ -2294,6 +2296,66 @@ public class ServerCnxTest {
         assertEquals(topicRef.getProducers().size(), 0);
     }
 
+    @Test(timeOut = 30000)
+    public void testProducerDisconnectWhenAssignedBrokerDoesNotAdvertiseListener() throws Exception {
+        connectThroughListener("extra");
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertThat(getResponse()).isInstanceOf(CommandProducerSuccess.class);
+        PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        Producer producer = serverCnx.getProducers().get(1).get();
+
+        CompletableFuture<Void> disconnectFuture =
+                producer.disconnect(Optional.of(lookupDataWithoutAdvertisedListeners()));
+
+        // the client gets no URL of the assigned broker, so that it looks up the topic
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandCloseProducer.class, closeProducer -> {
+            assertThat(closeProducer.getProducerId()).isEqualTo(1);
+            assertThat(closeProducer.hasAssignedBrokerServiceUrl()).isFalse();
+            assertThat(closeProducer.hasAssignedBrokerServiceUrlTls()).isFalse();
+        });
+        assertThat(disconnectFuture).as("future of Producer.disconnect").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(topic.getProducers()).isEmpty();
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testConsumerDisconnectWhenAssignedBrokerDoesNotAdvertiseListener() throws Exception {
+        connectThroughListener("extra");
+        channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, 1 /* consumer id */,
+                1 /* request id */, SubType.Shared, 0, "test" /* consumer name */, 0 /* avoid reseting cursor */));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+        PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        Dispatcher dispatcher = topic.getSubscription(successSubName).getDispatcher();
+
+        CompletableFuture<Void> disconnectFuture =
+                dispatcher.disconnectAllConsumers(false, Optional.of(lookupDataWithoutAdvertisedListeners()));
+
+        // the client gets no URL of the assigned broker, so that it looks up the topic
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandCloseConsumer.class, closeConsumer -> {
+            assertThat(closeConsumer.getConsumerId()).isEqualTo(1);
+            assertThat(closeConsumer.hasAssignedBrokerServiceUrl()).isFalse();
+            assertThat(closeConsumer.hasAssignedBrokerServiceUrlTls()).isFalse();
+        });
+        assertThat(disconnectFuture).as("future of the consumer disconnect").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(dispatcher.getConsumers()).isEmpty();
+        channel.finish();
+    }
+
+    private void connectThroughListener(String listenerName) throws Exception {
+        resetChannel(new ServerCnx(pulsar, listenerName));
+        setChannelConnected();
+        setConnectionVersion(ProtocolVersion.v5.getValue());
+        serverCnx.cancelKeepAliveTask();
+    }
+
+    private static BrokerLookupData lookupDataWithoutAdvertisedListeners() {
+        return new BrokerLookupData("broker-2:8080", "http://broker-2:8080", "https://broker-2:8443",
+                "pulsar://broker-2:6650", "pulsar+ssl://broker-2:6651", Collections.emptyMap(),
+                Collections.emptyMap(), true, true, ExtensibleLoadManagerImpl.class.getName(), 0L, "version",
+                Collections.emptyMap());
+    }
+
     @Test(timeOut = 5000)
     public void testDuplicateConcurrentProducerCommand() throws Exception {
         resetChannel();
@@ -4366,12 +4428,16 @@ public class ServerCnxTest {
     }
 
     protected void resetChannel() throws Exception {
+        resetChannel(new ServerCnx(pulsar));
+    }
+
+    private void resetChannel(ServerCnx newServerCnx) throws Exception {
         int maxMessageSize = 5 * 1024 * 1024;
         if (channel != null && channel.isActive()) {
             serverCnx.close();
             channel.close().get();
         }
-        serverCnx = new ServerCnx(pulsar);
+        serverCnx = newServerCnx;
         serverCnx.setAuthRole("");
         channel = new EmbeddedChannel(new LengthFieldBasedFrameDecoder(
                 maxMessageSize,

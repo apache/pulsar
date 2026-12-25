@@ -5103,23 +5103,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         closeProducer(producer.getProducerId(), producer.getEpoch(), assignedBrokerLookupData);
     }
 
-    private LookupData getLookupData(BrokerLookupData lookupData) {
+    /**
+     * Returns empty if the assigned broker does not advertise the listener of this connection. The close command is
+     * then sent without the URLs of the assigned broker, and the client looks up the topic.
+     */
+    private Optional<LookupData> getLookupData(BrokerLookupData lookupData) {
         LookupOptions.LookupOptionsBuilder builder = LookupOptions.builder();
         if (StringUtils.isNotBlank((listenerName))) {
             builder.advertisedListenerName(listenerName);
         }
         try {
-            return lookupData.toLookupResult(builder.build()).getLookupData();
+            return Optional.of(lookupData.toLookupResult(builder.build()).getLookupData());
         } catch (PulsarServerException e) {
-            log.error().exception(e).log("Failed to get lookup data");
-            throw new RuntimeException(e);
+            log.warn()
+                    .attr("listenerName", listenerName)
+                    .attr("assignedBroker", lookupData.brokerId())
+                    .exceptionMessage(e)
+                    .log("Failed to get lookup data of the assigned broker, the client will look up the topic");
+            return Optional.empty();
         }
     }
 
     private void closeProducer(long producerId, long epoch, Optional<BrokerLookupData> assignedBrokerLookupData) {
         if (getRemoteEndpointProtocolVersion() >= v5.getValue()) {
-            assignedBrokerLookupData.ifPresentOrElse(lookup -> {
-                        LookupData lookupData = getLookupData(lookup);
+            assignedBrokerLookupData.flatMap(this::getLookupData).ifPresentOrElse(lookupData -> {
                         writeAndFlush(Commands.newCloseProducer(producerId, -1L,
                                 lookupData.getBrokerUrl(),
                                 lookupData.getBrokerUrlTls()));
@@ -5150,8 +5157,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     private void closeConsumer(long consumerId, Optional<BrokerLookupData> assignedBrokerLookupData) {
         if (getRemoteEndpointProtocolVersion() >= v5.getValue()) {
-            assignedBrokerLookupData.ifPresentOrElse(lookup -> {
-                        LookupData lookupData = getLookupData(lookup);
+            assignedBrokerLookupData.flatMap(this::getLookupData).ifPresentOrElse(lookupData -> {
                         writeCloseConsumerAndCloseConnectionOnFailure(Commands.newCloseConsumer(consumerId, -1L,
                                 lookupData.getBrokerUrl(),
                                 lookupData.getBrokerUrlTls()), consumerId);
