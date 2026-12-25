@@ -4047,7 +4047,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private CompletableFuture<Void> checkAndUnsubscribeSubscriptions() {
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         subscriptions.forEach((s, subscription) -> {
-            if (subscription.getConsumers().isEmpty() && !subscription.hasBacklog(true)) {
+            // Deleting the compaction subscription also deletes the compacted ledger, which can have the only copy of
+            // messages that compacted readers still have to read from this cluster.
+            if (!isCompactionSubscription(s) && subscription.getConsumers().isEmpty()
+                    && !subscription.hasBacklog(true)) {
                 futures.add(subscription.delete());
             }
         });

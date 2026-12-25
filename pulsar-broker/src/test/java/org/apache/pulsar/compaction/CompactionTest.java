@@ -74,6 +74,7 @@ import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
@@ -89,6 +90,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.AbstractTopic;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -126,6 +128,7 @@ import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
@@ -3445,5 +3448,73 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             lh.close();
         }
         return lh.getId();
+    }
+
+    /**
+     * The cluster migration check deletes the caught-up subscriptions of a migrated topic. It must keep the compaction
+     * subscription, because the compacted ledger is deleted with it. That ledger can have the only copy of messages
+     * that a compacted reader still has to read before it moves to the new cluster.
+     */
+    @Test(timeOut = 60000)
+    public void testCompactedMessagesAreReadableAfterClusterMigrationCheck() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compacted-messages-after-migration-check");
+        String caughtUpSubscription = "caught-up";
+        List<String> values = List.of("value-0", "value-1", "value-2");
+        PersistentTopic persistentTopic;
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create()) {
+            persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+            ManagedLedgerConfig config = persistentTopic.getManagedLedger().getConfig();
+            config.setRetentionTime(-1, TimeUnit.MINUTES);
+            config.setRetentionSizeInMB(-1);
+            config.setMaxEntriesPerLedger(2);
+            config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            for (int i = 0; i < values.size(); i++) {
+                producer.newMessage().key("key-" + i).value(values.get(i)).send();
+            }
+        }
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        assertThat(ml.getLedgersInfo()).as("ledgers before trimming").hasSize(2);
+        admin.topics().createSubscription(topic, caughtUpSubscription, MessageId.latest);
+        triggerAndWaitCompaction(topic);
+
+        // Trim the ledger of the first two messages, so that they are only left in the compacted ledger. The last
+        // message stays in the current ledger. It is the backlog that keeps a new reader on the old cluster.
+        ml.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ml.getConfig().setRetentionSizeInMB(0);
+        Awaitility.await().untilAsserted(() -> {
+            CompletableFuture<Void> trimmed = new CompletableFuture<>();
+            ml.trimConsumedLedgersInBackground(trimmed);
+            trimmed.get();
+            assertThat(ml.getLedgersInfo()).as("ledgers after trimming").hasSize(1);
+        });
+
+        try {
+            // Nothing listens on the URL of the new cluster, so the reader can only get messages from the old one
+            admin.clusters().updateClusterMigration(configClusterName, true,
+                    new ClusterUrl("http://localhost:1", null, "pulsar://localhost:1", null));
+            Awaitility.await().until(() -> AbstractTopic.getMigratedClusterUrlAsync(pulsar, topic).get().isPresent());
+            persistentTopic.checkClusterMigration().get();
+            assertThat(persistentTopic.isMigrated()).as("topic is migrated").isTrue();
+            assertThat(persistentTopic.getSubscriptions().keySet()).as("subscriptions after the migration check")
+                    .doesNotContain(caughtUpSubscription);
+
+            // With a queue of one message, the broker sends a message only after the reader took the previous one
+            @Cleanup
+            Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                    .readCompacted(true).startMessageId(MessageId.earliest).receiverQueueSize(1).create();
+            List<String> received = new ArrayList<>();
+            while (received.size() < values.size()) {
+                Message<String> message = reader.readNext(5, TimeUnit.SECONDS);
+                if (message == null) {
+                    break;
+                }
+                received.add(message.getValue());
+            }
+            assertThat(received).as("messages read from the old cluster").isEqualTo(values);
+        } finally {
+            admin.clusters().updateClusterMigration(configClusterName, false, new ClusterUrl());
+            Awaitility.await().until(() -> AbstractTopic.getMigratedClusterUrlAsync(pulsar, topic).get().isEmpty());
+        }
     }
 }
