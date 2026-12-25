@@ -266,6 +266,10 @@ public abstract class AbstractReplicator implements Replicator {
         scheduleCheckTopicActiveAndStartProducer(waitTimeMs);
     }
 
+    protected Replicator getCurrentReplicator() {
+        return localTopic.getReplicators().get(remoteCluster);
+    }
+
     protected void scheduleCheckTopicActiveAndStartProducer(final long waitTimeMs) {
         brokerService.executor().schedule(() -> {
             if (state == State.Terminating || state == State.Terminated) {
@@ -292,8 +296,7 @@ public abstract class AbstractReplicator implements Replicator {
                     terminate();
                     return;
                 }
-                Replicator replicator = localTopic.getReplicators().get(remoteCluster);
-                if (replicator != AbstractReplicator.this) {
+                if (getCurrentReplicator() != this) {
                     // Current replicator has been closed, and created a new one.
                     log.info("Skip scheduled to start the producer since a new replicator replaced the current one, "
                             + "triggering terminate");
