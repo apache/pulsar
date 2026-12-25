@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -1474,11 +1475,47 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         // A child can connect or reconnect before it is published in consumers. Keep it paused until
         // publication and reconciliation with the parent so it cannot send FLOW with a stale state.
         configurationData.setStartPaused(true);
-        return ConsumerImpl.newConsumerImpl(client, partitionName,
+        ConsumerImpl<T> consumer = ConsumerImpl.newConsumerImpl(client, partitionName,
                 configurationData, client.externalExecutorProvider(),
                 partitionIndex, true, listener != null, subFuture,
                 startMessageId, schema, this.internalConsumerInterceptors,
                 createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId);
+        consumer.setClusterSwitchListener(() -> {
+            try {
+                internalPinnedExecutor.execute(() -> removeMessagesOfPreviousCluster(consumer));
+            } catch (RejectedExecutionException e) {
+                // The client is closing
+            }
+        });
+        return consumer;
+    }
+
+    /**
+     * Drop the messages of the previous cluster that {@code consumer} handed to this consumer, after its cluster
+     * switch. Messages not yet queued are dropped at hand-over by their seek count. Until this runs, a receive can
+     * still return one of the queued ones.
+     */
+    // Must be called from the internalPinnedExecutor thread
+    private void removeMessagesOfPreviousCluster(ConsumerImpl<T> consumer) {
+        long seekCount = consumer.getSeekCount();
+        String topic = consumer.getTopic();
+        // The new cluster's messages are handed over only in later tasks
+        removeTopicMessagesFromUnackedTracker(messageId -> topic.equals(messageId.getOwnerTopic()));
+        List<Message<T>> discarded = new ArrayList<>();
+        incomingMessages.removeIf(message -> {
+            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
+            if (topicMessage.receivedByconsumer != consumer
+                    || (topicMessage.getMessage() instanceof MessageImpl<?> msg
+                    && msg.getConsumerSeekCount() == seekCount)) {
+                return false;
+            }
+            discarded.add(message);
+            return true;
+        });
+        log.debug().attr("topic", topic).attr("count", discarded.size())
+                .log("Dropped the received messages of the previous cluster");
+        discarded.forEach(this::discardIncomingMessage);
+        resumeReceivingFromPausedConsumersIfNeeded();
     }
 
     // The child must already be published. Sharing the parent transition lock ensures that either

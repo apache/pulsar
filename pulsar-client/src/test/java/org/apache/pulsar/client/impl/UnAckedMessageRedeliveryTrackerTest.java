@@ -281,6 +281,42 @@ public class UnAckedMessageRedeliveryTrackerTest {
     }
 
     /**
+     * The ack-timeout redelivery counts survive clear(), but not reset(): after a cluster switch, a message of the new
+     * cluster with the same ID must start its backoff from the first redelivery.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testResetClearsLocalRedeliveryCounts() throws Exception {
+        ManualTimer timer = new ManualTimer();
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.timer()).thenReturn(timer.timer);
+        when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
+        ConsumerBase<byte[]> consumer = mock(ConsumerBase.class);
+        consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
+        ConsumerConfigurationData<byte[]> conf = configuration();
+        conf.setSubscriptionType(SubscriptionType.Exclusive);
+        conf.setAckTimeoutMillis(300);
+        conf.setTickDurationMillis(100);
+        conf.setAckTimeoutRedeliveryBackoff(redeliveryCount -> 0L);
+
+        try (UnAckedMessageRedeliveryTracker tracker = new UnAckedMessageRedeliveryTracker(client, consumer, conf)) {
+            MessageId messageId = new MessageIdImpl(1, 1, -1);
+            tracker.add(messageId);
+            // ceil(300 / 100) + 1 time partitions: the message times out at the 4th tick
+            for (int i = 0; i < 4; i++) {
+                timer.runTick();
+            }
+            assertThat(tracker.getLocalRedeliveryCount(messageId)).isEqualTo(1);
+
+            tracker.clear();
+            assertThat(tracker.getLocalRedeliveryCount(messageId)).isEqualTo(1);
+
+            tracker.reset();
+            assertThat(tracker.getLocalRedeliveryCount(messageId)).isEqualTo(0);
+        }
+    }
+
+    /**
      * When an Exclusive or Failover consumer redelivers chunked messages before their redelivery is due, the tracker
      * must keep the mappings to their chunks: the application can still acknowledge the messages it received, and
      * the acknowledgments must cover all of their chunks, not only the last ones.

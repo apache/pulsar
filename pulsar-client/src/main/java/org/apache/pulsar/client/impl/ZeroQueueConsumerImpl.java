@@ -143,13 +143,14 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                     throw new PulsarClientException(new InterruptedException("Queue is terminated"));
                 }
                 decreaseIncomingMessageSize(message);
-                lastDequeuedMessageId = message.getMessageId();
                 ClientCnx msgCnx = ((MessageImpl<?>) message).getCnx();
                 // synchronized need to prevent race between connectionOpened and the check "msgCnx == cnx()"
                 synchronized (this) {
                     // if message received due to an old flow - discard it and wait for the message from the
                     // latest flow command
                     if (msgCnx == cnx()) {
+                        // Not a discarded message: it may be of the previous cluster
+                        lastDequeuedMessageId = message.getMessageId();
                         waitingOnReceiveForZeroQueueSize = false;
                         break;
                     }
@@ -195,30 +196,34 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     }
 
     @Override
-    protected boolean canEnqueueMessage(Message<T> message) {
+    protected void enqueueArrivedMessage(Message<T> msg, long seekCountOnArrival) {
         if (listener != null) {
-            triggerZeroQueueSizeListener(message);
-            return false;
+            triggerZeroQueueSizeListener(msg, seekCountOnArrival);
         } else {
-            return true;
+            super.enqueueArrivedMessage(msg, seekCountOnArrival);
         }
     }
 
-    private void triggerZeroQueueSizeListener(final Message<T> message) {
+    private void triggerZeroQueueSizeListener(final Message<T> message, long seekCountOnArrival) {
         Objects.requireNonNull(listener, "listener can't be null");
         Objects.requireNonNull(message, "unqueued message can't be null");
 
         externalPinnedExecutor.get().execute(() -> {
-            stats.updateNumMsgsReceived(message);
             try {
+                if (!trackIfStillDeliverable(this, seekCountOnArrival,
+                        MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount())) {
+                    log.debug().attr("messageId", message.getMessageId())
+                            .log("Skipping an unqueued message received before a cluster switch");
+                    message.release();
+                    // No permit, and waitingOnListenerForZeroQueueSize was never set: the subscription on the new
+                    // cluster grants its own
+                    return;
+                }
+                stats.updateNumMsgsReceived(message);
                     log.debug().attr("messageId", message.getMessageId())
                             .log("Calling message listener for unqueued message");
                 waitingOnListenerForZeroQueueSize = true;
                 trackMessage(message);
-                if (isAckTimeoutTrackingEnabled()) {
-                    unAckedMessageTracker.add(
-                            MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount());
-                }
                 if (decryptFailListener != null
                         && message.getEncryptionCtx().isPresent()
                         && message.getEncryptionCtx().get().isEncrypted()

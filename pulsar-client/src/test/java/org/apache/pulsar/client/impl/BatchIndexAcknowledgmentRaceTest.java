@@ -325,7 +325,7 @@ public class BatchIndexAcknowledgmentRaceTest {
             }
 
             subscribedConnection.set(null);
-            tracker.flushAndClean();
+            tracker.flushAndClean().run();
             int framesBeforeReplay = frames.size();
             assertThat(tracker.isDuplicate(first)).as("cleanup must allow replay of completed ACK 0").isFalse();
             if (replayAck) {

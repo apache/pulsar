@@ -41,5 +41,10 @@ public interface AcknowledgmentsGroupingTracker extends AutoCloseable {
     @Override
     void close();
 
-    void flushAndClean();
+    /**
+     * Send the pending acknowledgments if the consumer is subscribed, and drop the rest. Returns the task that fails
+     * the receipts of the dropped ones: the caller must run it, where their callbacks may run, or the receipts never
+     * complete.
+     */
+    Runnable flushAndClean();
 }

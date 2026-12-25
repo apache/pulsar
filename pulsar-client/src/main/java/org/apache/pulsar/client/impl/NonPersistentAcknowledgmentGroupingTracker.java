@@ -68,7 +68,7 @@ public class NonPersistentAcknowledgmentGroupingTracker implements Acknowledgmen
     }
 
     @Override
-    public void flushAndClean() {
-        // no-op
+    public Runnable flushAndClean() {
+        return () -> { };
     }
 }

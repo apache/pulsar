@@ -679,18 +679,41 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     }
 
     @Override
-    public void flushAndClean() {
+    public Runnable flushAndClean() {
         flush();
-        synchronized (pendingAcksLock) {
-            ackGeneration++;
-            acksPending = false;
-            lastCumulativeAck.reset();
-            pendingIndividualAcks.clear();
-            ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> previousBatchIndexAcks =
-                    pendingIndividualBatchIndexAcks;
-            pendingIndividualBatchIndexAcks = new ConcurrentSkipListMap<>();
-            previousBatchIndexAcks.clear();
+        final CompletableFuture<Void> individualAckReceipt;
+        final CompletableFuture<Void> cumulativeAckReceipt;
+        // Keeps the receipts from being handed out while they are replaced
+        lock.writeLock().lock();
+        try {
+            synchronized (pendingAcksLock) {
+                ackGeneration++;
+                acksPending = false;
+                lastCumulativeAck.reset();
+                pendingIndividualAcks.clear();
+                ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> previousBatchIndexAcks =
+                        pendingIndividualBatchIndexAcks;
+                pendingIndividualBatchIndexAcks = new ConcurrentSkipListMap<>();
+                previousBatchIndexAcks.clear();
+            }
+            if (!ackReceiptEnabled) {
+                return () -> { };
+            }
+            // The flush handed the receipts of the sent acknowledgments to their requests
+            individualAckReceipt = currentIndividualAckFuture;
+            cumulativeAckReceipt = currentCumulativeAckFuture;
+            currentIndividualAckFuture = new TimedCompletableFuture<>();
+            currentCumulativeAckFuture = new TimedCompletableFuture<>();
+        } finally {
+            lock.writeLock().unlock();
         }
+        return () -> {
+            PulsarClientException.MessageAcknowledgeException e =
+                    new PulsarClientException.MessageAcknowledgeException(
+                            "The acknowledgments were dropped before they were sent");
+            individualAckReceipt.completeExceptionally(e);
+            cumulativeAckReceipt.completeExceptionally(e);
+        };
     }
 
     @Override

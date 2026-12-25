@@ -1040,32 +1040,25 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
     }
 
-    protected boolean canEnqueueMessage(Message<T> message) {
-        // Default behavior, can be overridden in subclasses
-        return true;
-    }
-
     protected boolean enqueueMessageAndCheckBatchReceive(Message<T> message) {
         int messageSize = message.size();
         // synchronize redeliverUnacknowledgedMessages().
         incomingQueueLock.lock();
         try {
-            if (canEnqueueMessage(message)) {
-                INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, messageSize);
-                // Reserve before the message becomes visible: a receive() takes it without incomingQueueLock and
-                // releases its size, which must not run ahead of the reservation and drop the shared usage below
-                // what the queues hold.
-                Optional<MemoryLimitController> memoryLimitController = getMemoryLimitController();
-                memoryLimitController.ifPresent(limiter -> limiter.forceReserveMemory(messageSize));
-                if (incomingMessages.offer(message)) {
-                    // After we have enqueued the messages on `incomingMessages` queue, we cannot touch the message
-                    // instance anymore, since for pooled messages, this instance was possibly already been released
-                    // and recycled.
-                    updateAutoScaleReceiverQueueHint();
-                } else {
-                    INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, -messageSize);
-                    memoryLimitController.ifPresent(limiter -> limiter.releaseMemory(messageSize));
-                }
+            INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, messageSize);
+            // Reserve before the message becomes visible: a receive() takes it without incomingQueueLock and
+            // releases its size, which must not run ahead of the reservation and drop the shared usage below
+            // what the queues hold.
+            Optional<MemoryLimitController> memoryLimitController = getMemoryLimitController();
+            memoryLimitController.ifPresent(limiter -> limiter.forceReserveMemory(messageSize));
+            if (incomingMessages.offer(message)) {
+                // After we have enqueued the messages on `incomingMessages` queue, we cannot touch the message
+                // instance anymore, since for pooled messages, this instance was possibly already been released
+                // and recycled.
+                updateAutoScaleReceiverQueueHint();
+            } else {
+                INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, -messageSize);
+                memoryLimitController.ifPresent(limiter -> limiter.releaseMemory(messageSize));
             }
         } finally {
             incomingQueueLock.unlock();
@@ -1358,8 +1351,12 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             } else {
                 id = msg.getMessageId();
             }
-            if (isAckTimeoutTrackingEnabled()) {
-                unAckedMessageTracker.add(id, msg.getRedeliveryCount());
+            if (!trackIfStillDeliverable(receivedConsumer, innerMessage.getConsumerSeekCount(), id,
+                    msg.getRedeliveryCount())) {
+                log.debug().attr("messageId", msg.getMessageId())
+                        .log("Skipping a message received before a cluster switch");
+                msg.release();
+                return;
             }
             beforeConsume(msg);
             Optional<EncryptionContext> encryptionCtx = msg.getEncryptionCtx();
@@ -1374,6 +1371,27 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                     .log("Message listener error in processing message");
         } finally {
             MESSAGE_LISTENER_QUEUE_SIZE_UPDATER.decrementAndGet(this);
+        }
+    }
+
+    /**
+     * Track {@code id} for the ack timeout, unless its message arrived at {@code seekCountOnArrival} from the cluster
+     * before the last switch of {@code receivedConsumer}: such a message must not be delivered, and its ID must not be
+     * tracked for the new cluster. Returns whether the message is still to be delivered.
+     */
+    boolean trackIfStillDeliverable(ConsumerImpl<?> receivedConsumer, long seekCountOnArrival, MessageId id,
+                                    int redeliveryCount) {
+        if (!isAckTimeoutTrackingEnabled()) {
+            return !receivedConsumer.isFromPreviousCluster(seekCountOnArrival);
+        }
+        // The switch records its seek count under this lock, then resets the tracker (a parent's in a later task): an
+        // ID tracked after a passing check is removed by that reset
+        synchronized (receivedConsumer.clusterSwitchLock) {
+            if (receivedConsumer.isFromPreviousCluster(seekCountOnArrival)) {
+                return false;
+            }
+            unAckedMessageTracker.add(id, redeliveryCount);
+            return true;
         }
     }
 

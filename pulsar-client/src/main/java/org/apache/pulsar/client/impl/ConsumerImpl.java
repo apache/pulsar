@@ -214,10 +214,25 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile CompletableFuture<Void> seekFuture;
     // The number of seeks that the broker confirmed. Updated on the connection's thread, which receives the messages in
     // order with the seek response: each message records the count when it arrives, so a message that arrived before
-    // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
+    // a seek can be told apart from one that arrived after it, wherever it is when the seek completes. A cluster switch
+    // makes the earlier messages stale like a seek does, so it counts as one.
     private final AtomicLong seekCount = new AtomicLong();
+    // The seek count of the last cluster switch. Tells the previous cluster's messages apart wherever they are, such as
+    // in a listener task queued before the switch: their IDs must neither reach the app nor be tracked for the new
+    // cluster. A seek must not change that, so seekCount alone can't tell.
+    private volatile long seekCountAtLastSwitch;
+    // Orders a listener task's check of a message and its tracking against a cluster switch. Its own lock, since a
+    // listener task takes it for every message: the consumer's monitor is busy on the message path.
+    final Object clusterSwitchLock = new Object();
+    // A parent consumer keeps its own queue of this consumer's messages, out of reach of this consumer's reset: it has
+    // to learn when they become stale after a cluster switch.
+    private volatile Runnable clusterSwitchListener;
 
     private final MessageIdAdv initialStartMessageId;
+
+    // The cluster that the consumer's state (acks, positions, queued messages) was built on. Message IDs are per
+    // cluster, so that state must not be carried onto a connection to another cluster.
+    private volatile long subscribedGeneration;
 
     private final long startMessageRollbackDurationInSec;
 
@@ -409,6 +424,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
         }
         this.initialStartMessageId = this.startMessageId;
+        this.subscribedGeneration = client.getClusterGeneration();
         this.startMessageRollbackDurationInSec = startMessageRollbackDurationInSec;
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
         this.lookupDeadline = System.currentTimeMillis() + client.getConfiguration().getLookupTimeoutMs();
@@ -1136,6 +1152,91 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> connectionOpened(final ClientCnx cnx) {
+        final long generation = connectionHandler.getConnectionGeneration();
+        // A stale attempt may have reached either cluster: reset now and again on the next connection
+        if (generation == subscribedGeneration && generation == client.getClusterGeneration()) {
+            return subscribeOnConnection(cnx);
+        }
+        // After the old connection's messages already queued on this executor
+        final CompletableFuture<CompletableFuture<Void>> reset = new CompletableFuture<>();
+        try {
+            internalPinnedExecutor.execute(() -> {
+                try {
+                    reset.complete(resetForClusterSwitch(generation));
+                } catch (Throwable t) {
+                    reset.completeExceptionally(t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            reset.completeExceptionally(e);
+        }
+        return reset.thenCompose(interruptedSeek -> {
+            final CompletableFuture<Void> subscribed = subscribeOnConnection(cnx);
+            // Only once the subscribe is sent: a seek that the app retries from the failure must not reach the new
+            // cluster before it, or change the position it subscribes from
+            if (interruptedSeek != null) {
+                // Retriable, like a seek whose connection closed
+                interruptedSeek.completeExceptionally(new PulsarClientException.ConnectException(
+                        "The seek was interrupted because the consumer moved to another cluster"));
+            }
+            return subscribed;
+        });
+    }
+
+    /**
+     * Forget the state tied to the previous cluster's message IDs, which would hit unrelated messages on the new one.
+     * Returns the seek it interrupted, if any, for the caller to fail.
+     */
+    private CompletableFuture<Void> resetForClusterSwitch(long generation) {
+        log.info().attr("clusterGeneration", generation).log("Resetting the consumer state for the new cluster");
+        final long switchSeekCount = seekCount.incrementAndGet();
+        // A listener task either tracks before the reset, or sees the message is from the previous cluster
+        synchronized (clusterSwitchLock) {
+            seekCountAtLastSwitch = switchSeekCount;
+            unAckedMessageTracker.reset();
+        }
+        negativeAcksTracker.clear();
+        // Sends nothing: the consumer stays Connecting until the new cluster confirms the subscription
+        acknowledgmentsGroupingTracker.flushAndClean().run();
+        // A chunk of the new cluster may have the UUID of a partial message of the previous one
+        synchronized (chunkedMessageLock) {
+            chunkedMessagesMap.values().forEach(chunkedMsgCtx -> {
+                if (chunkedMsgCtx.chunkedMsgBuffer != null) {
+                    chunkedMsgCtx.chunkedMsgBuffer.release();
+                }
+                chunkedMsgCtx.recycle();
+            });
+            chunkedMessagesMap.clear();
+            pendingChunkedMessageUuidQueue.clear();
+            pendingChunkedMessageCount = 0;
+        }
+        unAckedChunkedMessageIdSequenceMap.clear();
+        final CompletableFuture<Void> interruptedSeek;
+        synchronized (this) {
+            final boolean seeking = seekStatus.getAndSet(SeekStatus.NOT_STARTED) != SeekStatus.NOT_STARTED;
+            interruptedSeek = seeking ? seekFuture : null;
+            seekFuture = null;
+            seekMessageId = null;
+            hasSoughtByTimestamp = false;
+            clearIncomingMessages();
+            lastDequeuedMessageId = MessageId.earliest;
+            lastMessageIdInBroker = MessageId.earliest;
+            startMessageId = initialStartMessageId;
+        }
+        // The new cluster notifies again if its copy is terminated too
+        hasReachedEndOfTopic = false;
+        subscribedGeneration = generation;
+        Runnable listener = clusterSwitchListener;
+        if (listener != null) {
+            listener.run();
+        }
+        return interruptedSeek;
+    }
+
+    /**
+     * Subscribe on {@code cnx}, with the state already valid for its cluster.
+     */
+    private CompletableFuture<Void> subscribeOnConnection(final ClientCnx cnx) {
         previousExceptionCount.set(0);
         getConnectionHandler().setMaxMessageSize(cnx.getMaxMessageSize());
 
@@ -1154,7 +1255,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         long requestId = client.newRequestId();
         if (seekStatus.get() != SeekStatus.NOT_STARTED) {
-            acknowledgmentsGroupingTracker.flushAndClean();
+            acknowledgmentsGroupingTracker.flushAndClean().run();
         }
 
         SUBSCRIBE_DEADLINE_UPDATER
@@ -1742,10 +1843,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             if (hasNextPendingReceive()) {
                 notifyPendingReceivedCallback(interceptMsg, null);
-            } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
-                notifyPendingBatchReceivedCallBack();
+            } else {
+                enqueueArrivedMessage(interceptMsg, seekCountOnArrival);
             }
         });
+    }
+
+    /**
+     * Queue a message that no pending receive took. {@code seekCountOnArrival} is the seek count when it arrived, which
+     * {@code msg} may not carry: an interceptor may have replaced it with another {@link Message}.
+     */
+    protected void enqueueArrivedMessage(Message<T> msg, long seekCountOnArrival) {
+        if (enqueueMessageAndCheckBatchReceive(msg) && hasPendingBatchReceive()) {
+            notifyPendingBatchReceivedCallBack();
+        }
     }
 
     protected void processPayloadByProcessor(final BrokerEntryMetadata brokerEntryMetadata,
@@ -2459,8 +2570,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     protected synchronized void messageProcessed(Message<?> msg) {
         ClientCnx currentCnx = cnx();
-        ClientCnx msgCnx = ((MessageImpl<?>) msg).getCnx();
-        lastDequeuedMessageId = msg.getMessageId();
+        MessageImpl<?> msgImpl = (MessageImpl<?>) msg;
+        ClientCnx msgCnx = msgImpl.getCnx();
+        // A message from before the last seek or cluster switch must not move the position: a reconnection restarts
+        // from it
+        if (msgImpl.getConsumerSeekCount() == seekCount.get()) {
+            lastDequeuedMessageId = msg.getMessageId();
+        }
 
         messagesPrefetchedGauge.decrement();
         messagesReceivedCounter.increment();
@@ -3582,22 +3698,33 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
-            final String message = String.format(
-                    "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
-                    topic, subscription, seekBy);
-            log.warn().attr("cancelling", seekBy)
-                    .log("Attempting to seek operation that is already in progress, cancelling");
-            return FutureUtil.failedFuture(new IllegalStateException(message));
-        }
         CompletableFuture<Void> future = new CompletableFuture<>();
-        seekFuture = future;
-        attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, opTimeoutMs);
+        // resetForClusterSwitch() interrupts the seek under this lock
+        synchronized (this) {
+            if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+                final String message = String.format(
+                        "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
+                        topic, subscription, seekBy);
+                log.warn().attr("cancelling", seekBy)
+                        .log("Attempting to seek operation that is already in progress, cancelling");
+                return FutureUtil.failedFuture(new IllegalStateException(message));
+            }
+            seekFuture = future;
+        }
+        attemptSeek(future, seekId, byTimestamp, seekBy, encodeCommand, backoff, opTimeoutMs);
         return future;
     }
 
-    private void attemptSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
+    /**
+     * Send the seek of {@code future}, retrying until a connection is ready. Stops once {@code future} is no longer
+     * the seek in progress.
+     */
+    private void attemptSeek(CompletableFuture<Void> future, MessageIdAdv seekId, boolean byTimestamp, String seekBy,
                              LongFunction<ByteBuf> encodeCommand, Backoff backoff, long remainingTime) {
+        if (seekFuture != future) {
+            // Interrupted by a cluster switch
+            return;
+        }
         ClientCnx cnx = cnx();
         State state = getState();
         // Disconnect clears the connection before changing the state to Connecting.
@@ -3609,25 +3736,43 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 requestId = client.newRequestId();
                 seek = encodeCommand.apply(requestId);
             } catch (Throwable t) {
-                failSeek(t);
+                failSeek(future, t);
                 return;
             }
-            // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
-            state = getState();
-            if (state == State.Ready && cnx == cnx()) {
-                sendSeek(cnx, requestId, seek, seekId, byTimestamp, seekBy);
+            final boolean send;
+            final MessageIdAdv originSeekMessageId;
+            final boolean originHasSoughtByTimestamp;
+            // resetForClusterSwitch() may have run since the first check. Checking the seek and the connection
+            // together under its lock keeps the previous cluster's seek off the new cluster's connection.
+            synchronized (this) {
+                if (seekFuture != future) {
+                    seek.release();
+                    return;
+                }
+                originSeekMessageId = seekMessageId;
+                originHasSoughtByTimestamp = hasSoughtByTimestamp;
+                // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
+                state = getState();
+                send = state == State.Ready && cnx == cnx();
+                if (send) {
+                    seekMessageId = seekId;
+                    hasSoughtByTimestamp = byTimestamp;
+                }
+            }
+            if (send) {
+                sendSeek(future, cnx, requestId, seek, seekBy, originSeekMessageId, originHasSoughtByTimestamp);
                 return;
             }
             seek.release();
         }
         if (state == State.Closing || state == State.Closed) {
-            failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            failSeek(future, new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
             return;
         }
 
         long nextDelay = Math.min(backoff.next().toMillis(), remainingTime);
         if (nextDelay <= 0) {
-            failSeek(new PulsarClientException.TimeoutException(
+            failSeek(future, new PulsarClientException.TimeoutException(
                     String.format("The subscription %s of the topic %s could not seek "
                             + "withing configured timeout", subscription, topicName.toString())));
             return;
@@ -3637,60 +3782,75 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 log.warn().attr("handler", getHandlerName())
                         .attr("nextDelay", nextDelay)
                         .log("Could not get connection while seek -- Will try again in ms");
-                attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, remainingTime - nextDelay);
+                attemptSeek(future, seekId, byTimestamp, seekBy, encodeCommand, backoff, remainingTime - nextDelay);
             }, nextDelay, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
-            failSeek(new PulsarClientException(
+            failSeek(future, new PulsarClientException(
                     String.format("Seek retry for subscription %s of topic %s was rejected",
                             subscription, topicName.toString()), e));
         }
     }
 
-    private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
-                          boolean byTimestamp, String seekBy) {
-        MessageIdAdv originSeekMessageId = seekMessageId;
-        seekMessageId = seekId;
+    /**
+     * Send the seek of {@code future} on {@code cnx}, with the seek fields already set. On failure, restore them to
+     * {@code originSeekMessageId} and {@code originHasSoughtByTimestamp}.
+     */
+    private void sendSeek(CompletableFuture<Void> future, ClientCnx cnx, long requestId, ByteBuf seek, String seekBy,
+                          MessageIdAdv originSeekMessageId, boolean originHasSoughtByTimestamp) {
         log.info().attr("seekBy", seekBy)
                 .log("Seeking subscription to");
 
-        final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
-        hasSoughtByTimestamp = byTimestamp;
         cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
-            log.info().attr("seekBy", seekBy)
-                    .log("Successfully reset subscription to");
-            acknowledgmentsGroupingTracker.flushAndClean();
-
-            lastDequeuedMessageId = MessageId.earliest;
-
-            seekCount.incrementAndGet();
-            // Messages already delivered to the application can still be acknowledged after the seek and keep their
-            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
-            Message<T> queued;
-            while ((queued = incomingMessages.poll()) != null) {
-                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
-                discardIncomingMessage(queued);
-            }
-            CompletableFuture<Void> future = null;
+            final Runnable failDroppedAckReceipts;
+            boolean completed = false;
+            // On the connection's thread, which orders the seek count with the messages. A cluster switch clears
+            // seekFuture under this lock before it subscribes on the new cluster: a cleanup that passes the check
+            // touches only the state of this seek's cluster.
             synchronized (this) {
+                if (seekFuture != future) {
+                    // Interrupted by a cluster switch
+                    return;
+                }
+                log.info().attr("seekBy", seekBy)
+                        .log("Successfully reset subscription to");
+                failDroppedAckReceipts = acknowledgmentsGroupingTracker.flushAndClean();
+
+                lastDequeuedMessageId = MessageId.earliest;
+
+                seekCount.incrementAndGet();
+                // Messages already delivered to the application can still be acknowledged after the seek and keep
+                // their chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop
+                // theirs.
+                Message<T> queued;
+                while ((queued = incomingMessages.poll()) != null) {
+                    unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+                    discardIncomingMessage(queued);
+                }
                 if (!hasParentConsumer && cnx() == null) {
                     // It's during reconnection, complete the seek future after connection is established
                     seekStatus.set(SeekStatus.COMPLETED);
                 } else {
-                    future = seekFuture;
+                    completed = true;
                     startMessageId = seekMessageId;
                     seekStatus.set(SeekStatus.NOT_STARTED);
                 }
             }
-            if (future != null) {
+            failDroppedAckReceipts.run();
+            if (completed) {
                 future.complete(null);
             }
         }).exceptionally(e -> {
-            seekMessageId = originSeekMessageId;
-            hasSoughtByTimestamp = originalHasSoughtByTimestamp;
+            synchronized (this) {
+                // A cluster switch already cleared them
+                if (seekFuture == future) {
+                    seekMessageId = originSeekMessageId;
+                    hasSoughtByTimestamp = originHasSoughtByTimestamp;
+                }
+            }
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
 
-            failSeek(
+            failSeek(future,
                     PulsarClientException.wrap(e.getCause(),
                             String.format("Failed to seek the subscription %s of the topic %s to %s",
                                     subscription, topicName.toString(), seekBy)));
@@ -3698,15 +3858,33 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         });
     }
 
-    private void failSeek(Throwable throwable) {
-        CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
-            seekFuture.completeExceptionally(throwable);
+    /**
+     * Fail {@code future} if it is still the seek in progress.
+     */
+    private void failSeek(CompletableFuture<Void> future, Throwable throwable) {
+        synchronized (this) {
+            // Already failed by a cluster switch
+            if (seekFuture != future || !seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+                return;
+            }
         }
+        future.completeExceptionally(throwable);
     }
 
     long getSeekCount() {
         return seekCount.get();
+    }
+
+    /**
+     * Whether a message that arrived at {@code seekCountOnArrival} came from the cluster before the last cluster
+     * switch. Ordered against the switch only when the caller holds {@link #clusterSwitchLock}.
+     */
+    boolean isFromPreviousCluster(long seekCountOnArrival) {
+        return seekCountOnArrival < seekCountAtLastSwitch;
+    }
+
+    void setClusterSwitchListener(Runnable clusterSwitchListener) {
+        this.clusterSwitchListener = clusterSwitchListener;
     }
 
     @Override
@@ -4570,7 +4748,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     protected void setRedirectedClusterURI(String serviceUrl, String serviceUrlTls) throws URISyntaxException {
         super.setRedirectedClusterURI(serviceUrl, serviceUrlTls);
-        acknowledgmentsGroupingTracker.flushAndClean();
+        acknowledgmentsGroupingTracker.flushAndClean().run();
     }
 
     @VisibleForTesting

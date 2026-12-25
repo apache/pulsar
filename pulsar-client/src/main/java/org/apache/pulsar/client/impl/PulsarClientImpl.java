@@ -134,6 +134,9 @@ public class PulsarClientImpl implements PulsarClient {
     private final boolean createdScheduledProviders;
     private final boolean createdLookupProviders;
     private volatile LookupService lookup;
+    // Tells clusters apart: message IDs and positions are valid only on the cluster that assigned them. Changes with
+    // the service URL.
+    private volatile long clusterGeneration = 1;
     private Map<String, LookupService> urlLookupMap = new ConcurrentHashMap<>();
     private final ConnectionPool cnxPool;
     @Getter
@@ -1762,9 +1765,20 @@ public class PulsarClientImpl implements PulsarClient {
     public synchronized void updateServiceUrl(String serviceUrl) throws PulsarClientException {
         log.info().attr("serviceUrl", serviceUrl).log("Updating service URL");
 
+        // The same URL only applies new authentication or TLS settings. Different URLs are assumed to be different
+        // clusters.
+        final boolean clusterChanged = !serviceUrl.equals(conf.getServiceUrl());
         conf.setServiceUrl(serviceUrl);
         lookup.updateServiceUrl(serviceUrl);
+        if (clusterChanged) {
+            // Before the reconnections
+            clusterGeneration++;
+        }
         cnxPool.closeAllConnections();
+    }
+
+    long getClusterGeneration() {
+        return clusterGeneration;
     }
 
     public void updateAuthentication(Authentication authentication) throws IOException {

@@ -62,6 +62,10 @@ public class ConnectionHandler {
     // discovery). Remembered so the error-retry path (reconnectLater) re-dials the same leader
     // instead of falling back to the service URL. Null means "use the normal lookup path".
     private volatile URI explicitHostURI;
+    // The cluster the current connection belongs to, as far as the client can tell. The client's current generation
+    // can't tell it: an attempt that started before a cluster switch can connect after it.
+    @Getter
+    private volatile long connectionGeneration;
 
     interface Connection {
 
@@ -88,6 +92,7 @@ public class ConnectionHandler {
         this.randomKeyForSelectConnection = state.client.getCnxPool().genRandomKeyToSelectCon();
         this.connection = connection;
         this.backoff = backoff;
+        this.connectionGeneration = state.client.getClusterGeneration();
         this.log = LOG.with()
                 .attr("topic", state.topic)
                 .attr("handler", state.getHandlerName())
@@ -139,6 +144,7 @@ public class ConnectionHandler {
         }
 
         try {
+            final long generation = state.client.getClusterGeneration();
             CompletableFuture<ClientCnx> cnxFuture;
             if (hostURI.isPresent() && useProxy != null) {
                 URI uri = hostURI.get();
@@ -168,7 +174,10 @@ public class ConnectionHandler {
                             return connectionResult.getLeft();
                         });
             }
-            cnxFuture.thenCompose(cnx -> connection.connectionOpened(cnx))
+            cnxFuture.thenCompose(cnx -> {
+                        connectionGeneration = generation;
+                        return connection.connectionOpened(cnx);
+                    })
                     .thenAccept(__ -> duringConnect.set(false))
                     .exceptionally(this::handleConnectionError);
         } catch (Throwable t) {

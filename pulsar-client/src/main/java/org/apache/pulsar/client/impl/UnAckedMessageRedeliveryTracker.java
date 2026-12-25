@@ -199,6 +199,17 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
     }
 
     @Override
+    public void reset() {
+        writeLock.lock();
+        try {
+            clear();
+            localRedeliveryCounts.clear();
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
     public boolean add(MessageId messageId) {
         return add(messageId, 0);
     }
