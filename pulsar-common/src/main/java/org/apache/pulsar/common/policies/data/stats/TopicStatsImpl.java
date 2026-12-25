@@ -238,8 +238,10 @@ public class TopicStatsImpl implements TopicStats {
         this.backlogSize = 0;
         this.bytesInCounter = 0;
         this.msgInCounter = 0;
+        this.systemTopicBytesInCounter = 0;
         this.bytesOutCounter = 0;
         this.msgOutCounter = 0;
+        this.bytesOutInternalCounter = 0;
         this.publishers.clear();
         this.publishersMap.clear();
         this.subscriptions.clear();
@@ -282,8 +284,10 @@ public class TopicStatsImpl implements TopicStats {
         this.msgThroughputOut += stats.msgThroughputOut;
         this.bytesInCounter += stats.bytesInCounter;
         this.msgInCounter += stats.msgInCounter;
+        this.systemTopicBytesInCounter += stats.systemTopicBytesInCounter;
         this.bytesOutCounter += stats.bytesOutCounter;
         this.msgOutCounter += stats.msgOutCounter;
+        this.bytesOutInternalCounter += stats.bytesOutInternalCounter;
         this.waitingPublishers += stats.waitingPublishers;
         double newAverageMsgSize = (this.averageMsgSize * (this.count - 1) + stats.averageMsgSize) / this.count;
         this.averageMsgSize = newAverageMsgSize;
