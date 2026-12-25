@@ -2158,9 +2158,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     synchronized void createComplete(int rc, final LedgerHandle lh, Object ctx, long generation) {
         if (STATE_UPDATER.get(this) == State.Closed) {
             if (lh != null) {
-                log.warn("[{}] ledger create completed after the managed ledger is closed rc={} ledger={}, so just"
-                        + " close this ledger handle.", name, rc, lh != null ? lh.getId() : -1);
-                lh.closeAsync();
+                log.warn("[{}] ledger create completed after the managed ledger is closed rc={} ledger={},"
+                        + " deleting the ledger", name, rc, lh != null ? lh.getId() : -1);
+                // The ledger was not added to the ledgers list, so nothing else would delete it
+                discardUnpublishedLedger(lh);
             }
             return;
         }
