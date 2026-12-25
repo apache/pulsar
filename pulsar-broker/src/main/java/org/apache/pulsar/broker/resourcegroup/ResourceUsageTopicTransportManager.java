@@ -81,7 +81,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
 
         public ResourceUsageWriterTask() throws PulsarClientException {
             producer = createProducer();
-            publishIntervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
+            publishIntervalInSecs = getPublishIntervalInSecs();
             resourceUsagePublishTask = pulsarService.getExecutor().scheduleAtFixedRate(
                     catchingAndLoggingThrowables(this),
                     publishIntervalInSecs,
@@ -168,8 +168,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             long timeDelta = currentTime - publishTime;
 
             recdUsageInfo.parseFrom(Unpooled.wrappedBuffer(msg.getData()), msg.getData().length);
-            if (timeDelta > TimeUnit.SECONDS.toMillis(
-            2 * pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs())) {
+            if (timeDelta > TimeUnit.SECONDS.toMillis(2 * getPublishIntervalInSecs())) {
                 log.error()
                         .attr("broker", recdUsageInfo.getBroker())
                         .attr("publishTime", publishTime)
@@ -201,6 +200,12 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             publisherMap = new ConcurrentHashMap<String, ResourceUsagePublisher>();
     private final Map<String, ResourceUsageConsumer>
             consumerMap = new ConcurrentHashMap<String, ResourceUsageConsumer>();
+
+    private long getPublishIntervalInSecs() {
+        // Dynamic overrides stored before validation was added can still be non-positive.
+        long intervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
+        return intervalInSecs > 0 ? intervalInSecs : ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
+    }
 
     private void createTenantAndNamespace() throws PulsarServerException, PulsarAdminException {
         // Create a public tenant and default namespace
