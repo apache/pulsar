@@ -695,6 +695,24 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testDeleteTopicAnswersWhenPartitionedTopicCheckFails() {
+        NamespaceResources.PartitionedTopicResources partitionedTopicResources =
+                mock(NamespaceResources.PartitionedTopicResources.class);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("metadata store failure")))
+                .when(partitionedTopicResources).partitionedTopicExistsAsync(any());
+        namespaceResourcesOverride = mock(NamespaceResources.class);
+        doReturn(partitionedTopicResources).when(namespaceResourcesOverride).getPartitionedTopicResources();
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.deleteTopic(response, testTenant, testNamespace, "test-topic", false, true);
+
+        ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
+        Assert.assertEquals(errorCaptor.getValue().getResponse().getStatus(),
+                Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
+    }
+
+    @Test
     public void testCreateTopicWithReplicationCluster() {
         final String topicName = "test-topic-ownership";
         NamespaceName namespaceName = NamespaceName.get(testTenant, testNamespace);
