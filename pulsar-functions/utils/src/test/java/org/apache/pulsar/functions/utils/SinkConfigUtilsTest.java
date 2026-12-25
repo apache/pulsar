@@ -46,6 +46,7 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SinkConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.ConsumerSpec;
@@ -153,6 +154,8 @@ public class SinkConfigUtilsTest {
                 new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
         assertEquals(SubscriptionType.SHARED, functionDetails.getSource().getSubscriptionType());
         SinkConfig convertedConfig = SinkConfigUtils.convertFromDetails(functionDetails);
+        // Registration resolves an omitted subscription position to Latest.
+        sinkConfig.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
         JSONAssert.assertEquals(
                 new Gson().toJson(convertedConfig),
                 new Gson().toJson(sinkConfig),
@@ -475,6 +478,36 @@ public class SinkConfigUtilsTest {
                 .schemaType("STRING").receiverQueueSize(20).poolMessages(true).build();
         assertThat(SinkConfigUtils.validateUpdate(existing, update).getInputSpecs())
                 .isEqualTo(Map.of("explicit", expected, "stored", expected));
+    }
+
+    @Test
+    public void testPartialUpdateSubscriptionPosition() throws IOException {
+        SinkConfig existing = createSinkConfig();
+        existing.setSourceSubscriptionPosition(SubscriptionInitialPosition.Earliest);
+        SinkConfig update = ObjectMapperFactory.getMapper().reader().readValue("""
+                {"tenant":"test-tenant","namespace":"test-namespace","name":"test-sink","parallelism":2}
+                """, SinkConfig.class);
+
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getSourceSubscriptionPosition())
+                .isEqualTo(SubscriptionInitialPosition.Earliest);
+        update.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getSourceSubscriptionPosition())
+                .isEqualTo(SubscriptionInitialPosition.Latest);
+    }
+
+    @Test
+    public void testRepeatedInputPreservesSettings() {
+        SinkConfig existing = createSinkConfig();
+        var update = SinkConfig.builder().tenant(existing.getTenant()).namespace(existing.getNamespace())
+                .name(existing.getName()).inputs(List.of("test-input"));
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update.build()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+
+        existing.setInputSpecs(Map.of("test-input", ConsumerConfig.builder()
+                .serdeClassName("test-serde").receiverQueueSize(5).poolMessages(true).build()));
+        assertThat(SinkConfigUtils.validateUpdate(existing, update.build()).getInputSpecs())
+                .isEqualTo(existing.getInputSpecs());
     }
 
     @Test
