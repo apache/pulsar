@@ -177,7 +177,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                                     true, bucketSnapshotStorage, 5, TimeUnit.MILLISECONDS.toMillis(10), -1, 50)
                     }};
             case "testMergeSnapshot", "testWithBkException", "testWithCreateFailDowngrade",
-                     "testMergePreservesAllSnapshotSegments" -> new Object[][]{{
+                     "testReplayAcrossRecoveredBucket", "testMergePreservesAllSnapshotSegments" -> new Object[][]{{
                     new BucketDelayedDeliveryTracker(dispatcher, timer, 100000, clock,
                             true, bucketSnapshotStorage, 5, TimeUnit.MILLISECONDS.toMillis(10), -1, 10)
             }};
@@ -590,6 +590,42 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         assertTrue(mockBucketSnapshotStorage.deleteExceptionQueue.isEmpty());
 
         tracker2.close();
+    }
+
+    @Test(dataProvider = "delayedTracker")
+    public void testReplayAcrossRecoveredBucket(BucketDelayedDeliveryTracker tracker) throws Exception {
+        // Exhaust the initial create and its retries for ledgers 1-5, then persist ledgers 6-10.
+        for (int i = 0; i < 4; i++) {
+            ((MockBucketSnapshotStorage) bucketSnapshotStorage).injectCreateException(
+                    new BucketSnapshotPersistenceException("Snapshot creation failed"));
+        }
+        try (tracker) {
+            for (int i = 1; i <= 11; i++) {
+                tracker.addMessage(i, 0, i * 1000L);
+            }
+            Awaitility.await().until(() -> tracker.getImmutableBuckets().get(1L) == null
+                    && tracker.getImmutableBuckets().get(6L).getSnapshotCreateFuture().orElseThrow().isDone());
+        }
+
+        // Ledger 1 is due on replay, leaving only four messages before the recovered bucket.
+        clockTime.set(1000);
+        try (var recovered = new BucketDelayedDeliveryTracker(dispatcher, timer, 100000, clock,
+                true, bucketSnapshotStorage, 5, 10, -1, 10)) {
+            assertThat(recovered.getImmutableBuckets().get(6L)).isNotNull();
+            assertFalse(recovered.addMessage(1, 0, 1000));
+            for (int i = 2; i <= 16; i++) {
+                assertTrue(recovered.addMessage(i, 0, i * 1000L));
+            }
+            for (int i = 2; i <= 16; i++) {
+                clockTime.set(i * 1000L);
+                Position expected = PositionFactory.create(i, 0);
+                var delivered = Awaitility.await().alias("delivery of " + expected)
+                        .pollInterval(10, TimeUnit.MILLISECONDS)
+                        .until(() -> recovered.getScheduledMessages(16), positions -> !positions.isEmpty());
+                assertThat(delivered).containsExactly(expected);
+            }
+            assertEquals(recovered.getNumberOfDelayedMessages(), 0L);
+        }
     }
 
     @Test(dataProvider = "delayedTracker")
