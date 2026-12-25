@@ -365,6 +365,47 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testTopicsPatternSuppliesRegexFlagForExplicitInputSpec() {
+        SinkConfig existing = createSinkConfig();
+        SinkConfig update = createSinkConfig();
+        update.setTopicsPattern("test-input");
+        ConsumerConfig spec = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        update.getInputSpecs().put("test-input", spec);
+
+        ConsumerConfig merged = SinkConfigUtils.validateUpdate(existing, update).getInputSpecs().get("test-input");
+        assertThat(merged.isRegexPattern()).isTrue();
+        assertThat(merged.getReceiverQueueSize()).isEqualTo(20);
+        assertThat(merged.isPoolMessages()).isTrue();
+        assertThat(spec.isRegexPattern()).isFalse();
+    }
+
+    @Test
+    public void testTopicsPatternCannotTurnLiteralInputIntoRegex() {
+        SinkConfig existing = createSinkConfig();
+        existing.getInputSpecs().get("test-input").setRegexPattern(false);
+        SinkConfig update = createSinkConfig();
+        update.setTopicsPattern("test-input");
+        update.getInputSpecs().put("test-input", new ConsumerConfig());
+
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+    }
+
+    @Test
+    public void testTopicsPatternWithoutInputSpecKeepsExistingSettings() {
+        SinkConfig existing = createSinkConfig();
+        ConsumerConfig original = existing.getInputSpecs().get("test-input");
+        original.setReceiverQueueSize(20);
+        SinkConfig update = createSinkConfig();
+        update.setInputSpecs(null);
+        update.setTopicsPattern("test-input");
+
+        ConsumerConfig merged = SinkConfigUtils.validateUpdate(existing, update).getInputSpecs().get("test-input");
+        assertThat(merged).isEqualTo(original).isNotSameAs(original);
+    }
+
+    @Test
     public void testMergeDifferentInputSpec() {
         SinkConfig sinkConfig = createSinkConfig();
         sinkConfig.getInputSpecs().put("test-input", ConsumerConfig.builder().isRegexPattern(true)
@@ -401,6 +442,52 @@ public class SinkConfigUtilsTest {
         assertEquals(sinkConfig.getInputSpecs().get("test-input").getReceiverQueueSize().intValue(), 1000);
     }
 
+    @Test
+    public void testTopicEncodingsPreserveSharedInputSpec() {
+        SinkConfig existing = createSinkConfig();
+        existing.setInputSpecs(Map.of("first", new ConsumerConfig(), "second", new ConsumerConfig()));
+        SinkConfig update = createSinkConfig();
+        ConsumerConfig shared = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        update.setInputSpecs(new HashMap<>(Map.of("first", shared, "second", shared)));
+        update.setTopicToSerdeClassName(Map.of("first", "test-serde"));
+        update.setTopicToSchemaType(Map.of("second", "STRING"));
+
+        Map<String, ConsumerConfig> merged = SinkConfigUtils.validateUpdate(existing, update).getInputSpecs();
+        assertThat(merged.get("first")).isEqualTo(ConsumerConfig.builder()
+                .serdeClassName("test-serde").receiverQueueSize(20).poolMessages(true).build());
+        assertThat(merged.get("second")).isEqualTo(ConsumerConfig.builder()
+                .schemaType("STRING").receiverQueueSize(20).poolMessages(true).build());
+        assertThat(shared.getSerdeClassName()).isNull();
+        assertThat(shared.getSchemaType()).isNull();
+    }
+
+    @Test
+    public void testSchemaTypeTakesPrecedenceWhenTopicIsInBothEncodingMaps() {
+        ConsumerConfig settings = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        SinkConfig existing = createSinkConfig();
+        existing.setInputSpecs(Map.of("explicit", new ConsumerConfig(), "stored", settings));
+        SinkConfig update = createSinkConfig();
+        update.setInputSpecs(new HashMap<>(Map.of("explicit", settings)));
+        update.setTopicToSerdeClassName(Map.of("explicit", "test-serde", "stored", "test-serde"));
+        update.setTopicToSchemaType(Map.of("explicit", "STRING", "stored", "STRING"));
+
+        ConsumerConfig expected = ConsumerConfig.builder()
+                .schemaType("STRING").receiverQueueSize(20).poolMessages(true).build();
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getInputSpecs())
+                .isEqualTo(Map.of("explicit", expected, "stored", expected));
+    }
+
+    @Test
+    public void testTopicEncodingCannotTurnRegexIntoLiteralInput() {
+        SinkConfig existing = createSinkConfig();
+        SinkConfig update = createSinkConfig();
+        update.setTopicToSerdeClassName(Map.of("test-input", "test-serde"));
+
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class,
             expectedExceptionsMessageRegExp = "Processing Guarantees cannot be altered")
     public void testMergeDifferentProcessingGuarantees() {
@@ -415,6 +502,29 @@ public class SinkConfigUtilsTest {
         SinkConfig sinkConfig = createSinkConfig();
         SinkConfig newSinkConfig = createUpdatedSinkConfig("retainOrdering", true);
         SinkConfigUtils.validateUpdate(sinkConfig, newSinkConfig);
+    }
+
+    @Test
+    public void testMergeRetainOrderingForEffectivelyOnceSink() throws IOException {
+        SinkConfig sinkConfig = createUpdatedSinkConfig("processingGuarantees", EFFECTIVELY_ONCE);
+        sinkConfig.setRetainOrdering(false);
+        SinkConfig existingConfig = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null)));
+
+        // the registered value, the value that is read back, and an update that omits the field
+        List<Boolean> testcases = Lists.newArrayList(false, true, null);
+        for (Boolean testcase : testcases) {
+            SinkConfig newSinkConfig = createUpdatedSinkConfig("processingGuarantees", EFFECTIVELY_ONCE);
+            newSinkConfig.setRetainOrdering(testcase);
+            newSinkConfig.setParallelism(2);
+            SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(existingConfig, newSinkConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getRetainOrdering(), existingConfig.getRetainOrdering());
+            FunctionDetails functionDetails = SinkConfigUtils.convert(mergedConfig,
+                    new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+            assertEquals(functionDetails.getSource().getSubscriptionType(), SubscriptionType.FAILOVER);
+        }
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class,
