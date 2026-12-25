@@ -138,15 +138,28 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     @Override
     Position setAcknowledgedPosition(Position newMarkDeletePosition) {
-        if (trimmedLedgers.containsKey(newMarkDeletePosition.getLedgerId())
-                && readPosition.compareTo(newMarkDeletePosition) <= 0) {
-            // As in rewind(), don't let the read position move on to the next retained ledger. Otherwise, the remaining
-            // data in the compacted ledger will be skipped.
-            setReadPosition(newMarkDeletePosition.getNext());
-        }
         Position acknowledgedPosition = super.setAcknowledgedPosition(newMarkDeletePosition);
         updateConsumedCounterAfterTrim();
         return acknowledgedPosition;
+    }
+
+    /**
+     * The managed ledger skips the ledgers that were trimmed ahead of this cursor. The cursor must not skip them, since
+     * the reader may still have to read their entries from the compacted data and acknowledge them.
+     */
+    @Override
+    Position getNextValidPosition(Position position) {
+        Position nextRetained = ledger.getNextValidPosition(position);
+        Position nextTrimmed = position.getNext();
+        Long trimmedEntries = trimmedLedgers.get(position.getLedgerId());
+        if (trimmedEntries == null || nextTrimmed.getEntryId() >= trimmedEntries) {
+            Long nextTrimmedLedger = trimmedLedgers.higherKey(position.getLedgerId());
+            if (nextTrimmedLedger == null) {
+                return nextRetained;
+            }
+            nextTrimmed = PositionFactory.create(nextTrimmedLedger, 0);
+        }
+        return nextTrimmed.compareTo(nextRetained) < 0 ? nextTrimmed : nextRetained;
     }
 
     /**

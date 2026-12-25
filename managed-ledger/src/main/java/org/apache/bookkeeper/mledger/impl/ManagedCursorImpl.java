@@ -2894,7 +2894,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 skippedEntries = getNumberOfEntries(Range.openClosed(oldMarkDeletePosition, newMarkDeletePosition));
             }
 
-            Position positionAfterNewMarkDelete = ledger.getNextValidPosition(newMarkDeletePosition);
+            Position positionAfterNewMarkDelete = getNextValidPosition(newMarkDeletePosition);
             // sometime ranges are connected but belongs to different ledgers so, they are placed sequentially
             // eg: (2:10..3:15] can be returned as (2:10..2:15],[3:0..3:15]. So, try to iterate over connected range and
             // found the last non-connected range which gives new markDeletePosition
@@ -2904,7 +2904,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     Range<Position> rangeToBeMarkDeleted = individualDeletedMessages.rangeContaining(
                             positionAfterNewMarkDelete.getLedgerId(), positionAfterNewMarkDelete.getEntryId());
                     newMarkDeletePosition = rangeToBeMarkDeleted.upperEndpoint();
-                    positionAfterNewMarkDelete = ledger.getNextValidPosition(newMarkDeletePosition);
+                    positionAfterNewMarkDelete = getNextValidPosition(newMarkDeletePosition);
                     // check if next valid position is also deleted and part of the deleted-range
                     continue;
                 }
@@ -2930,7 +2930,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // If the position that is mark-deleted is past the read position, it
                 // means that the client has skipped some entries. We need to move
                 // read position forward
-                Position newReadPosition = ledger.getNextValidPosition(markDeletePosition);
+                Position newReadPosition = getNextValidPosition(markDeletePosition);
                 log.debug()
                         .attr("oldReadPosition", currentReadPosition)
                         .attr("readPosition", newReadPosition)
@@ -2947,6 +2947,13 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         return newMarkDeletePosition;
+    }
+
+    /**
+     * Returns the position that comes after the given one in what this cursor has to read and acknowledge.
+     */
+    Position getNextValidPosition(Position position) {
+        return ledger.getNextValidPosition(position);
     }
 
     @Override

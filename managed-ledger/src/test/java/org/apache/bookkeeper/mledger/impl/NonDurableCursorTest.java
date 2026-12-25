@@ -744,12 +744,7 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         ManagedCursor resetCursor = newReadCompactedCursor(ledger, "reset-cursor");
         Position markDeletedPosition = cursor.getMarkDeletedPosition();
 
-        config.setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
-        CompletableFuture<Void> promise = new CompletableFuture<>();
-        ledger.internalTrimConsumedLedgers(promise);
-        promise.join();
-        assertEquals(ledger.getLedgersInfo().size(), 1);
-        config.setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1);
+        trimToCurrentLedger(ledger);
 
         // The cursor didn't move, and the entries that it can still read from the compacted data are in the backlog
         assertEquals(cursor.getMarkDeletedPosition(), markDeletedPosition);
@@ -765,7 +760,7 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         cursor.markDelete(positions.get(1));
         assertEstimatedBacklog(cursor, 2);
         // The cursor had not read these entries. It can still read the next ones from the compacted data.
-        assertEquals(cursor.getReadPosition(), positions.get(1).getNext());
+        assertEquals(cursor.getReadPosition(), positions.get(2));
         cursor.markDelete(positions.get(2));
         assertEstimatedBacklog(cursor, 1);
         cursor.markDelete(positions.get(3));
@@ -791,6 +786,53 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         assertEstimatedBacklog(resetCursor, 1);
 
         ledger.close();
+    }
+
+    @Test
+    public void testReadCompactedCursorKeepsUnacknowledgedEntriesWhenDroppingData() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testReadCompactedCursorKeepsUnacknowledgedEntriesWhenDroppingData", config);
+        // The last entry is in the current ledger, and the others are in the two ledgers that are trimmed
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(UTF_8)));
+        }
+        ManagedCursor cursor = newReadCompactedCursor(ledger, "cursor");
+        cursor.delete(positions.get(2));
+        cursor.delete(positions.get(4));
+        trimToCurrentLedger(ledger);
+        assertEstimatedBacklog(cursor, 3);
+
+        // The next entry is not acknowledged, although it is trimmed
+        cursor.markDelete(positions.get(0));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(0));
+        assertEquals(cursor.getReadPosition(), positions.get(1));
+        assertEstimatedBacklog(cursor, 2);
+
+        // The next entry, in the other trimmed ledger, is already acknowledged, but the one after it is not
+        cursor.markDelete(positions.get(1));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(2));
+        assertEquals(cursor.getReadPosition(), positions.get(3));
+        assertEstimatedBacklog(cursor, 1);
+
+        // The next entry is already acknowledged in the retained ledger
+        cursor.markDelete(positions.get(3));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(4));
+        assertEstimatedBacklog(cursor, 0);
+
+        ledger.close();
+    }
+
+    private static void trimToCurrentLedger(ManagedLedgerImpl ledger) {
+        ManagedLedgerConfig config = ledger.getConfig();
+        config.setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        CompletableFuture<Void> promise = new CompletableFuture<>();
+        ledger.internalTrimConsumedLedgers(promise);
+        promise.join();
+        assertEquals(ledger.getLedgersInfo().size(), 1);
+        config.setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1);
     }
 
     private static ManagedCursor newReadCompactedCursor(ManagedLedger ledger, String name) throws Exception {

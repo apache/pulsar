@@ -108,6 +108,7 @@ import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
@@ -2966,19 +2967,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     @Test
     public void testReaderReachesEndOfTopicWhenAllDataIsTrimmed() throws Exception {
         final var topic = newUniqueName("persistent://my-tenant/my-ns/reader-end-of-trimmed-topic");
-        // Retain the data until the explicit trim below, since a ledger rollover also trims in the background
-        admin.namespaces().setRetention("my-tenant/my-ns", new RetentionPolicies(-1, -1));
-        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
-                .enableBatching(false).create();
-        final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
-                .orElseThrow();
-        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
-        ml.getConfig().setMaxEntriesPerLedger(2);
-        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
-        for (int i = 0; i < 4; i++) {
-            producer.newMessage().key("key-" + i).value("value-" + i).send();
-        }
-        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 3));
+        final var persistentTopic = publishToThreeLedgers(topic, 4);
 
         final var subName = "reader-sub";
         // Don't prefetch the messages, so that the reader reads them from the compacted ledger
@@ -2986,12 +2975,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 .subscriptionName(subName).receiverQueueSize(1).startMessageId(MessageId.earliest).create();
         triggerAndWaitCompaction(topic);
 
-        // Trim all the messages. Only the empty current ledger is left.
-        ml.getConfig().setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
-        final var trimFuture = new CompletableFuture<Void>();
-        ml.trimConsumedLedgersInBackground(trimFuture);
-        trimFuture.get(10, TimeUnit.SECONDS);
-        assertEquals(ml.getLedgersInfo().size(), 1);
+        // Trim all the messages. The current ledger is empty.
+        trimToCurrentLedger(persistentTopic);
         final var subscription = persistentTopic.getSubscription(subName);
         assertEquals(subscription.getNumberOfEntriesInBacklog(false), 4);
 
@@ -3004,6 +2989,64 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
         Awaitility.await().untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
         assertEquals(subscription.getNumberOfEntriesInBacklog(false), 0);
+    }
+
+    @Test
+    public void testRedeliverTrimmedMessagesAfterCumulativeAck() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/redeliver-trimmed-messages");
+        final var persistentTopic = publishToThreeLedgers(topic, 5);
+        final var subName = "sub";
+        @Cleanup final var consumer = pulsarClient.newConsumer(Schema.STRING).readCompacted(true).topic(topic)
+                .subscriptionName(subName).subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).isAckReceiptEnabled(true).subscribe();
+        triggerAndWaitCompaction(topic);
+        final var messages = new ArrayList<Message<String>>();
+        for (int i = 0; i < 5; i++) {
+            final var msg = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            messages.add(msg);
+        }
+
+        // Only the last message, which is acknowledged individually, is in the ledger that is not trimmed
+        consumer.acknowledge(messages.get(4));
+        trimToCurrentLedger(persistentTopic);
+        consumer.acknowledgeCumulative(messages.get(0));
+        assertEquals(persistentTopic.getSubscription(subName).getNumberOfEntriesInBacklog(false), 3);
+
+        consumer.redeliverUnacknowledgedMessages();
+        for (int i = 1; i < 4; i++) {
+            final var msg = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            assertEquals(msg.getKey(), "key-" + i);
+        }
+    }
+
+    // Two ledgers with two messages each, and the current ledger with the remaining messages
+    private PersistentTopic publishToThreeLedgers(String topic, int numMessages) throws Exception {
+        // Retain the data until it is trimmed explicitly, since a ledger rollover also trims in the background
+        admin.namespaces().setRetention("my-tenant/my-ns", new RetentionPolicies(-1, -1));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
+                .orElseThrow();
+        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        for (int i = 0; i < numMessages; i++) {
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 3));
+        return persistentTopic;
+    }
+
+    private void trimToCurrentLedger(PersistentTopic persistentTopic) throws Exception {
+        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        final var trimFuture = new CompletableFuture<Void>();
+        ml.trimConsumedLedgersInBackground(trimFuture);
+        trimFuture.get(10, TimeUnit.SECONDS);
+        assertEquals(ml.getLedgersInfo().size(), 1);
     }
 
     private ManagedCursorInfo readCursorInfo(String ledgerName, String cursorName) throws InterruptedException {
