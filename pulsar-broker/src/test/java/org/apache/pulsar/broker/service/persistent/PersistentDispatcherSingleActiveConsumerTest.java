@@ -34,6 +34,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +51,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.service.BrokerServiceException;
@@ -210,6 +212,39 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
         } finally {
             config.setDispatcherReadFailureBackoffInitialTimeInMs(originalInitialTimeInMs);
         }
+        admin.topics().delete(topicName, false);
+    }
+
+    @Test
+    public void testRetryAtOnceWhenOffloadReadHandleWasClosed() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        List<Long> retryDelaysMillis = new ArrayList<>();
+        PersistentDispatcherSingleActiveConsumer dispatcher =
+                new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                        CommandSubscribe.SubType.Exclusive, 0, topic, sub) {
+                    @Override
+                    protected void scheduleReadOnActiveConsumer() {
+                        // The test only drives the read-failure path; do not arm a real read.
+                    }
+
+                    @Override
+                    void scheduleReadEntriesWithDelay(Consumer consumer, long delayMillis) {
+                        retryDelaysMillis.add(delayMillis);
+                    }
+                };
+        Consumer consumer = mock(Consumer.class);
+        dispatcher.addConsumer(consumer).get();
+
+        // The managed ledger converts the failure of the read handle like this before it calls the dispatcher.
+        dispatcher.readEntriesFailed(ManagedLedgerImpl.createManagedLedgerException(
+                new CompletionException(new ManagedLedgerException.OffloadReadHandleClosedException())), consumer, 0);
+
+        assertThat(retryDelaysMillis).containsExactly(1L);
         admin.topics().delete(topicName, false);
     }
 

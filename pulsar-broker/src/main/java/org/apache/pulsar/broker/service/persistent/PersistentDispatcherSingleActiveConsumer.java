@@ -550,10 +550,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
-                || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+                || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
             if (log.isDebugEnabled()) {
-                log.debug("[{}] Error reading transaction entries : {}, - Retrying to read in {} seconds", name,
+                log.debug("[{}] Error reading entries : {}, - Retrying to read in {} seconds", name,
                         exception.getMessage(), waitTimeMillis / 1000.0);
             }
         } else if (!(exception instanceof TooManyRequestsException)) {
