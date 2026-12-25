@@ -593,6 +593,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
             closeInterceptors();
+            // Before the application's callbacks, because one of them may wait for a close
+            answered.complete(null);
             // fail all pending-receive futures to notify application, as the close path does
             CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
                     .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
@@ -611,6 +613,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     }
                 }
             }
+            // Let a waiting close run before the application's callbacks, because one of them may unsubscribe again
+            answered.complete(null);
             unsubscribeFuture.completeExceptionally(
                     PulsarClientException.wrap(e.getCause(),
                             String.format("Failed to unsubscribe the subscription %s of topic %s",

@@ -656,6 +656,55 @@ public class ConsumerImplTest {
         verify(cnx.ctx(), never()).writeAndFlush(any(), any());
     }
 
+    @Test(timeOut = 30000)
+    public void testCloseRunsBeforeCallbackThatRetriesFailedUnsubscribe() throws Exception {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        List<BaseCommand.Type> requests = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf request = invocation.getArgument(0);
+            BaseCommand.Type type = commandType(request);
+            request.release();
+            requests.add(type);
+            return requests.size() == 1 ? unsubscribeResponse
+                    // The broker doesn't answer a second unsubscribe
+                    : type == BaseCommand.Type.UNSUBSCRIBE ? new CompletableFuture<>()
+                    : CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        CompletableFuture<Void> retry = consumer.unsubscribeAsync(false)
+                .exceptionallyCompose(ex -> consumer.unsubscribeAsync(false));
+        CompletableFuture<Void> close = consumer.closeAsync();
+        unsubscribeResponse.completeExceptionally(
+                new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+
+        close.get(5, TimeUnit.SECONDS);
+        assertThat(requests).containsExactly(BaseCommand.Type.UNSUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER);
+        assertThatThrownBy(() -> retry.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
+    @Test(timeOut = 30000)
+    public void testBlockingCloseInCallbackOfUnsubscribe() throws Exception {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return unsubscribeResponse;
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        // Without this executor, the callback always runs on the thread that handles the broker's answer
+        internalExecutor.shutdown();
+
+        CompletableFuture<Void> closed = consumer.unsubscribeAsync(false)
+                .thenRun(() -> consumer.closeAsync().join());
+        runInDaemonThread("answer", () -> unsubscribeResponse.complete(null)).get(5, TimeUnit.SECONDS);
+
+        closed.get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+    }
+
     @Test
     public void testClose() {
         Exception checkException = null;
