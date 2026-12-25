@@ -365,17 +365,8 @@ public class TopicStatsImpl implements TopicStats {
             replStats.add(entry.getValue());
         }
 
-        if (earliestMsgPublishTimeInBacklogs != 0 && ((TopicStatsImpl) ts).earliestMsgPublishTimeInBacklogs != 0) {
-            earliestMsgPublishTimeInBacklogs = Math.min(
-                    earliestMsgPublishTimeInBacklogs,
-                    ((TopicStatsImpl) ts).earliestMsgPublishTimeInBacklogs
-            );
-        } else {
-            earliestMsgPublishTimeInBacklogs = Math.max(
-                    earliestMsgPublishTimeInBacklogs,
-                    ((TopicStatsImpl) ts).earliestMsgPublishTimeInBacklogs
-            );
-        }
+        this.earliestMsgPublishTimeInBacklogs = SubscriptionStatsImpl.mergeEarliestBacklogTime(
+                this.earliestMsgPublishTimeInBacklogs, stats.earliestMsgPublishTimeInBacklogs, count == 1);
         return this;
     }
 
