@@ -520,6 +520,15 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     }
 
     /**
+     * The current ledger of a shadow managed ledger belongs to the source managed ledger, and only the source rolls it
+     * over. The shadow switches to the new ledger when the source lists it.
+     */
+    @Override
+    public boolean checkInactiveLedgerAndRollOver() {
+        return false;
+    }
+
+    /**
      * The ledgers listed by a shadow managed ledger belong to the source managed ledger. Trimming or deleting the
      * shadow managed ledger must only update its own metadata and leave the source ledgers untouched.
      */
