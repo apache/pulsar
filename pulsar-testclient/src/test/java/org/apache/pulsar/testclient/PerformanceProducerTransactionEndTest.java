@@ -27,6 +27,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -90,6 +92,27 @@ public class PerformanceProducerTransactionEndTest {
         assertThat(producer.endsCountedWhenClientClosed)
                 .as("transaction ends counted when the client was closed")
                 .isEqualTo(2);
+    }
+
+    @Test(timeOut = 30000)
+    public void reportsSuccessfulAndFailedTransactionEndsPerSecond() throws Exception {
+        var ends = List.<CompletableFuture<Void>>of(CompletableFuture.completedFuture(null),
+                CompletableFuture.failedFuture(new IllegalStateException("Commit failed"))).iterator();
+        FakeTransactionalProducer producer = new FakeTransactionalProducer(true,
+                () -> CompletableFuture.completedFuture(null), ends::next);
+        producer.arguments.numMessages = 2;
+        producer.arguments.numMessagesPerTransaction = 1;
+
+        try (TestLogAppender appender = TestLogAppender.create(PerformanceProducer.class)) {
+            producer.run();
+
+            // With one message per transaction, both rates use the same count and elapsed time.
+            List<String> lines = appender.getEvents().stream().map(e -> e.getMessage().getFormattedMessage()).toList();
+            String summary = lines.stream().filter(line -> line.startsWith("Aggregated throughput stats"))
+                    .findFirst().orElseThrow();
+            String rate = StringUtils.substringBetween(summary, "records sent --- ", " msg/s");
+            assertThat(lines).anyMatch(line -> line.endsWith(" --- " + rate + " Txn/s"));
+        }
     }
 
     /** An end that never completes holds the run up for {@code --txn-timeout}, not forever. */
