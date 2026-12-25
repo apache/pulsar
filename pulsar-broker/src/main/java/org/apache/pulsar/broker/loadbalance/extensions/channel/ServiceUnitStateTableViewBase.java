@@ -85,6 +85,6 @@ abstract class ServiceUnitStateTableViewBase implements ServiceUnitStateTableVie
 
     protected void invalidateOwnedServiceUnits(String key, ServiceUnitStateData outdatedVal) {
         NamespaceBundle namespaceBundle = LoadManagerShared.getNamespaceBundle(pulsar, key);
-        ownedServiceUnitsMap.compute(namespaceBundle, (k, v) -> false);
+        ownedServiceUnitsMap.remove(namespaceBundle);
     }
 }

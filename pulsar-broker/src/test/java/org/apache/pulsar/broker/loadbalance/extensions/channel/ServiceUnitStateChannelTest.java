@@ -97,8 +97,10 @@ import org.apache.pulsar.broker.loadbalance.extensions.LoadManagerContext;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Split;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.extensions.store.LoadDataStore;
+import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.testcontext.NonClosingProxyHandler;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.Brokers;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -109,10 +111,12 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.impl.MetadataStoreSessionEventsForTest;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
 import org.assertj.core.api.Assertions;
@@ -961,6 +965,39 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 "inFlightStateWaitingTimeInMillis", 30 * 1000, true);
         FieldUtils.writeDeclaredField(channel2,
                 "stateTombstoneDelayTimeInMillis", 300 * 1000, true);
+    }
+
+    @Test(priority = 7)
+    public void testOwnedServiceUnitsAfterSessionLoss() throws Exception {
+        var view = getTableView(channel1);
+        if (!view.isMetadataStoreBased()) {
+            return;
+        }
+        // The heartbeat and SLA monitor bundles have no entries in the table view.
+        var systemBundles = Set.copyOf(channel1.getOwnedServiceUnits());
+        var expected = new HashSet<>(systemBundles);
+        expected.add(LoadManagerShared.getNamespaceBundle(pulsar1, bundle1));
+        channel1.publishAssignEventAsync(bundle1, brokerId1).get(10, TimeUnit.SECONDS);
+        channel1.publishAssignEventAsync(bundle2, brokerId2).get(10, TimeUnit.SECONDS);
+        view.put(bundle3, new ServiceUnitStateData(Free, null, brokerId2, 1)).get(10, TimeUnit.SECONDS);
+        Assertions.assertThat(channel1.getOwnedServiceUnits()).isEqualTo(expected);
+
+        MetadataStore store = NonClosingProxyHandler.getDelegate(pulsar1.getLocalMetadataStore());
+        Set<NamespaceBundle> ownedWhileLost;
+        MetadataStoreSessionEventsForTest.send(store, SessionLost);
+        try {
+            Awaitility.await().until(() -> view.entrySet().isEmpty());
+            ownedWhileLost = Set.copyOf(channel1.getOwnedServiceUnits());
+            // A deleted entry will not be seen again when the view refills.
+            getTableView(channel2).delete(bundle3).get(10, TimeUnit.SECONDS);
+        } finally {
+            MetadataStoreSessionEventsForTest.send(store, SessionReestablished);
+        }
+        waitUntilState(channel1, bundle1, Owned);
+        waitUntilState(channel1, bundle2, Owned);
+        Assertions.assertThat(ownedWhileLost).isEqualTo(systemBundles);
+        Awaitility.await().untilAsserted(() ->
+                Assertions.assertThat(channel1.getOwnedServiceUnits()).isEqualTo(expected));
     }
 
     @Test(priority = 7)
