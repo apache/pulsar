@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -39,9 +40,12 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
+import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedCursorInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
@@ -222,6 +226,67 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         }
     }
 
+    @DataProvider
+    public Object[][] positionInMetadataStore() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "positionInMetadataStore", timeOut = 30000)
+    public void testCloseAfterFailedLedgerSwitchKeepsIndividualAcks(boolean positionInMetadataStore)
+            throws Exception {
+        String ledgerName = "close-after-failed-cursor-ledger-switch-" + positionInMetadataStore;
+        ManagedLedgerConfig config = defaultConfig().setMaxUnackedRangesToPersistInMetadataStore(1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position next = ledger.addEntry("next".getBytes());
+        Position caughtUp = ledger.addEntry("caught-up".getBytes());
+        markDelete(cursor, first).get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.Open);
+        long oldCursorLedgerId = cursor.getCursorLedger();
+
+        // Only the next mark-delete is persisted right away. The later ACKs stay in memory until the close.
+        cursor.setThrottleMarkDelete(0.001);
+        // Acknowledgments queued behind a switch don't take the permit, so take it before the switch.
+        markDelete(cursor, positionInMetadataStore ? next : caughtUp).get(10, TimeUnit.SECONDS);
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        cursor.startCreatingNewMetadataLedger();
+        // A mark-delete queued behind the failed switch is stored in the metadata store instead.
+        CompletableFuture<Void> queuedMarkDelete = positionInMetadataStore
+                ? markDelete(cursor, caughtUp) : CompletableFuture.completedFuture(null);
+        createGate.completeExceptionally(BKException.create(BKException.Code.NotEnoughBookiesException));
+        queuedMarkDelete.get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.NoLedger);
+        long referencedLedgerId = positionInMetadataStore ? -1 : oldCursorLedgerId;
+        assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(referencedLedgerId);
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            positions.add(ledger.addEntry(new byte[1]));
+        }
+        for (int i : new int[] {1, 3, 5}) {
+            delete(cursor, positions.get(i)).get(10, TimeUnit.SECONDS);
+        }
+        close(cursor).get(10, TimeUnit.SECONDS);
+        assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(referencedLedgerId);
+        ledger.close();
+
+        ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("cursor");
+        List<Entry> entries = reopenedCursor.readEntries(100);
+        try {
+            assertThat(entries).extracting(Entry::getPosition)
+                    .containsExactly(positions.get(0), positions.get(2), positions.get(4));
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        if (positionInMetadataStore) {
+            // Nothing references the old cursor ledger anymore, so the close deletes it.
+            Awaitility.await().untilAsserted(() -> assertThat(bkc.getLedgers()).doesNotContain(oldCursorLedgerId));
+        }
+        reopenedLedger.close();
+    }
+
     private CompletableFuture<Void> delete(ManagedCursorImpl cursor, Position position) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.asyncDelete(position, new AsyncCallbacks.DeleteCallback() {
@@ -284,6 +349,23 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
             }
         });
         return future;
+    }
+
+    private ManagedCursorInfo readCursorInfo(ManagedLedgerImpl ledger, ManagedCursorImpl cursor) throws Exception {
+        CompletableFuture<ManagedCursorInfo> future = new CompletableFuture<>();
+        ledger.getStore().asyncGetCursorInfo(ledger.getName(), cursor.getName(),
+                new MetaStoreCallback<ManagedCursorInfo>() {
+                    @Override
+                    public void operationComplete(ManagedCursorInfo result, Stat stat) {
+                        future.complete(result);
+                    }
+
+                    @Override
+                    public void operationFailed(MetaStoreException exception) {
+                        future.completeExceptionally(exception);
+                    }
+                });
+        return future.get(10, TimeUnit.SECONDS);
     }
 
     private void failNextCursorPut(String ledgerName, String cursorName) {
