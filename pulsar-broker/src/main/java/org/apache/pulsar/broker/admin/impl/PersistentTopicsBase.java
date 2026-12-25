@@ -1734,6 +1734,7 @@ public class PersistentTopicsBase extends AdminResource {
 
             FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
                 CompletableFuture<PersistentTopicInternalStats> statFuture = null;
+                Throwable failure = null;
                 for (int i = 0; i < topicStatsFutureList.size(); i++) {
                     statFuture = topicStatsFutureList.get(i);
                     if (statFuture.isDone() && !statFuture.isCompletedExceptionally()) {
@@ -1743,10 +1744,23 @@ public class PersistentTopicsBase extends AdminResource {
                             asyncResponse.resume(new RestException(e));
                             return null;
                         }
+                    } else if (failure == null) {
+                        // A 404 only means that the partition has not been created yet.
+                        failure = FutureUtil.getException(statFuture)
+                                .filter(ex -> !(ex instanceof NotFoundException))
+                                .orElse(null);
                     }
                 }
-                asyncResponse.resume(!stats.partitions.isEmpty() ? stats
-                        : new RestException(Status.NOT_FOUND, "Internal topics have not been generated yet"));
+                if (!stats.partitions.isEmpty()) {
+                    asyncResponse.resume(stats);
+                } else if (failure == null) {
+                    asyncResponse.resume(new RestException(Status.NOT_FOUND,
+                            "Internal topics have not been generated yet"));
+                } else {
+                    log.error("[{}] Failed to get partitioned internal stats for {}", clientAppId(), topicName,
+                            failure);
+                    resumeAsyncResponseExceptionally(asyncResponse, failure);
+                }
                 return null;
             });
         }).exceptionally(ex -> {
