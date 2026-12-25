@@ -586,8 +586,9 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             return msgBuilder.send();
         }).whenComplete((msgId, ex) -> {
             if (ex != null) {
-                // Leave the source message un-acked: it'll be redelivered and we'll
-                // try again. (Mirrors v4 ConsumerImpl behavior.)
+                if (!closed) {
+                    v4Consumer.negativeAcknowledge(v4Msg);
+                }
                 log.warn().attr("messageId", v4Msg.getMessageId()).exception(ex)
                         .log("Failed to forward message to DLQ; will retry on redelivery");
             } else {
