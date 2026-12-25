@@ -62,6 +62,10 @@ public class ClientBuilderImpl implements ClientBuilder {
                 "service URL or service URL provider needs to be specified on the ClientBuilder object.");
         checkArgument(StringUtils.isBlank(conf.getServiceUrl())  || conf.getServiceUrlProvider() == null,
                 "Can only chose one way service URL or service URL provider.");
+        // Checked here and not in the setters, so that the order in which they are called doesn't matter
+        checkArgument(conf.getMaxLookupRequest() > conf.getConcurrentLookupRequest(),
+                "maxLookupRequests (%s) needs to be greater than maxConcurrentLookupRequests (%s)",
+                conf.getMaxLookupRequest(), conf.getConcurrentLookupRequest());
 
         if (conf.getServiceUrlProvider() != null) {
             checkArgument(StringUtils.isNotBlank(conf.getServiceUrlProvider().getServiceUrl()),
@@ -128,7 +132,8 @@ public class ClientBuilderImpl implements ClientBuilder {
                                                           TimeUnit unit) {
         checkArgument(serviceUrlQuarantineInitDuration >= 0,
                 "serviceUrlQuarantineInitDuration needs to be >= 0");
-        conf.setServiceUrlQuarantineInitDurationMs(unit.toMillis(serviceUrlQuarantineInitDuration));
+        conf.setServiceUrlQuarantineInitDurationMs(
+                convertKeepingPositive(serviceUrlQuarantineInitDuration, unit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -137,7 +142,8 @@ public class ClientBuilderImpl implements ClientBuilder {
                                                          TimeUnit unit) {
         checkArgument(serviceUrlQuarantineMaxDuration >= 0,
                 "serviceUrlQuarantineMaxDuration needs to be >= 0");
-        conf.setServiceUrlQuarantineMaxDurationMs(unit.toMillis(serviceUrlQuarantineMaxDuration));
+        conf.setServiceUrlQuarantineMaxDurationMs(
+                convertKeepingPositive(serviceUrlQuarantineMaxDuration, unit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -359,7 +365,7 @@ public class ClientBuilderImpl implements ClientBuilder {
     @SuppressWarnings("deprecation")
     @Override
     public ClientBuilder statsInterval(long statsInterval, TimeUnit unit) {
-        conf.setStatsIntervalSeconds(unit.toSeconds(statsInterval));
+        conf.setStatsIntervalSeconds(convertKeepingPositive(statsInterval, unit, TimeUnit.SECONDS));
         return this;
     }
 
@@ -389,13 +395,13 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder keepAliveInterval(int keepAliveInterval, TimeUnit unit) {
-        conf.setKeepAliveIntervalSeconds((int) unit.toSeconds(keepAliveInterval));
+        conf.setKeepAliveIntervalSeconds((int) convertKeepingPositive(keepAliveInterval, unit, TimeUnit.SECONDS));
         return this;
     }
 
     @Override
     public ClientBuilder connectionTimeout(int duration, TimeUnit unit) {
-        conf.setConnectionTimeoutMs((int) unit.toMillis(duration));
+        conf.setConnectionTimeoutMs((int) convertKeepingPositive(duration, unit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -415,6 +421,15 @@ public class ClientBuilderImpl implements ClientBuilder {
     public ClientBuilder enableBusyWait(boolean enableBusyWait) {
         conf.setEnableBusyWait(enableBusyWait);
         return this;
+    }
+
+    /**
+     * Convert a duration for a setting that 0 turns off. A positive duration below one target unit becomes 1, so that
+     * it doesn't turn the setting off.
+     */
+    private static long convertKeepingPositive(long duration, TimeUnit unit, TimeUnit targetUnit) {
+        long converted = targetUnit.convert(duration, unit);
+        return duration > 0 ? Math.max(1L, converted) : converted;
     }
 
     public ClientConfigurationData getClientConfigurationData() {
