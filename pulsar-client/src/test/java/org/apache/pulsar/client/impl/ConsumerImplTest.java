@@ -2233,7 +2233,7 @@ public class ConsumerImplTest {
         consumer.incomingMessages.add(nacked);
         consumer.incomingMessages.add(remaining);
 
-        // NegativeAcksTracker uses DUMMY_PARTITION_INDEX (-2)
+        // NegativeAcksTracker used to rebuild message IDs with a placeholder partition index.
         MessageId nackedId = new MessageIdImpl(3, 30, -2);
         consumer.redeliverUnacknowledgedMessages(Collections.singleton(nackedId));
 
