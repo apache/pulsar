@@ -4484,8 +4484,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     // internalMarkDelete records it in lastMarkDeleteEntry, which is what flush() and close persist.
     private void retainDroppedMarkDeletes(List<MarkDeleteEntry> dropped) {
         if (isCompactionCursor()) {
-            // The compactor deletes its new compacted ledger when this acknowledgment fails, so keep the checkpoint
-            // that references the previous one.
+            // Keep the checkpoint that references the previous compacted ledger. That ledger is not deleted before an
+            // acknowledgment that replaces it is persisted, while a compactor of an older version deletes the new one
+            // when this acknowledgment fails.
             return;
         }
         for (MarkDeleteEntry entry : dropped) {

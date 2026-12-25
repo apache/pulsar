@@ -467,7 +467,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         cursor.markDelete(first, previousCompactedLedger);
         ledger.close();
 
-        // The compactor deletes the new compacted ledger when its acknowledgment fails.
+        // A compactor of an older version deletes the new compacted ledger when its acknowledgment fails.
         ManagedLedger reloaded = factory.open(ledgerName, defaultConfig());
         ManagedCursorImpl reloadedCursor = (ManagedCursorImpl) reloaded.openCursor(cursorName);
         failNextCursorPut(ledgerName, cursorName);
