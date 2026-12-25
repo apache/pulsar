@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -44,10 +45,12 @@ import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -86,6 +89,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedB
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
+import org.apache.bookkeeper.mledger.NonRecoverableDataMetricsCallback;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
@@ -343,6 +347,150 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
 
         // It should be fine now
         ledger = factory2.open("my_test_ledger", defaultConfig());
+    }
+
+    @Test
+    public void forceRecoverySkipsLastLedgerThatCannotBeRecovered() throws Exception {
+        List<Long> skippedLedgers = new CopyOnWriteArrayList<>();
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setNonRecoverableDataMetricsCallback(new NonRecoverableDataMetricsCallback() {
+            @Override
+            public void onSkipNonRecoverableLedger(long ledgerId) {
+                skippedLedgers.add(ledgerId);
+            }
+
+            @Override
+            public void onSkipNonRecoverableEntries(long entryCount) {
+            }
+        });
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry-1".getBytes(UTF_8));
+        ledger.addEntry("entry-2".getBytes(UTF_8));
+        cursor.markDelete(first);
+        long lostLedgerId = ledger.getLedgersInfo().lastKey();
+        ledger.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+
+        // Recovering the last ledger fails, e.g. after a bookie of its ensemble was lost
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        assertThatThrownBy(() -> factory2.open("my_test_ledger", config))
+                .isInstanceOf(ManagedLedgerException.class);
+
+        config.setLedgerForceRecovery(true);
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory2.open("my_test_ledger", config);
+        assertThat(recovered.getLedgersInfo()).doesNotContainKey(lostLedgerId);
+        assertThat(skippedLedgers).containsExactly(lostLedgerId);
+        assertThat(bkc.getLedgers()).as("the skipped ledger isn't deleted").contains(lostLedgerId);
+
+        ManagedCursor recoveredCursor = recovered.openCursor("c1");
+        Position added = recovered.addEntry("entry-3".getBytes(UTF_8));
+        assertThat(readAll(recoveredCursor)).containsExactly(added);
+    }
+
+    @Test
+    public void forceRecoveryReportsTheSkippedLedgerOnceTheLedgerListIsStored() throws Exception {
+        List<Long> skippedLedgers = new CopyOnWriteArrayList<>();
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setLedgerForceRecovery(true);
+        config.setNonRecoverableDataMetricsCallback(new NonRecoverableDataMetricsCallback() {
+            @Override
+            public void onSkipNonRecoverableLedger(long ledgerId) {
+                skippedLedgers.add(ledgerId);
+            }
+
+            @Override
+            public void onSkipNonRecoverableEntries(long entryCount) {
+            }
+        });
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry-1".getBytes(UTF_8));
+        ledger.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+
+        // Creating the ledger that replaces it fails too, so the ledger list isn't changed
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        bkc.failAfter(1, BKException.Code.NotEnoughBookiesException);
+        assertThatThrownBy(() -> factory2.open("my_test_ledger", config))
+                .isInstanceOf(ManagedLedgerException.class);
+        assertThat(skippedLedgers).isEmpty();
+
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory2.open("my_test_ledger", config);
+        assertThat(recovered.getLedgersInfo()).doesNotContainKey(first.getLedgerId());
+        assertThat(skippedLedgers).containsExactly(first.getLedgerId());
+    }
+
+    @Test
+    public void forceRecoveryKeepsTheLedgersBeforeTheLastOne() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setLedgerForceRecovery(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry-1".getBytes(UTF_8));
+        Position second = ledger.addEntry("entry-2".getBytes(UTF_8));
+        Position third = ledger.addEntry("entry-3".getBytes(UTF_8));
+        assertThat(third.getLedgerId()).isNotEqualTo(second.getLedgerId());
+        cursor.markDelete(first);
+        ledger.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        bkc.failNow(BKException.Code.LedgerRecoveryException);
+        ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory2.open("my_test_ledger", config);
+        assertThat(recovered.getLedgersInfo()).containsKey(second.getLedgerId())
+                .doesNotContainKey(third.getLedgerId());
+
+        ManagedCursor recoveredCursor = recovered.openCursor("c1");
+        Position added = recovered.addEntry("entry-4".getBytes(UTF_8));
+        assertThat(readAll(recoveredCursor)).containsExactly(second, added);
+    }
+
+    @DataProvider
+    public static Object[][] lastLedgerOpenErrorsNotSkipped() {
+        return new Object[][] {
+                {BKException.Code.TimeoutException},
+                {BKException.Code.UnauthorizedAccessException},
+                {BKException.Code.MetaStoreException},
+        };
+    }
+
+    @Test(dataProvider = "lastLedgerOpenErrorsNotSkipped")
+    public void forceRecoveryDoesNotSkipLastLedgerOnOtherErrors(int rc) throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setLedgerForceRecovery(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ledger.openCursor("c1");
+        Position first = ledger.addEntry("entry-1".getBytes(UTF_8));
+        ledger.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        bkc.failNow(rc);
+        assertThatThrownBy(() -> factory2.open("my_test_ledger", config))
+                .isInstanceOf(ManagedLedgerException.class);
+
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory2.open("my_test_ledger", config);
+        assertThat(reopened.getLedgersInfo()).containsKey(first.getLedgerId());
+        assertThat(readAll(reopened.openCursor("c1"))).containsExactly(first);
+    }
+
+    private static List<Position> readAll(ManagedCursor cursor) throws Exception {
+        List<Position> positions = new ArrayList<>();
+        while (cursor.hasMoreEntries()) {
+            List<Entry> entries = cursor.readEntries(10);
+            entries.forEach(entry -> {
+                positions.add(entry.getPosition());
+                entry.release();
+            });
+        }
+        return positions;
     }
 
     @Test
