@@ -583,11 +583,13 @@ public class PersistentSubscription extends AbstractSubscription {
                         log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
                                 + ml.getLedgersInfo().keySet());
                     }
+                    notifyCumulativeAck(position);
                     return CompletableFuture.completedFuture(null);
                 }
             }
             cursor.asyncMarkDelete(position, mergeCursorProperties(properties),
                     callback, callback);
+            notifyCumulativeAck(position);
 
         } else {
             log.debug()
@@ -616,6 +618,12 @@ public class PersistentSubscription extends AbstractSubscription {
         }
 
         return future;
+    }
+
+    private void notifyCumulativeAck(Position position) {
+        if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleActiveConsumerDispatcher) {
+            singleActiveConsumerDispatcher.cumulativeAckReceived(position);
+        }
     }
 
     public CompletableFuture<Void> transactionIndividualAcknowledge(
