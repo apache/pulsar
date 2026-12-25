@@ -39,6 +39,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import org.HdrHistogram.Histogram;
@@ -102,6 +103,8 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private final CountDownLatch runEnded = new CountDownLatch(1);
     /** Transactions (with {@code --txn-disable}, tasks) the test threads have claimed against {@code -ntxn}. */
     private final AtomicLong transactionsStarted = new AtomicLong();
+    /** Test threads that finished building their producers, consumers and first transaction. */
+    private final AtomicInteger workersReady = new AtomicInteger();
     /** Ends of the transactions ended so far that may still be in flight, awaited before the run reports done. */
     private final Queue<CompletableFuture<Void>> pendingTxnEnds = new ConcurrentLinkedQueue<>();
 
@@ -327,6 +330,11 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 // would cut off the transaction ends still in flight.
                 stopWorkers(executorService, testEndTime);
                 PerfClientUtils.awaitTransactionEnds(log, pendingTxnEnds, arguments.transactionTimeout);
+                if (workersReady.get() == 0) {
+                    log.error("No test thread finished setup before the test run ended");
+                    PerfClientUtils.exit(1);
+                    return;
+                }
                 log.info("------------------- DONE -----------------------");
                 PerfClientUtils.exit(0);
             }
@@ -350,7 +358,8 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private void stopWorkers(ExecutorService executorService, long testEndTime) {
         executorService.shutdown();
         try {
-            long graceNanos = waitNanos(arguments.transactionTimeout, testEndTime);
+            long graceNanos = Math.max(waitNanos(arguments.transactionTimeout, testEndTime),
+                    TimeUnit.SECONDS.toNanos(1));
             if (!executorService.awaitTermination(graceNanos, NANOSECONDS)) {
                 executorService.shutdownNow();
                 if (!executorService.awaitTermination(arguments.transactionTimeout, TimeUnit.SECONDS)) {
@@ -397,6 +406,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             PerfClientUtils.exit(1);
             return;
         }
+        workersReady.incrementAndGet();
 
         while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
             if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
@@ -549,7 +559,15 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private CompletableFuture<Void> endTransaction(TxnT transaction) {
         final boolean abort = arguments.isAbortTransaction;
         final Thread workerThread = Thread.currentThread();
-        CompletableFuture<Void> endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
+        boolean interrupted = Thread.interrupted();
+        CompletableFuture<Void> endFuture;
+        try {
+            endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
+        } finally {
+            if (interrupted) {
+                workerThread.interrupt();
+            }
+        }
         return endFuture.thenRun(() -> {
             numTxnOpSuccess.increment();
             totalNumEndTxnOpSuccess.increment();
