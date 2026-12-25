@@ -23,11 +23,14 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -51,6 +54,7 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.FunctionsImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -338,6 +342,54 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         functionConfig.setOutputSerdeClassName(OUTPUT_SERDE_CLASS_NAME);
         registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, filePackageUrl, functionConfig);
 
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionParallelism() {
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+        Function.FunctionMetaData updated = updateBuiltinFunction(update, null, null);
+
+        assertThat(updated.getFunctionDetails().getParallelism()).isEqualTo(PARALLELISM + 1);
+        assertThat(updated.getFunctionDetails().getBuiltin()).isEqualTo("exclamation");
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo("builtin://exclamation");
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionWithUpload() throws IOException {
+        mockWorkerUtils();
+        try (InputStream upload = new FileInputStream(getPulsarApiExamplesNar())) {
+            Function.FunctionMetaData updated = updateBuiltinFunction(new FunctionConfig(), upload, null);
+            assertThat(updated.getFunctionDetails().getBuiltin()).isNullOrEmpty();
+            assertThat(updated.getPackageLocation().getPackagePath()).startsWith(TENANT + "/" + NAMESPACE + "/");
+            assertThat(updated.getPackageLocation().getOriginalFileName()).isEqualTo(mockedFormData.getFileName());
+        }
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionWithPackageUrl() {
+        String url = getPulsarApiExamplesNar().toURI().toString();
+        Function.FunctionMetaData updated = updateBuiltinFunction(new FunctionConfig(), null, url);
+
+        assertThat(updated.getFunctionDetails().getBuiltin()).isNullOrEmpty();
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(url);
+    }
+
+    private Function.FunctionMetaData updateBuiltinFunction(FunctionConfig update, InputStream upload,
+                                                            String packageUrl) {
+        registerBuiltinFunction("exclamation", getPulsarApiExamplesNar());
+        FunctionConfig registration = createDefaultFunctionConfig();
+        registration.setJar("builtin://exclamation");
+        registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, registration);
+        ArgumentCaptor<Function.FunctionMetaData> metadata = ArgumentCaptor.forClass(Function.FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, FUNCTION)).thenReturn(metadata.getValue());
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, upload, upload == null ? null : mockedFormData,
+                packageUrl, update, null, null);
+        verify(mockedManager, times(2)).updateFunctionOnLeader(metadata.capture(), eq(false));
+        return metadata.getValue();
     }
 
     @Test
