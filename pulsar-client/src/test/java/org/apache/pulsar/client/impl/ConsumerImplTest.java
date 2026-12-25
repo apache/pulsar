@@ -69,6 +69,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
@@ -1540,6 +1541,41 @@ public class ConsumerImplTest {
         } finally {
             payload0.release();
             payload1.release();
+            context.recycle();
+        }
+    }
+
+    @DataProvider
+    public static Object[][] numMessagesInBatchMetadata() {
+        return new Object[][] {{null}, {2}, {5}};
+    }
+
+    @Test(dataProvider = "numMessagesInBatchMetadata")
+    public void testGetMessageAtSizesAckSetWithNumMessagesOfProcessor(Integer numMessagesInBatch) {
+        // Only the Pulsar format is required to have the number of messages in the metadata
+        final int numMessages = 3;
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(0)
+                .setPublishTime(System.currentTimeMillis());
+        if (numMessagesInBatch != null) {
+            messageMetadata.setNumMessagesInBatch(numMessagesInBatch);
+        }
+
+        MessagePayloadContextImpl context = MessagePayloadContextImpl.get(null, messageMetadata,
+                new MessageIdImpl(1L, 2L, -1), consumer, 0, null, DEFAULT_CONSUMER_EPOCH);
+        MessagePayload payload = MessagePayloadImpl.create(Unpooled.wrappedBuffer(new byte[]{0}));
+        try {
+            for (int i = 0; i < numMessages; i++) {
+                MessageIdAdv messageId = (MessageIdAdv) context
+                        .getMessageAt(i, numMessages, payload, false, Schema.BYTES).getMessageId();
+                assertThat(messageId.getAckSet().stream()).as("outstanding messages of the entry")
+                        .containsExactly(IntStream.range(i, numMessages).boxed().toArray(Integer[]::new));
+                assertThat(MessageIdAdvUtils.acknowledge(messageId, true)).as("entry fully acknowledged")
+                        .isEqualTo(i == numMessages - 1);
+            }
+        } finally {
+            payload.release();
             context.recycle();
         }
     }
