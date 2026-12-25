@@ -1574,12 +1574,12 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         return delayedDeliveryTracker.map(DelayedDeliveryTracker::getNumberOfDelayedMessages).orElse(0L);
     }
 
+    /**
+     * Clears the delayed state whatever the current delayed-delivery policy is: disabling the policy
+     * does not remove the state created while it was enabled.
+     */
     @Override
     public synchronized CompletableFuture<Void> clearDelayedMessages() {
-        if (!topic.isDelayedDeliveryEnabled()) {
-            return CompletableFuture.completedFuture(null);
-        }
-
         if (delayedDeliveryTracker.isPresent()) {
             return this.delayedDeliveryTracker.get().clear();
         } else {
