@@ -60,7 +60,10 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
-            @ApiResponse(responseCode = "500", description = "Internal server error") })
+            @ApiResponse(responseCode = "500", description = "Internal server error"),
+            @ApiResponse(responseCode = "503",
+                    description = "No owner broker was found, there are too many concurrent lookup requests, "
+                            + "or the broker lost its metadata session") })
     public void produceOnPersistentTopic(@Suspended final AsyncResponse asyncResponse,
                                @Parameter(description = "Specify the tenant", required = true)
                                @PathParam("tenant") String tenant,
@@ -101,7 +104,10 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
-            @ApiResponse(responseCode = "500", description = "Internal server error") })
+            @ApiResponse(responseCode = "500", description = "Internal server error"),
+            @ApiResponse(responseCode = "503",
+                    description = "No owner broker was found, there are too many concurrent lookup requests, "
+                            + "or the broker lost its metadata session") })
     public void produceOnPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
                                         @Parameter(description = "Specify the tenant", required = true)
                                         @PathParam("tenant") String tenant,
@@ -144,7 +150,10 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
-            @ApiResponse(responseCode = "500", description = "Internal server error") })
+            @ApiResponse(responseCode = "500", description = "Internal server error"),
+            @ApiResponse(responseCode = "503",
+                    description = "No owner broker was found, there are too many concurrent lookup requests, "
+                            + "or the broker lost its metadata session") })
     public void produceOnNonPersistentTopic(@Suspended final AsyncResponse asyncResponse,
                                          @Parameter(description = "Specify the tenant", required = true)
                                          @PathParam("tenant") String tenant,
@@ -187,7 +196,10 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
-            @ApiResponse(responseCode = "500", description = "Internal server error") })
+            @ApiResponse(responseCode = "500", description = "Internal server error"),
+            @ApiResponse(responseCode = "503",
+                    description = "No owner broker was found, there are too many concurrent lookup requests, "
+                            + "or the broker lost its metadata session") })
     public void produceOnNonPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
                                                   @Parameter(description = "Specify the tenant", required = true)
                                                   @PathParam("tenant") String tenant,
