@@ -40,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -253,6 +254,30 @@ public abstract class AdminResource extends PulsarWebResource {
     }
 
     /**
+     * Parses a topic name from request parameters, answering {@code 412 Precondition Failed} when the name is not
+     * valid.
+     */
+    protected static TopicName parseTopicName(String domain, NamespaceName namespaceName, String localName) {
+        try {
+            return TopicName.get(domain, namespaceName, localName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
+     * Parses a complete topic name built from request parameters, answering {@code 412 Precondition Failed} when the
+     * name is not valid.
+     */
+    protected static TopicName parseTopicName(String completeTopicName) {
+        try {
+            return TopicName.get(completeTopicName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
      * Validates that a topic can be created.
      *
      * <p>This is the single source of truth for topic-creation name validation shared by every admin create
@@ -361,6 +386,39 @@ public abstract class AdminResource extends PulsarWebResource {
         return pulsar().getTopicPoliciesService().getTopicPoliciesAsync(topicName, type);
     }
 
+    /**
+     * Get the topic policy layers that decide the value of a topic policy, in the order of precedence.
+     * For an applied read these are the local and then the global topic policies, whatever {@code isGlobal} says,
+     * the same order the broker resolves a policy with ({@code PolicyHierarchyValue}). Otherwise it is the single
+     * layer selected by {@code isGlobal}.
+     */
+    protected CompletableFuture<List<TopicPolicies>> getTopicPolicyLayersAsyncWithRetry(TopicName topicName,
+                                                                                         boolean applied,
+                                                                                         boolean isGlobal) {
+        if (!applied) {
+            return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+                    .thenApply(op -> op.map(List::of).orElseGet(List::of));
+        }
+        return getTopicPoliciesAsyncWithRetry(topicName, false)
+                .thenCombine(getTopicPoliciesAsyncWithRetry(topicName, true), (local, global) -> {
+                    List<TopicPolicies> layers = new ArrayList<>(2);
+                    local.ifPresent(layers::add);
+                    global.ifPresent(layers::add);
+                    return layers;
+                });
+    }
+
+    /**
+     * Get the first value of a topic policy that is set in the layers of
+     * {@link #getTopicPolicyLayersAsyncWithRetry}.
+     */
+    protected <T> CompletableFuture<Optional<T>> getTopicPolicyValueAsyncWithRetry(TopicName topicName,
+                                                                                    boolean applied, boolean isGlobal,
+                                                                                    Function<TopicPolicies, T> getter) {
+        return getTopicPolicyLayersAsyncWithRetry(topicName, applied, isGlobal)
+                .thenApply(layers -> layers.stream().map(getter).filter(Objects::nonNull).findFirst());
+    }
+
     protected boolean checkBacklogQuota(BacklogQuota quota, RetentionPolicies retention) {
         if (retention == null
                 || (retention.getRetentionSizeInMB() <= 0 && retention.getRetentionTimeInMinutes() <= 0)) {
@@ -387,6 +445,7 @@ public abstract class AdminResource extends PulsarWebResource {
                 .dispatchThrottlingRateInMsg(config().getDispatchThrottlingRatePerTopicInMsg())
                 .dispatchThrottlingRateInByte(config().getDispatchThrottlingRatePerTopicInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config().isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -395,6 +454,7 @@ public abstract class AdminResource extends PulsarWebResource {
                 .dispatchThrottlingRateInMsg(config().getDispatchThrottlingRatePerSubscriptionInMsg())
                 .dispatchThrottlingRateInByte(config().getDispatchThrottlingRatePerSubscriptionInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config().isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -403,6 +463,7 @@ public abstract class AdminResource extends PulsarWebResource {
                 .dispatchThrottlingRateInMsg(config().getDispatchThrottlingRatePerReplicatorInMsg())
                 .dispatchThrottlingRateInByte(config().getDispatchThrottlingRatePerReplicatorInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config().isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -638,7 +699,7 @@ public abstract class AdminResource extends PulsarWebResource {
                                 .attr("topic", topicName)
                                 .exceptionMessage(ex)
                                 .log("Failed to create partitioned topic");
-                    } else {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -673,7 +734,8 @@ public abstract class AdminResource extends PulsarWebResource {
      * Creates the partitioned topic on the other replication clusters of the namespace. Only an existing remote topic
      * with a different number of partitions fails the returned future; other errors are logged and ignored, because
      * the replicator creates the remote topic when it starts. The wait is bounded so that an unreachable remote
-     * cluster does not hold the request until the remote admin client times out.
+     * cluster does not hold the request until the remote admin client times out. When the wait times out, only the
+     * clusters that have answered by then are taken into account.
      */
     private CompletableFuture<Void> internalCreatePartitionedTopicToReplicatedClusters(int numPartitions) {
         return getNamespaceReplicatedClustersAsync(namespaceName)
@@ -691,15 +753,17 @@ public abstract class AdminResource extends PulsarWebResource {
                         })));
                 return FutureUtil.waitForAll(futures)
                         .orTimeout(pulsar().getConfig().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS)
-                        .exceptionally(ex -> {
+                        .exceptionallyCompose(ex -> {
                             if (FutureUtil.unwrapCompletionException(ex) instanceof TimeoutException) {
                                 log.warn()
                                         .attr("topic", topicName)
                                         .log("Timed out waiting for the remote clusters to create the partitioned"
                                                 + " topic");
-                                return null;
+                                // Ignore only the clusters that did not answer, not a conflict reported by another one.
+                                return FutureUtil.waitForAll(
+                                        futures.stream().filter(CompletableFuture::isDone).toList());
                             }
-                            throw FutureUtil.wrapToCompletionException(ex);
+                            return CompletableFuture.failedFuture(ex);
                         });
             });
     }
@@ -1059,7 +1123,8 @@ public abstract class AdminResource extends PulsarWebResource {
     protected static boolean is4xxRestException(Throwable ex) {
         Throwable realCause = FutureUtil.unwrapCompletionException(ex);
         return realCause instanceof WebApplicationException
-                && (((WebApplicationException) realCause).getResponse().getStatus() % 100 == 4);
+                && Status.Family.familyOf(((WebApplicationException) realCause).getResponse().getStatus())
+                == Status.Family.CLIENT_ERROR;
     }
 
     protected static boolean isConflictException(Throwable ex) {
@@ -1084,7 +1149,7 @@ public abstract class AdminResource extends PulsarWebResource {
         return !isRedirectException(ex) && !isNotFoundException(ex) && !isBadRequest(ex);
     }
 
-    protected static boolean isNot307And4xxException(Throwable ex) {
+    public static boolean isNot307And4xxException(Throwable ex) {
         return !isRedirectException(ex) && !is4xxRestException(ex);
     }
 
@@ -1159,7 +1224,7 @@ public abstract class AdminResource extends PulsarWebResource {
         });
     }
 
-    protected static String getTopicNotFoundErrorMessage(String topic) {
+    public static String getTopicNotFoundErrorMessage(String topic) {
         return String.format("Topic %s not found", topic);
     }
 

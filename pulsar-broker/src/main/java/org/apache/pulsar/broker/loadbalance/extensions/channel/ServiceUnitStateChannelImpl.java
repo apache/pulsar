@@ -58,6 +58,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -86,6 +87,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -509,6 +511,29 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     @Override
     public boolean isOwner(String serviceUnit) {
         return isOwner(serviceUnit, brokerId);
+    }
+
+    @Override
+    public boolean isOwnedInLocalView(String serviceUnit) {
+        // The state is volatile, and start() sets it to Started only after the view and the registry are set
+        if (channelState != Started) {
+            return false;
+        }
+        var view = this.tableview;
+        var registry = this.brokerRegistry;
+        if (view == null || registry == null || !registry.isRegistered()) {
+            return false;
+        }
+        try {
+            var data = view.get(serviceUnit);
+            return state(data) == Owned && isTargetBroker(data.dstBroker());
+        } catch (RuntimeException e) {
+            if (channelState != Started) {
+                // close() changes the state before it closes the view, and a view can fail while it is being closed
+                return false;
+            }
+            throw e;
+        }
     }
 
     private CompletableFuture<Optional<String>> getActiveOwnerAsync(
@@ -969,7 +994,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     .onNamespaceBundleOwned(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             lastOwnEventHandledAt = System.currentTimeMillis();
             stateChangeListeners.notify(serviceUnit, data, null);
-            log(null, serviceUnit, data, null);
+            // The leader leaves out the source broker when it gives the bundle of an unfinished transfer back to it.
+            var isGivenBackToSource = data.force() && StringUtils.isBlank(data.sourceBroker());
+            var future = isGivenBackToSource
+                    ? closeHalfClosedTopics(serviceUnit) : CompletableFuture.completedFuture(null);
+            future.whenComplete((__, e) -> log(e, serviceUnit, data, null));
         } else if (isTargetBroker(data.sourceBroker())) {
             var isOrphanCleanup = data.force();
             var isTransfer = isTransferCommand(data) && pulsar.getConfig().isLoadBalancerMultiPhaseBundleUnload();
@@ -1213,6 +1242,40 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 });
     }
 
+    /**
+     * Finishes closing the topics of a bundle that this broker started to transfer and then got back. The first phase
+     * of the transfer left them fenced and their clients connected, so they are unusable until they are closed and
+     * loaded again. That phase has already reported the bundle as unloaded, so this doesn't report it again.
+     */
+    private CompletableFuture<Integer> closeHalfClosedTopics(String serviceUnit) {
+        NamespaceBundle bundle = LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit);
+        // See closeServiceUnit for why the close and the cleanup share one snapshot.
+        Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
+                pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        // Leave the loaded topics that are not half-closed alone: the event can also come without a transfer, e.g. when
+        // the table view syncer writes the existing entries again. A topic that is still loading has to be closed,
+        // because the first phase may be waiting to half-close it.
+        topicFutures.values().removeIf(topicFuture ->
+                BrokerService.extractTopic(topicFuture).filter(topic -> !topic.isTransferring()).isPresent());
+        if (topicFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(0);
+        }
+        return pulsar.getBrokerService().unloadServiceUnit(
+                        bundle,
+                        true,
+                        true,
+                        pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
+                        TimeUnit.MILLISECONDS,
+                        topicFutures)
+                .whenComplete((numClosedTopics, ex) -> {
+                    pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                    if (ex == null) {
+                        log.info().attr("bundle", bundle).attr("topicCount", numClosedTopics)
+                                .log("Closed the half-closed topics of a bundle that was given back to this broker");
+                    }
+                });
+    }
+
     private CompletableFuture<Void> splitServiceUnit(String serviceUnit, ServiceUnitStateData data) {
         // Write the child ownerships to channel.
         long startTime = System.nanoTime();
@@ -1283,10 +1346,18 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         log.warn().attr("retry", counter.get())
                                 .attr("retryLimit", NamespaceService.BUNDLE_SPLIT_RETRY_LIMIT).exception(ex)
                                 .log("Failed to update bundle range in metadata store. Retrying");
-                        pulsar.getExecutor().schedule(() -> splitServiceUnitOnceAndRetry(
-                                        namespaceService, bundleFactory, algorithm, parentBundle, childBundles,
-                                        boundaries, parentData, counter, startTime, completionFuture),
-                                100, MILLISECONDS);
+                        try {
+                            pulsar.getExecutor().schedule(() -> splitServiceUnitOnceAndRetry(
+                                            namespaceService, bundleFactory, algorithm, parentBundle, childBundles,
+                                            boundaries, parentData, counter, startTime, completionFuture),
+                                    100, MILLISECONDS);
+                        } catch (RejectedExecutionException e) {
+                            // The executor is shut down (the broker is closing), so the retry can't run.
+                            // Nothing observes this stage, so fail the split here instead of leaving it pending.
+                            log.warn().attr("parentBundle", parentBundle).exception(e)
+                                    .log("Failed to schedule the retry of the bundle split");
+                            completionFuture.completeExceptionally(e);
+                        }
                     } else {
                         // Retry enough, or meet other exception
                         String msg = format("Failed to split bundle %s, Retried %d th / %d limit, reason %s",
@@ -1653,7 +1724,8 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 .log("Finished cleanup waiting for orphan broker: . Elapsed ms");
     }
 
-    private CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
+    @VisibleForTesting
+    CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         doHealthCheckBrokerAsyncWithRetries(brokerId, 0, future);
         return future;
@@ -1676,10 +1748,17 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         if (retry == MAX_BROKER_HEALTH_CHECK_RETRY) {
                             future.completeExceptionally(FutureUtil.unwrapCompletionException(e));
                         } else {
-                            pulsar.getExecutor()
-                                    .schedule(() -> doHealthCheckBrokerAsyncWithRetries(brokerId, retry + 1, future),
-                                            Math.min(MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS, retry * retry * 50),
-                                            MILLISECONDS);
+                            try {
+                                pulsar.getExecutor()
+                                        .schedule(() -> doHealthCheckBrokerAsyncWithRetries(brokerId, retry + 1,
+                                                        future),
+                                                Math.min(MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS, retry * retry * 50),
+                                                MILLISECONDS);
+                            } catch (RejectedExecutionException re) {
+                                // The executor is shut down (the broker is closing), so the retry can no longer be
+                                // scheduled. Nothing observes this callback, so fail the future here.
+                                future.completeExceptionally(re);
+                            }
                         }
                     });
         } catch (PulsarServerException e) {

@@ -46,7 +46,8 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -203,6 +204,9 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
 
         MetadataCache<MyClass> objCache2 = store2.getMetadataCache(MyClass.class);
         AtomicReference<MyClass> storeObj = new AtomicReference<MyClass>();
+        // The listener's task blocks, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService listenerExecutor = Executors.newSingleThreadExecutor();
         store2.registerCancellableListener(n -> {
             if (n.getType() == NotificationType.Modified) {
                 CompletableFuture.runAsync(() -> {
@@ -212,7 +216,7 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
                     } catch (Exception e) {
                         log.error().attr("message", e.getMessage()).log("Got exception");
                     }
-                });
+                }, listenerExecutor);
             }
         });
 
@@ -308,11 +312,11 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
                 store.getZkClient().setACL(parent, Collections.singletonList(
                         new ACL(ZooDefs.Perms.READ | ZooDefs.Perms.ADMIN, ZooDefs.Ids.ANYONE_ID_UNSAFE)), -1);
 
-                assertThat(cache.create(path, new MyClass("a", 1)))
-                        .failsWithin(Duration.ofSeconds(5))
-                        .withThrowableOfType(ExecutionException.class)
-                        .havingCause().isInstanceOf(MetadataStoreException.class)
-                        .havingCause().isInstanceOf(KeeperException.NoAuthException.class);
+                Throwable failure = cache.create(path, new MyClass("a", 1))
+                        .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+                assertThat(failure).isInstanceOf(CompletionException.class)
+                        .cause().isInstanceOf(MetadataStoreException.class)
+                        .hasCauseInstanceOf(KeeperException.NoAuthException.class);
                 assertThat(cache.get(path).get(5, TimeUnit.SECONDS)).isEmpty();
             } finally {
                 store.getZkClient().setACL(parent, ZooDefs.Ids.OPEN_ACL_UNSAFE, -1);
@@ -509,11 +513,9 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
         assertEquals(newValue1.get().b, 2);
 
         // Should fail if the key does not exist
-        assertThat(objCache.readModifyUpdate(newKey(), v -> new MyClass(v.a, v.b + 1)))
-                .as("updating a missing key reports NotFoundException")
-                .failsWithin(Duration.ofSeconds(5))
-                .withThrowableOfType(ExecutionException.class)
-                .havingCause().isInstanceOf(NotFoundException.class);
+        Throwable failure = objCache.readModifyUpdate(newKey(), v -> new MyClass(v.a, v.b + 1))
+                .handle((value, error) -> error).get(5, TimeUnit.SECONDS);
+        assertThat(failure).isInstanceOf(CompletionException.class).hasCauseInstanceOf(NotFoundException.class);
     }
 
     @Test
@@ -537,9 +539,8 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
                 return new MyClass("cache", 3);
             });
 
-            assertThat(update).failsWithin(Duration.ofSeconds(5))
-                    .withThrowableOfType(ExecutionException.class)
-                    .havingCause().isInstanceOf(BadVersionException.class);
+            Throwable failure = update.handle((value, error) -> error).get(5, TimeUnit.SECONDS);
+            assertThat(failure).isInstanceOf(CompletionException.class).hasCauseInstanceOf(BadVersionException.class);
             assertThat(competingWrite.get()).succeedsWithin(Duration.ofSeconds(5)).isNotNull();
             assertThat(modifications.get()).as("a disabled retry must not invoke the modifier again").isEqualTo(1);
             assertThat(cache.get(key).get(5, TimeUnit.SECONDS)).contains(competingValue);

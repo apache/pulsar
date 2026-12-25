@@ -294,8 +294,18 @@ public class LookupProxyHandler {
                     }).handle((result, error) -> {
                         releaseLookupConnection(connectionPool, clientCnx, clientRequestId);
                         if (error != null) {
-                            log.warn().attr("topic", topicName).exception(error)
-                                    .log("Failed to look up partition metadata");
+                            Throwable cause = FutureUtil.unwrapCompletionException(error);
+                            // A missing topic is an expected answer, so its stack trace adds nothing.
+                            if (cause instanceof PulsarClientException.TopicDoesNotExistException
+                                    || cause instanceof PulsarClientException.NotFoundException) {
+                                log.warn().attr("topic", topicName)
+                                        .attr("error", cause.getClass().getSimpleName())
+                                        .exceptionMessage(cause)
+                                        .log("Failed to look up partition metadata");
+                            } else {
+                                log.warn().attr("topic", topicName).exception(error)
+                                        .log("Failed to look up partition metadata");
+                            }
                             writePartitionMetadataError(error, clientRequestId, ServerError.UnknownError);
                         } else {
                             writeAndFlush(Commands.newPartitionMetadataResponse(result.partitions, clientRequestId));
@@ -666,13 +676,14 @@ public class LookupProxyHandler {
     }
 
     /**
-     * Maps a broker's GetTopicsOfNamespace failure to the error relayed to the client. The broker rejects a topic
-     * list that is larger than its topic list memory limit with {@link ServerError#NotAllowedError}, which is passed
-     * through so that the client doesn't retry it.
+     * Preserve non-retriable errors for oversized topic lists and invalid subscription patterns.
      */
     private ServerError getTopicListServerError(Throwable error) {
-        if (FutureUtil.unwrapCompletionException(error) instanceof PulsarClientException.NotAllowedException) {
-            return ServerError.NotAllowedError;
+        if (FutureUtil.unwrapCompletionException(error) instanceof PulsarClientException clientException) {
+            ServerError code = ClientCnx.revertClientExToErrorCode(clientException);
+            if (code == ServerError.NotAllowedError || code == ServerError.InvalidTopicName) {
+                return code;
+            }
         }
         return getServerError(error);
     }

@@ -20,6 +20,12 @@ package org.apache.pulsar.broker.transaction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -28,9 +34,11 @@ import static org.testng.AssertJUnit.assertNotNull;
 import io.netty.buffer.ByteBuf;
 import java.lang.reflect.Field;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -41,6 +49,7 @@ import lombok.CustomLog;
 import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -48,6 +57,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService.ReferenceCountedWriter;
 import org.apache.pulsar.broker.service.Topic;
@@ -63,8 +73,9 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Transactions;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
-import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -72,11 +83,14 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
+import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -88,6 +102,7 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
 
     private static final String PROCESSOR_TOPIC = "persistent://" + NAMESPACE1 + "/abortedTxnProcessor";
     private static final int SEGMENT_SIZE = 5;
+    private static final int SNAPSHOT_TOPIC_PARTITIONS = 3;
     private PulsarService pulsarService = null;
 
     @Override
@@ -656,15 +671,17 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
             admin.topics().unload(topic);
             config.setTransactionBufferSegmentedSnapshotEnabled(false);
             if (segmentCapacity == 1) {
-                verifyDowngradeWriteFailure(topic);
+                verifyDowngradeWriteFailure(topic, aborted, ongoing);
             }
             verifyDowngradedTransactions(topic, aborted, ongoing);
-            var snapshot = executor.submit(() -> services.getTxnBufferSnapshotService()
-                    .getTableView(executor).readLatest(topic)).get();
-            assertNotNull(snapshot);
-            assertEquals(1, snapshot.getAborts().size());
-            assertEquals(expectedCheckpoint, PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
-                    snapshot.getMaxReadPositionEntryId()));
+            Awaitility.await().untilAsserted(() -> {
+                var snapshot = executor.submit(() -> services.getTxnBufferSnapshotService()
+                        .getTableView(executor).readLatest(topic)).get();
+                assertNotNull(snapshot);
+                assertEquals(1, snapshot.getAborts().size());
+                assertEquals(expectedCheckpoint, PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
+                        snapshot.getMaxReadPositionEntryId()));
+            });
 
             admin.topics().unload(topic);
             verifyDowngradedTransactions(topic, aborted, ongoing);
@@ -682,15 +699,17 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         }
     }
 
-    private void verifyDowngradeWriteFailure(String topic) throws Exception {
+    private void verifyDowngradeWriteFailure(String topic, Transaction aborted, Transaction ongoing)
+            throws Exception {
         var writer = pulsarService.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
                 .getReferenceWriter(TopicName.get(topic).getNamespaceObject());
         try {
             writer.getFuture().get().close();
-            PersistentTopic failed = getPersistentTopic(topic);
-            assertThatThrownBy(() -> failed.checkIfTransactionBufferRecoverCompletely().get())
-                    .hasRootCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
-            Awaitility.await().until(() -> pulsarService.getBrokerService().getTopicReference(topic).isEmpty());
+            // A closed writer must not prevent loading the topic, even on successive replays.
+            for (int i = 0; i < 2; i++) {
+                verifyDowngradedTransactions(topic, aborted, ongoing);
+                admin.topics().unload(topic);
+            }
         } finally {
             writer.release();
         }
@@ -742,6 +761,141 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
 
         // Destroy the namespace after the test
         admin.namespaces().deleteNamespace(namespaceName, true);
+    }
+
+    @DataProvider
+    public Object[][] sealedSegments() {
+        return new Object[][] {{0}, {2}};
+    }
+
+    @Test(dataProvider = "sealedSegments", timeOut = 60_000)
+    public void testRecoverFromPartitionedSegmentsTopic(int segments) throws Exception {
+        pulsarService = getPulsarServiceList().get(0);
+        pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        String namespace = TENANT + "/partitionedSegments" + segments;
+        String topicName = "persistent://" + namespace + "/topic";
+        createTopicWithPartitionedAutoCreation(namespace, topicName);
+        AbortedTxnProcessor processor = getSnapshotAbortedTxnProcessor(topicName);
+        int segmentCapacity = (int) processor.generateSnapshotStats(false).segmentsStats.currentSegmentCapacity;
+        assertThat(segmentCapacity).isGreaterThan(1);
+        int abortedTxns = segments * segmentCapacity + 1;
+        sendNormalAndAbortedMessages(topicName, abortedTxns);
+
+        // Wait until the segments and an index that contains all of them are stored.
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(processor.generateSnapshotStats(false).segmentsStats.segmentsSize).isEqualTo(segments);
+            assertThat(processor.takeAbortedTxnsSnapshot(getPersistentTopic(topicName).getMaxReadPosition())
+                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isNull();
+        });
+        String segmentsTopicName = "persistent://" + namespace + "/"
+                + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT_SEGMENTS;
+        assertThat(admin.topics().getPartitionedTopicMetadata(segmentsTopicName).partitions)
+                .isEqualTo(SNAPSHOT_TOPIC_PARTITIONS);
+        List<String> segmentPartitions = getSegmentPartitions(segmentsTopicName);
+        assertThat(segmentPartitions).as("segments in different partitions")
+                .hasSize(segments).doesNotHaveDuplicates();
+
+        admin.topics().unload(topicName);
+        assertOnlyNormalMessageIsReceived(topicName);
+        TransactionBufferStats stats = getSnapshotAbortedTxnProcessor(topicName).generateSnapshotStats(false);
+        assertThat(stats.totalAbortedTransactions).isEqualTo(abortedTxns);
+        assertThat(stats.segmentsStats.segmentsSize).isEqualTo(segments);
+        // A ledger can be opened by its id through any partition, so a successful recovery doesn't show that the
+        // segments were read from their own partitions.
+        assertThat(getPartitionsOpenedByRecovery(topicName)).as("partitions opened by the recovery")
+                .isEqualTo(segmentPartitions);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSnapshotProcessorUpgradeWithPartitionedSnapshotTopic() throws Exception {
+        pulsarService = getPulsarServiceList().get(0);
+        pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        String namespace = TENANT + "/partitionedOldSnapshot";
+        String topicName = "persistent://" + namespace + "/topic";
+        createTopicWithPartitionedAutoCreation(namespace, topicName);
+        AbortedTxnProcessor processor = getSnapshotAbortedTxnProcessor(topicName);
+        assertThat(processor).isInstanceOf(SingleSnapshotAbortedTxnProcessorImpl.class);
+        sendNormalAndAbortedMessages(topicName, 1);
+
+        // Wait until a snapshot is stored.
+        Awaitility.await().untilAsserted(() ->
+                assertThat(processor.generateSnapshotStats(false).lastSnapshotTimestamps).isPositive());
+        assertThat(admin.topics().getPartitionedTopicMetadata("persistent://" + namespace + "/"
+                + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT).partitions).isEqualTo(SNAPSHOT_TOPIC_PARTITIONS);
+
+        pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        admin.topics().unload(topicName);
+        assertOnlyNormalMessageIsReceived(topicName);
+        assertThat(getSnapshotAbortedTxnProcessor(topicName))
+                .isInstanceOf(SnapshotSegmentAbortedTxnProcessorImpl.class);
+    }
+
+    /** Returns the partitions to which the segments of a single topic were written, in the order of the segments. */
+    private List<String> getSegmentPartitions(String segmentsTopicName) throws Exception {
+        TreeMap<String, String> partitions = new TreeMap<>();
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader().topic(segmentsTopicName)
+                .startMessageId(MessageId.earliest).create();
+        while (reader.hasMessageAvailable()) {
+            Message<byte[]> segment = reader.readNext(5, TimeUnit.SECONDS);
+            assertThat(segment).isNotNull();
+            partitions.put(segment.getKey(), segment.getTopicName());
+        }
+        return List.copyOf(partitions.values());
+    }
+
+    /** Recovers the snapshot of the topic with a new processor, and returns the partitions it opened, in order. */
+    private List<String> getPartitionsOpenedByRecovery(String topicName) throws Exception {
+        ManagedLedgerFactory managedLedgerFactory = mock(ManagedLedgerFactory.class,
+                delegatesTo(pulsarService.getDefaultManagedLedgerFactory()));
+        BrokerService brokerService = mock(BrokerService.class, delegatesTo(pulsarService.getBrokerService()));
+        doReturn(CompletableFuture.completedFuture(managedLedgerFactory))
+                .when(brokerService).getManagedLedgerFactoryForTopic(any());
+        PersistentTopic topic = mock(PersistentTopic.class, delegatesTo(getPersistentTopic(topicName)));
+        doReturn(brokerService).when(topic).getBrokerService();
+        AbortedTxnProcessor processor = new SnapshotSegmentAbortedTxnProcessorImpl(topic);
+        try {
+            processor.recoverFromSnapshot().get(10, TimeUnit.SECONDS);
+        } finally {
+            processor.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+        ArgumentCaptor<String> names = ArgumentCaptor.forClass(String.class);
+        verify(managedLedgerFactory, atLeast(0))
+                .asyncOpenReadOnlyManagedLedger(names.capture(), any(), any(), any());
+        return names.getAllValues().stream().map(TopicName::fromPersistenceNamingEncoding).toList();
+    }
+
+    private void createTopicWithPartitionedAutoCreation(String namespace, String topicName) throws Exception {
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().setAutoTopicCreation(namespace, AutoTopicCreationOverride.builder()
+                .allowAutoTopicCreation(true)
+                .topicType(TopicType.PARTITIONED.toString())
+                .defaultNumPartitions(SNAPSHOT_TOPIC_PARTITIONS)
+                .build());
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, "sub", MessageId.earliest);
+    }
+
+    private void sendNormalAndAbortedMessages(String topicName, int abortedTxns) throws Exception {
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
+        producer.send("normal".getBytes());
+        for (int i = 0; i < abortedTxns; i++) {
+            Transaction txn = pulsarClient.newTransaction()
+                    .withTransactionTimeout(30, TimeUnit.SECONDS)
+                    .build().get();
+            producer.newMessage(txn).value(("aborted-" + i).getBytes()).send();
+            txn.abort().get();
+        }
+    }
+
+    private void assertOnlyNormalMessageIsReceived(String topicName) throws Exception {
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName("sub").subscribe();
+        Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(new String(message.getData())).isEqualTo("normal");
+        assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
     }
 
     private AbortedTxnProcessor getSnapshotAbortedTxnProcessor(String topicName) {

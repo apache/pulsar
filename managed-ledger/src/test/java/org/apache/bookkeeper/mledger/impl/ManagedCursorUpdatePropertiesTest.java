@@ -46,9 +46,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -990,6 +992,217 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
         }
     }
 
+    @Test
+    public void testDelayedPublicationReplyKeepsNewerProperties() throws Exception {
+        checkDelayedPositionWriteReplyKeepsNewerProperties("delayed-publication-reply-ledger",
+                (openCursor, position) -> createCursorMetadataLedger(openCursor));
+    }
+
+    @Test
+    public void testDelayedMetadataStoreFallbackReplyKeepsNewerProperties() throws Exception {
+        checkDelayedPositionWriteReplyKeepsNewerProperties("delayed-fallback-reply-ledger",
+                this::markDeleteWithMetadataStoreFallback);
+    }
+
+    private void checkDelayedPositionWriteReplyKeepsNewerProperties(String ledgerName,
+            BiFunction<ManagedCursorImpl, Position, CompletableFuture<Void>> positionWrite) throws Exception {
+        // A write of the cursor position commits but its success reply is delayed. A conflicting property
+        // update refreshes the cache to the committed version, and its retry moves the cache past it.
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean delayNextPut = new AtomicBoolean();
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        CompletableFuture<Void> releaseReply = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+            if (delayNextPut.compareAndSet(true, false)) {
+                return real.thenCompose(stat -> {
+                    committed.complete(null);
+                    return releaseReply.thenApply(__ -> stat);
+                });
+            }
+            return real;
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursorImpl isolatedCursor = (ManagedCursorImpl) isolatedLedger.openCursor(cursorName);
+        Position position = openCursorLedger(isolatedLedger, isolatedCursor);
+
+        delayNextPut.set(true);
+        CompletableFuture<Void> write = positionWrite.apply(isolatedCursor, position);
+        assertThat(committed).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.putCursorProperty("k", "v")).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.putCursorProperty("k", "v")).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(write).isNotDone();
+
+        releaseReply.complete(null);
+        assertThat(write).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.getCursorProperties())
+                .as("the delayed reply must not roll back the newer properties")
+                .containsExactly(Map.entry("k", "v"));
+        // The closing write uses the cached version, so it fails if the reply has rolled the version back.
+        isolatedCursor.close();
+        CompletableFuture<Map<String, String>> durableRead =
+                isolatedFactory.getCursorPropertiesAsync(ledgerName, cursorName);
+        assertThat(durableRead).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(durableRead.join()).containsExactly(Map.entry("k", "v"));
+    }
+
+    @Test
+    public void testDelayedRefreshOfMetadataStoreFallbackKeepsNewerProperties() throws Exception {
+        // The metadata store fallback of a mark-delete conflicts with another writer, and the re-read that
+        // refreshes the version is delayed until a later refresh has moved the cache past it.
+        String ledgerName = "delayed-fallback-refresh-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean delayNextRead = new AtomicBoolean();
+        CompletableFuture<Void> delayedRead = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            if (delayNextRead.compareAndSet(true, false)) {
+                return real.thenCompose(value -> {
+                    delayedRead.complete(null);
+                    return releaseRead.thenApply(__ -> value);
+                });
+            }
+            return real;
+        }).when(spyStore).get(eq(path), any());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursorImpl isolatedCursor = (ManagedCursorImpl) isolatedLedger.openCursor(cursorName);
+        Position position = openCursorLedger(isolatedLedger, isolatedCursor);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory externalFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor externalCursor = externalFactory.open(ledgerName).openCursor(cursorName);
+        assertThat(externalCursor.putCursorProperty("k", "external")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        delayNextRead.set(true);
+        CompletableFuture<Void> markDelete = markDeleteWithMetadataStoreFallback(isolatedCursor, position);
+        assertThat(delayedRead).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(externalCursor.putCursorProperty("k", "external2")).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.putCursorProperty("k", "local")).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.getCursorProperties()).containsEntry("k", "external2");
+
+        releaseRead.complete(null);
+        assertThat(markDelete).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().extracting(FutureUtil::unwrapCompletionException)
+                .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        assertThat(isolatedCursor.getCursorProperties())
+                .as("the delayed refresh must not roll back the newer properties")
+                .containsEntry("k", "external2");
+        assertThat(isolatedCursor.putCursorProperty("k", "local")).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testPublicationReplyIsAdoptedAfterStoreMigration() throws Exception {
+        // A property update is rejected while the metadata is copied, and the source store serves its re-read.
+        // After the cutover, a publication that started from the same cached record commits on the target store,
+        // which assigns its own creation timestamp. The re-read returns the record that is already cached, so
+        // the cache has not moved and the cursor must adopt the reply of the publication.
+        String ledgerName = "migration-publication-reply-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean rejectNextPut = new AtomicBoolean();
+        AtomicBoolean delayNextRead = new AtomicBoolean();
+        AtomicBoolean onTargetStore = new AtomicBoolean();
+        CompletableFuture<Void> sourceRead = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        CompletableFuture<Void> releaseReply = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (rejectNextPut.compareAndSet(true, false)) {
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("store is read-only"));
+            }
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+            if (!onTargetStore.get()) {
+                return real;
+            }
+            return real.thenCompose(stat -> {
+                committed.complete(null);
+                return releaseReply.thenApply(__ -> new Stat(path, stat.getVersion(),
+                        stat.getCreationTimestamp() + TimeUnit.HOURS.toMillis(1), stat.getModificationTimestamp(),
+                        stat.isEphemeral(), stat.isCreatedBySelf()));
+            });
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            if (delayNextRead.compareAndSet(true, false)) {
+                return real.thenCompose(value -> {
+                    sourceRead.complete(null);
+                    return releaseRead.thenApply(__ -> value);
+                });
+            }
+            return real;
+        }).when(spyStore).get(eq(path), any());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursorImpl isolatedCursor = (ManagedCursorImpl) isolatedLedger.openCursor(cursorName);
+        openCursorLedger(isolatedLedger, isolatedCursor);
+
+        rejectNextPut.set(true);
+        delayNextRead.set(true);
+        CompletableFuture<Void> propertyUpdate = isolatedCursor.putCursorProperty("k", "v");
+        assertThat(sourceRead).succeedsWithin(5, TimeUnit.SECONDS);
+        onTargetStore.set(true);
+        CompletableFuture<Void> publication = createCursorMetadataLedger(isolatedCursor);
+        assertThat(committed).succeedsWithin(5, TimeUnit.SECONDS);
+
+        releaseRead.complete(null);
+        assertThat(propertyUpdate).failsWithin(5, TimeUnit.SECONDS);
+        releaseReply.complete(null);
+        assertThat(publication).succeedsWithin(5, TimeUnit.SECONDS);
+        // The closing write uses the cached version, so it fails if the reply was not adopted.
+        isolatedCursor.close();
+    }
+
+    /**
+     * Opens a cursor ledger for writing.
+     *
+     * @return a position that the cursor has not acknowledged yet
+     */
+    private static Position openCursorLedger(ManagedLedger ledger, ManagedCursorImpl cursor) throws Exception {
+        Position first = ledger.addEntry("entry-1".getBytes(StandardCharsets.UTF_8));
+        Position second = ledger.addEntry("entry-2".getBytes(StandardCharsets.UTF_8));
+        cursor.markDelete(first);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> cursor.getState().equals(ManagedCursorImpl.State.Open.toString()));
+        return second;
+    }
+
+    private CompletableFuture<Void> markDeleteWithMetadataStoreFallback(ManagedCursorImpl cursor, Position position) {
+        // The cursor ledger rejects the position, so the cursor writes it to the metadata store instead.
+        bkc.addEntryFailAfter(0, BKException.Code.NoBookieAvailableException);
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        cursor.asyncMarkDelete(position, new AsyncCallbacks.MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                result.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                result.completeExceptionally(exception);
+            }
+        }, null);
+        return result;
+    }
+
     private static void await(CyclicBarrier barrier) {
         try {
             barrier.await(10, TimeUnit.SECONDS);
@@ -1098,8 +1311,9 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
         return created;
     }
 
-    private static CompletableFuture<Void> flattened(
+    private CompletableFuture<Void> flattened(
             Supplier<CompletableFuture<Void>> operation) {
-        return CompletableFuture.supplyAsync(operation).thenCompose(future -> future);
+        // An operation can block, for example in its properties function, so it doesn't run on the common pool
+        return CompletableFuture.supplyAsync(operation, cachedExecutor).thenCompose(future -> future);
     }
 }

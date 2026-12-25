@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -73,6 +74,9 @@ public class ServiceConfiguration implements PulsarConfiguration {
     public static final String DEFAULT_INTERNAL_LISTENER_NAME = "internal";
     public static final int DEFAULT_NUMBER_OF_NAMESPACE_BUNDLES = 32;
     public static final int DEFAULT_NUMBER_OF_SYSTEM_NAMESPACE_BUNDLES = 64;
+
+    public static final int DEFAULT_DRAIN_POLL_INITIAL_SECONDS = 2;
+    public static final int DEFAULT_DRAIN_POLL_MAX_SECONDS = 900;
 
     @Category
     private static final String CATEGORY_SERVER = "Server";
@@ -639,7 +643,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_SERVER,
         dynamic = true,
-        doc = "Flag to skip broker shutdown when broker handles Out of memory error"
+        doc = "Flag to skip broker shutdown when broker handles Out of memory error."
+                + " The flag does not stop the JVM exit of -Dpulsar.allocator.exit_on_oom=true, which bin/pulsar"
+                + " sets. To keep the broker running after such an error, also add"
+                + " -Dpulsar.allocator.exit_on_oom=false to PULSAR_EXTRA_OPTS."
     )
     private boolean skipBrokerShutdownOnOOM = false;
 
@@ -935,7 +942,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
             category = CATEGORY_POLICIES,
             doc = "Enable consistent hashing for selecting the active consumer in partitioned "
-                    + "topics with Failover subscription type."
+                    + "topics with Failover subscription type. "
+                    + "Supporting Java clients generate an internal instance id to keep same-name partitioned "
+                    + "Failover consumers ordered in both modulo and consistent-hashing modes. "
+                    + "Other clients should use distinct consumer names. "
                     + "For non-partitioned topics, consistent hashing is used by default."
     )
     private boolean activeConsumerFailoverConsistentHashing = false;
@@ -961,7 +971,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Enable subscription message redelivery tracker to send redelivery "
                     + "count to consumer (default is enabled)"
         )
-    private boolean subscriptionRedeliveryTrackerEnabled = true;
+    private volatile boolean subscriptionRedeliveryTrackerEnabled = true;
     @FieldContext(
         category = CATEGORY_POLICIES,
         doc = "How frequently to proactively check and purge expired subscription"
@@ -1364,7 +1374,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_POLICIES,
             doc = "Apply dispatch rate limiting on batch message instead individual "
                     + "messages with in batch message. (Default is disabled)")
-        private boolean dispatchThrottlingOnBatchMessageEnabled = false;
+        private volatile boolean dispatchThrottlingOnBatchMessageEnabled = false;
 
     @FieldContext(
         dynamic = true,
@@ -1463,6 +1473,17 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "reassigning its segments to remaining consumers."
     )
     private int scalableTopicConsumerSessionGracePeriodSeconds = 60;
+
+    @FieldContext(
+            category = CATEGORY_POLICIES,
+            doc = "Initial and maximum intervals in seconds for polling sealed segments for a stream subscription. "
+                    + "Specify two comma-separated positive 32-bit integers, initial <= maximum, for example 1,30. "
+                    + "Shorter intervals can assign children sooner after their ancestors drain, "
+                    + "but increase backlog queries from the controller to the segment owners. "
+                    + "Jitter applies to both intervals. Requires a broker restart."
+    )
+    private Optional<String> scalableTopicDrainPollIntervalSeconds =
+            Optional.of(DEFAULT_DRAIN_POLL_INITIAL_SECONDS + "," + DEFAULT_DRAIN_POLL_MAX_SECONDS);
 
     /**** --- Scalable topic auto split/merge (PIP-483). --- ****/
 
@@ -1674,6 +1695,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean dispatcherDispatchMessagesInSubscriptionThread = false;
 
     @FieldContext(
+            category = CATEGORY_SERVER,
+            minValue = 0,
+            doc = "The maximum duration, in milliseconds, for which replay reads (redeliveries and due delayed"
+                    + " messages) retain priority over normal reads. When this duration elapses while entries are"
+                    + " waiting to be read, the dispatcher yields one scheduling round to a normal read and restarts"
+                    + " the timer. Replays stay queued and get priority again afterwards, so a redelivery storm"
+                    + " cannot starve fresh entries. 0 (default) disables the bound and preserves strict replay"
+                    + " priority. Set a positive value, for example 100, where a redelivery storm can starve fresh"
+                    + " entries.")
+    private int dispatcherMaxReplayPriorityDurationInMillis = 0;
+
+    @FieldContext(
         dynamic = false,
         category = CATEGORY_SERVER,
         doc = "Whether the broker should count filtered entries in dispatch rate limit calculations. When disabled, "
@@ -1689,7 +1722,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "Max size in bytes of entries to read from bookkeeper. By default it is 5MB."
     )
-    private int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
+    private volatile int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
 
     @FieldContext(
         dynamic = true,
@@ -1705,21 +1738,21 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "The read failure backoff initial time in milliseconds. By default it is 15s."
     )
-    private int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
+    private volatile int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff max time in milliseconds. By default it is 60s."
     )
-    private int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
+    private volatile int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff mandatory stop time in milliseconds. By default it is 0s."
     )
-    private int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
+    private volatile int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
 
     @FieldContext(
             category = CATEGORY_POLICIES,
@@ -1754,7 +1787,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
          category = CATEGORY_SERVER,
          doc = "Precise dispatcher flow control according to history message number of each entry"
     )
-    private boolean preciseDispatcherFlowControl = false;
+    private volatile boolean preciseDispatcherFlowControl = false;
 
     @FieldContext(
          dynamic = true,
@@ -1777,7 +1810,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             dynamic = true,
             doc = "Whether allow topic level entry filters policies overrides broker configuration."
     )
-    private boolean allowOverrideEntryFilters = false;
+    private volatile boolean allowOverrideEntryFilters = false;
 
     @FieldContext(
         dynamic = true,
@@ -1931,6 +1964,15 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int maxMessageSize = Commands.DEFAULT_MAX_MESSAGE_SIZE;
 
     @FieldContext(
+        category = CATEGORY_SERVER,
+        doc = "Max uncompressed size of a message payload that the broker decompresses, for example when returning"
+            + " messages through the admin API or when compacting a topic. A compressed message whose uncompressed"
+            + " size is larger is rejected. The limit is never lower than maxMessageSize: a lower value is raised to"
+            + " it, so a message the broker accepts is not rejected because of this setting. Setting this to 0 or a"
+            + " negative value disables the limit.")
+    private int maxMessageUncompressedSize = Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE;
+
+    @FieldContext(
             category = CATEGORY_SERVER,
         doc = "Enable tracking of replicated subscriptions state across clusters.")
     private boolean enableReplicatedSubscriptions = true;
@@ -1965,8 +2007,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " but broker have not send response to client, usually waiting to write to bookies.\n\n"
             + " It's shared across all the topics running in the same broker.\n\n"
             + " Use -1 to disable the memory limitation. Default is 1/2 of direct memory.\n\n")
-    private int maxMessagePublishBufferSizeInMB = Math.max(64,
+    private volatile int maxMessagePublishBufferSizeInMB = Math.max(64,
         (int) (DirectMemoryUtils.jvmMaxDirectMemory() / 2 / (1024 * 1024)));
+
+    public enum RequestFrameMemoryMode {
+        DISABLED, TRACKING, ENABLED
+    }
+
+    @FieldContext(category = CATEGORY_SERVER, doc = "Plaintext request allocator memory accounting. TRACKING "
+            + "samples pinned and reserved bytes. ENABLED also pauses socket reads under global memory pressure "
+            + "when maxMessagePublishBufferSizeInMB is positive and at most 60% of Netty's direct memory limit. "
+            + "Changing mode requires a broker restart.")
+    private RequestFrameMemoryMode inProgressRequestFrameMemoryLimitEnabled = RequestFrameMemoryMode.DISABLED;
 
     @FieldContext(category = CATEGORY_SERVER, doc = "Whether to recover cursors lazily when trying to recover a "
             + "managed ledger backing a persistent topic. It can improve write availability of topics.\n"
@@ -3056,7 +3108,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_ML,
-        doc = "Skip managed ledger failure to forcefully recover managed ledger."
+        doc = "Skip managed ledger failure to forcefully recover managed ledger.\n\n"
+            + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
+            + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
+            + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
+            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
@@ -3383,8 +3439,8 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
             dynamic = true,
             category = CATEGORY_LOAD_BALANCER,
-            doc = "For each uniform balanced unload, the maximum number of bundles that can be unloaded."
-                    + " The default value is -1, which means no limit"
+            doc = "In each shedding round of UniformLoadShedder or AvgShedder, the maximum number of bundles"
+                    + " that can be unloaded. The default value is -1, which means no limit"
     )
     private int maxUnloadBundleNumPerShedding = -1;
 
@@ -3488,6 +3544,22 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "Interval to flush dynamic resource quota to ZooKeeper"
     )
     private int loadBalancerResourceQuotaUpdateIntervalMinutes = 15;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        minValue = 0,
+        doc = "Maximum number of bundle and broker time-average metadata writes per batch on the "
+                + "ModularLoadManagerImpl leader. Zero (default) submits the whole round at once. Set a positive "
+                + "value, for example 32, to pace large clusters and avoid a burst of metadata store writes."
+    )
+    private int loadBalancerLoadDataWriteBatchSize = 0;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        minValue = 0,
+        doc = "Delay in milliseconds between completion of one load data write batch and the next batch "
+                + "on the ModularLoadManagerImpl leader. Applies only when loadBalancerLoadDataWriteBatchSize "
+                + "is positive. Zero disables the delay."
+    )
+    private long loadBalancerLoadDataWriteBatchDelayMillis = 100;
     @Deprecated
     @FieldContext(
         category = CATEGORY_LOAD_BALANCER,
@@ -4884,6 +4956,17 @@ public class ServiceConfiguration implements PulsarConfiguration {
         return TopicType.PARTITIONED.equals(allowAutoTopicCreationType);
     }
 
+    /**
+     * Returns the max uncompressed size of a message payload that the broker decompresses: the configured value, but
+     * never lower than {@link #getMaxMessageSize()}. A value less than or equal to 0 means no limit.
+     */
+    public int getMaxMessageUncompressedSize() {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        return Math.max(maxMessageUncompressedSize, maxMessageSize);
+    }
+
     public int getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds() {
         if (brokerDeleteInactiveTopicsMaxInactiveDurationSeconds == null) {
             return brokerDeleteInactiveTopicsFrequencySeconds;
@@ -4943,6 +5026,26 @@ public class ServiceConfiguration implements PulsarConfiguration {
             }
         });
         return map;
+    }
+
+    /** Resolve the initial poll interval and the exponential backoff cap, before jitter. */
+    public Range<Integer> resolveScalableTopicDrainPollIntervalSeconds() {
+        String[] parts = scalableTopicDrainPollIntervalSeconds.orElse("").split(",", -1);
+        String error = "scalableTopicDrainPollIntervalSeconds requires two positive integers in seconds,"
+                + " initial <= maximum (for example 2,900)";
+        if (parts.length != 2) {
+            throw new IllegalArgumentException(error);
+        }
+        try {
+            int initial = Integer.parseInt(parts[0].trim());
+            int max = Integer.parseInt(parts[1].trim());
+            if (initial <= 0 || initial > max) {
+                throw new IllegalArgumentException(error);
+            }
+            return Range.closed(initial, max);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(error, e);
+        }
     }
 
     public boolean isLoadBalancerServiceUnitTableViewSyncerEnabled() {

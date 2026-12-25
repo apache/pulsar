@@ -28,14 +28,21 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerEntry;
+import org.apache.bookkeeper.client.PulsarMockBookKeeper;
+import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
 import org.apache.pulsar.broker.delayed.bucket.BucketNotExistException;
@@ -44,9 +51,11 @@ import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegmentMetadata;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBaseTest {
@@ -231,12 +240,16 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
         Assert.assertNotNull(bucketId);
 
         List<CompletableFuture<Void>> futures = new ArrayList<>();
+        // The gets block, so they run on threads of their own, and not on the common pool, which can have a single
+        // worker and which the broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
         for (int i = 0; i < 100; i++) {
             CompletableFuture<Void> future0 = CompletableFuture.runAsync(() -> {
                 List<SnapshotSegment> list =
                         bucketSnapshotStorage.getBucketSnapshotSegment(bucketId, 1, 3).join();
                 Assert.assertTrue(list.size() > 0);
-            });
+            }, executor);
             futures.add(future0);
         }
 
@@ -270,6 +283,39 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
             entryCount.incrementAndGet();
         });
         assertEquals(entryCount.get(), 2);
+    }
+
+    @DataProvider
+    public Object[][] failedStepsAfterLedgerCreation() {
+        // BookKeeper operations of the snapshot: 0 create, 1 add metadata, 2 add segment, 3 close
+        return new Object[][]{{1, "Add entry"}, {2, "Add entry"}, {3, "Close ledger"}};
+    }
+
+    @Test(dataProvider = "failedStepsAfterLedgerCreation")
+    public void testLedgerIsDeletedWhenSnapshotCreationFails(int failedStep, String failedOperation) {
+        PulsarMockBookKeeper bookKeeper = pulsarTestContext.getMockBookKeeper();
+        String bucketKey = UUID.randomUUID().toString();
+        SnapshotSegment snapshotSegment = new SnapshotSegment();
+        snapshotSegment.addIndexe().setLedgerId(100L).setEntryId(10L).setTimestamp(1L);
+
+        bookKeeper.failAfter(failedStep, BKException.Code.ZKException);
+        assertThat(bucketSnapshotStorage.createBucketSnapshot(new SnapshotMetadata(), List.of(snapshotSegment),
+                bucketKey, TOPIC_NAME, CURSOR_NAME))
+                .failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withMessageContaining("operation=" + failedOperation);
+
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(getSnapshotLedgers(bookKeeper, bucketKey)).isEmpty());
+    }
+
+    private static List<Long> getSnapshotLedgers(PulsarMockBookKeeper bookKeeper, String bucketKey) {
+        byte[] expected = bucketKey.getBytes(StandardCharsets.UTF_8);
+        return bookKeeper.getLedgerMap().entrySet().stream()
+                .filter(ledger -> Arrays.equals(expected, ledger.getValue().getLedgerMetadata().getCustomMetadata()
+                        .get(LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_BUCKET_KEY)))
+                .map(Map.Entry::getKey)
+                .toList();
     }
 
     @Test

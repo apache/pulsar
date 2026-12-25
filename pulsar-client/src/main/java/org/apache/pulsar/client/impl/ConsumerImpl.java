@@ -27,6 +27,8 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
@@ -65,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -74,6 +77,7 @@ import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
@@ -104,6 +108,9 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
+import org.apache.pulsar.client.impl.UnAckedMessageTracker.RedeliverySet;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
 import org.apache.pulsar.client.impl.metrics.Counter;
@@ -140,6 +147,7 @@ import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
@@ -179,6 +187,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile MessageId lastMessageIdInBroker = MessageId.earliest;
 
     private final long lookupDeadline;
+    private final long maxMessageUncompressedSize;
 
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerImpl> SUBSCRIBE_DEADLINE_UPDATER = AtomicLongFieldUpdater
@@ -228,13 +237,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final String topicNameWithoutPartition;
 
     private final Map<MessageIdAdv, List<MessageImpl<T>>> possibleSendToDeadLetterTopicMessages;
+    private final Map<MessageIdAdv, CompletableFuture<Boolean>> deadLetterSendsInProgress = new ConcurrentHashMap<>();
 
     private final DeadLetterPolicy deadLetterPolicy;
 
-    private volatile CompletableFuture<Producer<byte[]>> deadLetterProducer;
+    private volatile ProducerAttempt deadLetterProducer;
     private volatile int deadLetterProducerFailureCount;
-    private volatile CompletableFuture<Producer<byte[]>> retryLetterProducer;
+    private volatile ProducerAttempt retryLetterProducer;
     private volatile int retryLetterProducerFailureCount;
+    private volatile boolean producerCreationClosed;
     private final ReadWriteLock createProducerLock = new ReentrantReadWriteLock();
 
     protected volatile boolean paused;
@@ -313,17 +324,36 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                ConsumerInterceptors<T> interceptors,
                                                boolean createTopicIfDoesNotExist,
                                                long startMessageRollbackDurationInSec) {
+        return newConsumerImpl(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
+                parentConsumerHasListener, subscribeFuture, startMessageId, schema, interceptors,
+                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null);
+    }
+
+    static <T> ConsumerImpl<T> newConsumerImpl(PulsarClientImpl client,
+                                               String topic,
+                                               ConsumerConfigurationData<T> conf,
+                                               ExecutorProvider executorProvider,
+                                               int partitionIndex,
+                                               boolean hasParentConsumer,
+                                               boolean parentConsumerHasListener,
+                                               CompletableFuture<Consumer<T>> subscribeFuture,
+                                               MessageId startMessageId,
+                                               Schema<T> schema,
+                                               ConsumerInterceptors<T> interceptors,
+                                               boolean createTopicIfDoesNotExist,
+                                               long startMessageRollbackDurationInSec,
+                                               String parentConsumerInstanceId) {
         if (conf.getReceiverQueueSize() == 0) {
             return new ZeroQueueConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     subscribeFuture,
                     startMessageId, schema, interceptors,
-                    createTopicIfDoesNotExist);
+                    createTopicIfDoesNotExist, parentConsumerInstanceId);
         } else {
             return new ConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     parentConsumerHasListener,
                     subscribeFuture, startMessageId,
                     startMessageRollbackDurationInSec /* rollback time in sec to start msgId */,
-                    schema, interceptors, createTopicIfDoesNotExist);
+                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId);
         }
     }
 
@@ -334,8 +364,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                            long startMessageRollbackDurationInSec, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors,
                            boolean createTopicIfDoesNotExist) {
+        this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, parentConsumerHasListener,
+                subscribeFuture, startMessageId, startMessageRollbackDurationInSec, schema, interceptors,
+                createTopicIfDoesNotExist, null);
+    }
+
+    protected ConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+                           ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
+                           boolean parentConsumerHasListener, CompletableFuture<Consumer<T>> subscribeFuture,
+                           MessageId startMessageId,
+                           long startMessageRollbackDurationInSec, Schema<T> schema,
+                           ConsumerInterceptors<T> interceptors,
+                           boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
         super(client, topic, conf, conf.getReceiverQueueSize(), executorProvider, subscribeFuture, schema,
-                interceptors);
+                interceptors, parentConsumerInstanceId);
         this.consumerId = client.newConsumerId();
         this.log = LOG.with()
                 .attr("topic", topic)
@@ -370,6 +412,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         this.startMessageRollbackDurationInSec = startMessageRollbackDurationInSec;
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
         this.lookupDeadline = System.currentTimeMillis() + client.getConfiguration().getLookupTimeoutMs();
+        this.maxMessageUncompressedSize = resolveMaxMessageUncompressedSize(client.getConfiguration(),
+                DirectMemoryUtils.jvmMaxDirectMemory());
         this.partitionIndex = partitionIndex;
         this.hasParentConsumer = hasParentConsumer;
         this.parentConsumerHasListener = parentConsumerHasListener;
@@ -516,6 +560,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return negativeAcksTracker;
     }
 
+    @VisibleForTesting
+    AcknowledgmentsGroupingTracker getAcknowledgmentsGroupingTracker() {
+        return acknowledgmentsGroupingTracker;
+    }
+
     @Override
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
         final ClientCnx cnx;
@@ -543,7 +592,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
-            unsubscribeFuture.complete(null);
+            closeInterceptors();
+            // fail all pending-receive futures to notify application, as the close path does
+            CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
+                    .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to unsubscribe");
@@ -583,7 +635,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.take();
+            message = incomingMessages.takeWithTerminationSignal();
+            if (message == null) {
+                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
+                stats.incrementNumReceiveFailed();
+                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            }
             messageProcessed(message);
             return beforeConsume(message);
         } catch (InterruptedException e) {
@@ -693,8 +750,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             List<DeadLetterAcknowledgment> deadLetterAcknowledgments =
                     prepareDeadLetterAcknowledgments(Collections.singletonList(messageId), ackType);
             CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageId, ackType, null,
-                    properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
-            return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
+                    properties, txn);
+            return registerTransactionCommitCleanup(txn, ackFuture, ackType,
+                    Collections.singletonList(messageId), deadLetterAcknowledgments);
         }
         return acknowledgmentsGroupingTracker.addAcknowledgment(messageId, ackType, properties);
     }
@@ -718,8 +776,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             List<DeadLetterAcknowledgment> deadLetterAcknowledgments =
                     prepareDeadLetterAcknowledgments(messageIdList, ackType);
             CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageIdList, ackType,
-                    properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
-            return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
+                    properties, txn);
+            return registerTransactionCommitCleanup(txn, ackFuture, ackType, messageIdList, deadLetterAcknowledgments);
         } else {
             return this.acknowledgmentsGroupingTracker.addListAcknowledgment(messageIdList, ackType, properties);
         }
@@ -766,13 +824,34 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return acknowledgments;
     }
 
-    private CompletableFuture<Void> registerDeadLetterCommitCleanup(TransactionImpl txn,
-            CompletableFuture<Void> ackFuture, List<DeadLetterAcknowledgment> acknowledgments) {
-        if (acknowledgments.isEmpty()) {
+    private static List<MessageIdAdv> collectBatchIdsWithAckSet(List<MessageId> messageIds) {
+        List<MessageIdAdv> batchIds = null;
+        for (MessageId messageId : messageIds) {
+            if (messageId instanceof MessageIdAdv messageIdAdv
+                    && MessageIdAdvUtils.isBatch(messageIdAdv)
+                    && messageIdAdv.getAckSet() != null) {
+                if (batchIds == null) {
+                    batchIds = new ArrayList<>(1);
+                }
+                batchIds.add(messageIdAdv);
+            }
+        }
+        return batchIds != null ? batchIds : Collections.emptyList();
+    }
+
+    private CompletableFuture<Void> registerTransactionCommitCleanup(
+            TransactionImpl txn, CompletableFuture<Void> ackFuture, AckType ackType,
+            List<MessageId> messageIds, List<DeadLetterAcknowledgment> acknowledgments) {
+        List<MessageIdAdv> batchIds = collectBatchIdsWithAckSet(messageIds);
+        if (acknowledgments.isEmpty() && batchIds.isEmpty()) {
             return ackFuture;
         }
+        boolean individual = ackType == AckType.Individual;
         // ConsumerBase registers this dependent future as the ACK operation: commit cannot overtake registration.
         return ackFuture.thenRun(() -> txn.registerCommitAction(() -> {
+            for (MessageIdAdv batchId : batchIds) {
+                completeCommittedBatchAck(batchId, individual);
+            }
             for (DeadLetterAcknowledgment acknowledgment : acknowledgments) {
                 for (MessageIdAdv candidateId : acknowledgment.candidateIds()) {
                     // A pending DLQ operation may already have captured the old candidate list.
@@ -792,6 +871,60 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 });
             }
         }));
+    }
+
+    private void completeCommittedBatchAck(MessageIdAdv batchId, boolean individual) {
+        BitSet ackSet = batchId.getAckSet();
+        if (ackSet == null) {
+            return;
+        }
+        DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(batchId);
+        boolean sendDeferredOrdinaryAck = false;
+        boolean sendDeferredDiscard = false;
+        synchronized (ackSet) {
+            boolean wasEmpty = ackSet.isEmpty();
+            if (individual) {
+                ackSet.clear(batchId.getBatchIndex());
+            } else {
+                ackSet.clear(0, batchId.getBatchIndex() + 1);
+            }
+            if (!wasEmpty && ackSet.isEmpty() && discardedIndexes != null) {
+                if (discardedIndexes.hasDeferredOrdinaryAck()) {
+                    discardedIndexes.markEntryAcknowledged();
+                    sendDeferredOrdinaryAck = true;
+                } else {
+                    BitSet unclaimedDiscarded = discardedIndexes.claimPending();
+                    if (unclaimedDiscarded != null && !unclaimedDiscarded.isEmpty()) {
+                        discardedIndexes.markEntryAcknowledged();
+                        sendDeferredDiscard = true;
+                    }
+                }
+            }
+        }
+        if (sendDeferredOrdinaryAck) {
+            try {
+                if (acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
+                    tracker.acknowledgeDeferredBatchEntry(MessageIdAdvUtils.discardBatch(batchId),
+                            batchId.getBatchSize());
+                }
+            } catch (Throwable t) {
+                log.warn().attr("ledgerId", batchId.getLedgerId()).attr("entryId", batchId.getEntryId())
+                        .exception(t).log("Failed to send deferred ordinary ACK after transaction commit");
+            }
+        } else if (sendDeferredDiscard) {
+            sendDeferredDiscardAck(MessageIdAdvUtils.discardBatch(batchId));
+        }
+    }
+
+    private void sendDeferredDiscardAck(MessageIdAdv entryId) {
+        try {
+            unAckedMessageTracker.remove(entryId);
+            sendDiscardAck(entryId.getLedgerId(), entryId.getEntryId(), null, cnx(),
+                    ValidationError.BatchDeSerializeError);
+        } catch (Throwable t) {
+            log.warn().attr("ledgerId", entryId.getLedgerId()).attr("entryId", entryId.getEntryId())
+                    .exception(t).log("Failed to send deferred discard ACK after transaction completion");
+        }
     }
 
     private static void copyMessageKeysIfNeeded(Message<?> message, TypedMessageBuilder<?> typedMessageBuilderNew) {
@@ -923,6 +1056,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         MessageId finalMessageId = messageId;
         result.exceptionally(ex -> {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                return null;
+            }
             log.error().attr("retryLetterTopic", this.deadLetterPolicy.getRetryLetterTopic())
                     .attr("messageid", finalMessageId)
                     .exception(ex)
@@ -1017,7 +1153,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         log.info("Subscribing to topic");
 
         long requestId = client.newRequestId();
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             acknowledgmentsGroupingTracker.flushAndClean();
         }
 
@@ -1037,6 +1173,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             clearReceiverQueue(true);
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
+                deadLetterSendsInProgress.clear();
             }
         }
 
@@ -1079,7 +1216,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     conf.getReplicateSubscriptionState(),
                     InitialPosition.valueOf(subscriptionInitialPosition.getValue()),
                     startMessageRollbackDuration, si, createTopicIfDoesNotExist, conf.getKeySharedPolicy(),
-                    conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch());
+                    conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch(), consumerInstanceId);
 
             cnx.sendRequestWithId(request, requestId).thenRun(() -> {
                 synchronized (ConsumerImpl.this) {
@@ -1177,6 +1314,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     fail(throwable);
 
                     closeConsumerTasks();
+                    closeInterceptors();
                     subscribeFuture.completeExceptionally(throwable);
                     client.cleanupConsumer(this);
                 } else if (unrecoverable) {
@@ -1272,9 +1410,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         currentMessageQueue.forEach(this::discardIncomingMessage);
 
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        MessageIdAdv seekMessageId = this.seekMessageId;
 
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             if (updateStartMessageId) {
                 startMessageId = seekMessageId;
             }
@@ -1332,6 +1469,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info("Consumer creation failed for consumer after timeout");
                 }
                 closeConsumerTasks();
+                closeInterceptors();
                 deregisterFromClientCnx();
                 client.cleanupConsumer(this);
                 return false;
@@ -1350,29 +1488,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> closeAsync() {
-        return closeAsync(true);
+        CompletableFuture<Void> closeFuture = closeAsync(true);
+        // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection, which a
+        // closed consumer never makes. Complete it outside the consumer's lock, since this runs the application's
+        // callbacks. Closing a child consumer directly does not need this: its seek never waits for a reconnection.
+        CompletableFuture<Void> seekFuture = this.seekFuture;
+        if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
+            seekFuture.complete(null);
+        }
+        return closeFuture;
     }
 
     // A parent retaining another child with this schema owns its eventual close.
     synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
-        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(3);
         closeFutures.add(closeFuture);
-        if (retryLetterProducer != null) {
-            closeFutures.add(retryLetterProducer.thenCompose(p -> p.closeAsync()).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing retryLetterProducer");
-                }
-            }));
-        }
-        if (deadLetterProducer != null) {
-            closeFutures.add(deadLetterProducer.thenCompose(p -> p.closeAsync()).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing deadLetterProducer of consumer");
-                }
-            }));
-        }
+        closeFutures.add(closeDeadLetterAndRetryProducers());
         if (closeSchema && schema != null) {
             closeFutures.add(schema.closeAsync().whenComplete((ignore, ex) -> {
                 if (ex != null) {
@@ -1454,6 +1587,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         synchronized (this) {
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
+                deadLetterSendsInProgress.clear();
             }
         }
         acknowledgmentsGroupingTracker.close();
@@ -1502,6 +1636,26 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                   final int redeliveryCount,
                                                   final long consumerEpoch,
                                                   final boolean isEncrypted) {
+        return newSingleMessage(index, numMessages, brokerEntryMetadata, msgMetadata, singleMessageMetadata, payload,
+                messageId, schema, containMetadata, ackBitSet, ackSetInMessageId, null, redeliveryCount,
+                consumerEpoch, isEncrypted);
+    }
+
+    <V> MessageImpl<V> newSingleMessage(final int index,
+                                        final int numMessages,
+                                        final BrokerEntryMetadata brokerEntryMetadata,
+                                        final MessageMetadata msgMetadata,
+                                        final SingleMessageMetadata singleMessageMetadata,
+                                        final ByteBuf payload,
+                                        final MessageIdImpl messageId,
+                                        final Schema<V> schema,
+                                        final boolean containMetadata,
+                                        final BitSetRecyclable ackBitSet,
+                                        final BitSet ackSetInMessageId,
+                                        final DiscardedBatchIndexes discardedBatchIndexes,
+                                        final int redeliveryCount,
+                                        final long consumerEpoch,
+                                        final boolean isEncrypted) {
         log.debug().attr("index", index)
                 .log("processing message num - in batch");
 
@@ -1531,7 +1685,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             BatchMessageIdImpl batchMessageIdImpl = new BatchMessageIdImpl(messageId.getLedgerId(),
-                    messageId.getEntryId(), getPartitionIndex(), index, numMessages, ackSetInMessageId);
+                    messageId.getEntryId(), getPartitionIndex(), index, numMessages, ackSetInMessageId,
+                    discardedBatchIndexes);
 
             final ByteBuf payloadBuffer = (singleMessagePayload != null) ? singleMessagePayload : payload;
             final MessageImpl<V> message = MessageImpl.create(topicName.toString(), batchMessageIdImpl,
@@ -1609,27 +1764,60 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                            final List<Long> ackSet,
                                            long consumerEpoch) {
         final MessagePayloadImpl payload = MessagePayloadImpl.create(byteBuf);
-        final MessagePayloadContextImpl entryContext = MessagePayloadContextImpl.get(
-                brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
+        MessagePayloadContextImpl entryContext = null;
         final AtomicInteger skippedMessages = new AtomicInteger(0);
+        final AtomicInteger deliveredMessages = new AtomicInteger(0);
+        final BitSet deliveredIndexes = new BitSet();
+        int chargedPermits = 0;
+        boolean failed = false;
         try {
+            entryContext = MessagePayloadContextImpl.get(
+                    brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
+            chargedPermits = entryContext.getUnackedMessageCount();
+            final BitSet sharedAckSet = entryContext.getAckSetInMessageId();
             conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
                 if (message != null) {
-                    executeNotifyCallback((MessageImpl<T>) message);
+                    MessageImpl<T> msgImpl = (MessageImpl<T>) message;
+                    // Read before executeNotifyCallback because a pooled message can be released and recycled once
+                    // handed off to the pinned executor.
+                    MessageId deliveredMessageId = msgImpl.getMessageId();
+                    executeNotifyCallback(msgImpl);
+                    if (deliveredMessageId instanceof MessageIdAdv msgIdAdv
+                            && MessageIdAdvUtils.isBatch(msgIdAdv)
+                            && msgIdAdv.getAckSet() == sharedAckSet) {
+                        deliveredIndexes.set(msgIdAdv.getBatchIndex());
+                    }
+                    deliveredMessages.incrementAndGet();
                 } else {
                     skippedMessages.incrementAndGet();
                 }
             });
         } catch (Throwable throwable) {
-            log.warn().exception(throwable)
+            failed = true;
+            log.warn().attr("messageId", messageId).exception(throwable)
                     .log("unable to obtain message in batch");
-            discardCorruptedMessage(messageId, cnx(), ValidationError.BatchDeSerializeError);
+            int remainingPermits = Math.max(0, chargedPermits - deliveredMessages.get());
+            ClientCnx currentCnx = cnx();
+            if (entryContext != null && !deliveredIndexes.isEmpty()) {
+                discardCorruptedBatch(messageId, currentCnx, entryContext.getAckSetInMessageId(),
+                        entryContext.getDiscardedBatchIndexes(), deliveredIndexes,
+                        ValidationError.BatchDeSerializeError, remainingPermits);
+            } else if (deliveredMessages.get() == 0) {
+                discardCorruptedMessage(messageId, currentCnx, ValidationError.BatchDeSerializeError, remainingPermits);
+            } else {
+                if (remainingPermits > 0) {
+                    increaseAvailablePermits(currentCnx, remainingPermits);
+                }
+                stats.incrementNumReceiveFailed();
+            }
         } finally {
-            entryContext.recycle();
+            if (entryContext != null) {
+                entryContext.recycle();
+            }
             payload.release(); // byteBuf.release() is called in this method
         }
 
-        if (skippedMessages.get() > 0) {
+        if (!failed && skippedMessages.get() > 0) {
             increaseAvailablePermits(cnx(), skippedMessages.get());
         }
 
@@ -1697,10 +1885,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // uncompress decryptedPayload and release decryptedPayload-ByteBuf
         ByteBuf uncompressedPayload = (isMessageUndecryptable || isChunkedMessage) ? decryptedPayload.retain()
-                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true);
+                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true, 1,
+                        ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages,
+                        redeliveryCount);
         decryptedPayload.release();
         if (uncompressedPayload == null) {
-            // Message was discarded on decompression error
+            // Message was discarded, or skipped and left unacknowledged when it could not be decompressed
             return;
         }
 
@@ -1771,35 +1961,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 try {
                     uncompressedPayload = uncompressPayloadIfNeeded(messageId, msgMetadata, compressedAssembledPayload,
-                            cnx, false);
+                            cnx, false, chunkedMessageIds.length, 1, redeliveryCount);
                 } finally {
                     // The assembled buffer is detached from any ctx, so nothing else can release it: do so here even
-                    // if decompression throws, or it would leak together with the message ids acked below.
+                    // if decompression throws.
                     compressedAssembledPayload.release();
                 }
                 if (uncompressedPayload == null) {
-                    // The ctx is already out of chunkedMessagesMap and the expiry queue, so the earlier chunks'
-                    // message ids can no longer be reached by the expiry sweep. Ack them here, mirroring
-                    // removeChunkMessage's autoAck semantics, so a decompression failure doesn't leave them as a
-                    // permanent ack hole. The last entry is skipped: it's the same (ledgerId, entryId) as the
-                    // `messageId` passed to uncompressPayloadIfNeeded above, which its failure path
-                    // (discardCorruptedMessage) already acked directly.
-                    for (int i = 0; i < chunkedMessageIds.length - 1; i++) {
-                        MessageIdImpl chunkedMessageId = chunkedMessageIds[i];
-                        if (chunkedMessageId != null) {
-                            doAcknowledge(chunkedMessageId, AckType.Individual, Collections.emptyMap(), null);
-                        }
-                    }
+                    // uncompressPayloadIfNeeded left all the chunks unacknowledged, so they stay in the subscription
                     return;
                 }
             }
 
-            // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
-                // We need to discard entries that were prior to startMessageId
-                log.debug().attr("startMessageId", startMessageId)
-                        .log("Ignoring message from before the startMessageId");
-
+            if (isEntryBeforeStart(msgId)) {
                 uncompressedPayload.release();
                 // This message is dropped instead of being delivered to the application, so its
                 // outstanding flow-control permit is never returned via messageProcessed(). Refund
@@ -2132,6 +2306,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                             MessageIdData messageId, ClientCnx cnx, long consumerEpoch,
                                             boolean isEncrypted) {
         int batchSize = msgMetadata.getNumMessagesInBatch();
+        if (batchSize <= 0) {
+            log.warn().attr("messageId", messageId).attr("batchSize", batchSize)
+                    .log("unable to obtain message in batch");
+            discardCorruptedMessage(messageId, cnx, ValidationError.BatchDeSerializeError, 0);
+            return;
+        }
 
         // create ack tracker for entry aka batch
         MessageIdImpl batchMessage = new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(),
@@ -2144,19 +2324,41 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 && redeliveryCount == deadLetterPolicy.getMaxRedeliverCount() ? new ArrayDeque<>() : null;
 
         BitSet ackSetInMessageId = BatchMessageIdImpl.newAckSet(batchSize);
+        DiscardedBatchIndexes discardedBatchIndexes =
+                conf.isBatchIndexAckEnabled() ? null : new DiscardedBatchIndexes();
         BitSetRecyclable ackBitSet = null;
         if (ackSet != null && ackSet.length > 0) {
             ackBitSet = BitSetRecyclable.valueOf(ackSet);
             ackSetInMessageId.and(BitSet.valueOf(ackSet));
         }
+        // Capture before any delivered message can concurrently clear bits in ackSetInMessageId.
+        final int chargedPermits = ackSetInMessageId.cardinality();
 
         SingleMessageMetadata singleMessageMetadata = new SingleMessageMetadata();
         int skippedMessages = 0;
+        int deliveredMessages = 0;
+        BitSet skippedPrefixIndexes = null;
+        BitSet duplicatePrefixIndexes = null;
+        boolean failed = false;
         try {
             for (int i = 0; i < batchSize; ++i) {
-                final MessageImpl<T> message = newSingleMessage(i, batchSize, brokerEntryMetadata, msgMetadata,
-                        singleMessageMetadata, uncompressedPayload, batchMessage, schema, true,
-                        ackBitSet, ackSetInMessageId, redeliveryCount, consumerEpoch, isEncrypted);
+                final MessageImpl<T> message;
+                try {
+                    message = newSingleMessage(i, batchSize, brokerEntryMetadata, msgMetadata,
+                            singleMessageMetadata, uncompressedPayload, batchMessage, schema, true,
+                            ackBitSet, ackSetInMessageId, discardedBatchIndexes, redeliveryCount, consumerEpoch,
+                            isEncrypted);
+                } catch (IllegalStateException e) {
+                    failed = true;
+                    log.warn().attr("messageId", batchMessage).attr("failedIndex", i)
+                            .attr("batchSize", batchSize).exception(e)
+                            .log("unable to obtain message in batch");
+                    int remainingPermits = Math.max(0, chargedPermits - deliveredMessages);
+                    discardCorruptedBatchTail(batchMessage, cnx, ackSetInMessageId, discardedBatchIndexes, i, batchSize,
+                            skippedPrefixIndexes, duplicatePrefixIndexes, deliveredMessages > 0,
+                            ValidationError.BatchDeSerializeError, remainingPermits);
+                    break;
+                }
                 if (message == null) {
                     // If it is not in ackBitSet, it means Broker does not want to deliver it to the client, and
                     // did not decrease the permits in the broker-side.
@@ -2165,12 +2367,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // "newSingleMessage" to move "payload.readerIndex" to a correct value to get the correct data.
                     if (!isSingleMessageAcked(ackBitSet, i)) {
                         skippedMessages++;
+                        if (skippedPrefixIndexes == null) {
+                            skippedPrefixIndexes = new BitSet();
+                        }
+                        skippedPrefixIndexes.set(i);
                     }
                     continue;
                 }
                 if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
                     message.release();
                     skippedMessages++;
+                    if (duplicatePrefixIndexes == null) {
+                        duplicatePrefixIndexes = new BitSet();
+                    }
+                    duplicatePrefixIndexes.set(i);
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -2191,9 +2401,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     pendingDeadLetterDeliveries.add(message);
                 } else {
                     executeNotifyCallback(message);
+                    deliveredMessages++;
                 }
             }
-            if (possibleToDeadLetter != null) {
+            if (!failed && possibleToDeadLetter != null) {
                 // Publish the complete batch before an application callback can acknowledge it or close the consumer.
                 boolean cached = cachePossibleDeadLetterMessages(batchMessage, possibleToDeadLetter, cnx);
                 if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
@@ -2210,10 +2421,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     }
                 }
             }
-        } catch (IllegalStateException e) {
-            log.warn().exception(e)
-                    .log("unable to obtain message in batch");
-            discardCorruptedMessage(messageId, cnx, ValidationError.BatchDeSerializeError);
         } finally {
             if (pendingDeadLetterDeliveries != null) {
                 pendingDeadLetterDeliveries.forEach(MessageImpl::release);
@@ -2227,9 +2434,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .attr("remainingCapacity", incomingMessages.remainingCapacity())
                 .log("enqueued messages in batch. queue size -, available queue size");
 
-        if (skippedMessages > 0) {
+        if (!failed && skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
         }
+    }
+
+    /**
+     * Whether an entry that is delivered as a single message has to be discarded because it is prior to
+     * {@link #startMessageId}.
+     */
+    boolean isEntryBeforeStart(MessageIdImpl messageId) {
+        // If the topic is non-persistent, we should not ignore any messages.
+        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
+            log.debug().attr("startMessageId", startMessageId)
+                    .log("Ignoring message from before the startMessageId");
+            return true;
+        }
+        return false;
     }
 
     private boolean isPriorEntryIndex(long idx) {
@@ -2532,8 +2753,48 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Returns the max uncompressed size of a message payload: the configured value when it is set, otherwise the
+     * lower of the default limit and 50% of the max direct memory. A value less than or equal to 0 means no limit.
+     */
+    @VisibleForTesting
+    static long resolveMaxMessageUncompressedSize(ClientConfigurationData conf, long maxDirectMemory) {
+        if (conf.getMaxMessageUncompressedSize() != null) {
+            return conf.getMaxMessageUncompressedSize();
+        }
+        return Math.min(Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE, maxDirectMemory / 2);
+    }
+
+    /**
+     * Returns the max uncompressed size of a payload assembled from the given number of chunks. Each chunk may be up
+     * to the larger of maxMessageUncompressedSize and the broker's maxMessageSize: a message the broker accepts is not
+     * rejected because the limit is configured below maxMessageSize. A value less than or equal to 0 means no limit.
+     *
+     * @param maxMessageUncompressedSize the resolved limit, see {@link #resolveMaxMessageUncompressedSize}
+     * @param maxMessageSize the max message size the broker sent when the connection was opened
+     * @param numChunks the number of chunks, 1 for a message that isn't chunked
+     */
+    @VisibleForTesting
+    static long effectiveMaxMessageUncompressedSize(long maxMessageUncompressedSize, int maxMessageSize,
+                                                    int numChunks) {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        long maxChunkUncompressedSize = Math.max(maxMessageUncompressedSize, maxMessageSize);
+        return maxChunkUncompressedSize > Long.MAX_VALUE / numChunks
+                ? Long.MAX_VALUE : maxChunkUncompressedSize * numChunks;
+    }
+
+    /**
+     * @param numChunks the number of chunks the payload was assembled from, 1 for a message that isn't chunked; the
+     *                  max uncompressed size applies to each chunk, see {@link #effectiveMaxMessageUncompressedSize}
+     * @param chargedPermits the permits the broker charged for the message, returned when it is discarded or
+     *                       cannot be decompressed
+     * @param redeliveryCount the redelivery count of the message, logged when it cannot be decompressed
+     */
     private ByteBuf uncompressPayloadIfNeeded(MessageIdData messageId, MessageMetadata msgMetadata, ByteBuf payload,
-            ClientCnx currentCnx, boolean checkMaxMessageSize) {
+            ClientCnx currentCnx, boolean checkMaxMessageSize, int numChunks, int chargedPermits,
+            int redeliveryCount) {
         CompressionType compressionType = msgMetadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = msgMetadata.getUncompressedSize();
@@ -2546,19 +2807,31 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption);
             return null;
         }
+        long maxUncompressedSize = effectiveMaxMessageUncompressedSize(this.maxMessageUncompressedSize,
+                getConnectionHandler().getMaxMessageSize(), numChunks);
         try {
-            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
             return uncompressedPayload;
         } catch (IOException | RuntimeException e) {
-            // A codec reports a corrupt payload either as an IOException or, like ZLib on a decoded size that differs
-            // from the advertised one, as an unchecked exception. Both mean the message cannot be decoded and must be
-            // discarded the same way rather than escaping the IO thread.
-            log.error().attr("compressionType", compressionType)
+            // A codec reports a payload it cannot decode, or an uncompressed size above the limit, as an
+            // IOException, and a payload that the Airlift decompressors reject as an unchecked exception. Either
+            // way the message is not delivered to the application and doesn't escape the IO thread. It is neither
+            // acknowledged nor negatively acknowledged: it stays unacknowledged in the subscription, so it isn't
+            // lost, and it isn't redelivered in a loop. It is delivered again when the consumer reconnects or the
+            // unacknowledged messages are redelivered, so it can be received by a consumer with a higher
+            // maxMessageUncompressedSize, or skipped by an operator.
+            var logEvent = log.error().attr("compressionType", compressionType)
                     .attr("messageId", messageId)
-                    .exceptionMessage(e)
-                    .exception(e)
-                    .log("Failed to decompress message with at");
-            discardCorruptedMessage(messageId, currentCnx, ValidationError.DecompressionError);
+                    .attr("uncompressedSize", uncompressedSize)
+                    .attr("maxMessageUncompressedSize", maxUncompressedSize)
+                    .attr("redeliveryCount", redeliveryCount)
+                    .exceptionMessage(e);
+            if (e instanceof RuntimeException) {
+                logEvent = logEvent.exception(e);
+            }
+            logEvent.log("Failed to decompress message, skipping it and leaving it unacknowledged");
+            increaseAvailablePermits(currentCnx, chargedPermits);
+            stats.incrementNumReceiveFailed();
             return null;
         }
     }
@@ -2580,31 +2853,174 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return true;
     }
 
+    private void discardCorruptedBatch(MessageIdImpl messageId, ClientCnx currentCnx,
+                                       BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
+                                       BitSet retainedIndexes, ValidationError validationError, int permits) {
+        BitSetRecyclable pendingAckSet = null;
+        boolean emptyAfterClear;
+        synchronized (ackSetInMessageId) {
+            if (!ackSetInMessageId.intersects(retainedIndexes)) {
+                ackSetInMessageId.clear();
+                if (discardedBatchIndexes != null) {
+                    discardedBatchIndexes.markEntryAcknowledged();
+                }
+                emptyAfterClear = true;
+            } else {
+                if (discardedBatchIndexes != null && !conf.isBatchIndexAckEnabled()) {
+                    BitSet discarded = BitSet.valueOf(ackSetInMessageId.toLongArray());
+                    discarded.andNot(retainedIndexes);
+                    if (!discarded.isEmpty()) {
+                        discardedBatchIndexes.record(discarded);
+                    }
+                }
+                ackSetInMessageId.and(retainedIndexes);
+                emptyAfterClear = false;
+                if (conf.isBatchIndexAckEnabled()) {
+                    pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+                }
+            }
+        }
+        sendCorruptedBatchDiscardAck(messageId, currentCnx, emptyAfterClear, pendingAckSet, validationError, permits);
+    }
+
+    private void discardCorruptedBatchTail(MessageIdImpl messageId, ClientCnx currentCnx,
+                                           BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
+                                           int failedIndex, int batchSize, BitSet skippedPrefixIndexes,
+                                           BitSet duplicatePrefixIndexes, boolean anyDelivered,
+                                           ValidationError validationError, int permits) {
+        BitSetRecyclable pendingAckSet = null;
+        boolean emptyAfterClear;
+        synchronized (ackSetInMessageId) {
+            if (!anyDelivered || !hasRemainingPrefixBit(ackSetInMessageId, failedIndex,
+                    skippedPrefixIndexes, duplicatePrefixIndexes)) {
+                ackSetInMessageId.clear();
+                if (discardedBatchIndexes != null) {
+                    discardedBatchIndexes.markEntryAcknowledged();
+                }
+                emptyAfterClear = true;
+            } else {
+                if (discardedBatchIndexes != null && !conf.isBatchIndexAckEnabled()) {
+                    BitSet discarded = collectDiscardedIndexes(ackSetInMessageId, failedIndex, batchSize,
+                            skippedPrefixIndexes);
+                    if (discarded != null) {
+                        discardedBatchIndexes.record(discarded);
+                    }
+                }
+                ackSetInMessageId.clear(failedIndex, batchSize);
+                if (skippedPrefixIndexes != null) {
+                    ackSetInMessageId.andNot(skippedPrefixIndexes);
+                }
+                if (duplicatePrefixIndexes != null) {
+                    ackSetInMessageId.andNot(duplicatePrefixIndexes);
+                }
+                emptyAfterClear = false;
+                if (conf.isBatchIndexAckEnabled()) {
+                    pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+                }
+            }
+        }
+        sendCorruptedBatchDiscardAck(messageId, currentCnx, emptyAfterClear, pendingAckSet, validationError, permits);
+    }
+
+    private static boolean hasRemainingPrefixBit(BitSet ackSetInMessageId, int failedIndex,
+                                                 BitSet skippedPrefixIndexes, BitSet duplicatePrefixIndexes) {
+        for (int i = ackSetInMessageId.nextSetBit(0); i >= 0 && i < failedIndex;
+                i = ackSetInMessageId.nextSetBit(i + 1)) {
+            if ((skippedPrefixIndexes == null || !skippedPrefixIndexes.get(i))
+                    && (duplicatePrefixIndexes == null || !duplicatePrefixIndexes.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static BitSet collectDiscardedIndexes(BitSet ackSetInMessageId, int failedIndex, int batchSize,
+                                                  BitSet skippedPrefixIndexes) {
+        BitSet discarded = null;
+        for (int i = ackSetInMessageId.nextSetBit(failedIndex); i >= 0 && i < batchSize;
+                i = ackSetInMessageId.nextSetBit(i + 1)) {
+            if (discarded == null) {
+                discarded = new BitSet();
+            }
+            discarded.set(i);
+        }
+        if (skippedPrefixIndexes != null) {
+            for (int i = skippedPrefixIndexes.nextSetBit(0); i >= 0;
+                    i = skippedPrefixIndexes.nextSetBit(i + 1)) {
+                if (ackSetInMessageId.get(i)) {
+                    if (discarded == null) {
+                        discarded = new BitSet();
+                    }
+                    discarded.set(i);
+                }
+            }
+        }
+        return discarded;
+    }
+
+    private void sendCorruptedBatchDiscardAck(MessageIdImpl messageId, ClientCnx currentCnx,
+                                              boolean emptyAfterClear, BitSetRecyclable pendingAckSet,
+                                              ValidationError validationError, int permits) {
+        try {
+            log.error().attr("messageId", messageId)
+                    .log("Discarding corrupted message");
+            if (emptyAfterClear) {
+                unAckedMessageTracker.remove(messageId);
+                sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
+            } else if (pendingAckSet != null) {
+                sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), pendingAckSet,
+                        currentCnx, validationError);
+            }
+        } finally {
+            if (pendingAckSet != null) {
+                pendingAckSet.recycle();
+            }
+        }
+        if (permits > 0) {
+            increaseAvailablePermits(currentCnx, permits);
+        }
+        stats.incrementNumReceiveFailed();
+    }
+
     private void discardCorruptedMessage(MessageIdImpl messageId, ClientCnx currentCnx,
-                                         ValidationError validationError) {
+                                         ValidationError validationError, int permits) {
         log.error().attr("messageId", messageId)
                 .log("Discarding corrupted message");
-        ByteBuf cmd = Commands.newAck(consumerId, messageId.getLedgerId(), messageId.getEntryId(), null,
-                AckType.Individual, validationError, Collections.emptyMap(), -1);
-        currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
-        increaseAvailablePermits(currentCnx);
+        sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
+        if (permits > 0) {
+            increaseAvailablePermits(currentCnx, permits);
+        }
         stats.incrementNumReceiveFailed();
     }
 
     private void discardCorruptedMessage(MessageIdData messageId, ClientCnx currentCnx,
             ValidationError validationError) {
+        discardCorruptedMessage(messageId, currentCnx, validationError, 1);
+    }
+
+    private void discardCorruptedMessage(MessageIdData messageId, ClientCnx currentCnx,
+            ValidationError validationError, int permits) {
         log.error().attr("messageId", messageId)
                 .log("Discarding corrupted message");
-        discardMessage(messageId, currentCnx, validationError, 1);
+        discardMessage(messageId, currentCnx, validationError, permits);
     }
 
     private void discardMessage(MessageIdData messageId, ClientCnx currentCnx, ValidationError validationError,
             int batchMessages) {
-        ByteBuf cmd = Commands.newAck(consumerId, messageId.getLedgerId(), messageId.getEntryId(), null,
-                AckType.Individual, validationError, Collections.emptyMap(), -1);
-        currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
-        increaseAvailablePermits(currentCnx, batchMessages);
+        sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
+        if (batchMessages > 0) {
+            increaseAvailablePermits(currentCnx, batchMessages);
+        }
         stats.incrementNumReceiveFailed();
+    }
+
+    private void sendDiscardAck(long ledgerId, long entryId, BitSetRecyclable ackSet,
+                                ClientCnx currentCnx, ValidationError validationError) {
+        if (currentCnx != null && currentCnx.ctx() != null) {
+            ByteBuf cmd = Commands.newAck(consumerId, ledgerId, entryId, ackSet,
+                    AckType.Individual, validationError, Collections.emptyMap(), -1);
+            currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
+        }
     }
 
     @Override
@@ -2696,6 +3112,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    PersistentAcknowledgmentsGroupingTracker chunkRedeliveryTracker() {
+        // A multi-topic consumer coordinates redelivery and chunk expansion in the parent.
+        return !hasParentConsumer && deadLetterPolicy != null
+                && (conf.getSubscriptionType() == SubscriptionType.Shared
+                    || conf.getSubscriptionType() == SubscriptionType.Key_Shared)
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker
+                ? tracker : null;
+    }
+
     @Override
     public void redeliverUnacknowledgedMessages(Set<MessageId> messageIds) {
         if (messageIds.isEmpty()) {
@@ -2708,13 +3133,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             redeliverUnacknowledgedMessages();
             return;
         }
+        var tracker = chunkRedeliveryTracker();
+        var deferred = tracker != null && messageIds instanceof RedeliverySet batch ? batch.takeDeferredChunks() : null;
         ClientCnx cnx = cnx();
         if (isConnected() && cnx.getRemoteEndpointProtocolVersion() >= ProtocolVersion.v2.getValue()) {
-            int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
+            // A queued copy of an assembled message can be a different delivery after a reconnect.
+            int messagesFromQueue = removeExpiredMessagesFromQueue(deferred == null || deferred.isEmpty()
+                    ? messageIds : Sets.difference(messageIds, deferred.keySet()));
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
-                getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
-                    if (!messageIdData.isEmpty()) {
-                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, messageIdData);
+                getRedeliveryMessageIdData(ids, deferred).thenAccept(messageIdData -> {
+                    // A single message can expand into many chunk IDs after a failed DLQ send.
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, MAX_REDELIVER_UNACKNOWLEDGED)) {
+                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }
                 });
@@ -2725,6 +3155,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.debug().attr("increase", messagesFromQueue)
                     .log("Redeliver unacked messages and increase permits");
             return;
+        }
+        if (deferred != null) {
+            deferred.forEach(tracker::removeChunkSequenceIfNotPending);
         }
         if (cnx == null || (getState() == State.Connecting)) {
             log.warn("Client Connection needs to be established for redelivery of unacknowledged messages");
@@ -2753,28 +3186,52 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         notifyPendingBatchReceivedCallBack(op.future);
     }
 
-    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageId> messageIds) {
+    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(
+            List<MessageId> messageIds, Map<MessageIdAdv, MessageIdImpl[]> deferred) {
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
+        List<CompletableFuture<List<MessageIdData>>> futures = messageIds.stream().map(originalMessageId -> {
             final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
+            // A chunked message id carries the position of its last chunk only. Read the sequence of all chunks
+            // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
+            // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
+            // of the id it wraps.
+            var tracker = messageId instanceof ChunkMessageIdImpl ? chunkRedeliveryTracker() : null;
+            final MessageIdImpl[] chunkMessageIds = deferred != null
+                    ? deferred.get(messageId) : unAckedChunkedMessageIdSequenceMap.get(messageId);
+            if (tracker != null && !tracker.beginChunkRedelivery(messageId, chunkMessageIds)) {
+                return CompletableFuture.completedFuture(Collections.<MessageIdData>emptyList());
+            }
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
+            if (tracker != null) {
+                // Direct redelivery can be retried by the application. Only release tracker-owned sequences.
+                future = future.whenComplete((sent, error) -> tracker.endChunkRedelivery(messageId, chunkMessageIds,
+                        deferred != null && !Boolean.TRUE.equals(sent)));
+            }
             return future.thenApply(sendToDLQ -> {
-                if (!sendToDLQ) {
-                    return new MessageIdData()
-                            .setPartition(messageId.getPartitionIndex())
-                            .setLedgerId(messageId.getLedgerId())
-                            .setEntryId(messageId.getEntryId());
+                if (sendToDLQ) {
+                    return Collections.<MessageIdData>emptyList();
                 }
-                return null;
+                if (chunkMessageIds == null || chunkMessageIds.length == 0) {
+                    return Collections.singletonList(toRedeliveryMessageIdData(messageId));
+                }
+                return Arrays.stream(chunkMessageIds)
+                        .map(ConsumerImpl::toRedeliveryMessageIdData)
+                        .collect(Collectors.toList());
             });
         }).collect(Collectors.toList());
         return FutureUtil.waitForAll(futures).thenApply(v ->
-                futures.stream().map(CompletableFuture::join).filter(Objects::nonNull).collect(Collectors.toList()));
+                futures.stream().flatMap(f -> f.join().stream()).collect(Collectors.toList()));
     }
 
-    @SuppressWarnings("unchecked")
+    private static MessageIdData toRedeliveryMessageIdData(MessageIdAdv messageId) {
+        return new MessageIdData()
+                .setPartition(messageId.getPartitionIndex())
+                .setLedgerId(messageId.getLedgerId())
+                .setEntryId(messageId.getEntryId());
+    }
+
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
         if (possibleSendToDeadLetterTopicMessages == null) {
             return CompletableFuture.completedFuture(false);
@@ -2785,6 +3242,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return CompletableFuture.completedFuture(false);
         }
 
+        CompletableFuture<Boolean> future = deadLetterSendsInProgress.computeIfAbsent(deadLetterKey,
+                ignored -> sendToDeadLetterTopic(messageId, deadLetterKey, cachedMessages));
+        future.whenComplete((ignored, ex) -> deadLetterSendsInProgress.remove(deadLetterKey, future));
+        return future;
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Boolean> sendToDeadLetterTopic(MessageIdAdv messageId, MessageIdAdv deadLetterKey,
+                                                              List<MessageImpl<T>> cachedMessages) {
         // Producer customizers can throw before returning a future; handle them as send failures.
         CompletableFuture<Producer<byte[]>> producerFuture =
                 FutureUtil.supplySafely(this::initDeadLetterProducerIfNeeded);
@@ -2861,60 +3327,155 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private CompletableFuture<Producer<byte[]>> initDeadLetterProducerIfNeeded() {
-        CompletableFuture<Producer<byte[]>> p = deadLetterProducer;
-        if (p == null || p.isCompletedExceptionally()) {
-            createProducerLock.writeLock().lock();
-            try {
-                p = deadLetterProducer;
-                if (p == null || p.isCompletedExceptionally()) {
-                    p = createProducerWithBackOff(() -> {
-                        AutoProduceBytesSchema<byte[]> deadLetterProducerSchema =
-                                (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(schema);
-                        deadLetterProducerSchema.setRequireSchemaValidation(false);
-                        ProducerBuilder<byte[]> builder =
-                                ((ProducerBuilderImpl<byte[]>) client.newProducer(deadLetterProducerSchema))
-                                        .initialSubscriptionName(this.deadLetterPolicy.getInitialSubscriptionName())
-                                        .topic(this.deadLetterPolicy.getDeadLetterTopic())
-                                        .producerName(
-                                                String.format("%s-%s-%s-%s-DLQ", this.topicName, this.subscription,
-                                                        this.consumerName,
-                                                        RandomStringUtils.insecure().nextAlphanumeric(5)))
-                                        .blockIfQueueFull(false)
-                                        .enableBatching(false)
-                                        .enableChunking(true);
-                        customizeDeadLetterProducerBuilder(deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
-                                deadLetterPolicy.getDeadLetterTopic(), builder);
-                        CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
-                        newProducer.whenComplete((producer, ex) -> {
-                            if (ex != null) {
-                                log.error().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
-                                        .exception(ex)
-                                        .log("Failed to create dead letter producer");
-                                deadLetterProducerFailureCount++;
-                            } else {
-                                deadLetterProducerFailureCount = 0;
-                                stats.setDeadLetterProducerStats(producer.getStats());
-                            }
-                        });
-                        return newProducer;
-                    }, deadLetterProducerFailureCount, () -> "dead letter producer (topic: "
-                            + deadLetterPolicy.getDeadLetterTopic() + ")");
-                    deadLetterProducer = p;
-                }
-            } finally {
-                createProducerLock.writeLock().unlock();
-            }
+    private CompletableFuture<Void> closeDeadLetterAndRetryProducers() {
+        ProducerAttempt rltAttempt;
+        ProducerAttempt dlqAttempt;
+        createProducerLock.writeLock().lock();
+        try {
+            producerCreationClosed = true;
+            rltAttempt = retryLetterProducer;
+            dlqAttempt = deadLetterProducer;
+        } finally {
+            createProducerLock.writeLock().unlock();
         }
-        return p;
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
+        if (rltAttempt != null) {
+            closeFutures.add(closeProducerAttempt(rltAttempt, "Exception ignored in closing retryLetterProducer"));
+        }
+        if (dlqAttempt != null) {
+            closeFutures.add(closeProducerAttempt(
+                    dlqAttempt, "Exception ignored in closing deadLetterProducer of consumer"));
+        }
+        return FutureUtil.waitForAll(closeFutures);
     }
 
-    private CompletableFuture<Producer<byte[]>> createProducerWithBackOff(
-            Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier, int failureCount,
+    private CompletableFuture<Void> closeProducerAttempt(ProducerAttempt attempt, String errorLogMessage) {
+        attempt.cancelIfQueued();
+        return attempt.future.thenCompose(p -> p.closeAsync()).handle((ignore, ex) -> {
+            if (ex != null) {
+                log.warn().exception(ex).log(errorLogMessage);
+            }
+            return null;
+        });
+    }
+
+    private static final class ProducerAttempt {
+        private static final int QUEUED = 0;
+        private static final int STARTED = 1;
+        private static final int CANCELLED = 2;
+
+        private final CompletableFuture<Producer<byte[]>> rawFuture;
+        private final CompletableFuture<Producer<byte[]>> future;
+        private final AtomicInteger state;
+        private volatile ScheduledFuture<?> scheduledFuture;
+
+        private ProducerAttempt(CompletableFuture<Producer<byte[]>> rawFuture,
+                                BiConsumer<Producer<byte[]>, Throwable> completionAction,
+                                boolean queued) {
+            this.rawFuture = rawFuture;
+            this.state = new AtomicInteger(queued ? QUEUED : STARTED);
+            // The completion action must observe the exposed future: a builder customizer that
+            // throws synchronously fails before createAsync, so an action registered inside the supplier
+            // would never run, the failure count would stay at zero and every retry would run without
+            // backoff. Returning the derived future also guarantees the action has run (the failure count
+            // has been updated) before the failure becomes observable to the next retry.
+            this.future = rawFuture.whenComplete((producer, ex) -> {
+                if (state.get() != CANCELLED) {
+                    completionAction.accept(producer, ex);
+                }
+            });
+        }
+
+        private void setScheduledFuture(ScheduledFuture<?> scheduledFuture) {
+            this.scheduledFuture = scheduledFuture;
+            if (state.get() == CANCELLED && scheduledFuture != null) {
+                scheduledFuture.cancel(false);
+            }
+        }
+
+        private boolean tryStart() {
+            return state.compareAndSet(QUEUED, STARTED);
+        }
+
+        private void cancelIfQueued() {
+            if (state.compareAndSet(QUEUED, CANCELLED)) {
+                ScheduledFuture<?> sf = scheduledFuture;
+                if (sf != null) {
+                    sf.cancel(false);
+                }
+                rawFuture.completeExceptionally(
+                        new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Producer<byte[]>> initDeadLetterProducerIfNeeded() {
+        return initProducerWithBackOff(() -> {
+            AutoProduceBytesSchema<byte[]> deadLetterProducerSchema =
+                    (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(schema);
+            deadLetterProducerSchema.setRequireSchemaValidation(false);
+            ProducerBuilder<byte[]> builder =
+                    ((ProducerBuilderImpl<byte[]>) client.newProducer(deadLetterProducerSchema))
+                            .initialSubscriptionName(this.deadLetterPolicy.getInitialSubscriptionName())
+                            .topic(this.deadLetterPolicy.getDeadLetterTopic())
+                            .producerName(
+                                    String.format("%s-%s-%s-%s-DLQ", this.topicName, this.subscription,
+                                            this.consumerName,
+                                            RandomStringUtils.insecure().nextAlphanumeric(5)))
+                            .blockIfQueueFull(false)
+                            .enableBatching(false)
+                            .enableChunking(true);
+            customizeDeadLetterProducerBuilder(deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
+                    deadLetterPolicy.getDeadLetterTopic(), builder);
+            return builder.createAsync();
+        }, true, (producer, ex) -> {
+            if (ex != null) {
+                log.error().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
+                        .exception(ex)
+                        .log("Failed to create dead letter producer");
+                deadLetterProducerFailureCount++;
+            } else {
+                deadLetterProducerFailureCount = 0;
+                stats.setDeadLetterProducerStats(producer.getStats());
+            }
+        }, () -> "dead letter producer (topic: " + deadLetterPolicy.getDeadLetterTopic() + ")");
+    }
+
+    private CompletableFuture<Producer<byte[]>> initProducerWithBackOff(
+            Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier,
+            boolean isDeadLetter, BiConsumer<Producer<byte[]>, Throwable> completionAction,
             Supplier<String> logDescription) {
-        if (failureCount == 0) {
-            return FutureUtil.supplySafely(producerSupplier);
+        ProducerAttempt attempt = isDeadLetter ? deadLetterProducer : retryLetterProducer;
+        if (attempt != null && !attempt.future.isCompletedExceptionally()) {
+            return attempt.future;
+        }
+        CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
+        int failureCount;
+        boolean queued;
+        createProducerLock.writeLock().lock();
+        try {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                return FutureUtil.failedFuture(
+                        new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            }
+            attempt = isDeadLetter ? deadLetterProducer : retryLetterProducer;
+            if (attempt != null && !attempt.future.isCompletedExceptionally()) {
+                return attempt.future;
+            }
+            failureCount = isDeadLetter ? deadLetterProducerFailureCount : retryLetterProducerFailureCount;
+            queued = failureCount > 0;
+            attempt = new ProducerAttempt(newProducer, completionAction, queued);
+            if (isDeadLetter) {
+                deadLetterProducer = attempt;
+            } else {
+                retryLetterProducer = attempt;
+            }
+        } finally {
+            createProducerLock.writeLock().unlock();
+        }
+        if (!queued) {
+            FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier));
         } else {
             // calculate backoff time for given failure count
             Backoff backoff = Backoff.builder()
@@ -2924,56 +3485,53 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             for (int i = 0; i < failureCount; i++) {
                 backoffTimeMillis = backoff.next().toMillis();
             }
-            CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
             ScheduledExecutorService executor =
                     (ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor(this);
             log.info().attr("creating", logDescription.get())
                     .attr("backoffTimeMillis", backoffTimeMillis)
                     .log("Creating with backoff time of ms");
-            executor.schedule(() -> FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier)),
-                    backoffTimeMillis, TimeUnit.MILLISECONDS);
-            return newProducer;
+            ProducerAttempt scheduledAttempt = attempt;
+            try {
+                ScheduledFuture<?> retryTask = executor.schedule(() -> {
+                    if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                        scheduledAttempt.cancelIfQueued();
+                        return;
+                    }
+                    if (!scheduledAttempt.tryStart()) {
+                        return;
+                    }
+                    FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier));
+                }, backoffTimeMillis, TimeUnit.MILLISECONDS);
+                scheduledAttempt.setScheduledFuture(retryTask);
+            } catch (Throwable t) {
+                newProducer.completeExceptionally(t);
+            }
         }
+        return attempt.future;
     }
 
     private CompletableFuture<Producer<byte[]>> initRetryLetterProducerIfNeeded() {
-        CompletableFuture<Producer<byte[]>> p = retryLetterProducer;
-        if (p == null || p.isCompletedExceptionally()) {
-            createProducerLock.writeLock().lock();
-            try {
-                p = retryLetterProducer;
-                if (p == null || p.isCompletedExceptionally()) {
-                    p = createProducerWithBackOff(() -> {
-                        ProducerBuilder<byte[]> builder = client
-                                .newProducer(Schema.AUTO_PRODUCE_BYTES(schema))
-                                .topic(this.deadLetterPolicy.getRetryLetterTopic())
-                                .enableBatching(false)
-                                .enableChunking(true)
-                                .blockIfQueueFull(false);
-                        customizeDeadLetterProducerBuilder(deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
-                                deadLetterPolicy.getRetryLetterTopic(), builder);
-                        CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
-                        newProducer.whenComplete((producer, ex) -> {
-                            if (ex != null) {
-                                log.error().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
-                                        .exception(ex)
-                                        .log("Failed to create retry letter producer");
-                                retryLetterProducerFailureCount++;
-                            } else {
-                                retryLetterProducerFailureCount = 0;
-                                stats.setRetryLetterProducerStats(producer.getStats());
-                            }
-                        });
-                        return newProducer;
-                    }, retryLetterProducerFailureCount, () -> "retry letter producer (topic: "
-                            + deadLetterPolicy.getRetryLetterTopic() + ")");
-                    retryLetterProducer = p;
-                }
-            } finally {
-                createProducerLock.writeLock().unlock();
+        return initProducerWithBackOff(() -> {
+            ProducerBuilder<byte[]> builder = client
+                    .newProducer(Schema.AUTO_PRODUCE_BYTES(schema))
+                    .topic(this.deadLetterPolicy.getRetryLetterTopic())
+                    .enableBatching(false)
+                    .enableChunking(true)
+                    .blockIfQueueFull(false);
+            customizeDeadLetterProducerBuilder(deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
+                    deadLetterPolicy.getRetryLetterTopic(), builder);
+            return builder.createAsync();
+        }, false, (producer, ex) -> {
+            if (ex != null) {
+                log.error().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
+                        .exception(ex)
+                        .log("Failed to create retry letter producer");
+                retryLetterProducerFailureCount++;
+            } else {
+                retryLetterProducerFailureCount = 0;
+                stats.setRetryLetterProducerStats(producer.getStats());
             }
-        }
-        return p;
+        }, () -> "retry letter producer (topic: " + deadLetterPolicy.getRetryLetterTopic() + ")");
     }
 
     @Override
@@ -3019,13 +3577,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (seekPosition == null) {
             return CompletableFuture.completedFuture(null);
         }
-        if (seekPosition instanceof MessageId messageId) {
-            return seekAsync(messageId);
-        } else if (seekPosition instanceof Long timestamp) {
-            return seekAsync(timestamp.longValue());
+        if (!isSupportedSeekPosition(seekPosition)) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
         }
-        return FutureUtil.failedFuture(
-                new PulsarClientException("Only support seek by messageId or timestamp"));
+        if (seekPosition instanceof MessageIdAdv messageId) {
+            return seekAsync(messageId);
+        }
+        return seekAsync(((Long) seekPosition).longValue());
+    }
+
+    static boolean isSupportedSeekPosition(Object position) {
+        return position instanceof MessageIdAdv || position instanceof Long;
     }
 
     private CompletableFuture<Void> startSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
@@ -3035,7 +3598,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.PENDING)) {
             final String message = String.format(
                     "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
                     topic, subscription, seekBy);
@@ -3101,8 +3664,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
                           boolean byTimestamp, String seekBy) {
-        MessageIdAdv originSeekMessageId = seekMessageId;
+        // Set the position before the status: a reconnection that sees the seek as sent subscribes at this position.
         seekMessageId = seekId;
+        seekStatus.set(SeekStatus.IN_PROGRESS);
         log.info().attr("seekBy", seekBy)
                 .log("Seeking subscription to");
 
@@ -3116,10 +3680,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            clearIncomingMessages();
+            // Messages already delivered to the application can still be acknowledged after the seek and keep their
+            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+            Message<T> queued;
+            while ((queued = incomingMessages.poll()) != null) {
+                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+                discardIncomingMessage(queued);
+            }
             CompletableFuture<Void> future = null;
             synchronized (this) {
-                if (!hasParentConsumer && cnx() == null) {
+                if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
                     // It's during reconnection, complete the seek future after connection is established
                     seekStatus.set(SeekStatus.COMPLETED);
                 } else {
@@ -3132,7 +3702,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 future.complete(null);
             }
         }).exceptionally(e -> {
-            seekMessageId = originSeekMessageId;
             hasSoughtByTimestamp = originalHasSoughtByTimestamp;
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
@@ -3147,9 +3716,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void failSeek(Throwable throwable) {
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+        if (seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.NOT_STARTED)
+                || seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
             seekFuture.completeExceptionally(throwable);
         }
+    }
+
+    /**
+     * Whether the broker may have moved the subscription to {@link #seekMessageId}. Until the seek is sent, the
+     * consumer is still at its previous position.
+     */
+    private boolean isSeekSent() {
+        SeekStatus status = seekStatus.get();
+        return status == SeekStatus.IN_PROGRESS || status == SeekStatus.COMPLETED;
     }
 
     long getSeekCount() {
@@ -3474,13 +4053,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private int removeExpiredMessagesFromQueue(Set<MessageId> messageIds) {
+        if (!topicName.isPersistent() || incomingMessages.isEmpty()) {
+            return 0;
+        }
+        Set<EntryKey> redeliveredEntries = Sets.newHashSetWithExpectedSize(messageIds.size());
+        for (MessageId messageId : messageIds) {
+            redeliveredEntries.add(EntryKey.of(messageId));
+        }
         int messagesFromQueue = 0;
         Message<T> message;
         while (true) {
-            message = incomingMessages.pollIf(msg -> {
-                MessageId idPolled = NegativeAcksTracker.discardBatchAndPartitionIndex(msg.getMessageId());
-                return messageIds.contains(idPolled);
-            });
+            message = incomingMessages.pollIf(msg -> redeliveredEntries.contains(EntryKey.of(msg.getMessageId())));
             if (message == null) {
                 break;
             }
@@ -3488,6 +4071,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             messagesFromQueue++;
         }
         return messagesFromQueue;
+    }
+
+    private record EntryKey(long ledgerId, long entryId) {
+        static EntryKey of(MessageId messageId) {
+            MessageIdAdv id = (MessageIdAdv) messageId;
+            return new EntryKey(id.getLedgerId(), id.getEntryId());
+        }
     }
 
     @Override
@@ -3700,22 +4290,114 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         pendingChunkedMessageCount--;
     }
 
+    private record ClaimedDiscardedBatchIndexes(MessageIdAdv entryId, BitSet sharedAckSet,
+                                                DiscardedBatchIndexes discardedIndexes) {
+    }
+
+    private static ClaimedDiscardedBatchIndexes claimIndividualDiscardedBatchIndexes(MessageIdAdv messageId,
+                                                                                     BitSetRecyclable ackSet) {
+        DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(messageId);
+        BitSet sharedAckSet = messageId.getAckSet();
+        if (discardedIndexes == null || sharedAckSet == null) {
+            return null;
+        }
+        synchronized (sharedAckSet) {
+            BitSet claimed = discardedIndexes.claimPending();
+            if (claimed == null || claimed.isEmpty()) {
+                return null;
+            }
+            clearBits(ackSet, claimed);
+            return new ClaimedDiscardedBatchIndexes(MessageIdAdvUtils.discardBatch(messageId), sharedAckSet,
+                    discardedIndexes);
+        }
+    }
+
+    private static ClaimedDiscardedBatchIndexes claimCumulativeDiscardedBatchIndexes(MessageIdAdv messageId,
+                                                                                     BitSetRecyclable ackSet) {
+        DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(messageId);
+        BitSet sharedAckSet = messageId.getAckSet();
+        if (discardedIndexes == null || sharedAckSet == null) {
+            return null;
+        }
+        synchronized (sharedAckSet) {
+            BitSet discarded = discardedIndexes.getAll();
+            if (discarded == null || discarded.isEmpty()) {
+                return null;
+            }
+            if (sharedAckSet.nextSetBit(messageId.getBatchIndex() + 1) < 0) {
+                clearBits(ackSet, discarded);
+                if (discardedIndexes.claimPending() != null) {
+                    return new ClaimedDiscardedBatchIndexes(MessageIdAdvUtils.discardBatch(messageId), sharedAckSet,
+                            discardedIndexes);
+                }
+            }
+            return null;
+        }
+    }
+
+    private static void clearBits(BitSetRecyclable target, BitSet bitsToClear) {
+        for (int i = bitsToClear.nextSetBit(0); i >= 0; i = bitsToClear.nextSetBit(i + 1)) {
+            target.clear(i);
+        }
+    }
+
+    private void releaseClaimedDiscarded(ClaimedDiscardedBatchIndexes claimed, boolean discardIfEmpty) {
+        boolean sendDeferredDiscard = false;
+        synchronized (claimed.sharedAckSet()) {
+            claimed.discardedIndexes().releasePending();
+            if (discardIfEmpty && claimed.sharedAckSet().isEmpty()) {
+                BitSet unclaimedDiscarded = claimed.discardedIndexes().claimPending();
+                if (unclaimedDiscarded != null && !unclaimedDiscarded.isEmpty()) {
+                    claimed.discardedIndexes().markEntryAcknowledged();
+                    sendDeferredDiscard = true;
+                }
+            }
+        }
+        if (sendDeferredDiscard) {
+            sendDeferredDiscardAck(claimed.entryId());
+        }
+    }
+
+    private void releaseAll(List<ClaimedDiscardedBatchIndexes> claimedList, boolean discardIfEmpty) {
+        if (claimedList == null) {
+            return;
+        }
+        for (ClaimedDiscardedBatchIndexes claimed : claimedList) {
+            releaseClaimedDiscarded(claimed, discardIfEmpty);
+        }
+    }
+
+    private void registerDiscardedBatchRollback(TransactionImpl txn,
+                                                List<ClaimedDiscardedBatchIndexes> claimedList) {
+        if (claimedList == null || claimedList.isEmpty()) {
+            return;
+        }
+        // Keep the claim until transaction termination rather than releasing on ACK receipt failure:
+        // PendingAckHandleImpl still retains the ACK as pending when appending to the pending-ACK log fails,
+        // so an early release would let another transaction re-claim the tail and hit TransactionConflictException.
+        txn.registerAbortAction(() -> releaseAll(claimedList, true));
+    }
+
     private CompletableFuture<Void> doTransactionAcknowledgeForResponse(MessageId messageId, AckType ackType,
                                                                         ValidationError validationError,
-                                                                        Map<String, Long> properties, TxnID txnID) {
+                                                                        Map<String, Long> properties,
+                                                                        TransactionImpl txn) {
+        TxnID txnID = new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits());
         long requestId = client.newRequestId();
         final MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
         final long ledgerId = messageIdAdv.getLedgerId();
         final long entryId = messageIdAdv.getEntryId();
         final List<ByteBuf> cmdList;
+        ClaimedDiscardedBatchIndexes claimedDiscarded = null;
         if (MessageIdAdvUtils.isBatch(messageIdAdv)) {
             BitSetRecyclable bitSetRecyclable = BitSetRecyclable.create();
             bitSetRecyclable.set(0, messageIdAdv.getBatchSize());
             if (ackType == AckType.Cumulative) {
-                MessageIdAdvUtils.acknowledge(messageIdAdv, false);
                 bitSetRecyclable.clear(0, messageIdAdv.getBatchIndex() + 1);
+                claimedDiscarded = claimCumulativeDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
             } else {
                 bitSetRecyclable.clear(messageIdAdv.getBatchIndex());
+                claimedDiscarded = claimIndividualDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
             }
             cmdList = Collections.singletonList(Commands.newAck(consumerId, ledgerId, entryId, bitSetRecyclable,
                     ackType, validationError, properties, txnID.getLeastSigBits(), txnID.getMostSigBits(), requestId,
@@ -3757,12 +4439,25 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         ClientCnx cnx = cnx();
         if (cnx == null) {
+            if (claimedDiscarded != null) {
+                releaseClaimedDiscarded(claimedDiscarded, false);
+            }
+            cmdList.forEach(ByteBuf::release);
             return FutureUtil.failedFuture(new PulsarClientException
                     .ConnectException("Failed to ack message [" + messageId + "] "
                     + "for transaction [" + txnID + "] due to consumer connect fail, consumer state: " + getState()));
         } else {
             List<CompletableFuture<Void>> completableFutures = new LinkedList<>();
-            cmdList.forEach(cmd -> completableFutures.add(cnx.newAckForReceipt(cmd, requestId)));
+            try {
+                cmdList.forEach(cmd -> completableFutures.add(cnx.newAckForReceipt(cmd, requestId)));
+            } catch (Throwable t) {
+                if (claimedDiscarded != null) {
+                    releaseClaimedDiscarded(claimedDiscarded, false);
+                }
+                throw t;
+            }
+            registerDiscardedBatchRollback(txn,
+                    claimedDiscarded == null ? null : Collections.singletonList(claimedDiscarded));
             return FutureUtil.waitForAll(completableFutures);
         }
     }
@@ -3812,9 +4507,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private CompletableFuture<Void> doTransactionAcknowledgeForResponse(List<MessageId> messageIds, AckType ackType,
-                                                                        Map<String, Long> properties, TxnID txnID) {
+                                                                        Map<String, Long> properties,
+                                                                        TransactionImpl txn) {
+        TxnID txnID = new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits());
         long requestId = client.newRequestId();
         List<MessageIdData> messageIdDataList = new LinkedList<>();
+        List<ClaimedDiscardedBatchIndexes> claimedDiscardedList = null;
         for (MessageId messageId : messageIds) {
             final MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
             final MessageIdData messageIdData = new MessageIdData();
@@ -3824,28 +4522,65 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 final BitSetRecyclable bitSetRecyclable = BitSetRecyclable.create();
                 bitSetRecyclable.set(0, messageIdAdv.getBatchSize());
                 messageIdData.setBatchSize(messageIdAdv.getBatchSize());
+                final ClaimedDiscardedBatchIndexes claimed;
                 if (ackType == AckType.Cumulative) {
-                    MessageIdAdvUtils.acknowledge(messageIdAdv, false);
                     bitSetRecyclable.clear(0, messageIdAdv.getBatchIndex() + 1);
+                    claimed = claimCumulativeDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
                 } else {
                     bitSetRecyclable.clear(messageIdAdv.getBatchIndex());
+                    claimed = claimIndividualDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
+                }
+                if (claimed != null) {
+                    if (claimedDiscardedList == null) {
+                        claimedDiscardedList = new ArrayList<>(1);
+                    }
+                    claimedDiscardedList.add(claimed);
                 }
                 for (long x : bitSetRecyclable.toLongArray()) {
                     messageIdData.addAckSet(x);
                 }
                 bitSetRecyclable.recycle();
+                messageIdDataList.add(messageIdData);
+            } else {
+                final MessageIdImpl[] chunkMsgIds = this.unAckedChunkedMessageIdSequenceMap.remove(messageIdAdv);
+                // cumulative ack chunk by the last messageId
+                if (chunkMsgIds == null || ackType == AckType.Cumulative) {
+                    messageIdDataList.add(messageIdData);
+                } else {
+                    for (MessageIdImpl chunkMsgId : chunkMsgIds) {
+                        if (chunkMsgId != null) {
+                            messageIdDataList.add(new MessageIdData()
+                                    .setLedgerId(chunkMsgId.getLedgerId())
+                                    .setEntryId(chunkMsgId.getEntryId()));
+                        }
+                    }
+                }
             }
 
-            messageIdDataList.add(messageIdData);
             if (ackType == AckType.Cumulative) {
                 unAckedMessageTracker.removeMessagesTill(messageId);
             } else {
                 unAckedMessageTracker.remove(messageId);
             }
         }
+        ClientCnx cnx = cnx();
+        if (cnx == null) {
+            releaseAll(claimedDiscardedList, false);
+            return FutureUtil.failedFuture(new PulsarClientException
+                    .ConnectException("Failed to ack messages " + messageIds
+                    + " for transaction [" + txnID + "] due to consumer connect fail, consumer state: " + getState()));
+        }
         final ByteBuf cmd = Commands.newAck(consumerId, messageIdDataList, ackType, null, properties,
                 txnID.getLeastSigBits(), txnID.getMostSigBits(), requestId);
-        return cnx().newAckForReceipt(cmd, requestId);
+        CompletableFuture<Void> ackFuture;
+        try {
+            ackFuture = cnx.newAckForReceipt(cmd, requestId);
+        } catch (Throwable t) {
+            releaseAll(claimedDiscardedList, false);
+            throw t;
+        }
+        registerDiscardedBatchRollback(txn, claimedDiscardedList);
+        return ackFuture;
     }
 
     public Map<MessageIdAdv, List<MessageImpl<T>>> getPossibleSendToDeadLetterTopicMessages() {
@@ -3867,18 +4602,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     enum SeekStatus {
         NOT_STARTED,
+        // Waiting for a connection, the seek command has not been sent
+        PENDING,
+        // The seek command has been sent
         IN_PROGRESS,
+        // The seek succeeded while the consumer was disconnected
         COMPLETED
     }
 
     @VisibleForTesting
     public Producer<byte[]> getRetryLetterProducer() {
-        return (retryLetterProducer == null || !retryLetterProducer.isDone()) ? null : retryLetterProducer.join();
+        ProducerAttempt attempt = retryLetterProducer;
+        return (attempt == null || !attempt.future.isDone()) ? null : attempt.future.join();
     }
 
     @VisibleForTesting
     public Producer<byte[]> getDeadLetterProducer() throws ExecutionException, InterruptedException {
-        return (deadLetterProducer == null || !deadLetterProducer.isDone()) ? null : deadLetterProducer.get();
+        ProducerAttempt attempt = deadLetterProducer;
+        return (attempt == null || !attempt.future.isDone()) ? null : attempt.future.get();
     }
 
     private void fail(Throwable throwable) {

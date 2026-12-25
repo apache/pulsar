@@ -126,7 +126,8 @@ sequenceDiagram
 The producer resolves the layout (§4), then for each message selects the target **segment** with the
 client-side router and produces to it with the standard `CommandProducer`/`CommandSend` flow.
 
-**Routing (client-side — MUST match exactly so all clients route a key identically):**
+**Routing (client-side — MUST match exactly so all clients route a key identically; under rule 3,
+all clients that use the same hash):**
 
 1. **Keyed:** `hash = raw_Murmur3_32(key_utf8) >>> 16` — the **high** 16 bits of the raw (unmasked)
    32-bit Murmur3 hash; select the single `ACTIVE` segment whose `[hash_start, hash_end]` contains
@@ -134,8 +135,23 @@ client-side router and produces to it with the standard `CommandProducer`/`Comma
    the key's *entry-bucket* hash — [Key-Shared](key-shared.md) §2 — so the two routings are
    independent.)
 2. **Keyless:** round-robin across the active segments.
-3. **All-legacy (synthetic) layout:** `signSafeMod(Murmur3_32(key_utf8), N)` over the `N` legacy
-   segments (identical to v4 partitioned-topic routing, preserving key→partition while migrating).
+3. **All-legacy (synthetic) layout:** `signSafeMod(hash(key), N)` over the `N` legacy segments, the
+   routing of a v4 partitioned-topic producer. Such a topic keeps its key→partition mapping while
+   migrating when its producers use the hashing scheme of its v4 producers. `hash` is one of two
+   hashing schemes of the v4 producer, and all producers of a topic MUST use the same one:
+   - **`Murmur3_32(key_utf8)` (default):** the Murmur3 hash of the key's UTF-8 bytes with the sign bit
+     cleared. This is the routing of a v4 producer configured with the `Murmur3_32Hash` hashing
+     scheme. A client MUST implement it and MUST use it unless the producer is configured otherwise.
+   - **`JavaStringHash(key)` (opt-in):** Java's `String.hashCode()` with the sign bit cleared: start
+     with `h = 0`, set `h = 31 * h + c` in 32-bit wrapping arithmetic for each UTF-16 code unit `c` of
+     the key, then take `h & 0x7FFFFFFF`. This is the routing of a Java v4 producer with its default
+     hashing scheme. A client MAY offer it as a producer option; a Java producer opts in with
+     `ProducerBuilder.useJavaStringHashForLegacyTopics(true)`.
+
+   A v4 producer with another hashing scheme matches neither; that includes the C++ client and the
+   clients built on it, whose default is `BoostHash`. Switching the producers of a topic from one
+   hash to the other moves keys to other partitions, while earlier messages of those keys may still
+   be unconsumed in the old ones.
 
 The per-segment `CommandProducer` is opened lazily on first send to a segment (named
 `<producerName>-seg-<segment_id>`), against the owning broker from `segment_brokers`. When a pushed

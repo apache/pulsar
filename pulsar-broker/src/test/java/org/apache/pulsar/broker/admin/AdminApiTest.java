@@ -289,6 +289,10 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         if (!nothingElseChanged) {
             return false;
         }
+        // The deletions block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService namespaceDeletionExecutor = Executors.newCachedThreadPool();
         FutureUtil.waitForAll(namespaces.get().stream()
                 .map(namespace -> CompletableFuture.runAsync(() -> {
                     try {
@@ -296,7 +300,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
                     } catch (Exception e) {
                         throw new CompletionException(e);
                     }
-                }))
+                }, namespaceDeletionExecutor))
                 .toList())
                 .get();
         admin.namespaces().createNamespace("prop-xyz/ns1", Set.of("test"));
@@ -2259,6 +2263,31 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
 
         admin.topics().deleteSubscription("persistent://prop-xyz/ns1-bundles/ds2", "my-sub");
         admin.topics().delete("persistent://prop-xyz/ns1-bundles/ds2");
+    }
+
+    @Test
+    public void testRetriedDeleteSubscriptionOfPartitionedTopicReportsBusyPartition() throws Exception {
+        final String subName = "sub-1";
+        final String topic = "persistent://prop-xyz/ns1/delete-sub-busy-partition";
+        admin.topics().createPartitionedTopic(topic, 3);
+        admin.topics().createSubscription(topic, subName, MessageId.earliest);
+
+        // only partition 1 has a connected consumer
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic + "-partition-1")
+                .subscriptionName(subName)
+                .subscribe();
+
+        // the first delete removes the subscription from the other partitions and is refused by partition 1
+        assertThrows(PreconditionFailedException.class, () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-0"), List.of());
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-1"), List.of(subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-2"), List.of());
+
+        // the other partitions answer 404 now, which must not hide that partition 1 refuses the delete again
+        assertThrows(PreconditionFailedException.class, () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-1"), List.of(subName));
     }
 
     @SuppressWarnings("deprecation")

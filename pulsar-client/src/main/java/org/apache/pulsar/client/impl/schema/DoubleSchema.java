@@ -97,11 +97,12 @@ public class DoubleSchema extends AbstractSchema<Double> {
             return null;
         }
         validate(byteBuf);
+        int readerIndex = byteBuf.readerIndex();
         long value = 0;
 
         for (int i = 0; i < 8; i++) {
             value <<= 8;
-            value |= byteBuf.getByte(i) & 0xFF;
+            value |= byteBuf.getByte(readerIndex + i) & 0xFF;
         }
         return Double.longBitsToDouble(value);
     }
