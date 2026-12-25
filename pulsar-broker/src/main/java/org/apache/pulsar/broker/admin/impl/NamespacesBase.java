@@ -868,6 +868,7 @@ public abstract class NamespacesBase extends AdminResource {
     protected CompletableFuture<Void> internalRevokePermissionsOnNamespaceAsync(String role) {
         return validateNamespaceOperationAsync(namespaceName, NamespaceOperation.REVOKE_PERMISSION)
                 .thenAccept(__ -> checkNotNull(role, "Role should not be null"))
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> getAuthorizationService().revokePermissionAsync(namespaceName, role));
     }
 
@@ -878,8 +879,18 @@ public abstract class NamespacesBase extends AdminResource {
                     checkNotNull(subscriptionName, "SubscriptionName should not be null");
                     checkNotNull(role, "Role should not be null");
                 })
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> getAuthorizationService().revokeSubscriptionPermissionAsync(namespaceName,
-                        subscriptionName, role, null/* additional auth-data json */));
+                        subscriptionName, role, null/* additional auth-data json */)
+                        .exceptionally(ex -> {
+                            // The provider reports a subscription without permissions as an IllegalArgumentException.
+                            if (FutureUtil.unwrapCompletionException(ex) instanceof IllegalArgumentException) {
+                                throw new RestException(Status.NOT_FOUND, String.format(
+                                        "Subscription %s has no permissions on namespace %s",
+                                        subscriptionName, namespaceName));
+                            }
+                            throw FutureUtil.wrapToCompletionException(ex);
+                        }));
     }
 
     /**

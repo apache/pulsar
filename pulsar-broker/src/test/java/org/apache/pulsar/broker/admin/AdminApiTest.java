@@ -19,6 +19,8 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -77,6 +79,7 @@ import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerWrapper;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.TopicInternalInfo;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -4166,6 +4169,51 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
                     .retentionPolicy(RetentionPolicy.producer_request_hold).build());
         });
 
+    }
+
+    @Test
+    public void testRevokePermissionOnSubscriptionWithoutPermissions() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("prop-xyz/ns");
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role"));
+
+        assertThatThrownBy(() -> admin.namespaces().revokePermissionOnSubscription(namespace, "other-sub", "role"))
+                .isInstanceOf(NotFoundException.class)
+                .hasMessageContaining("Subscription other-sub has no permissions on namespace " + namespace);
+        assertThat(admin.namespaces().getPermissionOnSubscription(namespace))
+                .containsOnly(Map.entry("sub", Set.of("role")));
+    }
+
+    @Test
+    public void testRevokePermissionsWhenPoliciesAreReadOnly() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("prop-xyz/ns");
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.consume));
+        admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role"));
+
+        pulsar.getConfigurationMetadataStore().put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0],
+                Optional.empty()).get();
+        try {
+            assertSoftly(softly -> {
+                softly.assertThatThrownBy(() -> admin.namespaces().revokePermissionsOnNamespace(namespace, "role"))
+                        .as("revoke on the namespace")
+                        .isInstanceOf(NotAuthorizedException.class)
+                        .hasMessageContaining("Broker is forbidden to do read-write operations");
+                softly.assertThatThrownBy(
+                        () -> admin.namespaces().revokePermissionOnSubscription(namespace, "sub", "role"))
+                        .as("revoke on the subscription")
+                        .isInstanceOf(NotAuthorizedException.class)
+                        .hasMessageContaining("Broker is forbidden to do read-write operations");
+            });
+        } finally {
+            pulsar.getConfigurationMetadataStore().delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH,
+                    Optional.empty()).get();
+        }
+
+        assertThat(admin.namespaces().getPermissions(namespace))
+                .containsOnly(Map.entry("role", Set.of(AuthAction.consume)));
+        assertThat(admin.namespaces().getPermissionOnSubscription(namespace))
+                .containsOnly(Map.entry("sub", Set.of("role")));
     }
 
     @Test
