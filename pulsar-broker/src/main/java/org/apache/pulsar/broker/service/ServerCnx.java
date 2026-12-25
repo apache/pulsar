@@ -5118,6 +5118,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             log.warn()
                     .attr("listenerName", listenerName)
                     .attr("assignedBroker", lookupData.brokerId())
+                    .attr("assignedBrokerUrl", lookupData.pulsarServiceUrl())
+                    .attr("assignedBrokerUrlTls", lookupData.pulsarServiceUrlTls())
                     .exceptionMessage(e)
                     .log("Failed to get lookup data of the assigned broker, the client will look up the topic");
             return Optional.empty();
