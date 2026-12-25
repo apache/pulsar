@@ -474,6 +474,9 @@ public class FunctionConfigUtils {
         functionConfig.setSubscriptionPosition(
                 convertFromFunctionDetailsSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition()));
 
+        if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
+            functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
+        }
         if (functionDetails.getSource().getTimeoutMs() != 0) {
             functionConfig.setTimeoutMs(functionDetails.getSource().getTimeoutMs());
         }
@@ -485,6 +488,9 @@ public class FunctionConfigUtils {
         }
         if (!isEmpty(functionDetails.getSink().getSchemaType())) {
             functionConfig.setOutputSchemaType(functionDetails.getSink().getSchemaType());
+        }
+        if (!isEmpty(functionDetails.getSink().getTypeClassName())) {
+            functionConfig.setOutputTypeClassName(functionDetails.getSink().getTypeClassName());
         }
         Map<String, String> outputSchemaProps = new HashMap<>();
         functionDetails.getSink().forEachSchemaProperties(outputSchemaProps::put);
@@ -1103,6 +1109,15 @@ public class FunctionConfigUtils {
                 .equals(existingConfig.getOutputSchemaType())) {
             throw new IllegalArgumentException("Output Schema mismatch");
         }
+        // The types of a Java function always come from its package, as at registration.
+        if (existingConfig.getRuntime() != FunctionConfig.Runtime.JAVA) {
+            if (!StringUtils.isEmpty(newConfig.getInputTypeClassName())) {
+                mergedConfig.setInputTypeClassName(newConfig.getInputTypeClassName());
+            }
+            if (!StringUtils.isEmpty(newConfig.getOutputTypeClassName())) {
+                mergedConfig.setOutputTypeClassName(newConfig.getOutputTypeClassName());
+            }
+        }
         if (!StringUtils.isEmpty(newConfig.getLogTopic())) {
             mergedConfig.setLogTopic(newConfig.getLogTopic());
         }
@@ -1141,8 +1156,11 @@ public class FunctionConfigUtils {
         if (newConfig.getRuntime() != null && !newConfig.getRuntime().equals(existingConfig.getRuntime())) {
             throw new IllegalArgumentException("Runtime cannot be altered");
         }
+        // inferMissingArguments always stores autoAck as false for a windowed function, whatever it is set to, because
+        // the windowing framework does the acknowledging. Another value changes nothing, so keep the existing one.
         @SuppressWarnings("deprecation")
-        boolean autoAckChanged = newConfig.getAutoAck() != null
+        boolean autoAckChanged = existingConfig.getWindowConfig() == null
+                && newConfig.getAutoAck() != null
                 && !newConfig.getAutoAck().equals(existingConfig.getAutoAck());
         if (autoAckChanged) {
             throw new IllegalArgumentException("AutoAck cannot be altered");
