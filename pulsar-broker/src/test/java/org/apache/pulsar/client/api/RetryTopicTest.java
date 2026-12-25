@@ -291,6 +291,13 @@ public class RetryTopicTest extends SharedPulsarBaseTest {
         Message<byte[]> retried = consumer.receive(10, TimeUnit.SECONDS);
         assertNotNull(retried);
         assertEquals(retried.getProperty("custom_key"), "custom_value");
+
+        // The retry topic uses a Shared subscription even when the original topic is Exclusive.
+        assertThrows(PulsarClientException.InvalidConfigurationException.class,
+                () -> consumer.acknowledgeCumulative(retried));
+        assertThrows(PulsarClientException.InvalidConfigurationException.class,
+                () -> consumer.reconsumeLaterCumulative(retried, 1, TimeUnit.SECONDS));
+        assertEquals(admin.topics().getStats(retried.getTopicName()).getMsgInCounter(), 1L);
     }
 
     @Test(timeOut = 30000)
