@@ -145,10 +145,11 @@ public class MLTransactionMetadataStore
 
                 @Override
                 public void replayFailed(Throwable exception) {
-                    // Nobody else closes a store that failed to initialize. Close the log before reporting the
-                    // failure: the next attempt would otherwise get the cached cursor, which has already moved past
-                    // the entries read by this one, and lose their transactions.
-                    // This runs on internalPinnedExecutor, so it can't wait for the executor to terminate.
+                    // Close the log before reporting the failure: the next attempt would otherwise get the cached
+                    // cursor, which has already moved past the entries read by this one, and lose their transactions.
+                    // This runs on internalPinnedExecutor, so the close can't wait for the executor to terminate.
+                    // Closing here also leaves nothing to do for the closeAsync() that the provider then calls on
+                    // this thread, and which would wait.
                     closeAsync(false).whenComplete((v, closeException) -> {
                         if (closeException != null) {
                             log.warn().attr("tcId", tcID).exception(closeException)

@@ -60,6 +60,7 @@ import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfo;
@@ -94,6 +95,23 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
     }
 
     @Test
+    public void testNonDurableSubscriptionUsesInMemoryTracker() throws Exception {
+        String topic = "persistent://public/default/" + UUID.randomUUID();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscriptionMode(SubscriptionMode.NonDurable).subscribe();
+        var dispatcher = (AbstractPersistentDispatcherMultipleConsumers) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow().getSubscription("sub").getDispatcher();
+        var factory = pulsar.getBrokerService().getDelayedDeliveryTrackerFactory();
+        @Cleanup
+        DelayedDeliveryTracker tracker = factory.newTracker(dispatcher);
+        @Cleanup
+        DelayedDeliveryTracker asyncTracker = factory.newTrackerAsync(dispatcher).get(10, TimeUnit.SECONDS);
+        assertThat(tracker).isInstanceOf(InMemoryDelayedDeliveryTracker.class);
+        assertThat(asyncTracker).isInstanceOf(InMemoryDelayedDeliveryTracker.class);
+    }
+
+    @Test
     public void testFallbackToInMemoryTracker() throws Exception {
         Pair<BrokerService, AbstractPersistentDispatcherMultipleConsumers> pair =
                 mockDelayedDeliveryTrackerFactoryAndDispatcher();
@@ -111,6 +129,13 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
     }
 
 
+    private static ManagedCursor mockDurableCursor(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+        ManagedCursor cursor = Mockito.mock(ManagedCursor.class);
+        Mockito.doReturn(true).when(cursor).isDurable();
+        Mockito.doReturn(cursor).when(dispatcher).getCursor();
+        return cursor;
+    }
+
     private Pair<BrokerService, AbstractPersistentDispatcherMultipleConsumers>
     mockDelayedDeliveryTrackerFactoryAndDispatcher() throws Exception {
         BrokerService brokerService = Mockito.spy(pulsar.getBrokerService());
@@ -119,6 +144,7 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
         AbstractPersistentDispatcherMultipleConsumers dispatcher =
                 Mockito.mock(AbstractPersistentDispatcherMultipleConsumers.class);
         Mockito.doReturn("test").when(dispatcher).getName();
+        mockDurableCursor(dispatcher);
 
         @Cleanup
         DelayedDeliveryTrackerFactory originalDelayedDeliveryTrackerFactory =
@@ -182,12 +208,11 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
         BrokerService brokerService = Mockito.spy(pulsar.getBrokerService());
         AbstractPersistentDispatcherMultipleConsumers dispatcher =
                 Mockito.mock(AbstractPersistentDispatcherMultipleConsumers.class);
-        ManagedCursor cursor = Mockito.mock(ManagedCursor.class);
+        ManagedCursor cursor = mockDurableCursor(dispatcher);
         Mockito.doReturn("sub").when(cursor).getName();
         Mockito.doReturn(Map.of(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_2", "1"))
                 .when(cursor).getCursorProperties();
         Mockito.doReturn(CompletableFuture.completedFuture(null)).when(cursor).removeCursorProperty(Mockito.any());
-        Mockito.doReturn(cursor).when(dispatcher).getCursor();
         Mockito.doReturn("persistent://public/default/test / sub").when(dispatcher).getName();
 
         PersistentTopic topic = Mockito.mock(PersistentTopic.class);
@@ -224,6 +249,7 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
         BrokerService brokerService = Mockito.spy(pulsar.getBrokerService());
         AbstractPersistentDispatcherMultipleConsumers dispatcher =
                 Mockito.mock(AbstractPersistentDispatcherMultipleConsumers.class);
+        mockDurableCursor(dispatcher);
         Mockito.doReturn("persistent://public/default/test / sub").when(dispatcher).getName();
 
         PersistentTopic topic = Mockito.mock(PersistentTopic.class);

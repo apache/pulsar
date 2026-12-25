@@ -21,6 +21,7 @@ package org.apache.pulsar.transaction.coordinator;
 import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.State.WriteFailed;
 import static org.apache.pulsar.transaction.coordinator.impl.DisabledTxnLogBufferedWriterMetricsStats.DISABLED_BUFFERED_WRITER_METRICS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -34,8 +35,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -48,10 +52,13 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException.TransactionNotFoundException;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionLogImpl;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionMetadataStore;
+import org.apache.pulsar.transaction.coordinator.impl.MLTransactionMetadataStoreProvider;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionSequenceIdGenerator;
 import org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriterConfig;
 import org.apache.pulsar.transaction.coordinator.proto.TxnStatus;
@@ -217,6 +224,40 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         enabled.setBatchedWriteMaxRecords(3);
         enabled.setBatchedWriteMaxDelayInMillis(1);
         return new Object[][] { { enabled }, { disabled } };
+    }
+
+    @Test
+    public void testTxnIdsAfterFailedCursorRecovery() throws Exception {
+        var provider = new MLTransactionMetadataStoreProvider();
+        Supplier<CompletableFuture<TransactionMetadataStore>> openStore = () -> provider.openStore(
+                new TransactionCoordinatorID(0), factory, new ManagedLedgerConfig().setLazyCursorRecovery(true),
+                new TransactionTimeoutTrackerImpl(), new TransactionRecoverTrackerImpl(), 0,
+                new TxnLogBufferedWriterConfig(), transactionTimer);
+        TransactionMetadataStore store = openStore.get().get(5, TimeUnit.SECONDS);
+        try {
+            for (int i = 0; i < 3; i++) {
+                assertEquals(store.newTransaction(5000, null).get(5, TimeUnit.SECONDS), new TxnID(0, i));
+            }
+        } finally {
+            store.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+
+        var failure = new MetadataStoreException("Failed to read the transaction log cursor");
+        // If lazy recovery has already failed, opening the cursor starts a second read on the same attempt.
+        var failReads = new AtomicBoolean(true);
+        BiPredicate<OperationType, String> cursorRead = (op, path) -> failReads.get() && op == OperationType.GET
+                && path.endsWith("/" + MLTransactionLogImpl.TRANSACTION_SUBSCRIPTION_NAME);
+        metadataStore.failConditional(failure, cursorRead);
+        metadataStore.failConditional(failure, cursorRead);
+        assertThatThrownBy(() -> openStore.get().get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+        failReads.set(false);
+
+        store = openStore.get().get(5, TimeUnit.SECONDS);
+        try {
+            assertEquals(store.newTransaction(5000, null).get(5, TimeUnit.SECONDS), new TxnID(0, 3));
+        } finally {
+            store.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test(dataProvider = "isUseManagedLedgerProperties")

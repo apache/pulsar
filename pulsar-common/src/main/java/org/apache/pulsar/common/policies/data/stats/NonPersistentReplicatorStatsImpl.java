@@ -45,6 +45,7 @@ public class NonPersistentReplicatorStatsImpl extends ReplicatorStatsImpl implem
         Objects.requireNonNull(stats);
         super.add(stats);
         this.msgDropRate += stats.msgDropRate;
+        this.msgDropCount.add(stats.getMsgDropCount());
         return this;
     }
 
@@ -52,6 +53,12 @@ public class NonPersistentReplicatorStatsImpl extends ReplicatorStatsImpl implem
     @JsonProperty
     public long getMsgDropCount() {
         return msgDropCount.sum();
+    }
+
+    @JsonProperty
+    private void setMsgDropCount(long count) {
+        msgDropCount.reset();
+        msgDropCount.add(count);
     }
 
     public void incrementMsgDropCount() {

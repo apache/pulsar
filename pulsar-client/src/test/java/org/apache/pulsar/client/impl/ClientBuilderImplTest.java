@@ -29,6 +29,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.pulsar.client.api.Authentication;
@@ -39,6 +40,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
 import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.testng.annotations.Test;
 
 public class ClientBuilderImplTest {
@@ -54,6 +56,34 @@ public class ClientBuilderImplTest {
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testClientBuilderWithServiceUrlAndServiceUrlProviderNotSet() throws PulsarClientException {
         PulsarClient.builder().build();
+    }
+
+    @Test
+    public void testBuildRejectsMaxLookupRequestsNotGreaterThanMaxConcurrentLookupRequests() {
+        // The defaults are 50000 and 5000, so changing only one of the two settings is enough
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().maxLookupRequests(1000), 1000, 5000);
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().maxLookupRequests(5000), 5000, 5000);
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().maxConcurrentLookupRequests(60000), 50000, 60000);
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().loadConf(Map.of("maxLookupRequest", 1000)),
+                1000, 5000);
+    }
+
+    @Test
+    public void testLookupLimitsCanBeSetInAnyOrder() throws PulsarClientException {
+        // In both cases, the pair is only valid after the second call
+        @Cleanup PulsarClient lowered = PulsarClient.builder().serviceUrl("pulsar://localhost:6650")
+                .maxLookupRequests(1000).maxConcurrentLookupRequests(999).build();
+        @Cleanup PulsarClient raised = PulsarClient.builder().serviceUrl("pulsar://localhost:6650")
+                .maxConcurrentLookupRequests(60000).maxLookupRequests(60001).build();
+    }
+
+    private static void assertThatBuildRejectsLookupLimits(ClientBuilder builder, int maxLookupRequests,
+                                                           int maxConcurrentLookupRequests) {
+        assertThatThrownBy(() -> {
+            @Cleanup PulsarClient ignored = builder.serviceUrl("pulsar://localhost:6650").build();
+        }).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maxLookupRequests (" + maxLookupRequests + ")")
+                .hasMessageContaining("maxConcurrentLookupRequests (" + maxConcurrentLookupRequests + ")");
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
@@ -130,6 +160,79 @@ public class ClientBuilderImplTest {
             fail();
         } catch (IllegalArgumentException e){
         }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testPositiveDurationsBelowOneUnitStayEnabled() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        ClientConfigurationData conf = builder.getClientConfigurationData();
+
+        builder.keepAliveInterval(500, TimeUnit.MILLISECONDS)
+                .statsInterval(500, TimeUnit.MILLISECONDS)
+                .connectionTimeout(500, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineInitDuration(500, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineMaxDuration(500, TimeUnit.MICROSECONDS);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("keep-alive interval in seconds").isEqualTo(1);
+        assertThat(conf.getStatsIntervalSeconds()).as("stats interval in seconds").isEqualTo(1);
+        assertThat(conf.getConnectionTimeoutMs()).as("connection timeout in ms").isEqualTo(1);
+        assertThat(conf.getServiceUrlQuarantineInitDurationMs()).as("initial quarantine in ms").isEqualTo(1);
+        assertThat(conf.getServiceUrlQuarantineMaxDurationMs()).as("maximum quarantine in ms").isEqualTo(1);
+
+        builder.keepAliveInterval(0, TimeUnit.MILLISECONDS)
+                .statsInterval(0, TimeUnit.MILLISECONDS)
+                .connectionTimeout(0, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineInitDuration(0, TimeUnit.MICROSECONDS)
+                .serviceUrlQuarantineMaxDuration(0, TimeUnit.MICROSECONDS);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("explicit zero keep-alive interval").isZero();
+        assertThat(conf.getStatsIntervalSeconds()).as("explicit zero stats interval").isZero();
+        assertThat(conf.getConnectionTimeoutMs()).as("explicit zero connection timeout").isZero();
+        assertThat(conf.getServiceUrlQuarantineInitDurationMs()).as("explicit zero initial quarantine").isZero();
+        assertThat(conf.getServiceUrlQuarantineMaxDurationMs()).as("explicit zero maximum quarantine").isZero();
+    }
+
+    @Test
+    public void testConnectionTimeoutRange() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        assertThatThrownBy(() -> builder.connectionTimeout(-1, TimeUnit.MICROSECONDS))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connectionTimeout");
+        // Narrowing to int would wrap 30 days to a negative value and 50 days to a positive one.
+        for (int days : new int[]{30, 50}) {
+            assertThatThrownBy(() -> builder.connectionTimeout(days, TimeUnit.DAYS))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connectionTimeout");
+        }
+        builder.connectionTimeout(Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
+        assertThat(builder.getClientConfigurationData().getConnectionTimeoutMs()).isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
+    public void testStartingBackoffIntervalMustBePositive() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        builder.startingBackoffInterval(1, TimeUnit.MICROSECONDS);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MILLISECONDS.toNanos(1));
+        builder.startingBackoffInterval(1500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MICROSECONDS.toNanos(1500));
+        for (long value : new long[]{0, -100}) {
+            assertThatThrownBy(() -> PulsarClient.builder().startingBackoffInterval(value, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("startingBackoffInterval");
+        }
+    }
+
+    @Test
+    public void testLoadConfValidatesConnectionTimeoutAndStartingBackoff() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        builder.loadConf(Map.of("connectionTimeoutMs", 0, "initialBackoffIntervalNanos", 1L));
+        assertThatThrownBy(() -> builder.loadConf(Map.of("connectionTimeoutMs", -1)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connectionTimeout");
+        for (long value : new long[]{0, -1}) {
+            assertThatThrownBy(() -> builder.loadConf(Map.of("initialBackoffIntervalNanos", value)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("startingBackoffInterval");
+        }
+        assertThat(builder.getClientConfigurationData().getConnectionTimeoutMs()).isZero();
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MILLISECONDS.toNanos(1));
     }
 
     // Tests for loadConf and authentication

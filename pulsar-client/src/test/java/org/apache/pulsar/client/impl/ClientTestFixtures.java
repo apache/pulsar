@@ -76,6 +76,7 @@ class ClientTestFixtures {
         ClientConfigurationData clientConf = new ClientConfigurationData();
         when(clientMock.getConfiguration()).thenReturn(clientConf);
         when(clientMock.timer()).thenReturn(mock(Timer.class));
+        when(clientMock.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
 
         when(clientMock.getInternalExecutorService()).thenReturn(internalExecutorService);
         when(clientMock.externalExecutorProvider()).thenReturn(executorProvider);
