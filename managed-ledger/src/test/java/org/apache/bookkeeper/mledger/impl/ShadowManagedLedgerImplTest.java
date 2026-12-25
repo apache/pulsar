@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -584,6 +585,51 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         CompletableFuture<Void> barrier = new CompletableFuture<>();
         ml.executor.execute(() -> barrier.complete(null));
         barrier.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testAddTimeoutCheckKeepsShadowOnSourceLedgers() throws Exception {
+        ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_ML_add_timeout", defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        byte[] data = new byte[10];
+        sourceML.addEntry(data);
+        ShadowManagedLedgerImpl shadowML = openShadowManagedLedger("shadow_ML_add_timeout", "source_ML_add_timeout",
+                defaultConfig()
+                        .setAddEntryTimeoutSeconds(30)
+                        .setRetentionTime(-1, TimeUnit.DAYS)
+                        .setRetentionSizeInMB(-1));
+
+        // The first entry of the source's next ledger is replicated before the shadow has opened that ledger.
+        Position position = PositionFactory.create(sourceML.currentLedger.getId() + 1, 0);
+        CompletableFuture<Position> future = new CompletableFuture<>();
+        shadowML.asyncAddEntry(data, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position pos, ByteBuf entryData, Object ctx) {
+                future.complete(pos);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, position);
+        awaitExecutorTasks(shadowML);
+        OpAddEntry waitingAdd = shadowML.pendingAddEntries.peek();
+        assertThat(waitingAdd).isNotNull();
+        // Make the add older than the timeout.
+        waitingAdd.lastInitTime = System.nanoTime() - TimeUnit.HOURS.toNanos(2);
+        shadowML.scheduleAddTimeoutCheck();
+        awaitExecutorTasks(shadowML);
+
+        // The source rolls over to the ledger that the add waits for.
+        sourceML.addEntry(data);
+        assertThat(sourceML.addEntry(data)).isEqualTo(position);
+
+        assertThat(future.get(10, TimeUnit.SECONDS)).isEqualTo(position);
+        assertThat(ledgerIds(shadowML)).as("ledgers of the shadow").isEqualTo(ledgerIds(sourceML));
+        assertThat(shadowML.currentLedger.getId()).isEqualTo(position.getLedgerId());
     }
 
     private String storedShadowSource(String name) throws Exception {
