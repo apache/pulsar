@@ -134,7 +134,7 @@ public class ThresholdShedder implements LoadSheddingStrategy {
                     double throughput = shortTermData.getMsgThroughputIn() + shortTermData.getMsgThroughputOut();
                     return Pair.of(bundle, throughput);
                 }).filter(e ->
-                        !recentlyUnloadedBundles.containsKey(e.getLeft())
+                        e.getRight() > 0 && !recentlyUnloadedBundles.containsKey(e.getLeft())
                 ).filter(e ->
                         localData.getBundles().contains(e.getLeft())
                 ).sorted((e1, e2) ->
