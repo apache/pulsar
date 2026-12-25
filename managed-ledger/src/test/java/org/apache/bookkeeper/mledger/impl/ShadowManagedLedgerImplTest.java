@@ -49,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -98,6 +99,20 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertFalse(shadowLedger.isMigrated());
         assertEquals(shadowLedger.getProperties(), originalInfo.properties);
         assertEquals(factory.getManagedLedgerInfo(shadowName).version, originalInfo.version);
+    }
+
+    @Test
+    public void testForceRecoveryDoesNotSkipTheLastLedgerOfTheSource() throws Exception {
+        ManagedLedger sourceML = factory.open("source_force_recovery", defaultConfig());
+        sourceML.addEntry("entry".getBytes());
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setLedgerForceRecovery(true);
+        // Opening the source's last ledger for the shadow succeeds, opening it again in
+        // ManagedLedgerImpl#initialize fails
+        bkc.failAfter(1, BKException.Code.LedgerRecoveryException);
+        assertThatThrownBy(() -> openShadowManagedLedger("shadow_force_recovery", "source_force_recovery", config))
+                .isInstanceOf(ManagedLedgerException.class);
     }
 
     @Test
