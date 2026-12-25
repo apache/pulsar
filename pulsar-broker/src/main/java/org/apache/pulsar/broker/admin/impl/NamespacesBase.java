@@ -3734,8 +3734,8 @@ public abstract class NamespacesBase extends AdminResource {
 
     private CompletableFuture<BundlesData> getDefaultBundleDataAsync() {
         return namespaceResources().getPoliciesAsync(namespaceName).thenApply(
-                optionalPolicies -> optionalPolicies.isPresent() ? optionalPolicies.get().bundles :
-                        getBundles(config().getDefaultNumberOfNamespaceBundles()));
+                policies -> policies.orElseThrow(() ->
+                        new RestException(Status.NOT_FOUND, "Namespace does not exist")).bundles);
     }
 
 }
