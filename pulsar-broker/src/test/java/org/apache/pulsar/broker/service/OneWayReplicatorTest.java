@@ -1006,6 +1006,20 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         admin2.topics().delete(topicName);
     }
 
+    @Test
+    public void testNonPersistentPolicyUpdateCompletesAfterReplicatorRemoval() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("non-persistent://" + replicatedNamespace + "/tp_");
+        @Cleanup
+        Producer<byte[]> producer = client1.newProducer().topic(topicName).create();
+        waitReplicatorStarted(topicName);
+        Topic topic = broker1.getTopicReference(topicName).orElseThrow();
+        var policies = admin1.namespaces().getPolicies(replicatedNamespace);
+        assertTrue(policies.replication_clusters.remove(cluster2));
+
+        topic.onPoliciesUpdate(policies).get(10, TimeUnit.SECONDS);
+        assertFalse(topic.getReplicators().containsKey(cluster2));
+    }
+
     /**
      * Since {@link NonPersistentReplicator} never implement the rate limitation, the config
      * "replicationProducerQueueSize" should not affect {@link NonPersistentReplicator}.
