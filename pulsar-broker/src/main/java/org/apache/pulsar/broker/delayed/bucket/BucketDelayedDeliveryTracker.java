@@ -285,9 +285,15 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         boolean canPut = false;
         if (!subRangeMap.asMapOfRanges().isEmpty()) {
             for (Map.Entry<Range<Long>, ImmutableBucket> rangeEntry : subRangeMap.asMapOfRanges().entrySet()) {
-                if (range.encloses(rangeEntry.getKey())) {
-                    toBeDeletedBucketMap.put(rangeEntry.getKey(), rangeEntry.getValue());
+                // Use original key instead of truncated key for encloses check
+                ImmutableBucket bucket = rangeEntry.getValue();
+                Range<Long> originalKey = Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId());
+
+                if (range.encloses(originalKey)) {
+                    toBeDeletedBucketMap.put(originalKey, bucket);
                     canPut = true;
+                } else if (originalKey.encloses(range)) {
+                    toBeDeletedBucketMap.put(range, immutableBucket);
                 }
             }
         } else {

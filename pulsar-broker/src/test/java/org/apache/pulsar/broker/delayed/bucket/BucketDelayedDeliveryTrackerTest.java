@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.delayed.bucket;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -1012,6 +1013,52 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
         } finally {
             ts.close();
+        }
+    }
+
+    @DataProvider
+    private Object[][] mergedBucketFirst() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "mergedBucketFirst")
+    public void testRecoveryDeletesMergedBucketSource(boolean mergedFirst) throws Exception {
+        ManagedCursor cursor = new MockManagedCursor("test-cursor") {
+            @Override
+            public Map<String, String> getCursorProperties() {
+                // The merged key ends in _1_10 and sorts before the source key ending in _1_5.
+                NavigableMap<String, String> properties = new TreeMap<>(super.getCursorProperties());
+                return mergedFirst ? properties : properties.descendingMap();
+            }
+        };
+        @Cleanup
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        storage.injectDeleteException(new RuntimeException("Failed to delete the first source snapshot"));
+        try (BucketDelayedDeliveryTracker tracker = createTrackerWithMockLedger(0L, 1, storage, cursor,
+                mock(Timer.class)).tracker) {
+            for (int i = 1; i <= 11; i++) {
+                tracker.addMessage(i, i, i * 10L);
+            }
+            // The merge does not wait for the source deletions, so wait until only the failed one is left.
+            Awaitility.await().untilAsserted(() -> assertThat(cursor.getCursorProperties()).containsOnlyKeys(
+                    BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_10",
+                    BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_5"));
+        }
+
+        String mergedKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_10";
+        String sourceKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_5";
+        assertThat(cursor.getCursorProperties()).containsOnlyKeys(mergedKey, sourceKey);
+        long sourceId = Long.parseLong(cursor.getCursorProperties().get(sourceKey));
+        try (BucketDelayedDeliveryTracker recovered = createTrackerWithMockLedger(0L, 1, storage, cursor,
+                mock(Timer.class)).tracker) {
+            // The first segment (one message) of each source was already loaded into memory when the source was
+            // created, so the merged snapshot has 8 of the 10 messages.
+            assertThat(recovered.getNumberOfDelayedMessages()).isEqualTo(8);
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(cursor.getCursorProperties()).containsOnlyKeys(mergedKey));
+            assertThat(storage.getBucketSnapshotMetadata(sourceId)).failsWithin(5, TimeUnit.SECONDS);
+            assertThat(recovered.clear()).succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(cursor.getCursorProperties()).isEmpty();
         }
     }
 
