@@ -332,6 +332,7 @@ public class ClustersBase extends AdminResource {
         }
         validateBothSuperuserAndClusterPolicyOperation(cluster, PolicyName.CLUSTER_MIGRATION, PolicyOperation.WRITE)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
+                .thenCompose(__ -> validateClusterExistAsync(cluster, Status.NOT_FOUND))
                 .thenCompose(__ -> clusterResources().getClusterPoliciesResources().setPoliciesWithCreateAsync(cluster,
                         old -> {
                     ClusterPoliciesImpl data = old.orElse(new ClusterPoliciesImpl());
