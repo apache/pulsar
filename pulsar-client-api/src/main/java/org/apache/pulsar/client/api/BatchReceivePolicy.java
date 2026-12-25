@@ -125,6 +125,12 @@ public class BatchReceivePolicy implements Serializable {
         return messagesFromMultiTopicsEnabled;
     }
 
+    @InterfaceAudience.Private
+    public BatchReceivePolicy withMessageLimits(int maxNumMessages, int maxNumBytes) {
+        return new BatchReceivePolicy(maxNumMessages, maxNumBytes, timeout, timeoutUnit,
+                messagesFromMultiTopicsEnabled);
+    }
+
     /**
      * Builder of BatchReceivePolicy.
      */
