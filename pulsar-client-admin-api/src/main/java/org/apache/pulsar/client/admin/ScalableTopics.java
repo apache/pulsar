@@ -329,8 +329,8 @@ public interface ScalableTopics {
 
     /**
      * Start offloading closed ledgers for every segment in a snapshot of the topic layout.
-     * Includes the last ledger of a terminated segment. A failure does not roll back other segments.
-     * Use {@link #offloadStatus} to check completion.
+     * Includes the last ledger of a terminated segment. If any trigger fails, the call fails but
+     * other segments may still be offloading. Check {@link #offloadStatus} before retrying.
      */
     void triggerOffload(String topic) throws PulsarAdminException;
 
@@ -343,7 +343,11 @@ public interface ScalableTopics {
     /** Asynchronous version of {@link #triggerSegmentOffload}. */
     CompletableFuture<Void> triggerSegmentOffloadAsync(String topic, long segmentId);
 
-    /** Get the latest offload status keyed by segment ID for all segments in the current layout. */
+    /**
+     * Get the latest offload status keyed by segment ID for all segments in the current layout.
+     * If any status cannot be retrieved, the call fails. Use {@link #segmentOffloadStatus}
+     * to query individual segments in that case.
+     */
     Map<Long, OffloadProcessStatus> offloadStatus(String topic) throws PulsarAdminException;
 
     /** Asynchronous version of {@link #offloadStatus}. */

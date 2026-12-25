@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.v2;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
@@ -1078,7 +1079,8 @@ public class ScalableTopics extends AdminResource {
                 .thenApply(PersistentTopic.class::cast);
     }
 
-    private static void triggerClosedLedgers(PersistentTopic topic) {
+    @VisibleForTesting
+    static void triggerClosedLedgers(PersistentTopic topic) {
         var ledger = topic.getManagedLedger();
         // A new writable ledger can be empty, with the last confirmed entry still in the previous ledger.
         // For a terminated ledger the final confirmed position includes the sealed tail in the offload.
@@ -1090,7 +1092,11 @@ public class ScalableTopics extends AdminResource {
             }
             boundary = new MessageIdImpl(last.getLedgerId(), last.getEntryId(), -1);
         } else {
-            boundary = new MessageIdImpl(ledger.getLedgersInfo().lastKey(), 0, -1);
+            var current = ledger.getLedgersInfo().lastEntry();
+            if (current == null) {
+                return;
+            }
+            boundary = new MessageIdImpl(current.getKey(), 0, -1);
         }
         try {
             topic.triggerOffload(boundary);

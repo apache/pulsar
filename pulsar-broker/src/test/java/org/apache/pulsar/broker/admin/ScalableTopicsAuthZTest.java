@@ -291,7 +291,10 @@ public class ScalableTopicsAuthZTest extends AuthZTest {
         assertNotAuthorized(() -> nobody.scalableTopics().offloadStatus(topic));
         assertNotAuthorized(() -> nobody.scalableTopics().triggerSegmentOffload(topic, 0));
         assertNotAuthorized(() -> nobody.scalableTopics().segmentOffloadStatus(topic, 0));
-        assertAuthorized(() -> tenantManagerAdmin.scalableTopics().triggerOffload(topic));
-        assertAuthorized(() -> tenantManagerAdmin.scalableTopics().offloadStatus(topic));
+        var topics = tenantManagerAdmin.scalableTopics();
+        topics.triggerOffload(topic);
+        Assert.assertEquals(topics.offloadStatus(topic).keySet(), Set.of(0L));
+        topics.triggerSegmentOffload(topic, 0);
+        Assert.assertNotNull(topics.segmentOffloadStatus(topic, 0));
     }
 }

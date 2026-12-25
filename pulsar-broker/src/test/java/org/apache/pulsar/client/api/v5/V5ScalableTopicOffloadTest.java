@@ -46,7 +46,9 @@ public class V5ScalableTopicOffloadTest extends V5ClientBaseTest {
         var topics = admin.scalableTopics();
         topics.createSubscription(topic, "retain", ScalableSubscriptionType.QUEUE);
         try (var producer = v5Client.newProducer(Schema.string()).topic(topic).create()) {
-            producer.newMessage().value("before split").send();
+            // Entry 0 alone would also pass with the writable ledger boundary.
+            producer.newMessage().value("first").send();
+            producer.newMessage().value("second").send();
         }
         String name = topics.getStats(topic).getLayout().getSegments().get(0L).getName();
         var parent = (PersistentTopic) getTopicReference(name).orElseThrow();
@@ -63,11 +65,16 @@ public class V5ScalableTopicOffloadTest extends V5ClientBaseTest {
         verify(offloader, never()).offload(any(), any(), any());
 
         topics.splitSegment(topic, 0);
-        topics.triggerOffload(topic);
+        topics.triggerSegmentOffload(topic, 0);
         try {
+            // A conflict on the parent must not prevent the children from being triggered.
+            assertThrows(PulsarAdminException.ConflictException.class, () -> topics.triggerOffload(topic));
             var statuses = topics.offloadStatus(topic);
             assertEquals(statuses.keySet(), Set.of(0L, 1L, 2L));
             assertEquals(statuses.get(0L).getStatus(), Status.RUNNING);
+            // The children have no appendable offloader.
+            assertEquals(statuses.get(1L).getStatus(), Status.ERROR);
+            assertEquals(statuses.get(2L).getStatus(), Status.ERROR);
             assertThrows(PulsarAdminException.ConflictException.class, () -> topics.triggerSegmentOffload(topic, 0));
         } finally {
             upload.complete(null);
