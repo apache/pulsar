@@ -234,11 +234,8 @@ public class InflightReadsLimiterTest {
 
     @Test
     public void testMultipleQueuedEntriesWithExceptionInFirstCallback() throws Exception {
-        @Cleanup("shutdownNow")
-        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
-        InflightReadsLimiter limiter =
-                new InflightReadsLimiter(100, ACQUIRE_QUEUE_SIZE, ACQUIRE_TIMEOUT_MILLIS,
-                        executor, OpenTelemetry.noop());
+        InflightReadsLimiter limiter = new InflightReadsLimiter(100, ACQUIRE_QUEUE_SIZE, 0,
+                mock(ScheduledExecutorService.class), OpenTelemetry.noop());
         assertThat(limiter.getRemainingBytes())
                 .as("Initial remaining bytes should be 100")
                 .isEqualTo(100);
@@ -254,7 +251,7 @@ public class InflightReadsLimiterTest {
 
         // Queue the first handle with a callback that throws an exception
         AtomicReference<InflightReadsLimiter.Handle> handle2Reference = new AtomicReference<>();
-        Optional<InflightReadsLimiter.Handle> handle2 = limiter.acquire(50, handle -> {
+        Optional<InflightReadsLimiter.Handle> handle2 = limiter.acquire(37, handle -> {
             handle2Reference.set(handle);
             throw new RuntimeException("Callback exception");
         });
@@ -267,9 +264,9 @@ public class InflightReadsLimiterTest {
 
         // Queue the second handle with a successful callback
         AtomicReference<InflightReadsLimiter.Handle> handle3Reference = new AtomicReference<>();
-        Optional<InflightReadsLimiter.Handle> handle3 = limiter.acquire(50, handle3Reference::set);
+        Optional<InflightReadsLimiter.Handle> handle3 = limiter.acquire(63, handle3Reference::set);
         assertThat(handle3)
-                .as("Third handle should not be present as queue is full")
+                .as("Third request is queued while capacity is exhausted")
                 .isNotPresent();
         assertThat(limiter.getRemainingBytes())
                 .as("Remaining bytes should still be 0")
@@ -293,11 +290,12 @@ public class InflightReadsLimiterTest {
                 .as("Remaining bytes should still be 0 after first releases are acquired")
                 .isEqualTo(0);
 
-        // Release the second handle
-        limiter.release(handle3Reference.get());
+        assertThat(handle2Reference.get().permits()).isEqualTo(37);
+        assertThat(handle3Reference.get().permits()).isEqualTo(63);
+        limiter.release(handle2Reference.get());
         assertThat(limiter.getRemainingBytes())
-                .as("Remaining bytes should be 50 after releasing handle3")
-                .isEqualTo(50);
+                .as("Remaining bytes should be 37 after releasing handle2")
+                .isEqualTo(37);
 
         // Release the third handle
         limiter.release(handle3Reference.get());
