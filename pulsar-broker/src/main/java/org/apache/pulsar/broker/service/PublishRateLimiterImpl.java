@@ -142,9 +142,9 @@ public class PublishRateLimiterImpl implements PublishRateLimiter {
             // another thread is already processing unthrottling
             return;
         }
+        long throttlingDuration;
         try {
             Producer producer;
-            long throttlingDuration = 0L;
             // unthrottle as many producers as possible while there are token available
             while ((throttlingDuration = calculateThrottlingDurationNanos()) == 0L
                     && (producer = unthrottlingQueue.poll()) != null) {
@@ -156,14 +156,18 @@ public class PublishRateLimiterImpl implements PublishRateLimiter {
                 }
                 throttledProducersCount.decrementAndGet();
             }
-            // if there are still producers to be unthrottled, schedule unthrottling again
-            // after another throttling period
-            if (throttledProducersCount.get() > 0) {
-                scheduleUnthrottling(executor, throttlingDuration);
-            }
         } finally {
-            processingQueuedProducers.set(false);
+            resetProcessingQueuedProducers();
         }
+        // A timer for a newly queued producer may have returned while this pass still owned the queue.
+        if (throttledProducersCount.get() > 0) {
+            scheduleUnthrottling(executor, throttlingDuration);
+        }
+    }
+
+    @VisibleForTesting
+    void resetProcessingQueuedProducers() {
+        processingQueuedProducers.set(false);
     }
 
     @Override
