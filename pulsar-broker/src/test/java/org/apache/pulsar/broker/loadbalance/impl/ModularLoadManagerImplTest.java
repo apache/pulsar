@@ -926,7 +926,9 @@ public class ModularLoadManagerImplTest {
         final NamespaceBundleStats stats1 = new NamespaceBundleStats();
         final NamespaceBundleStats stats2 = new NamespaceBundleStats();
         stats1.msgRateIn = 100;
+        stats1.msgThroughputIn = 100;
         stats2.msgRateIn = 200;
+        stats2.msgThroughputIn = 200;
         final Map<String, NamespaceBundleStats> statsMap = new ConcurrentHashMap<>();
         statsMap.put(mockBundleName(1), stats1);
         statsMap.put(mockBundleName(2), stats2);
@@ -1081,7 +1083,9 @@ public class ModularLoadManagerImplTest {
         final NamespaceBundleStats stats1 = new NamespaceBundleStats();
         final NamespaceBundleStats stats2 = new NamespaceBundleStats();
         stats1.msgRateIn = 100;
+        stats1.msgThroughputIn = 100;
         stats2.msgRateIn = 200;
+        stats2.msgThroughputIn = 200;
         final Map<String, NamespaceBundleStats> statsMap = new ConcurrentHashMap<>();
         statsMap.put(mockBundleName(1), stats1);
         statsMap.put(mockBundleName(2), stats2);
