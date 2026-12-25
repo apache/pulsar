@@ -480,6 +480,9 @@ public class FunctionConfigUtils {
         functionConfig.setSubscriptionPosition(
                 convertFromFunctionDetailsSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition()));
 
+        if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
+            functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
+        }
         if (functionDetails.getSource().getTimeoutMs() != 0) {
             functionConfig.setTimeoutMs(functionDetails.getSource().getTimeoutMs());
         }
@@ -491,6 +494,9 @@ public class FunctionConfigUtils {
         }
         if (!isEmpty(functionDetails.getSink().getSchemaType())) {
             functionConfig.setOutputSchemaType(functionDetails.getSink().getSchemaType());
+        }
+        if (!isEmpty(functionDetails.getSink().getTypeClassName())) {
+            functionConfig.setOutputTypeClassName(functionDetails.getSink().getTypeClassName());
         }
         functionConfig.setProducerConfig(
                 convertProducerSpecToProducerConfig(functionDetails.getSink().getProducerSpec()));
@@ -1105,6 +1111,15 @@ public class FunctionConfigUtils {
         if (!StringUtils.isEmpty(newConfig.getOutputSchemaType()) && !newConfig.getOutputSchemaType()
                 .equals(existingConfig.getOutputSchemaType())) {
             throw new IllegalArgumentException("Output Schema mismatch");
+        }
+        // The types of a Java function always come from its package, as at registration.
+        if (existingConfig.getRuntime() != FunctionConfig.Runtime.JAVA) {
+            if (!StringUtils.isEmpty(newConfig.getInputTypeClassName())) {
+                mergedConfig.setInputTypeClassName(newConfig.getInputTypeClassName());
+            }
+            if (!StringUtils.isEmpty(newConfig.getOutputTypeClassName())) {
+                mergedConfig.setOutputTypeClassName(newConfig.getOutputTypeClassName());
+            }
         }
         if (!StringUtils.isEmpty(newConfig.getLogTopic())) {
             mergedConfig.setLogTopic(newConfig.getLogTopic());
