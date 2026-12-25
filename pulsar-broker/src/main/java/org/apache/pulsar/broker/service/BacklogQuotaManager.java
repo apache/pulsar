@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.List;
@@ -113,6 +114,16 @@ public class BacklogQuotaManager {
                 .log("Backlog quota type exceeded for topic. Applying policy");
         switch (quota.getPolicy()) {
             case consumer_backlog_eviction:
+                // Only compaction can safely advance its cursor. Request it even below the normal
+                // threshold when this cursor holds the oldest backlog (including ties).
+                PersistentSubscription compaction = persistentTopic.getSubscription(COMPACTION_SUBSCRIPTION);
+                if (compaction != null) {
+                    ManagedCursor oldest = persistentTopic.getManagedLedger().getSlowestConsumer();
+                    if (oldest != null && compaction.getCursor().getMarkDeletedPosition()
+                            .compareTo(oldest.getMarkDeletedPosition()) <= 0) {
+                        persistentTopic.triggerCompactionWithCheckHasMoreMessages();
+                    }
+                }
                 switch (backlogQuotaType) {
                     case destination_storage:
                         if (dropBacklogForSizeLimit(persistentTopic, quota)) {
@@ -140,6 +151,23 @@ public class BacklogQuotaManager {
         }
     }
 
+    private static ManagedCursor slowestEvictableCursor(ManagedLedger ledger) {
+        ManagedCursor slowest = ledger.getSlowestConsumer();
+        if (slowest == null || !PersistentTopic.isCompactionSubscription(slowest.getName())) {
+            return slowest;
+        }
+        // Match the managed ledger's ordering, which excludes non-durable cursors.
+        slowest = null;
+        for (ManagedCursor cursor : ledger.getCursors()) {
+            if (cursor.isDurable() && !PersistentTopic.isCompactionSubscription(cursor.getName())
+                    && (slowest == null || cursor.getMarkDeletedPosition()
+                            .compareTo(slowest.getMarkDeletedPosition()) < 0)) {
+                slowest = cursor;
+            }
+        }
+        return slowest;
+    }
+
     /**
      * Drop the backlog on the topic.
      *
@@ -152,24 +180,26 @@ public class BacklogQuotaManager {
     private boolean dropBacklogForSizeLimit(PersistentTopic persistentTopic, BacklogQuota quota) {
         long targetSize = computeEvictionTarget(quota.getLimitSize());
 
-        // Get estimated unconsumed size for the managed ledger associated with this topic. Estimated size is more
-        // useful than the actual storage size. Actual storage size gets updated only when managed ledger is trimmed.
         ManagedLedger mLedger = persistentTopic.getManagedLedger();
-        long backlogSize = mLedger.getEstimatedBacklogSize();
-
-        log.debug()
-                .attr("topic", persistentTopic.getName())
-                .attr("targetSize", targetSize)
-                .attr("quotaLimit", quota.getLimitSize())
-                .attr("backlogSize", backlogSize)
-                .log("Target size for quota limit");
         ManagedCursor previousSlowestConsumer = null;
-        while (backlogSize > targetSize) {
+        while (true) {
             // Get the slowest consumer for this managed ledger and save the ledger id of the marked delete position of
             // slowest consumer. Calculate the factor which is used in calculating number of messages to be skipped.
-            ManagedCursor slowestConsumer = mLedger.getSlowestConsumer();
+            ManagedCursor slowestConsumer = slowestEvictableCursor(mLedger);
             if (slowestConsumer == null) {
                 log.debug().attr("topic", persistentTopic.getName()).log("Slowest consumer is null");
+                break;
+            }
+
+            // Compaction may keep the topic over quota after all other cursors have caught up.
+            long backlogSize = mLedger.getEstimatedBacklogSize(slowestConsumer.getMarkDeletedPosition());
+            log.debug()
+                    .attr("topic", persistentTopic.getName())
+                    .attr("targetSize", targetSize)
+                    .attr("quotaLimit", quota.getLimitSize())
+                    .attr("backlogSize", backlogSize)
+                    .log("Target size for quota limit");
+            if (backlogSize <= targetSize) {
                 break;
             }
 
@@ -218,13 +248,7 @@ public class BacklogQuotaManager {
                         .log("Error skipping messages from slowest consumer");
             }
 
-            // Make sure that unconsumed size is updated every time when we skip the messages.
-            backlogSize = mLedger.getEstimatedBacklogSize();
             previousSlowestConsumer = slowestConsumer;
-            log.debug()
-                    .attr("topic", persistentTopic.getName())
-                    .attr("backlogSize", backlogSize)
-                    .log("Updated unconsumed size");
         }
         return true;
     }
@@ -249,9 +273,11 @@ public class BacklogQuotaManager {
                     .attr("target", target)
                     .log("target backlog expire time is");
 
-            persistentTopic.getSubscriptions().forEach((__, subscription) ->
-                    subscription.getExpiryMonitor().expireMessages(target)
-            );
+            persistentTopic.getSubscriptions().forEach((name, subscription) -> {
+                if (!PersistentTopic.isCompactionSubscription(name)) {
+                    subscription.getExpiryMonitor().expireMessages(target);
+                }
+            });
         } else {
             // If disabled precise time based backlog quota check, will try to remove whole ledger from cursor's backlog
             long currentMillis = persistentTopic.getManagedLedger().getConfig().getClock().millis();
@@ -259,7 +285,7 @@ public class BacklogQuotaManager {
             boolean cursorAdvanced = false;
             try {
                 for (; ; ) {
-                    ManagedCursor slowestConsumer = mLedger.getSlowestConsumer();
+                    ManagedCursor slowestConsumer = slowestEvictableCursor(mLedger);
                     if (slowestConsumer == null) {
                         break;
                     }

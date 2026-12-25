@@ -130,6 +130,8 @@ import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.BacklogQuota;
+import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
@@ -256,6 +258,100 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
     private List<Message<byte[]>> receiveUntilMarker(Consumer<byte[]> consumer) throws PulsarClientException {
         return receiveUntilMarker(consumer, Schema.BYTES, "marker".getBytes());
+    }
+
+    @Test(timeOut = 30000)
+    public void testBacklogQuotaEvictionWhenOnlyCompactionExceedsLimit() throws Exception {
+        String topic = "persistent://my-tenant/my-ns/quota-" + UUID.randomUUID();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        producer.newMessage().key("key").value("old").send();
+        triggerAndWaitCompaction(topic);
+        var original = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        var cursor = original.getSubscription(COMPACTION_SUBSCRIPTION).getCursor();
+        var before = cursor.getMarkDeletedPosition();
+        for (int i = 0; i < 8; i++) {
+            producer.newMessage().key("key").value("x".repeat(1024)).send();
+        }
+        admin.topics().createSubscription(topic, "regular", MessageId.latest);
+        var regular = original.getSubscription("regular").getCursor();
+        var start = regular.getMarkDeletedPosition();
+        producer.newMessage().key("one").value("1").send();
+        producer.newMessage().key("two").value("2").send();
+
+        var quota = BacklogQuota.builder().limitSize(3000)
+                .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build();
+        var persistentTopic = Mockito.spy(original);
+        Mockito.doReturn(quota).when(persistentTopic).getBacklogQuota(BacklogQuotaType.destination_storage);
+        pulsar.getBrokerService().getBacklogQuotaManager().handleExceededBacklogQuota(
+                persistentTopic, BacklogQuotaType.destination_storage, false);
+        Awaitility.await().until(() -> cursor.getMarkDeletedPosition().compareTo(before) > 0);
+        assertEquals(regular.getMarkDeletedPosition(), start);
+    }
+
+    @DataProvider
+    public Object[][] quotaChecks() {
+        return new Object[][]{
+                {BacklogQuotaType.destination_storage, false},
+                {BacklogQuotaType.message_age, false},
+                {BacklogQuotaType.message_age, true}
+        };
+    }
+
+    @Test(dataProvider = "quotaChecks", timeOut = 30000)
+    public void testBacklogQuotaEviction(BacklogQuotaType type, boolean precise) throws Exception {
+        String topic = "persistent://my-tenant/my-ns/quota-" + UUID.randomUUID();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        var original = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        var ml = original.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        producer.newMessage().key("updated").value("old").send();
+        producer.newMessage().key("deleted").value("old").send();
+        triggerAndWaitCompaction(topic);
+        var cursor = original.getSubscription(COMPACTION_SUBSCRIPTION).getCursor();
+        var before = cursor.getMarkDeletedPosition();
+        admin.topics().createSubscription(topic, "regular", MessageId.latest);
+        var regular = original.getSubscription("regular").getCursor();
+        var start = regular.getMarkDeletedPosition();
+        producer.newMessage().key("updated").value("new").send();
+        producer.newMessage().key("deleted").value(null).send();
+        String value = "x".repeat(1024);
+        for (int i = 0; i < 6; i++) {
+            producer.newMessage().key("other").value(value).send();
+        }
+        if (type == BacklogQuotaType.message_age) {
+            TimeUnit.SECONDS.sleep(3);
+        }
+        producer.newMessage().key("fresh").value("fresh").send();
+
+        var quota = BacklogQuota.builder().limitSize(2000).limitTime(2)
+                .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build();
+        var persistentTopic = Mockito.spy(original);
+        Mockito.doReturn(quota).when(persistentTopic).getBacklogQuota(type);
+        // Delay compaction so we can inspect both cursors after eviction.
+        Mockito.doReturn(CompletableFuture.completedFuture(null)).when(persistentTopic)
+                .triggerCompactionWithCheckHasMoreMessages();
+        pulsar.getBrokerService().getBacklogQuotaManager().handleExceededBacklogQuota(persistentTopic, type, precise);
+        Awaitility.await().until(() -> regular.getMarkDeletedPosition().compareTo(start) > 0);
+        var after = cursor.getMarkDeletedPosition();
+
+        var trimmed = new CompletableFuture<Void>();
+        ml.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get();
+        triggerAndWaitCompaction(topic);
+        @Cleanup Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                .startMessageId(MessageId.earliest).readCompacted(true).create();
+        Map<String, String> actual = new HashMap<>();
+        while (reader.hasMessageAvailable()) {
+            var message = reader.readNext(5, TimeUnit.SECONDS);
+            actual.put(message.getKey(), message.getValue());
+        }
+        assertEquals(actual, Map.of("updated", "new", "other", value, "fresh", "fresh"));
+        assertEquals(after, before);
+        assertTrue(regular.hasMoreEntries());
+        Mockito.verify(persistentTopic).triggerCompactionWithCheckHasMoreMessages();
     }
 
     @Test
