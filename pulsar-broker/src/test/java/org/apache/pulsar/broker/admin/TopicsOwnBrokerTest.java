@@ -32,6 +32,10 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -39,6 +43,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.auth.MockAuthenticationProvider;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationDataHttps;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -53,11 +59,13 @@ import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.schema.StringSchema;
 import org.apache.pulsar.common.naming.TopicDomain;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.ProducerAcks;
 import org.apache.pulsar.websocket.data.ProducerMessages;
+import org.assertj.core.api.SoftAssertions;
 import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -102,6 +110,53 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
     @AfterMethod
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test
+    public void testProduceWithMissingNamespaceOrTopic() throws Exception {
+        String namespace = testTenant + "/" + testNamespace;
+        admin.namespaces().setAutoTopicCreation(namespace,
+                AutoTopicCreationOverride.builder().allowAutoTopicCreation(false).build());
+
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            SoftAssertions softly = new SoftAssertions();
+            assertProduceNotFound(softly, client, pulsar, namespace + "-missing/" + testTopicName,
+                    "Namespace not found");
+            assertProduceNotFound(softly, client, pulsar, namespace + "/" + testTopicName, "not found");
+            softly.assertAll();
+        }
+    }
+
+    @Test
+    public void testProduceWithMissingTenantDuringAuthorization() throws Exception {
+        ServiceConfiguration authConf = getDefaultConf();
+        authConf.setAuthenticationEnabled(true);
+        authConf.setAuthorizationEnabled(true);
+        authConf.setAuthenticationProviders(Set.of(MockAuthenticationProvider.class.getName()));
+        try (PulsarTestContext context = createAdditionalPulsarTestContext(authConf);
+                HttpClient client = HttpClient.newHttpClient()) {
+            SoftAssertions softly = new SoftAssertions();
+            assertProduceNotFound(softly, client, context.getPulsarService(),
+                    testTenant + "-missing/" + testNamespace + "/" + testTopicName, "Tenant does not exist");
+            softly.assertAll();
+        }
+    }
+
+    private static void assertProduceNotFound(SoftAssertions softly, HttpClient client, PulsarService broker,
+                                              String topicPath, String reason) throws Exception {
+        for (TopicDomain domain : List.of(TopicDomain.persistent, TopicDomain.non_persistent)) {
+            for (String suffix : List.of("", "/partitions/0")) {
+                URI uri = URI.create(broker.getWebServiceAddress() + "/topics/" + domain + "/" + topicPath + suffix);
+                HttpRequest request = HttpRequest.newBuilder(uri)
+                        .header("Content-Type", "application/json")
+                        .header("mockuser", "pass.pass")
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"messages\":[{\"payload\":\"aGVsbG8=\"}]}"))
+                        .build();
+                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                softly.assertThat(response.statusCode()).as("POST %s: %s", uri, response.body()).isEqualTo(404);
+                softly.assertThat(response.body()).as("POST %s response", uri).contains(reason);
+            }
+        }
     }
 
     @Test
