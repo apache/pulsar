@@ -376,9 +376,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean delayedDeliveryEnabled = true;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
-            Class name of the factory that implements the delayed deliver tracker.
-            If value is "org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory", \
-            will create bucket based delayed message index tracker.
+            Class name of the delayed delivery tracker factory.
+            The org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory uses buckets
+            only for durable subscriptions. Non-durable subscriptions keep the entire delayed message
+            index in memory, so a large backlog can increase broker heap usage.
             """)
     private String delayedDeliveryTrackerFactoryClassName = "org.apache.pulsar.broker.delayed"
             + ".InMemoryDelayedDeliveryTrackerFactory";
