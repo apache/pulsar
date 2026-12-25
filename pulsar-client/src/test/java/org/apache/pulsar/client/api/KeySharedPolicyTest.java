@@ -18,7 +18,10 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import java.util.List;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class KeySharedPolicyTest {
@@ -38,25 +41,27 @@ public class KeySharedPolicyTest {
         KeySharedPolicy.KeySharedPolicySticky policy = KeySharedPolicy.stickyHashRange();
         Assert.assertEquals(2 << 15, policy.getHashRangeTotal());
 
-        policy.ranges(Range.of(0, 1), Range.of(1, 2));
+        policy.ranges(Range.of(0, 0), Range.of(1, policy.getHashRangeTotal() - 1));
+        policy.validate();
         Assert.assertEquals(policy.getRanges().size(), 2);
     }
 
-    @Test
-    public void testExclusiveHashRangeInvalid() {
+    @DataProvider
+    public Object[][] invalidHashRanges() {
+        return new Object[][] {
+                {List.of()},
+                {List.of(Range.of(0, 9), Range.of(0, 5))},
+                {List.of(Range.of(0, 1), Range.of(1, 2))},
+                {List.of(Range.of(-1, 0))},
+                {List.of(Range.of(0, KeySharedPolicy.DEFAULT_HASH_RANGE_SIZE))}
+        };
+    }
 
-        KeySharedPolicy.KeySharedPolicySticky policy = KeySharedPolicy.stickyHashRange();
-        try {
-            policy.validate();
-            Assert.fail("should be failed");
-        } catch (IllegalArgumentException ignore) {
-        }
-
-        policy.ranges(Range.of(0, 9), Range.of(0, 5));
-        try {
-            policy.validate();
-            Assert.fail("should be failed");
-        } catch (IllegalArgumentException ignore) {
-        }
+    @Test(dataProvider = "invalidHashRanges")
+    public void testExclusiveHashRangeInvalid(List<Range> ranges) {
+        KeySharedPolicy policy = KeySharedPolicy.stickyHashRange().ranges(ranges);
+        assertThatThrownBy(policy::validate)
+                .as("Invalid sticky hash ranges %s", ranges)
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

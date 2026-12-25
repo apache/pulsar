@@ -483,6 +483,9 @@ public class FunctionConfigUtils {
         if (functionDetails.getSource().isSkipToLatest()) {
             functionConfig.setSkipToLatest(true);
         }
+        if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
+            functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
+        }
         if (functionDetails.getSource().getTimeoutMs() != 0) {
             functionConfig.setTimeoutMs(functionDetails.getSource().getTimeoutMs());
         }
@@ -494,6 +497,9 @@ public class FunctionConfigUtils {
         }
         if (!isEmpty(functionDetails.getSink().getSchemaType())) {
             functionConfig.setOutputSchemaType(functionDetails.getSink().getSchemaType());
+        }
+        if (!isEmpty(functionDetails.getSink().getTypeClassName())) {
+            functionConfig.setOutputTypeClassName(functionDetails.getSink().getTypeClassName());
         }
         functionConfig.setProducerConfig(
                 convertProducerSpecToProducerConfig(functionDetails.getSink().getProducerSpec()));
@@ -1079,8 +1085,8 @@ public class FunctionConfigUtils {
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, schemaType) ->
-                    inputSpecs.merge(topicName, ConsumerConfig.builder().schemaType(schemaType).build(),
+            newConfig.getCustomSchemaInputs().forEach((topicName, conf) ->
+                    inputSpecs.merge(topicName, parseCustomSchemaInput(topicName, conf),
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (!inputSpecs.isEmpty()) {
@@ -1105,6 +1111,15 @@ public class FunctionConfigUtils {
         if (!StringUtils.isEmpty(newConfig.getOutputSchemaType()) && !newConfig.getOutputSchemaType()
                 .equals(existingConfig.getOutputSchemaType())) {
             throw new IllegalArgumentException("Output Schema mismatch");
+        }
+        // The types of a Java function always come from its package, as at registration.
+        if (existingConfig.getRuntime() != FunctionConfig.Runtime.JAVA) {
+            if (!StringUtils.isEmpty(newConfig.getInputTypeClassName())) {
+                mergedConfig.setInputTypeClassName(newConfig.getInputTypeClassName());
+            }
+            if (!StringUtils.isEmpty(newConfig.getOutputTypeClassName())) {
+                mergedConfig.setOutputTypeClassName(newConfig.getOutputTypeClassName());
+            }
         }
         if (!StringUtils.isEmpty(newConfig.getLogTopic())) {
             mergedConfig.setLogTopic(newConfig.getLogTopic());
@@ -1136,8 +1151,11 @@ public class FunctionConfigUtils {
         if (newConfig.getRuntime() != null && !newConfig.getRuntime().equals(existingConfig.getRuntime())) {
             throw new IllegalArgumentException("Runtime cannot be altered");
         }
+        // inferMissingArguments always stores autoAck as false for a windowed function, whatever it is set to, because
+        // the windowing framework does the acknowledging. Another value changes nothing, so keep the existing one.
         @SuppressWarnings("deprecation")
-        boolean autoAckChanged = newConfig.getAutoAck() != null
+        boolean autoAckChanged = existingConfig.getWindowConfig() == null
+                && newConfig.getAutoAck() != null
                 && !newConfig.getAutoAck().equals(existingConfig.getAutoAck());
         if (autoAckChanged) {
             throw new IllegalArgumentException("AutoAck cannot be altered");
@@ -1186,6 +1204,39 @@ public class FunctionConfigUtils {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    /**
+     * Parses a custom schema input of an update: either the JSON-encoded {@link ConsumerConfig} that registration
+     * takes, or a plain schema type or class name.
+     */
+    private static ConsumerConfig parseCustomSchemaInput(String topicName, String conf) {
+        String value = StringUtils.trimToEmpty(conf);
+        if (!value.startsWith("{") && !value.startsWith("\"")) {
+            return ConsumerConfig.builder().schemaType(conf).isRegexPattern(false).build();
+        }
+        ConsumerConfig parsed;
+        try {
+            parsed = OBJECT_MAPPER.readValue(value, ConsumerConfig.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info", topicName), e);
+        }
+        // Registration rejects a missing schema type too, but accepts an empty one
+        if (parsed.getSchemaType() == null) {
+            throw new IllegalArgumentException(
+                    String.format("Topic %s has an incorrect schema Info: schemaType is missing", topicName));
+        }
+        // Keep only the settings that registration takes from a custom schema input
+        ConsumerConfig consumerConfig =
+                ConsumerConfig.builder().schemaType(parsed.getSchemaType()).isRegexPattern(false).build();
+        if (parsed.getSchemaProperties() != null) {
+            consumerConfig.setSchemaProperties(parsed.getSchemaProperties());
+        }
+        if (parsed.getConsumerProperties() != null) {
+            consumerConfig.setConsumerProperties(parsed.getConsumerProperties());
+        }
+        return consumerConfig;
     }
 
     private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {
