@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.resourcegroup;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -30,7 +31,11 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import lombok.Cleanup;
+import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
@@ -108,10 +113,13 @@ public class ResourceGroupNamespaceConfigListenerTest {
         verify(rgService, timeout(TIMEOUT_MS)).registerNameSpace(RESOURCE_GROUP, HEALTHY_NAMESPACE);
         verify(rgService, timeout(TIMEOUT_MS)).registerNameSpace(RESOURCE_GROUP, FAILING_NAMESPACE);
         assertThat(logAppender.getEvents())
-                .as("each failed check is logged with the name of the namespace")
-                .filteredOn(event -> event.getThrown() != null)
-                .extracting(event -> event.getContextData().<Object>getValue("namespace").toString())
-                .containsExactly(FAILING_NAMESPACE.toString(), FAILING_NAMESPACE.toString());
+                .as("each failed check is logged with the name of the namespace, only the first with a stack trace")
+                .filteredOn(event -> event.getLevel() == Level.WARN
+                        && ResourceGroupNamespaceConfigListener.class.getName().equals(event.getLoggerName()))
+                .extracting(event -> event.getContextData().<Object>getValue("namespace").toString(),
+                        event -> event.getThrown() != null)
+                .containsExactly(tuple(FAILING_NAMESPACE.toString(), true),
+                        tuple(FAILING_NAMESPACE.toString(), false));
     }
 
     @Test
@@ -132,17 +140,38 @@ public class ResourceGroupNamespaceConfigListenerTest {
 
     @Test
     public void testPendingRetryDoesNothingAfterClose() throws Exception {
-        ScheduledExecutorService executor = mockExecutor();
+        ScheduledFuture<?> scheduledRetry = mock(ScheduledFuture.class);
+        ScheduledExecutorService executor = mockExecutor(() -> scheduledRetry);
         failExistsChecks(1);
         ResourceGroupNamespaceConfigListener listener = newListener();
         Runnable retry = getOnlyScheduledRetry(executor);
 
         listener.close();
+        // A retry that stays in the executor would delay the shutdown of the broker
+        verify(scheduledRetry, timeout(TIMEOUT_MS).atLeastOnce()).cancel(false);
+        // The retry may already be running when it is cancelled
         retry.run();
 
         // The only check is the one that failed before the listener was closed
         verify(namespaceResources).namespaceExistsAsync(FAILING_NAMESPACE);
         verify(rgService, never()).registerNameSpace(RESOURCE_GROUP, FAILING_NAMESPACE);
+    }
+
+    @Test
+    public void testRetryScheduledDuringCloseIsCancelled() throws Exception {
+        AtomicReference<ResourceGroupNamespaceConfigListener> listener = new AtomicReference<>();
+        ScheduledFuture<?> scheduledRetry = mock(ScheduledFuture.class);
+        // close() runs before the retry is recorded as pending, so it can't cancel it
+        mockExecutor(() -> {
+            listener.get().close();
+            return scheduledRetry;
+        });
+        listener.set(newListener());
+
+        failExistsChecks(1);
+        listener.get().reloadAllNamespaceResourceGroups();
+
+        verify(scheduledRetry, timeout(TIMEOUT_MS)).cancel(false);
     }
 
     private ResourceGroupNamespaceConfigListener newListener() {
@@ -157,13 +186,18 @@ public class ResourceGroupNamespaceConfigListenerTest {
         }
     }
 
-    // Runs tasks directly, but only records the scheduled ones, so that a test decides when a retry runs
     private ScheduledExecutorService mockExecutor() {
+        return mockExecutor(() -> mock(ScheduledFuture.class));
+    }
+
+    // Runs tasks directly, but only records the scheduled ones, so that a test decides when a retry runs
+    private ScheduledExecutorService mockExecutor(Supplier<ScheduledFuture<?>> schedule) {
         ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
         doAnswer(invocation -> {
             invocation.getArgument(0, Runnable.class).run();
             return null;
         }).when(executor).execute(any());
+        doAnswer(invocation -> schedule.get()).when(executor).schedule(any(Runnable.class), anyLong(), any());
         doReturn(executor).when(pulsarService).getExecutor();
         return executor;
     }
