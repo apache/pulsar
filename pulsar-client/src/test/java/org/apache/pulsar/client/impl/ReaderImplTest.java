@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.AssertJUnit.assertFalse;
@@ -30,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
@@ -90,6 +92,14 @@ public class ReaderImplTest {
 
         // then
         assertFalse(reader.getConsumer().hasNextPendingReceive());
+    }
+
+    @Test
+    public void testReaderKeyHashRangeUpperBound() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.keyHashRange(Range.of(0, 65535));
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.keyHashRange(Range.of(0, 65536)));
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.keyHashRange(Range.of(65536, 65536)));
     }
 
     @Test
