@@ -803,17 +803,14 @@ public class FunctionRuntimeManager implements AutoCloseable {
                     if (assignment.getWorkerId().equals(this.workerConfig.getWorkerId())) {
                         FunctionRuntimeInfo newFunctionRuntimeInfo = new FunctionRuntimeInfo();
                         newFunctionRuntimeInfo.setFunctionInstance(assignment.getInstance());
-                        RuntimeSpawner runtimeSpawner = functionActioner.getRuntimeSpawner(
-                                assignment.getInstance(),
-                                assignment.getInstance().getFunctionMetaData().getPackageLocation().getPackagePath(),
-                                assignment
-                                        .getInstance()
-                                        .getFunctionMetaData()
-                                        .getTransformFunctionPackageLocation()
-                                        .getPackagePath());
-                        // re-initialize if necessary
-                        runtimeSpawner.getRuntime().reinitialize();
-                        newFunctionRuntimeInfo.setRuntimeSpawner(runtimeSpawner);
+                        if (needsStart(assignment)) {
+                            FunctionMetaData metadata = assignment.getInstance().getFunctionMetaData();
+                            RuntimeSpawner runtimeSpawner = functionActioner.getRuntimeSpawner(
+                                    assignment.getInstance(), metadata.getPackageLocation().getPackagePath(),
+                                    metadata.getTransformFunctionPackageLocation().getPackagePath());
+                            runtimeSpawner.getRuntime().reinitialize();
+                            newFunctionRuntimeInfo.setRuntimeSpawner(runtimeSpawner);
+                        }
 
                         this.functionRuntimeInfos.put(fullyQualifiedInstanceId, newFunctionRuntimeInfo);
                     } else {

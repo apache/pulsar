@@ -1021,6 +1021,23 @@ public class FunctionRuntimeManagerTest {
             softly.assertThat(catchThrowable(() -> manager.getFunctionStats("tenant", "ns", "fn", null)))
                     .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
             softly.assertAll();
+
+            // A rebalance can transfer an intentionally stopped function without changing its metadata.
+            FunctionMetaData stopped = createFunctionMetaData("tenant", "ns", "stopped");
+            stopped.getFunctionDetails().setParallelism(1);
+            stopped.putInstanceStates(0, FunctionState.STOPPED);
+            stopped.setPackageLocation().setPackagePath("pkg");
+            stopped.setTransformFunctionPackageLocation().setPackagePath("transform");
+            FunctionActioner actioner = mock(FunctionActioner.class);
+            when(actioner.getRuntimeSpawner(any(), anyString(), anyString())).thenReturn(spawner);
+            manager.setFunctionActioner(actioner);
+            manager.processAssignment(createAssignment("worker-2", stopped, -1));
+            manager.processAssignment(createAssignment(config.getWorkerId(), stopped, -1));
+
+            assertEquals(manager.getFunctionInstanceStats("tenant", "ns", "stopped", 0, null).getReceivedTotal(), 0L);
+            assertEquals(manager.getFunctionStats("tenant", "ns", "stopped", null).getInstances().size(), 1);
+            assertEquals(new WorkerImpl(() -> worker).getFunctionsMetrics(null).get(0).getName(),
+                    "tenant/ns/stopped:0");
         }
     }
 
