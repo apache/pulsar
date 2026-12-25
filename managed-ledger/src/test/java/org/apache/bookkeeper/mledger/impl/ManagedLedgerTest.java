@@ -51,6 +51,7 @@ import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.reflect.Field;
 import java.nio.ReadOnlyBufferException;
@@ -3755,6 +3756,38 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertThat(ledger.currentLedgerTimeoutTriggered).isFalse();
         assertThat(ledger.pendingAddEntries).isEmpty();
         assertThat(ledger.currentLedger).isSameAs(spyLedger);
+    }
+
+    /**
+     * An add that waits for a new ledger has not been sent to BookKeeper yet, so the add timeout check must skip it.
+     */
+    @Test(timeOut = 30000)
+    public void testAddTimeoutCheckSkipsAddWaitingForLedger() throws Exception {
+        ManagedLedgerConfig config = new ManagedLedgerConfig()
+                .setMaxEntriesPerLedger(1)
+                .setAddEntryTimeoutSeconds(30);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("add_timeout_check_waiting_add", config);
+        CollectCtxAddEntryCallback callback = new CollectCtxAddEntryCallback();
+
+        // The first add fills the ledger. Hold the close of that ledger, so that the second add has to wait.
+        CompletableFuture<Void> ledgerClose = bkc.promiseAfter(1);
+        ledger.asyncAddEntry("entry-1".getBytes(UTF_8), callback, 1);
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.ClosingLedger);
+            assertThat(ledger.pendingAddEntries).isEmpty();
+        });
+        // Create the second add on this thread. On the managed ledger executor it could reuse the first one.
+        OpAddEntry waitingAdd = OpAddEntry.createNoRetainBuffer(ledger,
+                Unpooled.wrappedBuffer("entry-2".getBytes(UTF_8)), callback, 2, ledger.currentLedgerTimeoutTriggered);
+        ledger.internalAsyncAddEntry(waitingAdd);
+        assertThat(ledger.pendingAddEntries).containsExactly(waitingAdd);
+
+        ledger.scheduleAddTimeoutCheck();
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.currentLedgerTimeoutTriggered).as("timeout of an add that waits for a ledger").isFalse();
+
+        ledgerClose.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(callback.addCompleteCtxList).containsExactly(1, 2));
     }
 
     private static class CollectCtxAddEntryCallback implements AddEntryCallback {
