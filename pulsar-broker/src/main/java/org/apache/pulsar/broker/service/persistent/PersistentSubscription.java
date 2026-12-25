@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursor
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -1126,6 +1127,23 @@ public class PersistentSubscription extends AbstractSubscription {
                 } else {
                     finalPosition = position.getNext();
                 }
+                // A search of the original ledgers cannot find messages retained only by compaction.
+                if (position == null && cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()
+                        && topic.getTopicCompactionService() != null) {
+                    var service = topic.getTopicCompactionService();
+                    FutureUtil.supplySafely(service::getLastMessagePosition).thenCompose(last ->
+                            last.ledgerId() >= 0 && last.publishTime() >= timestamp
+                                    ? service.findEntryByPublishTime(timestamp)
+                                    : CompletableFuture.completedFuture(finalPosition))
+                            .whenComplete((start, error) -> {
+                                if (error != null) {
+                                    failCursorReset(future, error);
+                                } else {
+                                    resetCursorInternal(start != null ? start : finalPosition, future, true);
+                                }
+                            });
+                    return;
+                }
                 CompletableFuture<Void> resetCursorFuture = resetCursorInternal(finalPosition, future, true);
                 FutureUtil.completeAfter(future, resetCursorFuture);
             }
@@ -1154,13 +1172,13 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,
-                                                        boolean alreadyFenced) {
+                                                        boolean byTimestamp) {
         final CompletableFuture<Void> disconnectFuture;
 
         // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
         // Publish reset admission atomically with the terminal non-durable cleanup check.
         synchronized (this) {
-            if (!alreadyFenced && (nonDurableCursorCleanupStarted
+            if (!byTimestamp && (nonDurableCursorCleanupStarted
                     || !IS_FENCED_UPDATER.compareAndSet(PersistentSubscription.this, FALSE, TRUE))) {
                 return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
             }
@@ -1228,6 +1246,9 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .attr("finalPosition", finalPosition)
                                     .log("Successfully reset subscription to position");
                             try {
+                                if (cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()) {
+                                    reader.setResetByTimestamp(byTimestamp);
+                                }
                                 pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                                 if (dispatcher != null) {
                                     dispatcher.cursorIsReset();

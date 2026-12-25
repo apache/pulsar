@@ -77,6 +77,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.util.Murmur3_32Hash;
+import org.apache.pulsar.compaction.PulsarCompactionServiceFactory;
 import org.apache.pulsar.schema.Schemas;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -209,6 +210,48 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     public void testReadMessageWithBatching() throws Exception {
         String topic = "persistent://my-property/my-ns/my-reader-topic-with-batching";
         testReadMessages(topic, true);
+    }
+
+    @DataProvider
+    public static Object[][] timeStarts() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    @Test(dataProvider = "timeStarts")
+    public void testCompactedTimeStart(boolean compact, boolean rollback) throws Exception {
+        String topic = "persistent://my-property/my-ns/time-start-" + compact + "-" + rollback;
+        admin.namespaces().setRetention("my-property/my-ns", new RetentionPolicies(-1, -1));
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        long old = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(5);
+        for (int i = 0; i < 3; i++) {
+            TypedMessageBuilderImpl<byte[]> message = (TypedMessageBuilderImpl<byte[]>) producer.newMessage()
+                    .key("k" + i).value(new byte[]{1});
+            message.getMetadataBuilder().setPublishTime(old).setProducerName(producer.getProducerName())
+                    .setSequenceId(i).setReplicatedFrom("us-west1");
+            message.send();
+        }
+        if (compact) {
+            ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor().compact(topic).get();
+        }
+        ReaderBuilder<byte[]> builder = pulsarClient.newReader().topic(topic).readCompacted(true);
+        @Cleanup
+        Reader<byte[]> reader = rollback ? builder.startMessageFromRollbackDuration(2, TimeUnit.HOURS).create()
+                : builder.startMessageId(MessageId.latest).create();
+        if (!rollback) {
+            reader.seek(System.currentTimeMillis());
+        }
+        boolean available = reader.hasMessageAvailable();
+        assertNull(reader.readNext(2, TimeUnit.SECONDS));
+        assertFalse(available);
+        MessageId fresh = producer.newMessage().key("fresh").value(new byte[]{2}).send();
+        assertTrue(reader.hasMessageAvailable());
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getMessageId(), fresh);
+        reader.seek(old);
+        assertTrue(reader.hasMessageAvailable());
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
+        reader.seek(MessageId.earliest);
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
     }
 
     @DataProvider

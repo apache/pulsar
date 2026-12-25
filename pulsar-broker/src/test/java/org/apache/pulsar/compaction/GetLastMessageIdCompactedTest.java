@@ -446,6 +446,31 @@ public class GetLastMessageIdCompactedTest extends SharedPulsarBaseTest {
         producer.close();
     }
 
+    @Test
+    public void testCompactedTimeStartAfterTrim() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<String> producer = createProducer(false, topic);
+        producer.newMessage().key("a").value("first").send();
+        long afterFirst = System.currentTimeMillis();
+        Awaitility.await().until(() -> System.currentTimeMillis() > afterFirst);
+        producer.newMessage().key("b").value("second").send();
+        triggerCompactionAndWait(topic);
+        triggerLedgerSwitch(topic);
+        clearAllTheLedgersOutdated(topic);
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                .startMessageId(MessageId.earliest).readCompacted(true).create();
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getValue(), "first");
+        long boundary = reader.readNext(2, TimeUnit.SECONDS).getPublishTime();
+        reader.seek(boundary);
+        assertTrue(reader.hasMessageAvailable());
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getValue(), "second");
+        reader.seek(MessageId.earliest);
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getValue(), "first");
+    }
+
     @Test(dataProvider = "enabledBatch")
     public void testReaderStuckWithCompaction(boolean enabledBatch) throws Exception {
         String topicName = newTopicName();
