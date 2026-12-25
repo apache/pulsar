@@ -915,106 +915,88 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
 
     @Override
     public CompletableFuture<Map<String, Set<AuthAction>>> getPermissionsAsync(TopicName topicName) {
-        return getPoliciesReadOnlyAsync().thenCompose(readonly -> {
-            if (readonly) {
-                log.debug("Policies are read-only. Broker cannot do read-write operations");
-                throw new IllegalStateException("policies are in readonly mode");
-            }
-            return pulsarResources.getNamespaceResources().getPoliciesAsync(topicName.getNamespaceObject())
-                    .thenApply(policies -> {
-                        if (!policies.isPresent()) {
-                            throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
-                        }
-                        Map<String, Set<AuthAction>> permissions = new HashMap<>();
-                        String topicUri = topicName.toString();
-                        AuthPolicies auth = policies.get().auth_policies;
-                        // First add namespace level permissions
-                        permissions.putAll(auth.getNamespaceAuthentication());
-                        // Then add topic level permissions
-                        if (auth.getTopicAuthentication().containsKey(topicUri)) {
-                            for (Map.Entry<String, Set<AuthAction>> entry :
-                                    auth.getTopicAuthentication().get(topicUri).entrySet()) {
-                                String role = entry.getKey();
-                                Set<AuthAction> topicPermissions = entry.getValue();
+        return pulsarResources.getNamespaceResources().getPoliciesAsync(topicName.getNamespaceObject())
+                .thenApply(policies -> {
+                    if (!policies.isPresent()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                    }
+                    Map<String, Set<AuthAction>> permissions = new HashMap<>();
+                    String topicUri = topicName.toString();
+                    AuthPolicies auth = policies.get().auth_policies;
+                    // First add namespace level permissions
+                    permissions.putAll(auth.getNamespaceAuthentication());
+                    // Then add topic level permissions
+                    if (auth.getTopicAuthentication().containsKey(topicUri)) {
+                        for (Map.Entry<String, Set<AuthAction>> entry :
+                                auth.getTopicAuthentication().get(topicUri).entrySet()) {
+                            String role = entry.getKey();
+                            Set<AuthAction> topicPermissions = entry.getValue();
 
-                                if (!permissions.containsKey(role)) {
-                                    permissions.put(role, topicPermissions);
-                                } else {
-                                    // Do the union between namespace and topic level
-                                    Set<AuthAction> union = Sets.union(permissions.get(role), topicPermissions);
-                                    permissions.put(role, union);
-                                }
+                            if (!permissions.containsKey(role)) {
+                                permissions.put(role, topicPermissions);
+                            } else {
+                                // Do the union between namespace and topic level
+                                Set<AuthAction> union = Sets.union(permissions.get(role), topicPermissions);
+                                permissions.put(role, union);
                             }
                         }
-                        return permissions;
-                    }).whenComplete((__, ex) -> {
-                        if (ex != null) {
-                            log.error()
-                                    .attr("topic", topicName)
-                                    .exception(ex)
-                                    .log("Failed to get permissions on topic");
-                        } else {
-                            log.info().attr("topic", topicName).log("Successfully get permissions on topic");
-                        }
-                    });
-        });
+                    }
+                    return permissions;
+                }).whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exception(ex)
+                                .log("Failed to get permissions on topic");
+                    } else {
+                        log.info().attr("topic", topicName).log("Successfully get permissions on topic");
+                    }
+                });
     }
 
     @Override
     public CompletableFuture<Map<String, Set<String>>> getSubscriptionPermissionsAsync(NamespaceName namespaceName) {
-        return getPoliciesReadOnlyAsync().thenCompose(readonly -> {
-            if (readonly) {
-                log.debug("Policies are read-only. Broker cannot do read-write operations");
-                throw new IllegalStateException("policies are in readonly mode");
-            }
-            return pulsarResources.getNamespaceResources().getPoliciesAsync(namespaceName)
-                    .thenApply(policies -> {
-                        if (!policies.isPresent()) {
-                            throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
-                        }
+        return pulsarResources.getNamespaceResources().getPoliciesAsync(namespaceName)
+                .thenApply(policies -> {
+                    if (!policies.isPresent()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                    }
 
-                        return policies.get().auth_policies.getSubscriptionAuthentication();
-                    }).whenComplete((__, ex) -> {
-                        if (ex != null) {
-                            log.error()
-                                    .attr("namespace", namespaceName)
-                                    .exception(ex)
-                                    .log("Failed to get subscription permissions on namespace");
-                        } else {
-                            log.info()
-                                    .attr("namespaceName", namespaceName)
-                                    .log("Successfully get subscription permissions on namespaceName");
-                        }
-                    });
-        });
+                    return policies.get().auth_policies.getSubscriptionAuthentication();
+                }).whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get subscription permissions on namespace");
+                    } else {
+                        log.info()
+                                .attr("namespaceName", namespaceName)
+                                .log("Successfully get subscription permissions on namespaceName");
+                    }
+                });
     }
 
     @Override
     public CompletableFuture<Map<String, Set<AuthAction>>> getPermissionsAsync(NamespaceName namespaceName) {
-        return getPoliciesReadOnlyAsync().thenCompose(readonly -> {
-            if (readonly) {
-                log.debug("Policies are read-only. Broker cannot do read-write operations");
-                throw new IllegalStateException("policies are in readonly mode");
-            }
-            return pulsarResources.getNamespaceResources().getPoliciesAsync(namespaceName)
-                    .thenApply(policies -> {
-                        if (!policies.isPresent()) {
-                            throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
-                        }
-                        return policies.get().auth_policies.getNamespaceAuthentication();
-                    }).whenComplete((__, ex) -> {
-                        if (ex != null) {
-                            log.error()
-                                    .attr("namespaceName", namespaceName)
-                                    .exception(ex)
-                                    .log("Failed to get permissions on namespaceName");
-                        } else {
-                            log.info()
-                                    .attr("namespaceName", namespaceName)
-                                    .log("Successfully get permissions on namespaceName");
-                        }
-                    });
-        });
+        return pulsarResources.getNamespaceResources().getPoliciesAsync(namespaceName)
+                .thenApply(policies -> {
+                    if (!policies.isPresent()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                    }
+                    return policies.get().auth_policies.getNamespaceAuthentication();
+                }).whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.error()
+                                .attr("namespaceName", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get permissions on namespaceName");
+                    } else {
+                        log.info()
+                                .attr("namespaceName", namespaceName)
+                                .log("Successfully get permissions on namespaceName");
+                    }
+                });
     }
 
     @Override

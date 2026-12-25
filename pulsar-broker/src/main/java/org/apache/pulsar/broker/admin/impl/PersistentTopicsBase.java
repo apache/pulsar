@@ -1545,7 +1545,18 @@ public class PersistentTopicsBase extends AdminResource {
                                         }
                                     });
                                 }).thenAccept(unused3 -> resumeAsyncResponse(asyncResponse,
-                                                subscriptions, subscriptionFutures));
+                                                subscriptions, subscriptionFutures))
+                                .exceptionally(ex -> {
+                                    // If the exception is not redirect exception we need to log it.
+                                    if (isNot307And4xxException(ex)) {
+                                        log.error()
+                                                .attr("topic", topicName)
+                                                .exception(ex)
+                                                .log("Failed to get list of subscriptions");
+                                    }
+                                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                                    return null;
+                                });
                             } else {
                                 for (int i = 0; i < partitionMetadata.partitions; i++) {
                                     CompletableFuture<List<String>> subscriptionsAsync = pulsar()
@@ -1934,6 +1945,7 @@ public class PersistentTopicsBase extends AdminResource {
 
             FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
                 CompletableFuture<PersistentTopicInternalStats> statFuture = null;
+                Throwable failure = null;
                 for (int i = 0; i < topicStatsFutureList.size(); i++) {
                     statFuture = topicStatsFutureList.get(i);
                     if (statFuture.isDone() && !statFuture.isCompletedExceptionally()) {
@@ -1943,10 +1955,25 @@ public class PersistentTopicsBase extends AdminResource {
                             asyncResponse.resume(new RestException(e));
                             return null;
                         }
+                    } else if (failure == null) {
+                        // A 404 only means that the partition has not been created yet.
+                        failure = FutureUtil.getException(statFuture)
+                                .filter(ex -> !(ex instanceof NotFoundException))
+                                .orElse(null);
                     }
                 }
-                asyncResponse.resume(!stats.partitions.isEmpty() ? stats
-                        : new RestException(Status.NOT_FOUND, "Internal topics have not been generated yet"));
+                if (!stats.partitions.isEmpty()) {
+                    asyncResponse.resume(stats);
+                } else if (failure == null) {
+                    asyncResponse.resume(new RestException(Status.NOT_FOUND,
+                            "Internal topics have not been generated yet"));
+                } else {
+                    log.error()
+                            .attr("topic", topicName)
+                            .exception(failure)
+                            .log("Failed to get partitioned internal stats");
+                    resumeAsyncResponseExceptionally(asyncResponse, failure);
+                }
                 return null;
             });
         }).exceptionally(ex -> {
@@ -1989,7 +2016,14 @@ public class PersistentTopicsBase extends AdminResource {
 
                         return FutureUtil.waitForAll(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = FutureUtil.unwrapCompletionException(exception);
+                                // A 404 only tells that one partition doesn't have the subscription. It must not hide
+                                // the failure of another partition, which can still have it.
+                                Throwable t = futures.stream()
+                                        .flatMap(future -> FutureUtil.getException(future).stream())
+                                        .map(FutureUtil::unwrapCompletionException)
+                                        .filter(e -> !(e instanceof NotFoundException))
+                                        .findFirst()
+                                        .orElseGet(() -> FutureUtil.unwrapCompletionException(exception));
                                 if (t instanceof NotFoundException) {
                                     throw new RestException(Status.NOT_FOUND,
                                             "Subscription not found");
@@ -2710,7 +2744,7 @@ public class PersistentTopicsBase extends AdminResource {
                             if (numPartitions > 0) {
                                 final CompletableFuture<Void> future = new CompletableFuture<>();
                                 final AtomicInteger count = new AtomicInteger(numPartitions);
-                                final AtomicInteger failureCount = new AtomicInteger(0);
+                                final AtomicInteger conflictCount = new AtomicInteger(0);
                                 final AtomicReference<Throwable> partitionException = new AtomicReference<>();
 
                                 // Create the subscription on each partition
@@ -2725,9 +2759,8 @@ public class PersistentTopicsBase extends AdminResource {
                                                         // fail the operation on unknown exception or
                                                         // if all the partitioned failed due to
                                                         // subscription-already-exist
-                                                        if (failureCount.incrementAndGet() == numPartitions
-                                                                || !(ex instanceof PulsarAdminException
-                                                                        .ConflictException)) {
+                                                        if (!(ex instanceof PulsarAdminException.ConflictException)
+                                                                || conflictCount.incrementAndGet() == numPartitions) {
                                                             partitionException.set(ex);
                                                         }
                                                     }

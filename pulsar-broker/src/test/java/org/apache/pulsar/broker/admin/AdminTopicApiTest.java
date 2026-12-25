@@ -272,6 +272,19 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testGetPartitionedInternalStatsWhenAllPartitionsAreMissing() throws Exception {
+        String topic = newTopicName();
+        getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
+                .createPartitionedTopicAsync(TopicName.get(topic), new PartitionedTopicMetadata(2))
+                .get(5, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> admin.topics().getPartitionedInternalStats(topic))
+                .as("internal stats of a partitioned topic without any partition must fail with HTTP 404")
+                .isInstanceOf(PulsarAdminException.NotFoundException.class)
+                .hasMessage("Internal topics have not been generated yet");
+    }
+
+    @Test
     public void testGetLastMessageIdForDeletedPartition() throws Exception {
         String topic = newTopicName();
         String partition = TopicName.get(topic).getPartition(0).toString();
