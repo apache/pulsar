@@ -97,7 +97,10 @@ public class ClientBuilderImpl implements ClientBuilder {
     public ClientBuilder loadConf(Map<String, Object> config) {
         // PIP-478: reject a stale, removed PIP-337 sslFactoryPlugin key with an actionable message.
         ConfigurationDataUtils.rejectRemovedPip337TlsFactoryKeys(config);
-        conf = ConfigurationDataUtils.updateData(config, conf.clone());
+        ClientConfigurationData updated = ConfigurationDataUtils.updateData(config, conf.clone());
+        checkConnectionTimeout(updated.getConnectionTimeoutMs(), TimeUnit.MILLISECONDS);
+        checkStartingBackoffInterval(updated.getInitialBackoffIntervalNanos());
+        conf = updated;
         // The authentication set on the builder is kept, unless the map changes the properties it is created from
         if (ConfigurationDataUtils.containsAuthenticationKeys(config)) {
             conf.setAuthentication(null);
@@ -397,14 +400,25 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder connectionTimeout(int duration, TimeUnit unit) {
+        checkConnectionTimeout(duration, unit);
         conf.setConnectionTimeoutMs((int) convertKeepingPositive(duration, unit, TimeUnit.MILLISECONDS));
         return this;
     }
 
+    private static void checkConnectionTimeout(int duration, TimeUnit unit) {
+        checkArgument(duration >= 0 && unit.toMillis(duration) <= Integer.MAX_VALUE,
+                "connectionTimeout must be between 0 and %s ms", Integer.MAX_VALUE);
+    }
+
     @Override
     public ClientBuilder startingBackoffInterval(long duration, TimeUnit unit) {
+        checkStartingBackoffInterval(duration);
         conf.setInitialBackoffIntervalNanos(unit.toNanos(duration));
         return this;
+    }
+
+    private static void checkStartingBackoffInterval(long duration) {
+        checkArgument(duration > 0, "startingBackoffInterval must be > 0");
     }
 
     @Override
