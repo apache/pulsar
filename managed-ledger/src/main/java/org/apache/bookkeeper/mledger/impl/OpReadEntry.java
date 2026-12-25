@@ -195,6 +195,10 @@ class OpReadEntry implements ReadEntriesCallback {
         }
     }
 
+    Position getNextReadPosition() {
+        return nextReadPosition;
+    }
+
     void updateReadPosition(Position newReadPosition) {
         nextReadPosition = newReadPosition;
         cursor.setReadPosition(nextReadPosition);
