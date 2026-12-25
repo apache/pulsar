@@ -71,6 +71,29 @@ public class PerformanceProducerEndOfRunTest {
         assertThat(producer.closesInterrupted).hasValue(0);
     }
 
+    @Test(timeOut = 30000)
+    public void failsAfterProducerCreationWhenTheMessageKeyModeIsInvalid() {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 10;
+        producer.arguments.messageKeyGenerationMode = "invalid";
+
+        assertThatThrownBy(producer::run).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("messageKeyGenerationMode");
+        assertThat(producer.sends).hasValue(0);
+        assertThat(producer.clientsClosed).hasValue(2);
+    }
+
+    @Test(timeOut = 30000)
+    public void ignoresWorkerInterruptEvenWhenTheExceptionLosesItsCause() throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 10;
+        producer.interruptDuringClientCreation = true;
+
+        producer.run();
+
+        assertThat(producer.sends).hasValue(0);
+    }
+
     private static long timeRun(FakeProducer producer) throws Exception {
         long start = System.nanoTime();
         producer.run();
@@ -86,6 +109,7 @@ public class PerformanceProducerEndOfRunTest {
         private final AtomicInteger clientsClosed = new AtomicInteger();
         private final AtomicInteger closesInterrupted = new AtomicInteger();
         private Throwable firstProducerFailure;
+        private boolean interruptDuringClientCreation;
 
         FakeProducer() {
             super(new PerformanceProducer());
@@ -96,6 +120,10 @@ public class PerformanceProducerEndOfRunTest {
 
         @Override
         protected Object createClient() {
+            if (interruptDuringClientCreation) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Client creation interrupted");
+            }
             return new Object();
         }
 
