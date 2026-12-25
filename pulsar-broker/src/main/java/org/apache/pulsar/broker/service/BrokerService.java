@@ -4640,7 +4640,7 @@ public class BrokerService implements Closeable {
      * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
      */
     private void updateRelativeToPublishRateDispatchRates() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (!(topic instanceof AbstractTopic abstractTopic)) {
                 return;
             }
