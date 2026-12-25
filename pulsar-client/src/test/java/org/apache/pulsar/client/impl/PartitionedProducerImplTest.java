@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -440,8 +441,8 @@ public class PartitionedProducerImplTest {
     /**
      * start() creates the producers of partitions 1..n-1 in a callback that runs when the creation future of the
      * first producer completes. When closeAsync() has already iterated the producers, a producer inserted by that
-     * callback is never closed and stays connected for the life of the client. Delay the creation of the first
-     * producer, close, then complete the creation: every partition producer must end closed.
+     * callback is never closed and stays connected for the life of the client. Close while the callback creates the
+     * second producer, before it is inserted: every partition producer must end closed.
      */
     @Test
     public void testPartitionProducersCreatedAfterCloseAsyncAreClosed() {
@@ -457,14 +458,16 @@ public class PartitionedProducerImplTest {
         assertEquals(producer.getProducers().size(), 1,
                 "only the first partition producer exists while its creation is pending");
 
-        producer.closeAsync();
-        assertEquals(producer.getState(), HandlerState.State.Closed);
-
-        // The creation of the first producer completes after the close pass, as it can when the create response
-        // is processed concurrently with the close: the callback must not leave the remaining partition
-        // producers open.
+        // The creation of the first producer completes, and the close runs concurrently with the callback
         ProducerImpl<byte[]> first = producer.getProducers().get(0);
+        doAnswer(invocation -> {
+            producer.closeAsync();
+            return new ProducerImpl<>(client, invocation.getArgument(0), invocation.getArgument(2),
+                    invocation.getArgument(5), invocation.getArgument(1), invocation.getArgument(3),
+                    invocation.getArgument(4), invocation.getArgument(6));
+        }).when(client).newProducerImpl(anyString(), eq(1), any(), any(), any(), any(), any());
         first.producerCreatedFuture().complete(first);
+        assertEquals(producer.getState(), HandlerState.State.Closed);
 
         // The late producer is closed and stays in the map, like every other closed partition producer: closeAsync()
         // sizes its counter with the map size, so removing it could leave the close future pending.

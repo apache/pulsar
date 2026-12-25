@@ -1411,7 +1411,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     // A parent retaining another child with this schema owns its eventual close.
-    synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
+    CompletableFuture<Void> closeAsync(boolean closeSchema) {
+        CompletableFuture<Void> closeFuture = closeInternal(closeSchema);
+        if (!subscribeFuture.isDone()) {
+            // Nothing else completes the subscribe future once the consumer has closed: the outcome of a subscribe
+            // that is still pending on the broker is ignored then. Outside the lock, since this runs the
+            // application's callbacks.
+            subscribeFuture.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                    String.format("The consumer which subscribes the topic %s with subscription name %s was closed "
+                            + "before it was created", topicName.toString(), subscription)));
+        }
+        return closeFuture;
+    }
+
+    private synchronized CompletableFuture<Void> closeInternal(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
         ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(3);

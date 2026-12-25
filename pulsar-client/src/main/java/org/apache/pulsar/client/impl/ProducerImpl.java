@@ -2506,9 +2506,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         if (keyGeneratorTask != null && !keyGeneratorTask.isCancelled()) {
             keyGeneratorTask.cancel(false);
         }
-        if (firstKeyLoad != null) {
-            // The creation of a producer that encrypts can wait for the key, or for a reconnection after it, and
-            // nothing else completes it once the producer has closed: fail it here, whatever stage it has reached.
+        if (!producerCreatedFuture.isDone()) {
+            // The creation can wait for the broker, for a reconnection or for the encryption key, and nothing else
+            // completes it once the producer has closed: fail it here, whatever stage it has reached.
             // A creation that has already completed, or already failed with its own cause, is not affected.
             producerCreatedFuture.completeExceptionally(new PulsarClientException.AlreadyClosedException(
                     String.format("The producer %s of the topic %s was closed before it was created",

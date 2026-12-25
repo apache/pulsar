@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -471,6 +472,55 @@ public class PulsarClientImplTest {
         } finally {
             client.close();
         }
+    }
+
+    @DataProvider
+    public Object[][] creations() {
+        return new Object[][]{{"producer"}, {"consumer"}, {"reader"}};
+    }
+
+    /**
+     * closeAsync() does not see a producer or consumer that is connecting but that the client has not registered yet.
+     * It must be closed all the same: otherwise its creation never completes.
+     */
+    @Test(dataProvider = "creations", timeOut = 30_000)
+    public void testCreationFailsWhenClientClosesBeforeRegistration(String kind) throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("pulsar://localhost:6650");
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        // Called by the constructor of the producer or consumer
+        CompletableFuture<CompletableFuture<Void>> closing = new CompletableFuture<>();
+        when(lookup.getBroker(any())).thenAnswer(invocation -> {
+            closing.complete(client.closeAsync());
+            return new CompletableFuture<>();
+        });
+        // The client closes the lookup before it releases the resources that the constructor still needs
+        CountDownLatch created = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            created.await();
+            return null;
+        }).when(lookup).close();
+        client.setLookup(lookup);
+
+        String topic = "persistent://public/default/closed-before-registered";
+        CompletableFuture<?> creation;
+        try {
+            creation = switch (kind) {
+                case "producer" -> client.newProducer().topic(topic).createAsync();
+                case "consumer" -> client.newConsumer().topic(topic).subscriptionName("sub").subscribeAsync();
+                case "reader" -> client.newReader().topic(topic).startMessageId(MessageId.earliest).createAsync();
+                default -> throw new IllegalArgumentException(kind);
+            };
+            assertFailsAsClosed(creation);
+        } finally {
+            created.countDown();
+        }
+        assertThat(closing).as("client closed before the registration").isCompleted();
+        closing.get().get(20, TimeUnit.SECONDS);
+        assertThat(client.producersCount() + client.consumersCount()).as("producers and consumers").isZero();
     }
 
     /**

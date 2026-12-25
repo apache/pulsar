@@ -1505,6 +1505,12 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         log.warn().attr("topic", topicName)
                 .exceptionMessage(error)
                 .log("Failed to subscribe for topic in topics consumer");
+        if (getState() == State.Closing || getState() == State.Closed) {
+            // The close takes care of the consumers. Fail the subscribe right away instead of on the executor: when
+            // the client is closing, it drops the tasks that are still waiting for the executor's thread.
+            subscribeFuture.completeExceptionally(error);
+            return;
+        }
         client.externalExecutorProvider().getExecutor().execute(() -> {
             AtomicInteger toCloseNum = new AtomicInteger(0);
             List<ConsumerImpl> filterConsumers = consumers.values().stream().filter(consumer1 -> {
@@ -1524,8 +1530,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             }
 
             filterConsumers.forEach(consumer2 -> {
+                // Before the close, which would fail a pending subscribe with an error that hides this one
+                consumer2.subscribeFuture().completeExceptionally(error);
                 consumer2.closeAsync().whenComplete((r, ex) -> {
-                    consumer2.subscribeFuture().completeExceptionally(error);
                     allTopicPartitionsNumber.decrementAndGet();
                     consumers.remove(consumer2.getTopic());
                     if (toCloseNum.decrementAndGet() == 0) {
