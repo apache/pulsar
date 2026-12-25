@@ -52,6 +52,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private ConsumerImpl<?> consumer;
     private int redeliveryCount;
     private BitSet ackSetInMessageId;
+    private boolean ackSetSizedByProcessor;
     private BitSetRecyclable ackBitSet;
     private long consumerEpoch;
 
@@ -95,6 +96,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         redeliveryCount = 0;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         ackSetInMessageId = null;
+        ackSetSizedByProcessor = false;
         if (ackBitSet != null) {
             ackBitSet.recycle();
             ackBitSet = null;
@@ -128,6 +130,17 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                                        MessagePayload payload,
                                        boolean containMetadata,
                                        Schema<T> schema) {
+        if (!ackSetSizedByProcessor) {
+            // All message ids of the entry share this ack set. It must cover the number of messages that the processor
+            // reports, because the metadata only has the right number for the Pulsar format. It can be changed in place
+            // here because no message id refers to it yet.
+            ackSetInMessageId.clear();
+            ackSetInMessageId.set(0, numMessages);
+            if (ackBitSet != null) {
+                ackSetInMessageId.and(BitSet.valueOf(ackBitSet.toLongArray()));
+            }
+            ackSetSizedByProcessor = true;
+        }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
             return consumer.newSingleMessage(index,
