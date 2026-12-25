@@ -39,7 +39,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.PulsarService;
@@ -57,6 +59,7 @@ import org.apache.pulsar.common.scalable.SegmentState;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -362,15 +365,22 @@ public class DagWatchSessionTest {
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         DisconnectableMetadataStore store = new DisconnectableMetadataStore();
         ScalableTopicResources storeResources = new ScalableTopicResources(store, 30);
+        // Registered after the listeners of the resources, which the store calls first: the session has handled
+        // these events, or has missed them.
+        Queue<Notification> notifications = new ConcurrentLinkedQueue<>();
+        store.registerObserver(notifications::add);
+        String path = storeResources.topicPath(TOPIC);
         try {
             storeResources.createScalableTopicAsync(TOPIC,
                     ScalableTopicController.createInitialMetadata(1, 1, Map.of())).get(10, TimeUnit.SECONDS);
+            awaitNotification(notifications, new Notification(NotificationType.Created, path));
             session = new DagWatchSession(SESSION_ID, TOPIC, cnx, storeResources, brokerService, false);
             assertEquals(session.start().get(10, TimeUnit.SECONDS).epoch(), 0L);
 
             store.disconnect();
             storeResources.updateScalableTopicAsync(TOPIC, md -> md.toBuilder().epoch(1L).build())
                     .get(10, TimeUnit.SECONDS);
+            awaitNotification(notifications, new Notification(NotificationType.Modified, path));
             store.reconnect(SessionEvent.Reconnected);
 
             ArgumentCaptor<ByteBuf> captor = ArgumentCaptor.forClass(ByteBuf.class);
@@ -381,6 +391,10 @@ public class DagWatchSessionTest {
             storeResources.close();
             store.close();
         }
+    }
+
+    private static void awaitNotification(Queue<Notification> notifications, Notification notification) {
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> notifications.remove(notification));
     }
 
     @Test
