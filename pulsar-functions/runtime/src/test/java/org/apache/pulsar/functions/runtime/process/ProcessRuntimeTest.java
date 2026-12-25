@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.runtime.process;
 
 import static org.apache.pulsar.functions.runtime.RuntimeUtils.FUNCTIONS_INSTANCE_CLASSPATH;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -34,6 +35,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.JavaVersion;
 import org.apache.commons.lang3.SystemUtils;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -43,6 +45,7 @@ import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.proto.SubscriptionType;
+import org.apache.pulsar.functions.runtime.RuntimeSpawner;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntime;
 import org.apache.pulsar.functions.secretsprovider.ClearTextSecretsProvider;
 import org.apache.pulsar.functions.secretsproviderconfigurator.SecretsProviderConfigurator;
@@ -215,6 +218,24 @@ public class ProcessRuntimeTest {
         InstanceConfig config = createJavaInstanceConfig(runtime);
         config.setExposePulsarAdminClientEnabled(exposePulsarAdminClientEnabled);
         return config;
+    }
+
+    @Test
+    public void testStartWithHealthChecksDisabled() throws Exception {
+        InstanceConfig config = createJavaInstanceConfig(FunctionDetails.Runtime.JAVA);
+        // Run a short-lived JVM without needing a function instance jar.
+        config.getFunctionDetails().setRuntimeFlags("-version");
+        factory = createProcessRuntimeFactory(null);
+        Path dir = Files.createTempDirectory("process-runtime");
+        factory.setLogDirectory(dir.toString());
+        try (RuntimeSpawner spawner = new RuntimeSpawner(config, userJarFile, null, null, null, factory, 0)) {
+            spawner.start();
+            Process process = ((ProcessRuntime) spawner.getRuntime()).getProcess();
+            assertThat(process.waitFor(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(process.exitValue()).isZero();
+        } finally {
+            MoreFiles.deleteRecursively(dir, RecursiveDeleteOption.ALLOW_INSECURE);
+        }
     }
 
     @Test

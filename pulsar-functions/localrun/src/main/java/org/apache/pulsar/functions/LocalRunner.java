@@ -99,7 +99,6 @@ public class LocalRunner implements AutoCloseable {
     private final String connectorsDir;
     private final String functionsDir;
     private final Thread shutdownHook;
-    private final int instanceLivenessCheck;
     private UserCodeClassLoader userCodeClassLoader;
     private UserCodeClassLoader transformFunctionCodeClassLoader;
     private RuntimeFactory runtimeFactory;
@@ -204,8 +203,7 @@ public class LocalRunner implements AutoCloseable {
     @Option(names = "--metricsPortStart", description = "The starting port range for metrics server. When running "
             + "instances as threads, one metrics server is used to host the stats for all instances.", hidden = true)
     protected Integer metricsPortStart;
-    @Option(names = "--exitOnError", description = "The starting port range for metrics server. When running "
-            + "instances as threads, one metrics server is used to host the stats for all instances.", hidden = true)
+    @Option(names = "--exitOnError", description = "Exit instead of restarting failed instances.", hidden = true)
     protected boolean exitOnError;
 
     private static final String DEFAULT_SERVICE_URL = "pulsar://localhost:6650";
@@ -261,7 +259,6 @@ public class LocalRunner implements AutoCloseable {
         this.functionsDir = functionsDirectory != null ? functionsDirectory : getPulsarDirectory("functions");
         this.metricsPortStart = metricsPortStart;
         this.exitOnError = exitOnError;
-        this.instanceLivenessCheck = exitOnError ? 0 : 30000;
         shutdownHook = new Thread(() -> {
             try {
                 LocalRunner.this.close();
@@ -538,6 +535,10 @@ public class LocalRunner implements AutoCloseable {
         return new UserCodeClassLoader(classLoader, classLoaderCreated);
     }
 
+    private int getInstanceLivenessCheckMs() {
+        return exitOnError ? 0 : 30000;
+    }
+
     private void startProcessMode(FunctionDetails functionDetails,
                                            int parallelism, int instanceIdOffset, String serviceUrl,
                                            String stateStorageServiceUrl, AuthenticationConfig authConfig,
@@ -592,7 +593,7 @@ public class LocalRunner implements AutoCloseable {
                     transformFunctionFile,
                     null,
                     runtimeFactory,
-                    instanceLivenessCheck);
+                    getInstanceLivenessCheckMs());
             spawners.add(runtimeSpawner);
             runtimeSpawner.start();
         }
@@ -707,7 +708,7 @@ public class LocalRunner implements AutoCloseable {
                     transformFunctionFile,
                     null,
                     runtimeFactory,
-                    instanceLivenessCheck);
+                    getInstanceLivenessCheckMs());
             spawners.add(runtimeSpawner);
             runtimeSpawner.start();
         }
