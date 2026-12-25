@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,6 +41,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -458,6 +460,32 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                 null);
 
         Assert.assertEquals(scheduledReads.get(), 0, "Closed cursor failures must not schedule another read");
+        admin.topics().delete(topicName, false);
+    }
+
+    @Test
+    public void testRetryAtOnceWhenOffloadReadHandleWasClosed() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        List<Long> retryDelaysMillis = new ArrayList<>();
+        PersistentDispatcherMultipleConsumers dispatcher =
+                new PersistentDispatcherMultipleConsumers(topic, sub.getCursor(), sub) {
+                    @Override
+                    void scheduleReadEntriesWithDelay(Exception exception, ReadType readType, long delay) {
+                        retryDelaysMillis.add(delay);
+                    }
+                };
+
+        // The managed ledger converts the failure of the read handle like this before it calls the dispatcher.
+        dispatcher.readEntriesFailed(ManagedLedgerImpl.createManagedLedgerException(
+                new CompletionException(new ManagedLedgerException.OffloadReadHandleClosedException())),
+                PersistentDispatcherMultipleConsumers.ReadType.Normal);
+
+        assertThat(retryDelaysMillis).containsExactly(1L);
         admin.topics().delete(topicName, false);
     }
 
