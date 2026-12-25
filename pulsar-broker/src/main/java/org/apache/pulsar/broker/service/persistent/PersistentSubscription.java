@@ -33,7 +33,6 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1228,15 +1227,17 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug()
                                     .attr("finalPosition", finalPosition)
                                     .log("Successfully reset subscription to position");
-                            if (dispatcher != null) {
-                                dispatcher.cursorIsReset();
-                                // Resuming a paused dispatcher may reject the read after persistence has completed.
-                                try {
+                            try {
+                                pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
+                                if (dispatcher != null) {
+                                    dispatcher.cursorIsReset();
                                     dispatcher.afterAckMessages(null, finalPosition);
-                                } catch (RejectedExecutionException e) {
-                                    failCursorReset(future, e);
-                                    return;
                                 }
+                            } catch (RuntimeException e) {
+                                // The cursor has already persisted the reset. Release the fence even if
+                                // rebuilding pending acks or resuming the dispatcher fails.
+                                failCursorReset(future, e);
+                                return;
                             }
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
