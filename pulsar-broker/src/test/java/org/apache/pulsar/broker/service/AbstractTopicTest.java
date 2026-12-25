@@ -26,6 +26,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,6 +45,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.qos.AsyncTokenBucket;
@@ -160,6 +162,26 @@ public class AbstractTopicTest {
 
         addFuture.join();
         assertSame(topic.getProducers().get(newProducer.getProducerName()), newProducer);
+    }
+
+    @Test
+    public void testLastSharedProducerLeavesWhileExclusiveProducerIsBeingQueued() {
+        Producer shared = mockSharedProducer("shared");
+        assertThat(addProducer(shared)).isCompleted();
+        Producer waiting = mockWaitingExclusiveProducer("waiting");
+        var queued = new CompletableFuture<Void>();
+
+        // Remove the last producer after the non-empty check but before the queue entry is added.
+        try (var pair = mockStatic(Pair.class, CALLS_REAL_METHODS)) {
+            pair.when(() -> Pair.of(same(waiting), any())).thenAnswer(invocation -> {
+                CompletableFuture.runAsync(() -> topic.removeProducer(shared)).get(5, TimeUnit.SECONDS);
+                return invocation.callRealMethod();
+            });
+            var registration = topic.addProducer(waiting, queued);
+            assertThat(queued).isCompleted();
+            assertThat(registration).isCompletedWithValue(Optional.of(0L));
+            assertThat(topic.getProducers().values()).containsExactly(waiting);
+        }
     }
 
     @Test
