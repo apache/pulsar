@@ -18,20 +18,19 @@
  */
 package org.apache.pulsar.common.protocol;
 
-import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import java.util.List;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.CommandNewTxn;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.testng.annotations.Test;
 
 /**
- * Roundtrip tests for the {@code scalable} routing flag on the transaction commands (PIP-473
- * coexistence): a v5 client sets it so the broker routes the command to the metadata-store
- * coordinator; a v4 client omits it and routes to the legacy coordinator. Each command is encoded,
- * the serialized wire frame is reparsed, and the flag is checked in both states.
+ * Tests for the {@code scalable} routing flag on transaction commands (PIP-473 coexistence).
+ * A true flag selects the metadata-store coordinator.
+ * A false or absent flag selects the legacy coordinator.
  */
 public class CommandsScalableTxnFlagTest {
 
@@ -86,7 +85,12 @@ public class CommandsScalableTxnFlagTest {
 
     @Test
     public void defaultIsFalse() {
-        // A command with no scalable field set (legacy/v4 client) must read false.
-        assertEquals(parseFrame(Commands.newTxn(0L, 1L, 60_000L)).getNewTxn().isScalable(), false);
+        // Commands.newTxn sets scalable even when false. Build a legacy frame without the field.
+        BaseCommand command = new BaseCommand().setType(BaseCommand.Type.NEW_TXN);
+        command.setNewTxn().setTcId(0L).setRequestId(1L).setTxnTtlMillis(60_000L);
+
+        CommandNewTxn txn = parseFrame(Commands.serializeWithSize(command)).getNewTxn();
+        assertFalse(txn.hasScalable());
+        assertFalse(txn.isScalable());
     }
 }
