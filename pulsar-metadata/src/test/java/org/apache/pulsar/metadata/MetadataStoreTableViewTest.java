@@ -179,6 +179,18 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         return tv;
     }
 
+    /**
+     * Puts an item directly into the store, so that the view only reports it when it gets the notification. An item
+     * that is put through the view is reported before that, and the late notification could then be handled after a
+     * session event.
+     */
+    private void putToStoreAndWaitForTailItem(MetadataStore store, String prefix, String key, int value)
+            throws Exception {
+        String path = prefix + "/" + key;
+        store.put(path, serde.serialize(path, value), Optional.empty()).get(5, TimeUnit.SECONDS);
+        assertEquals(tails.poll(5, TimeUnit.SECONDS), Pair.of(key, value));
+    }
+
     @DataProvider
     public Object[][] withOutdatedItemListener() {
         return new Object[][]{{true}, {false}};
@@ -195,8 +207,7 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         @Cleanup
         MetadataStoreTableViewImpl<Integer> tv = createTestTableView(client, prefix, withOutdatedItemListener);
         for (String key : List.of("ns/unchanged", "ns/modified", "ns/deleted")) {
-            tv.put(key, 1).get(5, TimeUnit.SECONDS);
-            assertEquals(tails.poll(5, TimeUnit.SECONDS), Pair.of(key, 1));
+            putToStoreAndWaitForTailItem(store, prefix, key, 1);
         }
 
         client.disconnect();
@@ -237,8 +248,7 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         FaultInjectionMetadataStore client = new FaultInjectionMetadataStore((MetadataStoreExtended) store);
         @Cleanup
         MetadataStoreTableViewImpl<Integer> tv = createTestTableView(client, prefix, true);
-        tv.put("key", 1).get(5, TimeUnit.SECONDS);
-        assertEquals(tails.poll(5, TimeUnit.SECONDS), Pair.of("key", 1));
+        putToStoreAndWaitForTailItem(store, prefix, "key", 1);
 
         client.triggerSessionEvent(SessionEvent.SessionLost);
         assertThat(outdated).containsExactly(Pair.of("key", 1));
