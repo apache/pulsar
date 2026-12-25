@@ -452,6 +452,9 @@ public class FunctionConfigUtils {
             functionConfig.setForwardSourceMessageProperty(functionDetails.getSink().getForwardSourceMessageProperty());
         }
         functionConfig.setRuntime(FunctionCommon.convertRuntime(functionDetails.getRuntime()));
+        if (isNotEmpty(functionDetails.getBuiltin())) {
+            functionConfig.setJar("builtin://" + functionDetails.getBuiltin());
+        }
         if (functionDetails.hasRetryDetails()) {
             functionConfig.setMaxMessageRetries(functionDetails.getRetryDetails().getMaxMessageRetries());
             if (!isEmpty(functionDetails.getRetryDetails().getDeadLetterTopic())) {

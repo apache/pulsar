@@ -296,10 +296,16 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
 
-        if (existingFunctionConfig.equals(mergedConfig) && isBlank(functionPkgUrl) && uploadedInputStream == null
+        boolean hasNewPackage = isNotBlank(functionPkgUrl) || uploadedInputStream != null;
+        if (existingFunctionConfig.equals(mergedConfig) && !hasNewPackage
                 && (updateOptions == null || !updateOptions.isUpdateAuthData())) {
             log.error("{}/{}/{} Update contains no changes", tenant, namespace, functionName);
             throw new RestException(Response.Status.BAD_REQUEST, "Update contains no change");
+        }
+
+        boolean replacingBuiltin = hasNewPackage && isNotBlank(existingComponent.getFunctionDetails().getBuiltin());
+        if (replacingBuiltin) {
+            mergedConfig.setJar(null);
         }
 
         Function.FunctionDetails functionDetails;
@@ -317,6 +323,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                         mergedConfig, componentPackageFile);
                 if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
                         && !isFunctionCodeBuiltin(functionDetails)
+                        && isBlank(functionPkgUrl)
                         && (componentPackageFile == null || fileDetail == null)) {
                     throw new IllegalArgumentException(ComponentTypeUtils.toString(componentType)
                             + " Package is not provided");
@@ -382,10 +389,9 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             }
 
             Function.PackageLocationMetaData.Builder packageLocationMetaDataBuilder;
-            if (isNotBlank(functionPkgUrl) || uploadedInputStream != null) {
+            if (hasNewPackage) {
                 Function.FunctionMetaData metaData = functionMetaDataBuilder.build();
-                metaData = FunctionMetaDataUtils.incrMetadataVersion(metaData, metaData);
-                try {
+                metaData = FunctionMetaDataUtils.incrMetadataVersion(metaData, metaData);                try {
                     packageLocationMetaDataBuilder = getFunctionPackageLocation(metaData,
                             functionPkgUrl, fileDetail, componentPackageFile);
                 } catch (Exception e) {
