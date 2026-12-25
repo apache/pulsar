@@ -3772,12 +3772,14 @@ public class Namespaces extends NamespacesBase {
     public Response scanOffloadedLedgers(@PathParam("tenant") String tenant,
             @PathParam("namespace") String namespace) {
         validateNamespaceName(tenant, namespace);
+        validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.READ);
+        Policies policies = getNamespacePolicies(namespaceName);
         try {
             StreamingOutput output = (outputStream) -> {
                 try {
                     OutputStreamWriter out = new OutputStreamWriter(outputStream, StandardCharsets.UTF_8);
                     out.append("{\"objects\":[\n");
-                    internalScanOffloadedLedgers(new OffloaderObjectsScannerUtils.ScannerResultSink() {
+                    internalScanOffloadedLedgers(policies, new OffloaderObjectsScannerUtils.ScannerResultSink() {
                         boolean first = true;
                         @Override
                         public void object(Map<String, Object> data) throws Exception {

@@ -504,6 +504,29 @@ public class SinkConfigUtilsTest {
         SinkConfigUtils.validateUpdate(sinkConfig, newSinkConfig);
     }
 
+    @Test
+    public void testMergeRetainOrderingForEffectivelyOnceSink() throws IOException {
+        SinkConfig sinkConfig = createUpdatedSinkConfig("processingGuarantees", EFFECTIVELY_ONCE);
+        sinkConfig.setRetainOrdering(false);
+        SinkConfig existingConfig = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null)));
+
+        // the registered value, the value that is read back, and an update that omits the field
+        List<Boolean> testcases = Lists.newArrayList(false, true, null);
+        for (Boolean testcase : testcases) {
+            SinkConfig newSinkConfig = createUpdatedSinkConfig("processingGuarantees", EFFECTIVELY_ONCE);
+            newSinkConfig.setRetainOrdering(testcase);
+            newSinkConfig.setParallelism(2);
+            SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(existingConfig, newSinkConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getRetainOrdering(), existingConfig.getRetainOrdering());
+            FunctionDetails functionDetails = SinkConfigUtils.convert(mergedConfig,
+                    new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+            assertEquals(functionDetails.getSource().getSubscriptionType(), SubscriptionType.FAILOVER);
+        }
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class,
             expectedExceptionsMessageRegExp = "Retain Key Ordering cannot be altered")
     public void testMergeDifferentRetainKeyOrdering() {
