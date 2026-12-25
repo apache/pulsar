@@ -619,66 +619,6 @@ public class ConsumerImplTest {
                 .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
-    @DataProvider
-    public Object[][] closedDuringUnsubscribe() {
-        return new Object[][] {{false}, {true}};
-    }
-
-    @Test(timeOut = 30000, dataProvider = "closedDuringUnsubscribe")
-    public void testReconnectWhenUnsubscribeFailsAfterDisconnect(boolean closed) throws Exception {
-        cleanup();
-        executorProvider = new ExecutorProvider(1, "ConsumerImplTest");
-        internalExecutor = Executors.newSingleThreadScheduledExecutor();
-        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
-        PulsarClientImpl client = ClientTestFixtures.createPulsarClientMockWithMockedClientCnx(
-                executorProvider, internalExecutor, cnx);
-        client.getConfiguration().setStatsIntervalSeconds(0);
-        consumerConf.setSubscriptionName("test-sub");
-        consumer = ConsumerImpl.newConsumerImpl(client, topic, consumerConf, executorProvider, -1, false,
-                new CompletableFuture<>(), null, Schema.BYTES, null, true);
-        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
-                assertThat(consumer.isConnected()).as("consumer is connected after the subscribe").isTrue());
-
-        // From here on, collect the tasks scheduled on the timer
-        List<TimerTask> timerTasks = new CopyOnWriteArrayList<>();
-        Timer timer = client.timer();
-        doAnswer(invocation -> {
-            timerTasks.add(invocation.getArgument(0));
-            return mock(Timeout.class);
-        }).when(timer).newTimeout(any(), anyLong(), any());
-
-        // given an unsubscribe in flight
-        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
-        doAnswer(invocation -> {
-            invocation.<ByteBuf>getArgument(0).release();
-            return unsubscribeResponse;
-        }).doAnswer(invocation -> {
-            invocation.<ByteBuf>getArgument(0).release();
-            return CompletableFuture.completedFuture(mock(ProducerResponse.class));
-        }).when(cnx).sendRequestWithId(any(), anyLong());
-        CompletableFuture<Void> unsubscribeFuture = consumer.unsubscribeAsync();
-
-        // when the broker disconnects the consumer, and the unsubscribe then fails
-        consumer.connectionClosed(cnx, Optional.empty(), Optional.empty());
-        assertThat(consumer.getClientCnx()).as("connection after the disconnect").isNull();
-        if (closed) {
-            consumer.closeAsync().get(5, TimeUnit.SECONDS);
-        }
-        unsubscribeResponse.completeExceptionally(new PulsarClientException("Consumer not found"));
-        assertThatThrownBy(() -> unsubscribeFuture.get(5, TimeUnit.SECONDS))
-                .hasMessageContaining("Consumer not found");
-
-        // then the consumer reconnects, unless it was closed in the meantime
-        if (closed) {
-            assertThat(timerTasks).as("reconnection tasks of a closed consumer").isEmpty();
-            return;
-        }
-        assertThat(timerTasks).as("reconnection tasks").hasSize(1);
-        timerTasks.get(0).run(mock(Timeout.class));
-        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
-                assertThat(consumer.isConnected()).as("consumer is connected again").isTrue());
-    }
-
     @Test
     public void testClose() {
         Exception checkException = null;
@@ -839,6 +779,65 @@ public class ConsumerImplTest {
         assertThat(cnx.consumers.size()).as("only the newer attempt's registration").isOne();
         assertConsumerRegistered(cnx, subscriber);
         assertThat(subscriber.isConnected()).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] closedDuringUnsubscribe() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closedDuringUnsubscribe")
+    public void testReconnectWhenUnsubscribeFailsAfterDisconnect(boolean closed) throws Exception {
+        cleanup();
+        executorProvider = new ExecutorProvider(1, "ConsumerImplTest");
+        internalExecutor = Executors.newSingleThreadScheduledExecutor();
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        PulsarClientImpl client = ClientTestFixtures.createPulsarClientMockWithMockedClientCnx(
+                executorProvider, internalExecutor, cnx);
+        client.getConfiguration().setStatsIntervalSeconds(0);
+        consumerConf.setSubscriptionName("test-sub");
+        consumer = ConsumerImpl.newConsumerImpl(client, topic, consumerConf, executorProvider, -1, false,
+                new CompletableFuture<>(), null, Schema.BYTES, null, true);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(consumer.isConnected()).as("consumer is connected after the subscribe").isTrue());
+
+        // From here on, collect the tasks scheduled on the timer
+        List<TimerTask> timerTasks = new CopyOnWriteArrayList<>();
+        Timer timer = client.timer();
+        doAnswer(invocation -> {
+            timerTasks.add(invocation.getArgument(0));
+            return mock(Timeout.class);
+        }).when(timer).newTimeout(any(), anyLong(), any());
+
+        // given an unsubscribe in flight
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return unsubscribeResponse;
+        }).doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(mock(ProducerResponse.class));
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        CompletableFuture<Void> unsubscribeFuture = consumer.unsubscribeAsync();
+
+        // when the broker disconnects the consumer, and the unsubscribe then fails
+        consumer.connectionClosed(cnx, Optional.empty(), Optional.empty());
+        assertThat(consumer.getClientCnx()).as("connection after the disconnect").isNull();
+        CompletableFuture<Void> closeFuture = closed ? consumer.closeAsync() : CompletableFuture.completedFuture(null);
+        unsubscribeResponse.completeExceptionally(new PulsarClientException("Consumer not found"));
+        assertThatThrownBy(() -> unsubscribeFuture.get(5, TimeUnit.SECONDS))
+                .hasMessageContaining("Consumer not found");
+        closeFuture.get(5, TimeUnit.SECONDS);
+
+        // then the consumer reconnects, unless it was closed in the meantime
+        if (closed) {
+            assertThat(timerTasks).as("reconnection tasks of a closed consumer").isEmpty();
+            return;
+        }
+        assertThat(timerTasks).as("reconnection tasks").hasSize(1);
+        timerTasks.get(0).run(mock(Timeout.class));
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(consumer.isConnected()).as("consumer is connected again").isTrue());
     }
 
     @Test
