@@ -1526,6 +1526,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
      */
     @Override
     public CompletableFuture<Void> unsubscribe(String subscriptionName) {
+        return unsubscribe(subscriptionName, subscriptions.get(subscriptionName));
+    }
+
+    CompletableFuture<Void> unsubscribe(String subscriptionName, PersistentSubscription expectedSubscription) {
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
 
         TopicName tn = TopicName.get(MLPendingAckStore
@@ -1551,13 +1555,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 new AsyncCallbacks.DeleteLedgerCallback() {
                     @Override
                     public void deleteLedgerComplete(Object ctx) {
-                        asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
+                        asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                                unsubscribeFuture);
                     }
 
                     @Override
                     public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
                         if (exception instanceof MetadataNotFoundException) {
-                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
+                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                                    unsubscribeFuture);
                             return;
                         }
 
@@ -1582,12 +1588,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private void asyncDeleteCursorWithClearDelayedMessage(String subscriptionName,
+                                                          PersistentSubscription expectedSubscription,
                                                           CompletableFuture<Void> unsubscribeFuture) {
         PersistentSubscription persistentSubscription = subscriptions.get(subscriptionName);
-        if (persistentSubscription == null) {
-            log.warn()
+        if (persistentSubscription == null || persistentSubscription != expectedSubscription) {
+            log.debug()
                     .attr("subscription", subscriptionName)
-                    .log("Can't find subscription, skip delete cursor");
+                    .log("Subscription is already removed or replaced, skip delete cursor");
             unsubscribeFuture.complete(null);
             return;
         }
@@ -1628,8 +1635,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private void asyncDeleteCursorWithCleanCompactionLedger(PersistentSubscription subscription,
                                                             CompletableFuture<Void> unsubscribeFuture) {
         final String subscriptionName = subscription.getName();
+        if (!subscription.getCursor().isDurable()) {
+            removeNonDurableSubscription(subscriptionName, subscription).whenComplete((__, ex) -> {
+                if (ex != null) {
+                    unsubscribeFuture.completeExceptionally(ex);
+                } else {
+                    lastActive = System.nanoTime();
+                    unsubscribeFuture.complete(null);
+                }
+            });
+            return;
+        }
         if ((!isCompactionSubscription(subscriptionName)) || !(subscription instanceof PulsarCompactorSubscription)) {
-            asyncDeleteCursor(subscriptionName, unsubscribeFuture);
+            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
             return;
         }
 
@@ -1661,7 +1679,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     .log("Last compaction task failed, proceeding to delete the compaction cursor");
             return null;
         }).thenCompose(__ -> {
-            asyncDeleteCursor(subscriptionName, unsubscribeFuture);
+            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
             return unsubscribeFuture;
         }).thenAccept(__ -> {
             try {
@@ -1693,14 +1711,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         });
     }
 
-    private void asyncDeleteCursor(String subscriptionName, CompletableFuture<Void> unsubscribeFuture) {
+    private void asyncDeleteCursor(String subscriptionName, PersistentSubscription expectedSubscription,
+                                   CompletableFuture<Void> unsubscribeFuture) {
         ledger.asyncDeleteCursor(Codec.encode(subscriptionName), new DeleteCursorCallback() {
             @Override
             public void deleteCursorComplete(Object ctx) {
                 log.debug()
                         .attr("subscription", subscriptionName)
                         .log("Cursor deleted successfully");
-                removeSubscription(subscriptionName);
+                removeSubscription(subscriptionName, expectedSubscription);
                 unsubscribeFuture.complete(null);
                 lastActive = System.nanoTime();
             }
@@ -1713,7 +1732,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .log("Error deleting cursor for subscription");
                 if (exception instanceof ManagedLedgerException.ManagedLedgerNotFoundException
                         || exception instanceof ManagedLedgerException.CursorNotFoundException) {
-                    removeSubscription(subscriptionName);
+                    removeSubscription(subscriptionName, expectedSubscription);
                     unsubscribeFuture.complete(null);
                     lastActive = System.nanoTime();
                     return;
@@ -1948,7 +1967,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         deleteFuture.completeExceptionally(ex);
                                     } else {
                                         List<CompletableFuture<Void>> subsDeleteFutures = new ArrayList<>();
-                                        subscriptions.forEach((sub, p) -> subsDeleteFutures.add(unsubscribe(sub)));
+                                        subscriptions.forEach((sub, p) -> subsDeleteFutures.add(unsubscribe(sub, p)));
 
                                     FutureUtil.waitForAll(subsDeleteFutures).whenComplete((f, e) -> {
                                         if (e != null) {

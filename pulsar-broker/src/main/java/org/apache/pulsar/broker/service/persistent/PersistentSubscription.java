@@ -1612,7 +1612,7 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     private CompletableFuture<Void> unsubscribe() {
         if (!config.isTransactionCoordinatorEnabled() || !TopicName.get(topicName).isSegment()) {
-            return topic.unsubscribe(subName);
+            return topic.unsubscribe(subName, this);
         }
         TxnMetadataStore txnStore = new TxnMetadataStore(topic.getBrokerService().getPulsar().getLocalMetadataStore());
         return txnStore.collectAckOpsForSegmentSubscription(topicName, subName)
@@ -1621,7 +1621,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Failed to collect the transaction ack records of the subscription to delete");
                     return List.of();
                 })
-                .thenCompose(ackOps -> topic.unsubscribe(subName)
+                .thenCompose(ackOps -> topic.unsubscribe(subName, this)
                         .thenCompose(__ -> txnAckRecordsDeleteGate)
                         .thenCompose(__ -> txnStore.deleteOps(ackOps)
                                 .exceptionally(ex -> {
