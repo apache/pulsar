@@ -78,9 +78,12 @@ import java.util.stream.Collectors;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.ConsumerInterceptor;
+import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
@@ -2708,6 +2711,46 @@ public class ConsumerImplTest {
         assertThat(msgId.getLedgerId()).isEqualTo(ledgerId);
         assertThat(msgId.getEntryId()).isEqualTo(entryId);
         assertThat(msgId.getAckSetsCount()).isZero();
+    }
+
+    @DataProvider
+    public Object[][] cryptoDiscardBatches() {
+        return new Object[][] {
+                {true, new long[]{1L << 9}, 1},
+                {false, new long[]{0b1010}, 2},
+                {false, new long[0], 10}
+        };
+    }
+
+    @Test(dataProvider = "cryptoDiscardBatches")
+    public void testCryptoDiscardReturnsChargedPermits(boolean withKeyReader, long[] ackSet, int expectedPermits) {
+        consumerConf.setCryptoFailureAction(ConsumerCryptoFailureAction.DISCARD);
+        consumerConf.setBatchIndexAckEnabled(true);
+        consumerConf.setReceiverQueueSize(2); // Flush even a single returned permit.
+        if (withKeyReader) {
+            consumerConf.setCryptoKeyReader(mock(CryptoKeyReader.class));
+            consumerConf.setMessageCrypto(mock(MessageCrypto.class)); // decrypt returns false
+        }
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<BaseCommand> commands = captureWrittenCommands();
+        MessageMetadata metadata = new MessageMetadata().setProducerName("producer").setSequenceId(1)
+                .setPublishTime(1).setNumMessagesInBatch(10);
+        metadata.addEncryptionKey().setKey("key").setValue(new byte[]{1});
+        CommandMessage cmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        cmd.setMessageId().setLedgerId(1).setEntryId(1);
+        for (long word : ackSet) {
+            cmd.addAckSet(word);
+        }
+        @Cleanup("release")
+        ByteBuf payload = Unpooled.wrappedBuffer(new byte[]{1});
+        @Cleanup("release")
+        ByteBuf frame = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+        consumer.messageReceived(cmd, frame, consumer.getClientCnx());
+
+        assertThat(commands).extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK, BaseCommand.Type.FLOW);
+        assertThat(commands.get(0).getAck().getValidationError()).isEqualTo(ValidationError.DecryptionError);
+        assertThat(commands.get(1).getFlow().getMessagePermits()).isEqualTo(expectedPermits);
     }
 
     @DataProvider
