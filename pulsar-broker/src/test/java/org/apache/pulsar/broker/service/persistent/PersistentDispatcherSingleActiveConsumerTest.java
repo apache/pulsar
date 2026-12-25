@@ -230,12 +230,12 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
             for (int i = 0; i < 4; i++) {
                 dispatcher.completeRead(1, true);
             }
-            verify(cursor, times(4)).seek(PositionFactory.create(1, 1));
+            verify(cursor, times(4)).seek(PositionFactory.create(1, 1), false);
 
             // A successful retry halves the backoff for the next failure.
             dispatcher.completeRead(1, false);
             dispatcher.completeRead(2, true);
-            verify(cursor).seek(PositionFactory.create(1, 2));
+            verify(cursor).seek(PositionFactory.create(1, 2), false);
 
             long initial = getConfig().getDispatcherReadFailureBackoffInitialTimeInMs();
             long max = getConfig().getDispatcherReadFailureBackoffMaxTimeInMs();
