@@ -33,7 +33,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
@@ -41,6 +44,7 @@ import org.apache.bookkeeper.mledger.proto.BatchedEntryDeletionIndexInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
@@ -92,6 +96,130 @@ public class ManagedCursorBatchAckRecoveryTest extends MockedBookKeeperTestCase 
                         .isFalse();
             }
         }
+    }
+
+    @Test
+    public void testBatchAckCompletionMarkerBelongsToTheAckThatCompletesTheEntry() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "tenant/ns/persistent/batch-ack-completion-marker", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position batch = ledger.addEntry(new byte[] {1});
+
+        Position firstAck = AckSetStateUtil.createPositionWithAckSet(
+                batch.getLedgerId(), batch.getEntryId(), new long[] {6L});
+        cursor.delete(firstAck);
+        Position finalAck = AckSetStateUtil.createPositionWithAckSet(
+                batch.getLedgerId(), batch.getEntryId(), new long[] {1L});
+        CompletableFuture<Position> completedBatch = new CompletableFuture<>();
+        cursor.asyncDelete(finalAck, new AsyncCallbacks.DeleteCallback() {
+            @Override
+            public void deleteBatchComplete(Position position, Object context) {
+                completedBatch.complete(position);
+            }
+
+            @Override
+            public void deleteComplete(Object context) {
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object context) {
+                completedBatch.completeExceptionally(exception);
+            }
+        }, null);
+        assertThat(completedBatch).succeedsWithin(Duration.ofSeconds(5));
+
+        assertThat(cursor.isMessageDeleted(batch)).isTrue();
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(firstAck)).containsExactly(6L);
+        assertThat(completedBatch.join()).isEqualTo(finalAck);
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(finalAck)).containsExactly(1L);
+    }
+
+    @Test
+    public void testRetryAfterBatchAckPersistenceFailureGetsCompletionMarker() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        config.setThrottleMarkDelete(0);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "tenant/ns/persistent/batch-ack-persistence-retry-completion-marker", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position initial = ledger.addEntry(new byte[] {0});
+        Position batch = ledger.addEntry(new byte[] {1});
+        cursor.delete(initial);
+        Awaitility.await().until(() -> cursor.getStats().getPersistLedgerSucceed() > 0);
+
+        cursor.delete(AckSetStateUtil.createPositionWithAckSet(
+                batch.getLedgerId(), batch.getEntryId(), new long[] {6L}));
+        Position finalAck = AckSetStateUtil.createPositionWithAckSet(
+                batch.getLedgerId(), batch.getEntryId(), new long[] {1L});
+        CompletableFuture<ManagedLedgerException> failed = new CompletableFuture<>();
+        bkc.addEntryFailAfter(0, BKException.Code.NoBookieAvailableException);
+        metadataStore.setAlwaysFail(new MetadataStoreException("error"));
+        try {
+            cursor.asyncDelete(finalAck, new AsyncCallbacks.DeleteCallback() {
+                @Override
+                public void deleteComplete(Object context) {
+                }
+
+                @Override
+                public void deleteFailed(ManagedLedgerException exception, Object context) {
+                    failed.complete(exception);
+                }
+            }, null);
+            assertThat(failed).succeedsWithin(Duration.ofSeconds(5));
+        } finally {
+            metadataStore.unsetAlwaysFail();
+        }
+        assertThat(cursor.isMessageDeleted(batch)).isTrue();
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(finalAck)).containsExactly(1L);
+
+        CompletableFuture<Position> completedBatch = new CompletableFuture<>();
+        cursor.asyncDelete(finalAck, new AsyncCallbacks.DeleteCallback() {
+            @Override
+            public void deleteBatchComplete(Position position, Object context) {
+                completedBatch.complete(position);
+            }
+
+            @Override
+            public void deleteComplete(Object context) {
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object context) {
+                completedBatch.completeExceptionally(exception);
+            }
+        }, null);
+        assertThat(completedBatch).succeedsWithin(Duration.ofSeconds(5));
+
+        assertThat(completedBatch.join()).isEqualTo(finalAck);
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(finalAck)).containsExactly(1L);
+    }
+
+    @Test
+    public void testBatchAckPositionCanBeReusedAcrossCursors() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "tenant/ns/persistent/batch-ack-position-reuse", config);
+        ManagedCursorImpl firstCursor = (ManagedCursorImpl) ledger.openCursor("first");
+        ManagedCursorImpl secondCursor = (ManagedCursorImpl) ledger.openCursor("second");
+        Position batch = ledger.addEntry(new byte[] {1});
+
+        firstCursor.delete(AckSetStateUtil.createPositionWithAckSet(
+                batch.getLedgerId(), batch.getEntryId(), new long[] {6L}));
+        Position sharedAck = AckSetStateUtil.createPositionWithAckSet(
+                batch.getLedgerId(), batch.getEntryId(), new long[] {1L});
+        firstCursor.delete(sharedAck);
+        secondCursor.delete(sharedAck);
+
+        assertThat(firstCursor.isMessageDeleted(batch)).isTrue();
+        assertThat(secondCursor.isMessageDeleted(batch)).isFalse();
+        assertThat(secondCursor.getBatchPositionAckSet(batch)).containsExactly(1L);
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(sharedAck)).containsExactly(1L);
     }
 
     @Test(dataProvider = "booleans")
