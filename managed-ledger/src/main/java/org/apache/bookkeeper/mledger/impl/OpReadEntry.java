@@ -357,6 +357,10 @@ class OpReadEntry implements ReadEntriesCallback {
         return count - entries.size();
     }
 
+    boolean hasReadEntries() {
+        return !entries.isEmpty();
+    }
+
     private final Handle<OpReadEntry> recyclerHandle;
 
     private OpReadEntry(Handle<OpReadEntry> recyclerHandle) {
