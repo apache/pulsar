@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -31,6 +33,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +48,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -417,6 +422,104 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         // now 2s has passed, the first message should be redelivered 1s later.
         Message<String> msg1 = consumer.receive(2, TimeUnit.SECONDS);
         assertNotNull(msg1);
+    }
+
+    // Issue #28630
+    @Test
+    public void testResetCursorToChunkedMessage() throws Exception {
+        final String topic = newTopicName();
+        final String chunkedValue = createChunkedMessage(4);
+        final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, chunkedValue);
+
+        admin.topics().resetCursor(topic, "sub", chunkedId);
+
+        assertReceivedFirst(topic, "sub", chunkedValue, "last");
+    }
+
+    @Test
+    public void testResetCursorAfterChunkedMessage() throws Exception {
+        final String topic = newTopicName();
+        final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));
+
+        admin.topics().resetCursor(topic, "sub", chunkedId, true);
+
+        // The consumer would also get "last" first if chunks were left in the backlog, because it drops them
+        assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
+                .as("only the last message")
+                .isEqualTo(1);
+        assertReceivedFirst(topic, "sub", "last");
+    }
+
+    @Test
+    public void testResetCursorRejectsTopicMessageIdOfChunkedMessage() throws Exception {
+        final String topic = newTopicName();
+        final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));
+
+        assertThatThrownBy(() -> admin.topics()
+                .resetCursor(topic, "sub", new TopicMessageIdImpl(topic, chunkedId)))
+                .hasStackTraceContaining("Not supported operation on partitioned-topic");
+    }
+
+    // Issue #28630
+    @Test
+    public void testCreateSubscriptionAtChunkedMessage() throws Exception {
+        final String topic = newTopicName();
+        final String chunkedValue = createChunkedMessage(4);
+        final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, chunkedValue);
+
+        admin.topics().createSubscription(topic, "chunked", chunkedId);
+        admin.topics().createSubscription(topic, "topic-chunked", new TopicMessageIdImpl(topic, chunkedId));
+
+        assertReceivedFirst(topic, "chunked", chunkedValue, "last");
+        assertReceivedFirst(topic, "topic-chunked", chunkedValue, "last");
+    }
+
+    // Issue #28630
+    @Test
+    public void testCreateSubscriptionWithPropertiesAtChunkedMessage() throws Exception {
+        final String topic = newTopicName();
+        final String chunkedValue = createChunkedMessage(4);
+        final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, chunkedValue);
+
+        admin.topics().createSubscription(topic, "chunked", chunkedId, false, Map.of("key", "value"));
+
+        assertReceivedFirst(topic, "chunked", chunkedValue, "last");
+    }
+
+    // Issue #28630
+    @Test
+    public void testAnalyzeBacklogFromChunkedMessage() throws Exception {
+        final String topic = newTopicName();
+        final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));
+
+        assertThat(admin.topics().analyzeSubscriptionBacklog(topic, "sub", Optional.of(chunkedId)).getEntries())
+                .as("4 chunks and the last message")
+                .isEqualTo(5);
+    }
+
+    /**
+     * Creates the subscription "sub", sends "first", the chunked message and "last", and returns the id of the chunked
+     * message.
+     */
+    private MessageIdAdv sendChunkedMessageBetweenOthers(String topic, String chunkedValue) throws Exception {
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        @Cleanup final Producer<String> producer = createProducer(topic);
+        producer.send("first");
+        final MessageIdAdv chunkedId = (MessageIdAdv) producer.send(chunkedValue);
+        producer.send("last");
+        return chunkedId;
+    }
+
+    private void assertReceivedFirst(String topic, String subscription, String... values) throws Exception {
+        @Cleanup final Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscribe();
+        for (String value : values) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message received by " + subscription).isNotNull();
+            assertThat(message.getValue()).as("message received by " + subscription).isEqualTo(value);
+        }
     }
 
     private void unloadAndWaitForReconnect(String topic) throws Exception {

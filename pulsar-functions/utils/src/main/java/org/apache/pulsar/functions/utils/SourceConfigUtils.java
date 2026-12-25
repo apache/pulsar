@@ -330,6 +330,10 @@ public class SourceConfigUtils {
                   String.format("Source class %s implements %s but batch source source config is not specified",
                     sourceClass.getName(), BatchSource.class.getName()));
             }
+        } else if (sourceConfig.getBatchSourceConfig() != null) {
+            throw new IllegalArgumentException(
+                    String.format("Source class %s does not implement %s but batch source config is specified",
+                            sourceClass.getName(), BatchSource.class.getName()));
         }
 
         // extract type from source class
@@ -436,7 +440,8 @@ public class SourceConfigUtils {
         if (!StringUtils.isEmpty(newConfig.getCustomRuntimeOptions())) {
             mergedConfig.setCustomRuntimeOptions(newConfig.getCustomRuntimeOptions());
         }
-        if (isBatchSource(existingConfig) != isBatchSource(newConfig)) {
+        // an update that leaves out the batchSourceConfig keeps the existing one
+        if (isBatchSource(newConfig) && !isBatchSource(existingConfig)) {
             throw new IllegalArgumentException("Sources cannot be update between regular sources and batchsource");
         }
         if (newConfig.getBatchSourceConfig() != null) {
