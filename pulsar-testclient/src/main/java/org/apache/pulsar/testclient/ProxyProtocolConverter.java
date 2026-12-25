@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.testclient;
 
+import java.util.Locale;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.api.ProxyProtocol;
 import picocli.CommandLine.ITypeConverter;
@@ -28,7 +29,7 @@ public class ProxyProtocolConverter implements ITypeConverter<ProxyProtocol> {
     public ProxyProtocol convert(String value) throws Exception {
         String proxyProtocolString = StringUtils.trimToNull(value);
         if (proxyProtocolString != null) {
-            return ProxyProtocol.valueOf(proxyProtocolString.toUpperCase());
+            return ProxyProtocol.valueOf(proxyProtocolString.toUpperCase(Locale.ROOT));
         }
         return null;
     }
