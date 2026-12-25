@@ -2764,16 +2764,17 @@ public class ConsumerImplTest {
         ClientCnx cnx = consumer.getClientCnx();
         byte[] batch = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
         deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, description);
-        for (String value : List.of("first", "second")) {
-            @Cleanup("release")
-            Message<byte[]> message = receiveAndAssertPayload(value, description);
-            consumer.acknowledge(message);
-        }
+        @Cleanup("release")
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        consumer.acknowledge(first);
+        receiveAndAssertPayload("second", description).release();
 
         int permits = consumer.getAvailablePermits();
         deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, 1, description);
-        assertThat(consumer.numMessagesInQueue()).as("acknowledged messages redelivered").isZero();
-        assertThat(consumer.getAvailablePermits() - permits).as("permits returned for duplicates").isEqualTo(2);
+        assertThat(consumer.getAvailablePermits() - permits)
+                .as("permit returned for acknowledged duplicate").isEqualTo(1);
+        receiveAndAssertPayload("second", description).release();
+        assertThat(consumer.numMessagesInQueue()).as("unacknowledged message redelivered").isZero();
     }
 
     @DataProvider
