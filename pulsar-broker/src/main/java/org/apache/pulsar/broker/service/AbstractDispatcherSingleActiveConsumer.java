@@ -473,6 +473,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
     public void reset() {
         resetCloseFuture();
+        // close() has closed the rate limiter. Restore it before the dispatcher accepts consumers again.
+        updateRateLimiter();
         IS_CLOSED_UPDATER.set(this, FALSE);
     }
 
