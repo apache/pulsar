@@ -41,6 +41,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 import org.HdrHistogram.Histogram;
 import org.HdrHistogram.HistogramLogWriter;
 import org.HdrHistogram.Recorder;
@@ -104,6 +105,8 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private final AtomicLong transactionsStarted = new AtomicLong();
     /** Ends of the transactions ended so far that may still be in flight, awaited before the run reports done. */
     private final Queue<CompletableFuture<Void>> pendingTxnEnds = new ConcurrentLinkedQueue<>();
+    /** Serializes permit polling so waiting test threads do not each spin on the rate limiter. */
+    private final ReentrantLock permitLock = new ReentrantLock();
 
     /** The parsed {@code transaction} command line. */
     protected final PerformanceTransaction arguments;
@@ -459,6 +462,23 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
 
     /** Wait for a permit before claiming a transaction so shutdown cannot drop a queued claim. */
     private boolean claimTransaction(RateLimiter rateLimiter, long testEndTime) {
+        if (rateLimiter == null) {
+            return pollForTransaction(null, testEndTime);
+        }
+        try {
+            permitLock.lockInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        try {
+            return pollForTransaction(rateLimiter, testEndTime);
+        } finally {
+            permitLock.unlock();
+        }
+    }
+
+    private boolean pollForTransaction(RateLimiter rateLimiter, long testEndTime) {
         while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
             if ((arguments.numTransactions > 0 && transactionsStarted.get() >= arguments.numTransactions)
                     || (arguments.testTime > 0 && System.nanoTime() >= testEndTime)) {
