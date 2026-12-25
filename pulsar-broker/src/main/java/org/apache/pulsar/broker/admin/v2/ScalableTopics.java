@@ -215,10 +215,10 @@ public class ScalableTopics extends AdminResource {
                         throw new RestException(Response.Status.fromStatusCode(412),
                                 "numInitialSegments must be >= 1");
                     }
-                    return namespaceResources().namespaceExistsAsync(namespaceName);
+                    return namespaceResources().refreshAndGetPoliciesAsync(namespaceName);
                 })
-                .thenCompose(exists -> {
-                    if (!exists) {
+                .thenCompose(policies -> {
+                    if (policies.isEmpty() || policies.get().deleted) {
                         throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
                     }
                     Map<String, String> props = properties != null ? properties : Map.of();

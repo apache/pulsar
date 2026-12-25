@@ -30,6 +30,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Codec;
 import org.testng.annotations.Test;
@@ -55,6 +56,17 @@ public class ScalableTopicCreateNameValidationTest extends SharedPulsarBaseTest 
     @Test
     public void testCreateRejectsMissingTenant() throws Exception {
         assertCreateNotFound("missing-" + getNamespace());
+    }
+
+    @Test
+    public void testCreateRejectsNamespaceMarkedDeleted() throws Exception {
+        String namespace = createNewNamespace();
+        var resources = getPulsar().getPulsarResources().getNamespaceResources();
+        resources.setPolicies(NamespaceName.get(namespace), policies -> {
+            policies.deleted = true;
+            return policies;
+        });
+        assertCreateNotFound(namespace);
     }
 
     private void assertCreateNotFound(String namespace) throws Exception {
