@@ -39,6 +39,7 @@ import static org.testng.Assert.assertTrue;
 import com.google.common.collect.ImmutableSet;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import java.util.ArrayList;
@@ -69,6 +70,7 @@ import java.util.stream.Collectors;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.Message;
@@ -102,6 +104,7 @@ import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -2172,7 +2175,9 @@ public class ConsumerImplTest {
     private List<BaseCommand> captureWrittenCommands() {
         List<BaseCommand> writtenCommands = new ArrayList<>();
         ChannelHandlerContext ctx = consumer.getClientCnx().ctx();
-        doAnswer(invocation -> {
+        ChannelFuture succeededFuture = mock(ChannelFuture.class);
+        when(succeededFuture.isSuccess()).thenReturn(true);
+        Answer<ChannelFuture> capture = invocation -> {
             ByteBuf buf = invocation.getArgument(0);
             try {
                 buf.skipBytes(Integer.BYTES);
@@ -2183,8 +2188,10 @@ public class ConsumerImplTest {
             } finally {
                 buf.release();
             }
-            return null;
-        }).when(ctx).writeAndFlush(any(ByteBuf.class), any());
+            return succeededFuture;
+        };
+        doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class), any());
+        doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class));
         return writtenCommands;
     }
 
@@ -2199,8 +2206,51 @@ public class ConsumerImplTest {
                 .containsExactlyInAnyOrder("4:40", "4:41", "4:42");
     }
 
+    @DataProvider
+    public Object[][] cryptoFailurePermits() {
+        return new Object[][] {
+                {1, 0L, 10000L, 1},
+                {5, 0L, 0L, 5},
+                {5, 0x14L, 10000L, 2} // Only indexes 2 and 4 are outstanding.
+        };
+    }
+
+    @Test(dataProvider = "cryptoFailurePermits")
+    public void testCryptoFailureFailReturnsPermitsWithoutAcking(
+            int batchSize, long ackSet, long ackTimeoutMillis, int expectedPermits) {
+        consumerConf.setCryptoFailureAction(ConsumerCryptoFailureAction.FAIL);
+        consumerConf.setReceiverQueueSize(2);
+        consumerConf.setAckTimeoutMillis(ackTimeoutMillis);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+
+        MessageMetadata metadata = new MessageMetadata().setProducerName("p").setSequenceId(0).setPublishTime(1);
+        metadata.addEncryptionKey().setKey("key").setValue(new byte[]{1});
+        if (batchSize > 1) {
+            metadata.setNumMessagesInBatch(batchSize);
+        }
+        CommandMessage cmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        cmd.setMessageId().setLedgerId(1).setEntryId(2);
+        if (ackSet != 0) {
+            cmd.addAckSet(ackSet);
+        }
+        @Cleanup("release")
+        ByteBuf frame = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata,
+                Unpooled.EMPTY_BUFFER);
+        consumer.messageReceived(cmd, frame, consumer.getClientCnx());
+
+        assertThat(writtenCommands).extracting(BaseCommand::getType).containsExactly(BaseCommand.Type.FLOW);
+        assertThat(writtenCommands.get(0).getFlow().getMessagePermits()).isEqualTo(expectedPermits);
+        assertThat(consumer.getUnAckedMessageTracker().contains(new MessageIdImpl(1, 2, -1)))
+                .isEqualTo(ackTimeoutMillis > 0);
+    }
+
     private void setupReadySharedConsumer(String topicName) {
-        consumerConf = new ConsumerConfigurationData<>();
+        setupReadySharedConsumer(topicName, new ConsumerConfigurationData<>());
+    }
+
+    private void setupReadySharedConsumer(String topicName, ConsumerConfigurationData<byte[]> conf) {
+        consumerConf = conf;
         consumerConf.setSubscriptionType(SubscriptionType.Shared);
         createConsumer(consumerConf, topicName, null, Schema.BYTES);
         ClientCnx cnx = ClientTestFixtures.mockClientCnx();
