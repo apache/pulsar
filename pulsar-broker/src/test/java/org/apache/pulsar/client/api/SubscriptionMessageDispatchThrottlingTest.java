@@ -19,12 +19,20 @@
 package org.apache.pulsar.client.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import com.google.common.collect.Sets;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.Dispatcher;
@@ -34,7 +42,11 @@ import org.apache.pulsar.broker.service.persistent.PersistentDispatcherSingleAct
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.DispatchRate;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
+import org.assertj.core.api.ThrowingConsumer;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -925,5 +937,76 @@ public class SubscriptionMessageDispatchThrottlingTest extends AbstractMessageDi
         Assert.assertEquals(dispatchRateLimiter.getDispatchRateOnByte(), -1);
 
         log.info().attr("method", methodName).log("Exiting test");
+    }
+
+    @Test(dataProvider = "subscriptions", timeOut = 30000)
+    public void testRateLimitingAfterFailedTopicClose(SubscriptionType subscription) throws Exception {
+        verifyRateLimitingAfterTopicResumes(subscription, topic -> {
+            PersistentSubscription failingSubscription = mock(PersistentSubscription.class);
+            when(failingSubscription.close(anyBoolean(), any()))
+                    .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("injected close failure")));
+            topic.getSubscriptions().put("failing-subscription", failingSubscription);
+            assertThatThrownBy(() -> topic.close().get(10, TimeUnit.SECONDS))
+                    .hasMessageContaining("injected close failure");
+            topic.getSubscriptions().remove("failing-subscription");
+        });
+    }
+
+    @Test(dataProvider = "subscriptions", timeOut = 30000)
+    public void testRateLimitingAfterFailedTopicDeletion(SubscriptionType subscription) throws Exception {
+        verifyRateLimitingAfterTopicResumes(subscription, topic -> {
+            // The deletion closes the subscriptions first and then deletes their cursors.
+            String cursorPath = "/managed-ledgers/" + TopicName.get(topic.getName()).getPersistenceNamingEncoding()
+                    + "/my-subscription";
+            mockZooKeeper.failConditional(KeeperException.Code.SESSIONEXPIRED,
+                    (op, path) -> op == MockZooKeeper.Op.DELETE && path.equals(cursorPath));
+            assertThatThrownBy(() -> topic.deleteForcefully().get(10, TimeUnit.SECONDS))
+                    .hasStackTraceContaining("SessionExpired");
+        });
+    }
+
+    private void verifyRateLimitingAfterTopicResumes(SubscriptionType subscription,
+                                                     ThrowingConsumer<PersistentTopic> failCloseOrDeletion)
+            throws Exception {
+        final String namespace = "my-property/throttling_ns_topic_resumes";
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://" + namespace + "/topic");
+        final String subName = "my-subscription";
+        final int numMessages = 50;
+
+        admin.namespaces().createNamespace(namespace, Sets.newHashSet("test"));
+        // The period is longer than the test, so only the messages of the first period can be received.
+        admin.namespaces().setSubscriptionDispatchRate(namespace, DispatchRate.builder()
+                .dispatchThrottlingRateInMsg(10)
+                .dispatchThrottlingRateInByte(-1)
+                .ratePeriodInSecond(360)
+                .build());
+        conf.setDispatchThrottlingOnNonBacklogConsumerEnabled(true);
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subName)
+                .subscriptionType(subscription).subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).get();
+        Dispatcher dispatcher = topic.getSubscription(subName).getDispatcher();
+        await().untilAsserted(() -> assertThat(dispatcher.getRateLimiter())
+                .hasValueSatisfying(limiter -> assertThat(limiter.getDispatchRateOnMsg()).isEqualTo(10)));
+
+        failCloseOrDeletion.accept(topic);
+
+        // The topic stays in use, and the reconnected consumer gets the same dispatcher.
+        await().until(dispatcher::isConsumerConnected);
+        assertThat(pulsar.getBrokerService().getTopicReference(topicName)).containsSame(topic);
+        assertThat(topic.getSubscription(subName).getDispatcher()).isSameAs(dispatcher);
+
+        for (int i = 0; i < numMessages; i++) {
+            producer.send(new byte[10]);
+        }
+        int received = 0;
+        while (consumer.receive(1, TimeUnit.SECONDS) != null) {
+            received++;
+        }
+        assertThat(received).isBetween(1, numMessages - 1);
     }
 }
