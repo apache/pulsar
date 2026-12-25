@@ -226,7 +226,14 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             return Optional.of(overrideProducerName);
         }).thenApply(name -> {
             for (int i = 1; i < indexList.size(); i++) {
-                createProducer(indexList.get(i), name).producerCreatedFuture().handle((prod, createException) -> {
+                final int partitionIndex = indexList.get(i);
+                final ProducerImpl<T> producer = createProducer(partitionIndex, name);
+                if (closeIfClosedConcurrently(partitionIndex, producer)) {
+                    producerCreatedFuture().completeExceptionally(
+                            new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                    break;
+                }
+                producer.producerCreatedFuture().handle((prod, createException) -> {
                     afterCreatingProducer.accept(false, createException);
                     return null;
                 });
@@ -247,6 +254,29 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         });
     }
 
+    /**
+     * closeAsync() closes the producers that are in the map when it iterates, so a producer that is added after
+     * that would be left open. Call this after adding a producer: when the partitioned producer is closing or
+     * closed, the producer is closed. It stays in the map: closeAsync() sizes its counter with the map size, so
+     * removing it could leave the future returned by closeAsync() pending, and closing a producer twice is harmless.
+     *
+     * @return true if the partitioned producer is closing or closed, and the producer was closed
+     */
+    private boolean closeIfClosedConcurrently(int partitionIndex, ProducerImpl<T> producer) {
+        final State currentState = getState();
+        if (currentState != State.Closing && currentState != State.Closed) {
+            return false;
+        }
+        producer.closeAsync().exceptionally(e -> {
+            log.error()
+                    .attr("partitionIndex", partitionIndex)
+                    .exception(e)
+                    .log("Could not close internal producer");
+            return null;
+        });
+        return true;
+    }
+
     @Override
     CompletableFuture<MessageId> internalSendAsync(Message<?> message) {
         return internalSendWithTxnAsync(message, null);
@@ -261,6 +291,26 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         int partition = routerPolicy.choosePartition(message, topicMetadata);
         checkArgument(partition >= 0 && partition < topicMetadata.numPartitions(),
                 "Illegal partition index chosen by the message routing policy: " + partition);
+
+        // Check the state first: a closed producer must not start a partition producer
+        switch (getState()) {
+            case Ready:
+            case Connecting:
+                break; // Ok
+            case Closing:
+            case Closed:
+                return FutureUtil.failedFuture(
+                        new PulsarClientException.AlreadyClosedException("Producer already closed"));
+            case ProducerFenced:
+                return FutureUtil.failedFuture(
+                        new PulsarClientException.ProducerFencedException("Producer was fenced"));
+            case Terminated:
+                return FutureUtil.failedFuture(
+                        new PulsarClientException.TopicTerminatedException("Topic was terminated"));
+            case Failed:
+            case Uninitialized:
+                return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException());
+        }
 
         if (conf.isLazyStartPartitionedProducers() && !producers.containsKey(partition)) {
             final ProducerImpl<T> newProducer = createProducer(partition, Optional.ofNullable(overrideProducerName));
@@ -289,25 +339,19 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             if (createState == State.Failed) {
                 return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException());
             }
-        }
-
-        switch (getState()) {
-            case Ready:
-            case Connecting:
-                break; // Ok
-            case Closing:
-            case Closed:
+            // close() may have iterated the producers before this one was added, and would leave it open
+            if (getState() == State.Closing || getState() == State.Closed) {
+                producers.remove(partition, newProducer);
+                newProducer.closeAsync().exceptionally(e -> {
+                    log.error()
+                            .attr("partitionIndex", partition)
+                            .exception(e)
+                            .log("Could not close internal producer");
+                    return null;
+                });
                 return FutureUtil.failedFuture(
                         new PulsarClientException.AlreadyClosedException("Producer already closed"));
-            case ProducerFenced:
-                return FutureUtil.failedFuture(
-                        new PulsarClientException.ProducerFencedException("Producer was fenced"));
-            case Terminated:
-                return FutureUtil.failedFuture(
-                        new PulsarClientException.TopicTerminatedException("Topic was terminated"));
-            case Failed:
-            case Uninitialized:
-                return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException());
+            }
         }
 
         return producers.get(partition).internalSendWithTxnAsync(message, txn);
@@ -447,9 +491,23 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                                     int partitionIndex = TopicName.getPartitionIndex(partitionName);
                                     return producers.computeIfAbsent(partitionIndex, (idx) -> new ProducerImpl<>(
                                             client, partitionName, conf, new CompletableFuture<>(),
-                                            idx, schema, interceptors,
+                                            idx, schema, internalProducerInterceptors,
                                             Optional.ofNullable(overrideProducerName))).producerCreatedFuture();
                                 }).collect(Collectors.toList());
+
+                        // closeAsync() may have iterated the producers before the new ones were added
+                        final State currentState = getState();
+                        if (currentState == State.Closing || currentState == State.Closed) {
+                            IntStream.range(oldPartitionNumber, currentPartitionNumber).forEach(i -> {
+                                final ProducerImpl<T> producer = producers.get(i);
+                                if (producer != null) {
+                                    closeIfClosedConcurrently(i, producer);
+                                }
+                            });
+                            future.completeExceptionally(
+                                    new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                            return future;
+                        }
 
                         FutureUtil.waitForAll(futureList)
                                 .thenAccept(finalFuture -> {

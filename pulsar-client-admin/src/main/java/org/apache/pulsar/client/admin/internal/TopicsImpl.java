@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.admin.internal;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.Gson;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -58,9 +59,11 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TransactionIsolationLevel;
@@ -94,6 +97,8 @@ import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicStats;
@@ -102,10 +107,38 @@ import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.DateFormatter;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 
 @SuppressWarnings("deprecation")
 @CustomLog
 public class TopicsImpl extends BaseResource implements Topics {
+    private final WebTarget publishTrace;
+
+    /** Check the local broker client's authenticated fan-out identity before dispatching any requests. */
+    public CompletableFuture<Boolean> checkPublishTraceFanoutAsync() {
+        return requestAsync(publishTrace.path("internal/access")).thenCompose(builder -> {
+            var callback = new FutureCallback<Boolean>() { };
+            builder.async().get(callback);
+            return callback.future();
+        });
+    }
+
+    public CompletableFuture<PublishTraceResponse> startLogicalPublishTraceAsync(PublishTraceRequest request,
+                                                                                long expiresAt) {
+        ObjectNode body = ObjectMapperFactory.getMapper().getObjectMapper().valueToTree(request);
+        body.put("expires_at_epoch_ms", expiresAt);
+        // Reapplying after a lost reply could hide an earlier installation, especially across ownership changes.
+        var owner = requestAsync(publishTrace.path("internal/topics"))
+                .thenApply(builder -> builder.property(AsyncHttpConnector.DISABLE_RETRIES, true));
+        return asyncPostRequest(owner, Entity.json(body),
+                new FutureCallback<PublishTraceResponse>() { });
+    }
+
+    @Override
+    public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return PublishTraceStart.execute(this, publishTrace.path("topics"), request);
+    }
+
     private final WebTarget adminV2Topics;
     // CHECKSTYLE.OFF: MemberName
     private static final String BATCH_HEADER = "X-Pulsar-num-batch-message";
@@ -147,6 +180,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
     public TopicsImpl(WebTarget web, Authentication auth, long requestTimeoutMs) {
         super(auth, requestTimeoutMs);
+        publishTrace = web.path("/admin/v2/publish-trace");
         adminV2Topics = web.path("/admin/v2");
     }
 
@@ -652,7 +686,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
             @Override
             public void failed(Throwable throwable) {
-                future.completeExceptionally(getApiException(throwable.getCause()));
+                future.completeExceptionally(mapInvocationFailure(throwable));
             }
         };
 
@@ -665,7 +699,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 };
 
@@ -762,7 +796,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 };
 
@@ -778,7 +812,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
             @Override
             public void failed(Throwable throwable) {
-                future.completeExceptionally(getApiException(throwable.getCause()));
+                future.completeExceptionally(mapInvocationFailure(throwable));
             }
         };
 
@@ -920,7 +954,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 });
         return future;
@@ -1009,7 +1043,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 });
         return future;
@@ -1045,7 +1079,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 });
         return future;
@@ -1100,14 +1134,34 @@ public class TopicsImpl extends BaseResource implements Topics {
         String encodedSubName = Codec.encode(subscriptionName);
         WebTarget path = topicPath(tn, "subscription", encodedSubName);
         path = path.queryParam("replicated", replicated);
-        Object payload = messageId;
+        Object payload;
         if (properties != null && !properties.isEmpty()) {
-            ResetCursorData resetCursorData = messageId != null
-                    ? new ResetCursorData(messageId) : new ResetCursorData(MessageId.latest);
+            ResetCursorData resetCursorData = startingAt(messageId != null ? messageId : MessageId.latest);
             resetCursorData.setProperties(properties);
             payload = resetCursorData;
+        } else {
+            MessageIdAdv firstChunkMessageId = getFirstChunkMessageId(messageId);
+            payload = firstChunkMessageId != null ? firstChunkMessageId : messageId;
         }
         return asyncPutRequest(path, Entity.entity(payload, MediaType.APPLICATION_JSON));
+    }
+
+    /**
+     * Create the {@link ResetCursorData} to start at the given message, including it. The position of a chunked
+     * message is that of its last chunk, so it has to start at the first chunk instead.
+     */
+    private static ResetCursorData startingAt(MessageId messageId) {
+        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        MessageIdAdv firstChunkMessageId = getFirstChunkMessageId(messageId);
+        if (firstChunkMessageId != null) {
+            resetCursorData.setLedgerId(firstChunkMessageId.getLedgerId());
+            resetCursorData.setEntryId(firstChunkMessageId.getEntryId());
+        }
+        return resetCursorData;
+    }
+
+    private static MessageIdAdv getFirstChunkMessageId(MessageId messageId) {
+        return messageId instanceof MessageIdAdv messageIdAdv ? messageIdAdv.getFirstChunkMessageId() : null;
     }
 
     @Override
@@ -1188,7 +1242,7 @@ public class TopicsImpl extends BaseResource implements Topics {
         TopicName tn = validateTopic(topic);
         String encodedSubName = Codec.encode(subName);
         final WebTarget path = topicPath(tn, "subscription", encodedSubName, "resetcursor");
-        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        ResetCursorData resetCursorData = isExcluded ? new ResetCursorData(messageId) : startingAt(messageId);
         resetCursorData.setExcluded(isExcluded);
         return asyncPostRequest(path, Entity.entity(resetCursorData, MediaType.APPLICATION_JSON));
     }
@@ -1627,7 +1681,7 @@ public class TopicsImpl extends BaseResource implements Topics {
         final CompletableFuture<AnalyzeSubscriptionBacklogResult> future = new CompletableFuture<>();
         Entity entity = null;
         if (startPosition.isPresent()) {
-            ResetCursorData resetCursorData = new ResetCursorData(startPosition.get());
+            ResetCursorData resetCursorData = startingAt(startPosition.get());
             entity = Entity.entity(resetCursorData, MediaType.APPLICATION_JSON);
         } else {
             entity = null;
@@ -1641,7 +1695,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
             @Override
             public void failed(Throwable throwable) {
-                future.completeExceptionally(getApiException(throwable.getCause()));
+                future.completeExceptionally(mapInvocationFailure(throwable));
             }
         });
         return future;

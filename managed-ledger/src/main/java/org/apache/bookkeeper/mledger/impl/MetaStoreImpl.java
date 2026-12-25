@@ -26,6 +26,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,6 +52,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.apache.pulsar.metadata.api.Option.VerifyPublication;
 import org.apache.pulsar.metadata.api.Stat;
 
 @CustomLog
@@ -157,15 +160,22 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    try {
-                        executor.executeOrdered(ledgerName,
-                                () -> callback.operationFailed(getException(ex)));
-                    } catch (RejectedExecutionException e) {
-                        //executor maybe shutdown, use common pool to run callback.
-                        CompletableFuture.runAsync(() -> callback.operationFailed(getException(ex)));
-                    }
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
+    }
+
+    /**
+     * Run the task on the ordered executor thread of the ledger. If the executor was already shut down and rejects
+     * the task, run it on the common pool instead, so that the callback it carries is never dropped.
+     */
+    private void executeOrderedOrAsync(String ledgerName, Runnable task) {
+        try {
+            executor.executeOrdered(ledgerName, task);
+        } catch (RejectedExecutionException e) {
+            // The executor may have been shut down, use the common pool to run the callback.
+            CompletableFuture.runAsync(task);
+        }
     }
 
     public CompletableFuture<Map<String, String>> getManagedLedgerPropertiesAsync(String name) {
@@ -208,8 +218,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(newVersion -> callback.operationComplete(null, newVersion),
                         executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -223,8 +232,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(cursors -> callback.operationComplete(cursors, null), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -249,8 +257,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -267,7 +274,12 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .log("Updating cursor info");
 
         String path = PREFIX + ledgerName + "/" + cursorName;
-        byte[] content = compressCursorInfo(info);
+        // The metadata store retries with the original bytes. Callers retrying this write after an error must
+        // likewise reuse its publication ID, payload and expected version. If the first attempt committed,
+        // the version check prevents a second update, and matching bytes at the expected next version confirm success.
+        if (info.getPublication().isEmpty()) {
+            info.setPublication(UUID.randomUUID().toString());
+        }
 
         long expectedVersion;
 
@@ -284,12 +296,12 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     .attr("info", info)
                     .log("Updating consumer on meta-data store");
         }
-        store.put(path, content, Optional.of(expectedVersion))
+        FutureUtil.supplySafely(() -> store.put(path, compressCursorInfo(info), Optional.of(expectedVersion),
+                        Set.of(VerifyPublication.INSTANCE)))
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -305,7 +317,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     callback.operationComplete(null, null);
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName, () -> {
+                    executeOrderedOrAsync(ledgerName, () -> {
                         Throwable actEx = FutureUtil.unwrapCompletionException(ex);
                         if (actEx instanceof MetadataStoreException.NotFoundException){
                             log.info().attr("ledgerName", ledgerName)
@@ -331,8 +343,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     callback.operationComplete(null, null);
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }

@@ -32,6 +32,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertNotNull;
+import static org.testng.AssertJUnit.assertNull;
 import io.netty.buffer.ByteBuf;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -57,8 +58,11 @@ import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.testcontext.MockEntryFilterProvider;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -155,6 +159,95 @@ public class FilterEntryTest extends BrokerTestBase {
         assertEquals(10, counter1);
         conf.setAllowOverrideEntryFilters(false);
         consumer.close();
+    }
+
+    @Test
+    public void testDynamicEntryFilterNamesAppliesToRunningTopicAndSubscription() throws Exception {
+        @Cleanup
+        final MockEntryFilterProvider testEntryFilterProvider = new MockEntryFilterProvider(conf);
+        testEntryFilterProvider.setMockEntryFilters(new EntryFilterDefinition(
+                "test",
+                null,
+                EntryFilterTest.class.getName()
+        ));
+        final EntryFilterProvider oldEntryFilterProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", testEntryFilterProvider, true);
+        try {
+            assertTrue(conf.getEntryFilterNames().isEmpty());
+            String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+            String subName = "sub";
+            // Load the topic and subscribe while no broker entry filter is configured.
+            try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                    .subscriptionName(subName).subscribe();
+                 Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                         .enableBatching(false).topic(topic).create()) {
+                PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                        .getTopicReference(topic).get();
+                assertEquals(0, topicRef.getEntryFilters().size());
+
+                admin.brokers().updateDynamicConfiguration("entryFilterNames", "test");
+
+                Awaitility.await().untilAsserted(() ->
+                        assertEquals(List.of("test"), pulsar.getConfiguration().getEntryFilterNames()));
+                Awaitility.await().untilAsserted(() -> {
+                    PersistentTopic refreshedTopic = (PersistentTopic) pulsar.getBrokerService()
+                            .getTopicReference(topic).get();
+                    assertEquals(1, refreshedTopic.getEntryFilters().size());
+                    assertEquals(EntryFilterTest.class,
+                            ((EntryFilterWithClassLoader) refreshedTopic.getEntryFilters().get(0))
+                                    .getEntryFilter().getClass());
+                });
+
+                // The already connected subscription must use the newly configured broker entry filter.
+                producer.newMessage().property("REJECT", "").value("rejected").send();
+                Awaitility.await().untilAsserted(() ->
+                        assertEquals(1, topicRef.getFilteredEntriesCount()));
+                assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
+            }
+        } finally {
+            FieldUtils.writeField(pulsar.getBrokerService(),
+                    "entryFilterProvider", oldEntryFilterProvider, true);
+        }
+    }
+
+    @Test
+    public void testDynamicEntryFilterNamesAppliesToTopicLoadedAfterTheUpdateStarted() throws Exception {
+        @Cleanup
+        final MockEntryFilterProvider testEntryFilterProvider = new MockEntryFilterProvider(conf);
+        testEntryFilterProvider.setMockEntryFilters(new EntryFilterDefinition(
+                "test",
+                null,
+                EntryFilterTest.class.getName()
+        ));
+        final EntryFilterProvider oldEntryFilterProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", testEntryFilterProvider, true);
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        final Map<String, CompletableFuture<Optional<Topic>>> topics = pulsar.getBrokerService().getTopics();
+        CompletableFuture<Optional<Topic>> loadedFuture = null;
+        try {
+            admin.topics().createNonPartitionedTopic(topic);
+            loadedFuture = pulsar.getBrokerService().getTopic(topic, false);
+            PersistentTopic topicRef = (PersistentTopic) loadedFuture.get().orElseThrow();
+            assertEquals(0, topicRef.getEntryFilters().size());
+
+            // Make the topic look like it is still loading while entryFilterNames is updated.
+            final CompletableFuture<Optional<Topic>> loadingFuture = new CompletableFuture<>();
+            topics.put(topic, loadingFuture);
+            admin.brokers().updateDynamicConfiguration("entryFilterNames", "test");
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(1, testEntryFilterProvider.getBrokerEntryFilters().size()));
+            assertEquals(0, topicRef.getEntryFilters().size());
+
+            // The topic is updated when its loading completes.
+            loadingFuture.complete(Optional.of(topicRef));
+            Awaitility.await().untilAsserted(() -> assertEquals(1, topicRef.getEntryFilters().size()));
+        } finally {
+            if (loadedFuture != null) {
+                topics.put(topic, loadedFuture);
+            }
+            FieldUtils.writeField(pulsar.getBrokerService(),
+                    "entryFilterProvider", oldEntryFilterProvider, true);
+        }
     }
 
     @Test
@@ -257,20 +350,16 @@ public class FilterEntryTest extends BrokerTestBase {
 
         verifyBacklog(topic, subName, 10, 10, 0, 10, 10, 0, 0, 0, 0);
 
-        int counter = 0;
-        while (true) {
-            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
-            if (message != null) {
-                counter++;
-                consumer.acknowledge(message);
-            } else {
-                break;
-            }
-        }
         // All normal messages can be received
-        assertEquals(10, counter);
+        for (int i = 0; i < 10; i++) {
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            consumer.acknowledge(message);
+        }
 
+        // the acknowledgments are confirmed, so there is nothing left to deliver
         verifyBacklog(topic, subName, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
 
         // stop the consumer
         consumer.close();
@@ -291,24 +380,8 @@ public class FilterEntryTest extends BrokerTestBase {
                 .subscriptionName(subName)
                 .subscribe();
 
-        counter = 0;
-        while (true) {
-            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
-            if (message != null) {
-                counter++;
-                consumer.acknowledge(message);
-            } else {
-                break;
-            }
-        }
-        // REJECT messages are filtered out
-        assertEquals(0, counter);
-
-        // now the Filter acknoledged the messages on behalf of the Consumer
-        // backlog is now zero again
-        verifyBacklog(topic, subName, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-
-        // All messages should be acked, check the MarkDeletedPosition
+        // REJECT messages are filtered out: the Filter acknowledges them on behalf of the Consumer.
+        // Once all messages are acked (check the MarkDeletedPosition), nothing is left to deliver
         assertNotNull(lastMsgId);
         MessageIdImpl finalLastMsgId = lastMsgId;
         Awaitility.await().untilAsserted(() -> {
@@ -316,6 +389,10 @@ public class FilterEntryTest extends BrokerTestBase {
             assertEquals(position.getLedgerId(), finalLastMsgId.getLedgerId());
             assertEquals(position.getEntryId(), finalLastMsgId.getEntryId());
         });
+        assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
+
+        // backlog is now zero again
+        verifyBacklog(topic, subName, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         consumer.close();
 
         consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionProperties(map)
@@ -323,17 +400,15 @@ public class FilterEntryTest extends BrokerTestBase {
         for (int i = 0; i < 10; i++) {
             producer.newMessage().property(String.valueOf(i), String.valueOf(i)).value("1").send();
         }
-        counter = 0;
-        while (true) {
+        // the filters accept 2 of the messages, and reject (acknowledge) the other 8
+        for (int i = 0; i < 2; i++) {
             Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
-            if (message != null) {
-                counter++;
-                consumer.acknowledge(message);
-            } else {
-                break;
-            }
+            assertNotNull(message);
+            consumer.acknowledge(message);
         }
-        assertEquals(2, counter);
+        // once all of them are acknowledged, nothing is left to deliver
+        Awaitility.await().untilAsserted(() -> assertEquals(0, subscription.getNumberOfEntriesInBacklog(true)));
+        assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
 
         producer.close();
         consumer.close();
@@ -391,20 +466,17 @@ public class FilterEntryTest extends BrokerTestBase {
                 assertNotNull(producer.newMessage().property("REJECT", "").value("1").send());
             }
 
-            int counter = 0;
-            while (true) {
+            for (int i = 0; i < 10; i++) {
                 Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
-                if (message != null) {
-                    counter++;
-                    assertEquals(message.getValue(), "test");
-                    consumer.acknowledge(message);
-                } else {
-                    break;
-                }
+                assertNotNull(message);
+                assertEquals(message.getValue(), "test");
+                consumer.acknowledge(message);
             }
 
-            assertEquals(10, counter);
+            // once the filter has rejected the other 10 messages, nothing more comes
             AbstractTopic abstractTopic = (AbstractTopic) subscription.getTopic();
+            Awaitility.await().untilAsserted(() -> assertEquals(10, abstractTopic.getFilteredEntriesCount()));
+            assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
             long filtered = abstractTopic.getFilteredEntriesCount();
             assertEquals(filtered, 10);
         }
@@ -692,5 +764,77 @@ public class FilterEntryTest extends BrokerTestBase {
         for (FilterContext context : analyzeContexts) {
             assertFalse(dispatchContexts.contains(context));
         }
+    }
+
+    @Test
+    public void testEntryFiltersClosedWhenTopicDeleted() throws Exception {
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter mockFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(mockFilter));
+
+        admin.topics().delete(topic);
+
+        Awaitility.await().untilAsserted(() ->
+                assertFalse(pulsar.getBrokerService().getTopicReference(topic).isPresent()));
+        // the entry filters loaded by the deleted topic are closed
+        verify(mockFilter, times(1)).close();
+    }
+
+    @Test
+    public void testEntryFiltersClosedWhenNonPersistentTopicDeleted() throws Exception {
+        String topic = "non-persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        // Creating a producer loads the non-persistent topic, which is dropped when it has no more clients.
+        pulsarClient.newProducer().topic(topic).create().close();
+        NonPersistentTopic topicRef = (NonPersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter mockFilter = mock(EntryFilter.class);
+        FieldUtils.writeField(topicRef, "entryFilters", Pair.of(null, List.of(mockFilter)), true);
+
+        admin.topics().delete(topic);
+
+        Awaitility.await().untilAsserted(() ->
+                assertFalse(pulsar.getBrokerService().getTopicReference(topic).isPresent()));
+        verify(mockFilter, times(1)).close();
+    }
+
+    @Test
+    public void testEntryFiltersClosedOnceWhenTopicClosedThenDeleted() throws Exception {
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter mockFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(mockFilter));
+
+        // The transferring close keeps the topic in the cache, the second close releases it
+        topicRef.close(false, false).get(10, TimeUnit.SECONDS);
+        verify(mockFilter, times(1)).close();
+        topicRef.close(true, false).get(10, TimeUnit.SECONDS);
+
+        verify(mockFilter, times(1)).close();
+    }
+
+    @Test
+    public void testReplacedEntryFiltersClosedWhenTopicClosedAgain() throws Exception {
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter firstFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(firstFilter));
+
+        topicRef.close(false, false).get(10, TimeUnit.SECONDS);
+        verify(firstFilter, times(1)).close();
+
+        // The topic stays in the cache after the transferring close, so an update can replace the filters
+        EntryFilter secondFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(secondFilter));
+        topicRef.close(true, false).get(10, TimeUnit.SECONDS);
+
+        verify(firstFilter, times(1)).close();
+        verify(secondFilter, times(1)).close();
     }
 }

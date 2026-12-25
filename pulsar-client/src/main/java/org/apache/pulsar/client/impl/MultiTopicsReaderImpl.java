@@ -129,6 +129,9 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
         if (readerConfiguration.getReaderName() != null) {
             consumerConfiguration.setConsumerName(readerConfiguration.getReaderName());
         }
+        if (readerConfiguration.getProperties() != null) {
+            consumerConfiguration.getProperties().putAll(readerConfiguration.getProperties());
+        }
         if (readerConfiguration.isResetIncludeHead()) {
             consumerConfiguration.setResetIncludeHead(true);
         }
@@ -151,6 +154,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
                             .ranges(readerConfiguration.getKeyHashRanges())
             );
         }
+        consumerConfiguration.setAutoUpdatePartitions(readerConfiguration.isAutoUpdatePartitions());
         if (readerConfiguration.isAutoUpdatePartitions()) {
             consumerConfiguration.setAutoUpdatePartitionsIntervalSeconds(
                     readerConfiguration.getAutoUpdatePartitionsIntervalSeconds()

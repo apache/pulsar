@@ -182,6 +182,7 @@ import org.apache.pulsar.common.util.GracefulExecutorServicesShutdown;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.common.util.ThreadDumpUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
+import org.apache.pulsar.common.util.netty.NettyFutureUtil;
 import org.apache.pulsar.compaction.CompactionServiceFactory;
 import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.compaction.PulsarCompactionServiceFactory;
@@ -252,6 +253,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private OrderedScheduler offloaderReadExecutor;
     private OffloadersCache offloadersCache = new OffloadersCache();
     private LedgerOffloader defaultOffloader;
+    private CompletableFuture<Void> offloadStorageCheck;
     private LedgerOffloaderStats offloaderStats;
     private Map<NamespaceName, LedgerOffloader> ledgerOffloaderMap = new ConcurrentHashMap<>();
     private ScheduledFuture<?> loadReportTask = null;
@@ -346,6 +348,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private final ReentrantLock mutex = new ReentrantLock();
     private final Condition isClosedCondition = mutex.newCondition();
     private volatile CompletableFuture<Void> closeFuture;
+    // completes when the broker service has closed; guarded by mutex
+    private CompletableFuture<Void> brokerServiceCloseFuture = CompletableFuture.completedFuture(null);
     // key is listener name, value is pulsar address and pulsar ssl address
     private Map<String, AdvertisedListener> advertisedListeners;
     private volatile HealthChecker healthChecker;
@@ -378,6 +382,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         // Validate correctness of configuration
         PulsarConfigurationLoader.isComplete(config);
         TransactionBatchedWriteValidator.validate(config);
+        config.resolveScalableTopicDrainPollIntervalSeconds();
         this.config = config;
         this.validateCustomMetricLabelKeys(config.getAllowedTopicPropertyKeysForMetrics());
         this.clock = Clock.systemUTC();
@@ -532,6 +537,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
      */
     public CompletableFuture<Void> closeAsync(boolean waitForWebServiceToStop) {
         mutex.lock();
+        boolean loadManagerStopAttempted = false;
         try {
             // Close protocol handler before unloading namespace bundles because protocol handlers might maintain
             // Pulsar clients that could send lookup requests that affect unloading.
@@ -552,9 +558,14 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             // It only tells the Pulsar clients that this service is not ready to serve for the lookup requests
             state = State.Closing;
 
-            if (healthChecker != null) {
-                healthChecker.close();
-                healthChecker = null;
+            HealthChecker healthCheckerToClose;
+            // Under the lock of getHealthChecker(), to also close a checker that is still being created
+            synchronized (this) {
+                healthCheckerToClose = this.healthChecker;
+                this.healthChecker = null;
+            }
+            if (healthCheckerToClose != null) {
+                healthCheckerToClose.close();
             }
 
             // close the service in reverse order v.s. in which they are started
@@ -574,6 +585,11 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 }
                 this.resourceGroupServiceManager = null;
             }
+
+            // Close the broker's own admin client before stopping the web service: the graceful stop waits for every
+            // open connection to close, so the admin client's idle connections to this broker would hold it up until
+            // Jetty's shutdown idle timeout (1 s) expires.
+            closeAdminClient();
 
             if (this.webService != null) {
                 try {
@@ -625,14 +641,15 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             if (this.brokerService != null) {
                 CompletableFuture<Void> brokerCloseFuture = this.brokerService.closeAsync();
                 if (this.transactionMetadataStoreService != null) {
-                    asyncCloseFutures.add(brokerCloseFuture.whenComplete((__, ___) -> {
+                    brokerServiceCloseFuture = brokerCloseFuture.whenComplete((__, ___) -> {
                         // close transactionMetadataStoreService after the broker has been closed
                         this.transactionMetadataStoreService.close();
                         this.transactionMetadataStoreService = null;
-                    }));
+                    });
                 } else {
-                    asyncCloseFutures.add(brokerCloseFuture);
+                    brokerServiceCloseFuture = brokerCloseFuture;
                 }
+                asyncCloseFutures.add(brokerServiceCloseFuture);
                 this.brokerService = null;
             }
 
@@ -652,11 +669,6 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
             closeLeaderElectionService();
 
-            if (adminClient != null) {
-                adminClient.close();
-                adminClient = null;
-            }
-
             if (transactionBufferSnapshotServiceFactory != null) {
                 transactionBufferSnapshotServiceFactory.close();
                 transactionBufferSnapshotServiceFactory = null;
@@ -666,9 +678,15 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 transactionBufferClient.close();
             }
 
+            PulsarClient client;
+            // Take the client under the getClient() lock, so a concurrent getClient()
+            // cannot publish one after we read it.
+            synchronized (this) {
+                client = this.client;
+                this.client = null;
+            }
             if (client != null) {
                 client.close();
-                client = null;
             }
 
             if (nsService != null) {
@@ -677,6 +695,9 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             }
 
             executorServicesShutdown.shutdown(compactorExecutor);
+            if (offloadStorageCheck != null) {
+                offloadStorageCheck.cancel(false);
+            }
             executorServicesShutdown.shutdown(offloaderScheduler);
             executorServicesShutdown.shutdown(offloaderReadExecutor);
             executorServicesShutdown.shutdown(executor);
@@ -684,6 +705,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
             LoadManager loadManager = this.loadManager.get();
             if (loadManager != null) {
+                loadManagerStopAttempted = true;
                 loadManager.stop();
             }
 
@@ -768,7 +790,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 openTelemetryTopicStats = null;
             }
 
-            asyncCloseFutures.add(EventLoopUtil.shutdownGracefully(ioEventLoopGroup));
+            asyncCloseFutures.add(shutdownIoEventLoopGroupAfterBrokerService());
 
             // add timeout handling for closing executors
             asyncCloseFutures.add(executorServicesShutdown.handle());
@@ -804,8 +826,24 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             } else {
                 pse = new PulsarServerException(e);
             }
+            // Unloading keeps the load manager alive when another broker is available. Stop it before
+            // shutting down the shared client resources, without replacing the original shutdown failure.
+            if (state == State.Closing && !loadManagerStopAttempted) {
+                LoadManager loadManager = this.loadManager.get();
+                if (loadManager != null) {
+                    try {
+                        loadManager.stop();
+                    } catch (Exception stopException) {
+                        pse.addSuppressed(stopException);
+                    }
+                }
+            }
             // A failed shutdown step must not leave this service registered with the metadata stores
             unregisterMetadataStoreListeners();
+            // nor its IO event loops running, once the broker service, which uses them, is closing
+            if (brokerService == null) {
+                shutdownIoEventLoopGroupAfterBrokerService();
+            }
             return FutureUtil.failedFuture(pse);
         } finally {
             mutex.unlock();
@@ -822,6 +860,27 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     private synchronized void resetMetricsServlet() {
         metricsServlet = null;
+    }
+
+    /**
+     * The IO event loops carry the broker service's connections and the channels of the BookKeeper and Pulsar clients
+     * that {@link #closeAsync(boolean)} closes. Shuts them down once the broker service is closed too, without a quiet
+     * period: nothing is left on them, and Netty would wait for a quiet period in 100 ms steps.
+     */
+    private CompletableFuture<Void> shutdownIoEventLoopGroupAfterBrokerService() {
+        CompletableFuture<Void> future = brokerServiceCloseFuture
+                .handle((__, ___) -> null)
+                .thenCompose(__ -> shutdownIoEventLoopGroup());
+        // shut them down also when the close is cancelled or times out
+        FutureUtil.whenCancelledOrTimedOut(future, this::shutdownIoEventLoopGroup);
+        return future;
+    }
+
+    private CompletableFuture<Void> shutdownIoEventLoopGroup() {
+        long timeoutMs = Math.max(0L, (long) (GRACEFUL_SHUTDOWN_TIMEOUT_RATIO_OF_TOTAL_TIMEOUT
+                * getConfiguration().getBrokerShutdownTimeoutMs()));
+        return NettyFutureUtil.toCompletableFutureVoid(
+                ioEventLoopGroup.shutdownGracefully(0, timeoutMs, TimeUnit.MILLISECONDS));
     }
 
     private CompletableFuture<Void> addTimeoutHandling(CompletableFuture<Void> future) {
@@ -903,6 +962,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             if (config.isAuthorizationEnabled() && !config.isAuthenticationEnabled()) {
                 throw new IllegalStateException("Invalid broker configuration. Authentication must be enabled with "
                         + "authenticationEnabled=true when authorization is enabled with authorizationEnabled=true.");
+            }
+
+            if (!BindAddressValidator.validateBindAddresses(config, Arrays.asList("pulsar+ssl", "https")).isEmpty()) {
+                config.logTlsClientAuthMode("broker");
             }
 
             if (config.getDefaultRetentionSizeInMB() > 0
@@ -1005,6 +1068,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             offloaderStats = LedgerOffloaderStats.create(config.isExposeManagedLedgerMetricsInPrometheus(),
                     exposeTopicMetrics, offloaderScheduler, interval);
             this.defaultOffloader = createManagedLedgerOffloader(defaultOffloadPolicies);
+            checkOffloadStorage(defaultOffloadPolicies);
 
             setBrokerInterceptor(newBrokerInterceptor());
             // use getter to support mocking getBrokerInterceptor method in tests
@@ -1230,7 +1294,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     protected ManagedLedgerStorage newManagedLedgerStorage() throws Exception {
         return ManagedLedgerStorage.create(
                 config, localMetadataStore,
-                bkClientFactory, ioEventLoopGroup, openTelemetry.getOpenTelemetryService().getOpenTelemetry()
+                bkClientFactory, ioEventLoopGroup, openTelemetry.getTelemetryWithBrokerMetrics()
         );
     }
 
@@ -1254,6 +1318,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     private synchronized void createMetricsServlet() {
         this.metricsServlet = new PulsarPrometheusMetricsServlet(this);
+        metricsServlet.addRawMetricsProvider(openTelemetry.getPrometheusMetrics());
         if (pendingMetricsProviders != null) {
             pendingMetricsProviders.forEach(provider -> metricsServlet.addRawMetricsProvider(provider));
             this.pendingMetricsProviders = null;
@@ -1663,7 +1728,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
      * check the current pulsar service is running, including Started and Init state.
      */
     public boolean isRunning() {
-        return this.state == State.Started || this.state == State.Init;
+        State s = this.state;
+        return s == State.Started || s == State.Init;
     }
 
     /**
@@ -1746,17 +1812,42 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         });
     }
 
+    private void checkOffloadStorage(OffloadPoliciesImpl offloadPolicies) {
+        int timeoutSeconds = config.getManagedLedgerOffloadStorageCheckTimeoutSeconds();
+        if (timeoutSeconds <= 0 || defaultOffloader == NullLedgerOffloader.INSTANCE) {
+            return;
+        }
+        Duration timeout = Duration.ofSeconds(timeoutSeconds);
+        // Invoke plugins off the startup thread, including implementations that throw or block before returning.
+        offloadStorageCheck = FutureUtil.supplySafely(() -> CompletableFuture.supplyAsync(
+                () -> defaultOffloader.checkStorageAsync(timeout),
+                getOffloaderScheduler(offloadPolicies)).thenCompose(future -> future))
+                .orTimeout(timeoutSeconds, TimeUnit.SECONDS);
+        offloadStorageCheck.whenComplete((ignored, error) -> {
+            if (error != null && !(FutureUtil.unwrapCompletionException(error) instanceof CancellationException)) {
+                log.error().attr("driver", offloadPolicies.getManagedLedgerOffloadDriver())
+                        .exception(FutureUtil.unwrapCompletionException(error))
+                        .log("Failed to validate offload storage at startup");
+            }
+        });
+    }
+
     public LedgerOffloader createManagedLedgerOffloader(OffloadPoliciesImpl offloadPolicies)
             throws PulsarServerException {
         try {
             if (StringUtils.isNotBlank(offloadPolicies.getManagedLedgerOffloadDriver())) {
-                checkNotNull(offloadPolicies.getOffloadersDirectory(),
+                // Policies that do not set the offloaders directory use the broker's one.
+                String offloadersDirectory = offloadPolicies.getOffloadersDirectory();
+                if (offloadersDirectory == null) {
+                    offloadersDirectory = config.getOffloadersDirectory();
+                }
+                checkNotNull(offloadersDirectory,
                     "Offloader driver is configured to be '%s' but no offloaders directory is configured.",
                         offloadPolicies.getManagedLedgerOffloadDriver());
 
                 synchronized (this) {
                     Offloaders offloaders = offloadersCache.getOrLoadOffloaders(
-                            offloadPolicies.getOffloadersDirectory(), config.getNarExtractionDirectory());
+                            offloadersDirectory, config.getNarExtractionDirectory());
 
                     LedgerOffloaderFactory<?> offloaderFactory = offloaders.getOffloaderFactory(
                             offloadPolicies.getManagedLedgerOffloadDriver());
@@ -1838,7 +1929,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     protected synchronized OrderedScheduler getOffloaderScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderScheduler == null) {
             this.offloaderScheduler = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadMaxThreads())
+                    .numThreads(Objects.requireNonNullElse(offloadPolicies.getManagedLedgerOffloadMaxThreads(),
+                            OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                     .name("offloader").build();
         }
         return this.offloaderScheduler;
@@ -1846,8 +1938,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     protected synchronized OrderedScheduler getOffloaderReadScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderReadExecutor == null) {
+            Integer readThreads = offloadPolicies.getManagedLedgerOffloadReadThreads();
             this.offloaderReadExecutor = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadReadThreads())
+                    .numThreads(readThreads != null ? readThreads
+                            : OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS)
                     .name("offloader-read").build();
         }
         return this.offloaderReadExecutor;
@@ -1869,6 +1963,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         // PIP-478: route the broker's own outbound clients (replication + cluster-internal lookup)
         // onto the new TLS SPI (BROKER_CLIENT) when opted in via brokerClientTlsFactoryClassName.
         maybeApplyBrokerClientTlsFactory(clientConf);
+        clientConf.setBrokerMetrics(openTelemetry.getPrometheusMetrics());
         PulsarClientImpl.PulsarClientImplBuilder pulsarClientImplBuilder = PulsarClientImpl.builder()
                 .conf(clientConf)
                 .eventLoopGroup(ioEventLoopGroup)
@@ -1970,6 +2065,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             return;
         }
         ClientConfigurationData conf = adminBuilder.getConf();
+        conf.setBrokerMetrics(openTelemetry.getPrometheusMetrics());
         String factoryClassName = brokerClientTlsFactorySelection(conf);
         if (!isNotBlank(factoryClassName)) {
             return;
@@ -1990,6 +2086,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     public synchronized PulsarClient getClient() throws PulsarServerException {
         if (this.client == null) {
+            // The close closes the client once, so a client created once the service is closing could outlive it
+            if (!isRunning()) {
+                throw new PulsarServerException("Broker is not running");
+            }
             try {
                 this.client = createClientImpl(null, null);
             } catch (Exception e) {
@@ -2080,6 +2180,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     public synchronized PulsarAdmin getAdminClient() throws PulsarServerException {
         if (this.adminClient == null) {
+            // The close closes the client once, so a client created once the service is closing could outlive it
+            if (!isRunning()) {
+                throw new PulsarServerException("Broker is not running");
+            }
             try {
                 this.adminClient = getCreateAdminClientBuilder().build();
                 log.info().attr("url", adminClient.getServiceUrl()).log("created admin with url");
@@ -2088,6 +2192,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             }
         }
         return this.adminClient;
+    }
+
+    private void closeAdminClient() {
+        PulsarAdmin adminClient;
+        // Under the lock of getAdminClient(), to also close a client that is still being created
+        synchronized (this) {
+            adminClient = this.adminClient;
+            this.adminClient = null;
+        }
+        if (adminClient != null) {
+            adminClient.close();
+        }
     }
 
     protected PulsarAdminBuilder getCreateAdminClientBuilder()
@@ -2251,6 +2367,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                                     AuthorizationService authorizationService)
             throws Exception {
         if (functionWorkerService.isPresent()) {
+            // Sync worker ports and derived workerId from the actual bound ports so dynamic
+            // ports (port 0) and bindAddresses-only configs are reflected before worker startup.
+            updateWorkerConfigPortsAndId(config, workerConfig, advertisedAddress);
+
             // Like the broker's own clients, honor brokerClientTlsEnabled so that a broker with both plaintext
             // and TLS listeners doesn't make the worker and its instances connect over plaintext.
             boolean useTls = workerConfig.isUseTls() || config.isBrokerClientTlsEnabled();
@@ -2395,12 +2515,37 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 brokerConfig.getFunctionsWorkerServiceNarPackage());
         }
 
-        workerConfig.setWorkerId(
-                "c-" + brokerConfig.getClusterName()
-                        + "-fw-" + hostname
-                        + "-" + (workerConfig.getTlsEnabled()
-                        ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort()));
+        workerConfig.setWorkerId(defaultWorkerId(
+                brokerConfig.getClusterName(),
+                hostname,
+                workerConfig.getTlsEnabled() ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort()));
         return workerConfig;
+    }
+
+    @VisibleForTesting
+    static void updateWorkerConfigPortsAndId(ServiceConfiguration config,
+                                             WorkerConfig workerConfig,
+                                             String advertisedAddress) {
+        Integer previousPort = workerConfig.getTlsEnabled()
+                ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort();
+        config.getWebServicePort().ifPresent(workerConfig::setWorkerPort);
+        config.getWebServicePortTls().ifPresent(workerConfig::setWorkerPortTls);
+        Integer actualPort = workerConfig.getTlsEnabled()
+                ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort();
+        if (actualPort != null && !Objects.equals(previousPort, actualPort)
+                && isNotBlank(workerConfig.getPulsarFunctionsCluster())) {
+            // Check pulsarFunctionsCluster first to avoid triggering WorkerConfig.getWorkerId()'s
+            // lazy localhost resolution on an uninitialized WorkerConfig (e.g., mocked tests).
+            String expectedPreviousWorkerId =
+                    defaultWorkerId(config.getClusterName(), advertisedAddress, previousPort);
+            if (expectedPreviousWorkerId.equals(workerConfig.getWorkerId())) {
+                workerConfig.setWorkerId(defaultWorkerId(config.getClusterName(), advertisedAddress, actualPort));
+            }
+        }
+    }
+
+    private static String defaultWorkerId(String clusterName, String hostname, Integer port) {
+        return "c-" + clusterName + "-fw-" + hostname + "-" + port;
     }
 
     /**

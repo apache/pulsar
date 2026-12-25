@@ -430,6 +430,9 @@ message CommandSubscribe {
 
     // The consumer epoch, when exclusive and failover consumer redeliver unack message will increase the epoch
     optional uint64 consumer_epoch = 19;
+
+    // Stable identity shared by the partition consumers of one logical Failover consumer.
+    optional string consumer_instance_id = 20;
 }
 
 message CommandPartitionedTopicMetadata {
@@ -577,6 +580,9 @@ message CommandSendError {
     required uint64 sequence_id = 2;
     required ServerError error  = 3;
     required string message     = 4;
+    // Optional evidence from the target of a replicated publish.
+    optional MessageIdData source_position = 5;
+    optional bool deduplication_undecided = 6 [default = false];
 }
 
 message CommandMessage {

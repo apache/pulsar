@@ -25,6 +25,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -51,6 +52,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.auth.Authentication;
 import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
 import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
+import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.impl.auth.v5.LegacyV4AuthenticationAdapter;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.tls.PulsarTlsFactory;
@@ -127,6 +129,17 @@ public class PulsarClientBuilderV5Test {
         IllegalArgumentException e = assertThrowsIAE(() -> builder.connectionPolicy(badProxy));
         assertTrue(e.getMessage().contains("proxyServiceUrl"),
                 "error must name the offending field: " + e.getMessage());
+    }
+
+    @Test
+    public void testMaxMessageUncompressedSize() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        assertNull(builder.getConfForTesting().getMaxMessageUncompressedSize(), "not set by default");
+        builder.maxMessageUncompressedSize(MemorySize.ofMegabytes(10));
+        assertEquals(builder.getConfForTesting().getMaxMessageUncompressedSize().longValue(), 10L * 1024 * 1024);
+        builder.maxMessageUncompressedSize(MemorySize.ofBytes(0));
+        assertEquals(builder.getConfForTesting().getMaxMessageUncompressedSize().longValue(), 0L,
+                "0 disables the limit");
     }
 
     /**
@@ -758,6 +771,30 @@ public class PulsarClientBuilderV5Test {
         @Override
         public void close() {
         }
+    }
+
+    @Test
+    public void testPositiveConnectionPolicyDurationsBelowOneUnitStayEnabled() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ofNanos(500_000))
+                .keepAliveInterval(Duration.ofMillis(500))
+                .connectionMaxIdleTime(Duration.ofMillis(500))
+                .build());
+
+        ClientConfigurationData conf = builder.getConfForTesting();
+        assertThat(conf.getConnectionTimeoutMs()).as("connection timeout in ms").isEqualTo(1);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("keep-alive interval in seconds").isEqualTo(1);
+        assertThat(conf.getConnectionMaxIdleSeconds()).as("max idle time in seconds").isEqualTo(1);
+
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ZERO)
+                .keepAliveInterval(Duration.ZERO)
+                .connectionMaxIdleTime(Duration.ZERO)
+                .build());
+        assertThat(conf.getConnectionTimeoutMs()).as("explicit zero connection timeout").isZero();
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("explicit zero keep-alive interval").isZero();
+        assertThat(conf.getConnectionMaxIdleSeconds()).as("explicit zero max idle time").isZero();
     }
 
     @Test

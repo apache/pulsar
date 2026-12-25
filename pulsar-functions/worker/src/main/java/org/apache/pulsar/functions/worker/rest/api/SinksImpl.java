@@ -180,6 +180,8 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                 throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
             }
 
+            throwRestExceptionIfNotAllowedToConsumeInputs(functionDetails, authParams);
+
             try {
                 worker().getFunctionRuntimeManager().getRuntimeFactory().doAdmissionChecks(functionDetails);
             } catch (Exception e) {
@@ -378,6 +380,13 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            // LightProto reuses input specs and skips zero values when copying into an existing queue size.
+            var source = functionMetaDataObj.getFunctionDetails().getSource();
+            functionDetails.getSource().forEachInputSpecs((topic, input) -> {
+                if (input.hasReceiverQueueSize()) {
+                    source.getInputSpecs(topic).clearReceiverQueueSize();
+                }
+            });
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
 
             // update auth data if need

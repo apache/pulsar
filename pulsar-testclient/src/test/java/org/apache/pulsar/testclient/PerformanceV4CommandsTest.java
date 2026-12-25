@@ -48,8 +48,11 @@ import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
+import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import picocli.CommandLine;
 
@@ -68,10 +71,25 @@ public class PerformanceV4CommandsTest extends MockedPulsarServiceBaseTest {
     private final AtomicInteger lastExitCode = new AtomicInteger(0);
     private volatile CountDownLatch exitLatch;
 
-    @BeforeMethod
+    // The tests share a broker: each one uses topics of its own, and waits for the perf command it runs to end
+    @BeforeClass
     @Override
     protected void setup() throws Exception {
         super.internalSetup();
+        admin.clusters().createCluster("test", ClusterData.builder().serviceUrl(pulsar.getWebServiceAddress()).build());
+        TenantInfoImpl tenantInfo = new TenantInfoImpl(Sets.newHashSet("role1", "role2"), Sets.newHashSet("test"));
+        admin.tenants().createTenant(testTenant, tenantInfo);
+        admin.namespaces().createNamespace(myNamespace, Sets.newHashSet("test"));
+    }
+
+    @AfterClass(alwaysRun = true)
+    @Override
+    protected void cleanup() throws Exception {
+        super.internalCleanup();
+    }
+
+    @BeforeMethod
+    public void setExitProcedure() {
         exitLatch = new CountDownLatch(1);
         lastExitCode.set(0);
         PerfClientUtils.setExitProcedure(code -> {
@@ -79,16 +97,10 @@ public class PerformanceV4CommandsTest extends MockedPulsarServiceBaseTest {
             lastExitCode.set(code);
             exitLatch.countDown();
         });
-        admin.clusters().createCluster("test", ClusterData.builder().serviceUrl(pulsar.getWebServiceAddress()).build());
-        TenantInfoImpl tenantInfo = new TenantInfoImpl(Sets.newHashSet("role1", "role2"), Sets.newHashSet("test"));
-        admin.tenants().createTenant(testTenant, tenantInfo);
-        admin.namespaces().createNamespace(myNamespace, Sets.newHashSet("test"));
     }
 
     @AfterMethod(alwaysRun = true)
-    @Override
-    protected void cleanup() throws Exception {
-        super.internalCleanup();
+    public void checkExitCode() {
         assertThat(lastExitCode.get()).as("perf tool JVM exit code").isZero();
     }
 
@@ -119,6 +131,33 @@ public class PerformanceV4CommandsTest extends MockedPulsarServiceBaseTest {
         thread.join();
 
         assertThat(admin.topics().getPartitionedTopicMetadata(topic).partitions).isEqualTo(10);
+    }
+
+    @DataProvider
+    public Object[][] runLimits() {
+        // The option that limits the run, and the number of messages it sends at least.
+        return new Object[][] {{"-m 10", 10}, {"-time 1", 1}};
+    }
+
+    /** A run ends at its limit, with all of its messages sent, also with more isolated clients than producers. */
+    @Test(dataProvider = "runLimits", timeOut = 90000)
+    public void testProduceV4EndsWithMoreIsolatedClientsThanProducers(String limit, int minMessages)
+            throws Exception {
+        String topic = testTopic + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+
+        Thread thread = runCommand(new PerformanceProducer(),
+                "%s -r 100 -u %s -n 1 --isolated-clients 2 %s", topic, pulsar.getBrokerServiceUrl(), limit);
+        try {
+            thread.join(TimeUnit.SECONDS.toMillis(20));
+            assertThat(thread.isAlive()).as("produce %s is still running", limit).isFalse();
+        } finally {
+            stop(thread);
+        }
+
+        assertThat(admin.topics().getStats(topic).getMsgInCounter())
+                .as("messages sent with %s", limit)
+                .isGreaterThanOrEqualTo(minMessages);
     }
 
     /**

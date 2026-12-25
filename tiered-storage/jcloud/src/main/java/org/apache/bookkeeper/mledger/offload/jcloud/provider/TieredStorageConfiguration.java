@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.offload.jcloud.provider.JCloudBlobSt
 import static org.apache.bookkeeper.mledger.offload.jcloud.provider.JCloudBlobStoreProvider.GOOGLE_CLOUD_STORAGE;
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -79,6 +80,7 @@ public class TieredStorageConfiguration {
     public static final String S3_SECRET_FIELD = "s3ManagedLedgerOffloadCredentialSecret";
     public static final String S3_ROLE_FIELD = "s3ManagedLedgerOffloadRole";
     public static final String S3_ROLE_SESSION_NAME_FIELD = "s3ManagedLedgerOffloadRoleSessionName";
+    public static final String DEFAULT_S3_ROLE_SESSION_NAME = "pulsar-s3-offload";
 
     public static TieredStorageConfiguration create(Properties props) throws IOException {
         Map<String, String> map = new HashMap<String, String>();
@@ -244,7 +246,8 @@ public class TieredStorageConfiguration {
                 return Integer.valueOf(configProperties.get(key));
             }
         }
-        return 64 * MB;
+        // JClouds uploads at most 32 parts per object, so GCS defaults to 128MiB blocks to allow 4GiB ledgers
+        return getProvider() == GOOGLE_CLOUD_STORAGE ? 128 * MB : 64 * MB;
     }
 
     public Integer getMinBlockSizeInBytes() {
@@ -274,7 +277,8 @@ public class TieredStorageConfiguration {
         return 10 * MB;
     }
 
-    public Supplier<Credentials> getProviderCredentials() {
+    public synchronized Supplier<Credentials> getProviderCredentials() {
+        // Serialize lazy initialization to avoid creating multiple assume-role providers and their STS clients.
         if (credentials == null) {
             getProvider().buildCredentials(this);
         }
@@ -299,6 +303,32 @@ public class TieredStorageConfiguration {
 
     public BlobStore getBlobStore() {
         return getProvider().getBlobStore(this);
+    }
+
+    /**
+     * Create a configuration for a short-lived diagnostic client without changing the offload client's settings.
+     */
+    public TieredStorageConfiguration forStorageCheck(Duration timeout) {
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("Storage check timeout must be positive");
+        }
+        String timeoutMillis = Long.toString(Math.max(1, Math.min(Integer.MAX_VALUE, timeout.toMillis())));
+        TieredStorageConfiguration checkConfig = new TieredStorageConfiguration(new HashMap<>(configProperties)) {
+            @Override
+            protected Properties getOverrides() {
+                Properties overrides = super.getOverrides();
+                // Apply these after user overrides so diagnostic requests do not inherit long retry policies.
+                overrides.setProperty(Constants.PROPERTY_MAX_RETRIES, "0");
+                overrides.setProperty(Constants.PROPERTY_CONNECTION_TIMEOUT, timeoutMillis);
+                overrides.setProperty(Constants.PROPERTY_SO_TIMEOUT, timeoutMillis);
+                overrides.setProperty(Constants.PROPERTY_REQUEST_TIMEOUT, timeoutMillis);
+                return overrides;
+            }
+        };
+        checkConfig.setProvider(getProvider());
+        // Closing the diagnostic BlobStoreContext does not close a credential provider's separate STS client.
+        checkConfig.setProviderCredentials(getProviderCredentials());
+        return checkConfig;
     }
 
     public Map<String, String> getOffloadDriverMetadata() {

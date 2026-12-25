@@ -18,10 +18,17 @@
  */
 package org.apache.pulsar.broker.transaction.coordinator;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.AssertJUnit.assertTrue;
 import static org.testng.AssertJUnit.fail;
 import com.google.common.collect.Sets;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -93,6 +100,27 @@ public class TransactionCoordinatorConfigTest extends BrokerTestBase {
             fail();
         } catch (Exception e) {
             assertTrue(e.getCause() instanceof PulsarClientException.TimeoutException);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testClientBuildFailsWhenTransactionsAreDisabled() throws Exception {
+        pulsar.getConfig().setTransactionCoordinatorEnabled(false);
+        // Building the client blocks, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService buildExecutor = Executors.newSingleThreadExecutor();
+        CompletableFuture<PulsarClient> build = CompletableFuture.supplyAsync(() -> {
+            try {
+                return PulsarClient.builder().serviceUrl(lookupUrl.toString()).enableTransaction(true).build();
+            } catch (PulsarClientException e) {
+                throw new CompletionException(e);
+            }
+        }, buildExecutor);
+        try {
+            build.get(10, TimeUnit.SECONDS).close();
+            fail();
+        } catch (ExecutionException e) {
+            assertThat(e).hasRootCauseInstanceOf(PulsarClientException.NotAllowedException.class);
         }
     }
 }

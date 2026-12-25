@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.channel.ChannelHandlerContext;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,13 +36,17 @@ import org.apache.bookkeeper.common.util.JsonUtil;
 import org.apache.pulsar.client.impl.ConsumerBase;
 import org.apache.pulsar.client.impl.PartitionedProducerImpl;
 import org.apache.pulsar.client.impl.ProducerBase;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse.LookupType;
 import org.apache.pulsar.common.api.proto.ServerError;
+import org.apache.pulsar.common.naming.Metadata;
+import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
@@ -84,6 +90,117 @@ public class ClientErrorsTest {
             consumer.close();
         } catch (Exception e) {
             fail("None of the mocked operations should throw a client side exception");
+        }
+    }
+
+    @DataProvider(name = "legacyFailoverMetadata")
+    public Object[][] legacyFailoverMetadata() {
+        return new Object[][]{{false, 0, 1000}, {true, 0, 1024}, {false, 2, 1000}, {true, 2, 1024}};
+    }
+
+    @Test(dataProvider = "legacyFailoverMetadata")
+    public void testFailoverMetadataWithLegacyBroker(boolean hasFeatureFlags, int partitions, int applicationSize)
+            throws Exception {
+        Map<String, String> properties = Map.of("k", "x".repeat(applicationSize - 1));
+        Map<String, Map<String, String>> receivedMetadata = new ConcurrentHashMap<>();
+        mockBrokerService.setHandleConnect((ctx, connect) -> {
+            BaseCommand response = new BaseCommand().setType(BaseCommand.Type.CONNECTED);
+            response.setConnected().setServerVersion("legacy").setProtocolVersion(connect.getProtocolVersion());
+            if (hasFeatureFlags) {
+                response.getConnected().setFeatureFlags().setSupportsTopicWatchers(true);
+            }
+            ctx.writeAndFlush(Commands.serializeWithSize(response));
+        });
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(partitions, request.getRequestId())));
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> {
+            Map<String, String> metadata = CommandUtils.metadataFromCommand(subscribe);
+            receivedMetadata.put(subscribe.getTopic(), metadata);
+            try {
+                // Legacy brokers charge the entire wire metadata map against the application limit.
+                Metadata.validateMetadata(metadata, 1024);
+                ctx.writeAndFlush(Commands.newSuccess(subscribe.getRequestId()));
+            } catch (IllegalArgumentException e) {
+                ctx.writeAndFlush(Commands.newError(subscribe.getRequestId(), ServerError.MetadataError,
+                        e.getMessage()));
+            }
+        });
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress())
+                .operationTimeout(5, TimeUnit.SECONDS).build()) {
+            try (Consumer<byte[]> consumer = client.newConsumer().topic("persistent://prop/ns/failover-legacy")
+                    .subscriptionName("sub1").subscriptionType(SubscriptionType.Failover)
+                    .properties(properties).subscribe()) {
+                assertThat(consumer.isConnected()).isTrue();
+                assertThat(receivedMetadata).hasSize(partitions == 0 ? 1 : partitions)
+                        .allSatisfy((topic, metadata) -> assertThat(metadata).isEqualTo(properties));
+            }
+        } finally {
+            mockBrokerService.resetHandleConnect();
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleSubscribe();
+        }
+    }
+
+    @Test
+    public void testFailoverInstanceIdSurvivesLegacyBrokerReconnect() throws Exception {
+        String applicationKey = "__pulsar_consumer_instance_id";
+        Map<String, String> properties = Map.of(applicationKey, "x".repeat(1024 - applicationKey.length()));
+        Map<String, Map<String, String>> receivedMetadata = new ConcurrentHashMap<>();
+        Map<String, String> instanceIds = new ConcurrentHashMap<>();
+        AtomicBoolean hasFeatureFlags = new AtomicBoolean(true);
+        AtomicReference<ChannelHandlerContext> channel = new AtomicReference<>();
+        AtomicInteger subscriptions = new AtomicInteger();
+        mockBrokerService.setHandleConnect((ctx, connect) -> {
+            channel.set(ctx);
+            BaseCommand response = new BaseCommand().setType(BaseCommand.Type.CONNECTED);
+            response.setConnected().setServerVersion("legacy").setProtocolVersion(connect.getProtocolVersion());
+            if (hasFeatureFlags.get()) {
+                response.getConnected().setFeatureFlags().setSupportsTopicWatchers(true);
+            }
+            ctx.writeAndFlush(Commands.serializeWithSize(response));
+        });
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(2, request.getRequestId())));
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> {
+            Map<String, String> metadata = CommandUtils.metadataFromCommand(subscribe);
+            receivedMetadata.put(subscribe.getTopic(), metadata);
+            instanceIds.put(subscribe.getTopic(), subscribe.getConsumerInstanceId());
+            try {
+                // Legacy brokers ignore the optional identity field and validate the unchanged metadata map.
+                Metadata.validateMetadata(metadata, 1024);
+                ctx.writeAndFlush(Commands.newSuccess(subscribe.getRequestId()));
+                subscriptions.incrementAndGet();
+            } catch (IllegalArgumentException e) {
+                ctx.writeAndFlush(Commands.newError(subscribe.getRequestId(), ServerError.MetadataError,
+                        e.getMessage()));
+            }
+        });
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress())
+                .operationTimeout(5, TimeUnit.SECONDS).build()) {
+            try (Consumer<byte[]> consumer = client.newConsumer().topic("persistent://prop/ns/failover-reconnect")
+                    .subscriptionName("sub1").subscriptionType(SubscriptionType.Failover)
+                    .properties(properties).subscribe()) {
+                assertThat(instanceIds).hasSize(2);
+                String instanceId = instanceIds.values().iterator().next();
+                assertThat(instanceId).hasSize(Commands.MAX_CONSUMER_INSTANCE_ID_LENGTH);
+                assertThat(instanceIds.values()).containsOnly(instanceId);
+                for (int phase = 0; phase < 2; phase++) {
+                    hasFeatureFlags.set(phase != 0);
+                    channel.get().close().sync();
+                    int expectedSubscriptions = (phase + 2) * 2;
+                    Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                        assertThat(subscriptions.get()).isGreaterThanOrEqualTo(expectedSubscriptions);
+                        assertThat(consumer.isConnected()).isTrue();
+                        assertThat(instanceIds.values()).containsOnly(instanceId);
+                        assertThat(receivedMetadata.values()).allSatisfy(metadata ->
+                                assertThat(metadata).isEqualTo(properties));
+                    });
+                }
+            }
+        } finally {
+            mockBrokerService.resetHandleConnect();
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleSubscribe();
         }
     }
 
@@ -218,14 +335,15 @@ public class ClientErrorsTest {
                 .operationTimeout(1, TimeUnit.SECONDS).build();
         final AtomicInteger producerCounter = new AtomicInteger(0);
         final AtomicInteger closeProducerCounter = new AtomicInteger(0);
+        final AtomicReference<Runnable> triggerReconnect = new AtomicReference<>();
 
         mockBrokerService.setHandleProducer((ctx, producer) -> {
             int producerCount = producerCounter.incrementAndGet();
             if (producerCount == 1) {
+                long producerId = producer.getProducerId();
+                triggerReconnect.set(() -> ctx.writeAndFlush(Commands.newCloseProducer(producerId, -1)));
                 ctx.writeAndFlush(Commands.newProducerSuccess(producer.getRequestId(), "producer1",
                         SchemaVersion.Empty));
-                // Trigger reconnect
-                ctx.writeAndFlush(Commands.newCloseProducer(producer.getProducerId(), -1));
             } else if (producerCount != 2) {
                 // Respond to subsequent requests to prevent timeouts
                 ctx.writeAndFlush(Commands.newProducerSuccess(producer.getRequestId(), "producer1",
@@ -239,10 +357,12 @@ public class ClientErrorsTest {
             ctx.writeAndFlush(Commands.newSuccess(closeProducer.getRequestId()));
         });
 
-        // Create producer should succeed then upon closure, it should reattempt creation. The first request will
-        // time out, which triggers CloseProducer. The client might send the third Producer command before the
-        // below assertion, so we pass with 2 or 3.
+        // Finish initial creation before triggering reconnect. Closing with the first success can supersede the
+        // queued resend task and make initial creation time out instead of testing a reconnect timeout.
         client.newProducer().topic(topic).create();
+        triggerReconnect.get().run();
+        // The reconnect request times out and triggers CloseProducer. The third Producer command may arrive
+        // before the assertion, so either 2 or 3 requests is valid.
         Awaitility.await().until(() -> closeProducerCounter.get() == 1);
         Awaitility.await().until(() -> producerCounter.get() == 2 || producerCounter.get() == 3);
         mockBrokerService.resetHandleProducer();

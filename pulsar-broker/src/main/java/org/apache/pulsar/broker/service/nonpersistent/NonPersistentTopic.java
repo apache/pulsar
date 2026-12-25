@@ -188,13 +188,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 }, getPoliciesNotifyThread())
                 // Load the topic's initial policies (global and local) and register the policy listener, so a
                 // non-persistent topic applies its own policies on load, the same as a persistent topic does.
-                .thenCompose(ignore -> initTopicPolicy())
-                // a failure to load the initial topic policies must not fail topic loading.
-                .exceptionally(ex -> {
-                    log.warn().attr("topic", topic).exception(ex)
-                            .log("Error loading topic policies during initialization. Ignoring the failure.");
-                    return null;
-                });
+                .thenCompose(ignore -> initTopicPolicy());
     }
 
     @Override
@@ -273,7 +267,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 option.getStartMessageId(), option.getMetadata(), option.isReadCompacted(),
                 option.getStartMessageRollbackDurationSec(), option.getReplicatedSubscriptionStateArg(),
                 option.getKeySharedMeta(), option.getSubscriptionProperties().orElse(null),
-                option.getSchemaType());
+                option.getSchemaType(), option.getConsumerInstanceId());
     }
 
     @Override
@@ -287,7 +281,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                                  KeySharedMeta keySharedMeta) {
         return internalSubscribe(cnx, subscriptionName, consumerId, subType, priorityLevel, consumerName,
                 startMessageId, metadata, readCompacted, resetStartMessageBackInSec,
-                replicateSubscriptionState, keySharedMeta, null, null);
+                replicateSubscriptionState, keySharedMeta, null, null, null);
     }
 
     private CompletableFuture<Consumer> internalSubscribe(final TransportCnx cnx, String subscriptionName,
@@ -298,7 +292,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                                           Boolean replicateSubscriptionState,
                                                           KeySharedMeta keySharedMeta,
                                                           Map<String, String> subscriptionProperties,
-                                                          SchemaType schemaType) {
+                                                          SchemaType schemaType, String consumerInstanceId) {
 
         return brokerService.checkTopicNsOwnership(getName()).thenCompose(__ -> {
             final CompletableFuture<Consumer> future = new CompletableFuture<>();
@@ -311,7 +305,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 return future;
             }
 
-            if (subscriptionName.startsWith(replicatorPrefix)) {
+            if (AbstractReplicator.isReplicatorCursor(replicatorPrefix, subscriptionName)) {
                 log.warn()
                         .attr("subscription", subscriptionName)
                         .log("Failed to create subscription");
@@ -352,7 +346,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 }
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel, consumerName,
                         false, cnx, cnx.getAuthRole(), metadata, readCompacted, keySharedMeta, MessageId.latest,
-                        DEFAULT_CONSUMER_EPOCH, schemaType);
+                        DEFAULT_CONSUMER_EPOCH, schemaType, consumerInstanceId);
                 return addConsumerToSubscription(subscription, consumer).thenRun(() -> {
                     if (!cnx.isActive()) {
                         try {
@@ -497,6 +491,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                             brokerService.executor().execute(() -> {
                                 brokerService.removeTopicFromCache(NonPersistentTopic.this);
                                 unregisterTopicPolicyListener();
+                                closeEntryFilters();
                                 log.info("Topic deleted");
                                 deleteFuture.complete(null);
                             });
@@ -575,15 +570,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
 
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach(filter -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
-                }
-            });
-        }
+        closeEntryFilters();
 
         CompletableFuture<Void> clientCloseFuture =
                 closeWithoutWaitingClientDisconnect ? CompletableFuture.completedFuture(null)
@@ -1263,23 +1250,23 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
 
     @Override
     public CompletableFuture<Void> unsubscribe(String subscriptionName) {
-        // checkInactiveSubscriptions iterates over subscriptions map and removing from the map with the same thread.
-        // That creates deadlock. so, execute remove it in different thread.
-        return CompletableFuture.runAsync(() -> {
-            NonPersistentSubscription sub = subscriptions.remove(subscriptionName);
-            if (sub != null) {
-                // preserve accumulative stats form removed subscription
-                GetStatsOptions getStatsOptions = new GetStatsOptions(false, false, false, false, false);
-                SubscriptionStatsImpl stats = sub.getStats(getStatsOptions);
-                bytesOutFromRemovedSubscriptions.add(stats.bytesOutCounter);
-                msgOutFromRemovedSubscriptions.add(stats.msgOutCounter);
+        // Remove the subscription before returning: the broker acknowledges the close of the last consumer right after
+        // this call, and the topic must not count the subscription after that (e.g. as activity in the inactive topic
+        // GC). The subscriptions map allows removals while it is being iterated.
+        NonPersistentSubscription sub = subscriptions.remove(subscriptionName);
+        if (sub != null) {
+            // preserve accumulative stats form removed subscription
+            GetStatsOptions getStatsOptions = new GetStatsOptions(false, false, false, false, false);
+            SubscriptionStatsImpl stats = sub.getStats(getStatsOptions);
+            bytesOutFromRemovedSubscriptions.add(stats.bytesOutCounter);
+            msgOutFromRemovedSubscriptions.add(stats.msgOutCounter);
 
-                if (isSystemCursor(subscriptionName)
-                        || subscriptionName.startsWith(SystemTopicNames.SYSTEM_READER_PREFIX)) {
-                    bytesOutFromRemovedSystemSubscriptions.add(stats.bytesOutCounter);
-                }
+            if (isSystemCursor(subscriptionName)
+                    || subscriptionName.startsWith(SystemTopicNames.SYSTEM_READER_PREFIX)) {
+                bytesOutFromRemovedSystemSubscriptions.add(stats.bytesOutCounter);
             }
-        }, brokerService.executor());
+        }
+        return CompletableFuture.completedFuture(null);
     }
 
     @Override

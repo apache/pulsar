@@ -18,17 +18,24 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import static org.apache.pulsar.broker.service.scalable.PrometheusSamples.getSampleValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -37,7 +44,7 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.opentelemetry.api.OpenTelemetry;
-import io.prometheus.client.CollectorRegistry;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -48,17 +55,21 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.resources.SubscriptionType;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.PulsarBrokerOpenTelemetry;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.ScalableTopics;
@@ -69,7 +80,10 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.common.policies.data.SegmentTopicStats;
+import org.apache.pulsar.common.scalable.HashRange;
+import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
@@ -80,8 +94,10 @@ import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -136,6 +152,13 @@ public class ScalableTopicServiceTest {
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         when(brokerService.deleteSchema(any(TopicName.class)))
                 .thenReturn(CompletableFuture.completedFuture(null));
+        // Segment topics are mocked out, and so are their managed ledgers.
+        PulsarResources pulsarResources = mock(PulsarResources.class);
+        TopicResources topicResources = mock(TopicResources.class);
+        when(pulsar.getPulsarResources()).thenReturn(pulsarResources);
+        when(pulsarResources.getTopicResources()).thenReturn(topicResources);
+        when(topicResources.getManagedLedgerCursorsFromStoreAsync(any(TopicName.class)))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         when(pulsar.getBrokerId()).thenReturn(BROKER_ID);
         when(pulsar.getExecutor()).thenReturn(scheduler);
         when(pulsar.getAdminClient()).thenReturn(admin);
@@ -185,6 +208,133 @@ public class ScalableTopicServiceTest {
 
     private TopicName scalableTopic(String name) {
         return TopicName.get("topic://tenant/ns/" + name);
+    }
+
+    @DataProvider
+    public Object[][] controllerOwnerChecks() {
+        return new Object[][]{
+                {"absent"}, {"present"}, {"lookupFailure"}, {"reloaded"}, {"unloadedDuringLookup"},
+                {"brokerStopping"}, {"segmentClosing"}
+        };
+    }
+
+    @Test(dataProvider = "controllerOwnerChecks")
+    public void testSegmentChecksControllerOwnerOnce(String scenario) throws Exception {
+        TopicName parent = scalableTopic("owner-check");
+        TopicName segment = SegmentTopicName.fromParent(parent, HashRange.of(0, 0xffff), 0);
+        var loaded = mock(PersistentTopic.class);
+        var timer = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(timer);
+        when(pulsar.isRunning()).thenReturn(true);
+        when(brokerService.getTopicReference(segment.toString())).thenReturn(Optional.of(loaded));
+
+        when(scalableTopicsAdmin.getStatsAsync(parent.toString()))
+                .thenReturn(CompletableFuture.completedFuture(new ScalableTopicStats()));
+        var lookup = new CompletableFuture<Optional<GetResult>>();
+        var metadataStore = mock(MetadataStoreExtended.class);
+        String lockPath = resources.controllerLockPath(parent);
+        when(metadataStore.get(lockPath)).thenReturn(lookup);
+        var checkResources = spy(resources);
+        doReturn(metadataStore).when(checkResources).getStore();
+        var checker = new ScalableTopicService(brokerService, checkResources, coordinationService);
+        try {
+            checker.scheduleControllerOwnerCheck(segment, loaded);
+            var task = ArgumentCaptor.forClass(Runnable.class);
+            verify(timer).schedule(task.capture(), eq(5L), eq(TimeUnit.MINUTES));
+            verify(metadataStore, never()).get(lockPath);
+            if (scenario.equals("reloaded")) {
+                when(brokerService.getTopicReference(segment.toString()))
+                        .thenReturn(Optional.of(mock(PersistentTopic.class)));
+            } else if (scenario.equals("brokerStopping")) {
+                when(pulsar.isRunning()).thenReturn(false);
+            } else if (scenario.equals("segmentClosing")) {
+                when(loaded.isClosingOrDeleting()).thenReturn(true);
+            }
+            task.getValue().run();
+            if (scenario.equals("reloaded") || scenario.equals("brokerStopping") || scenario.equals("segmentClosing")) {
+                verify(metadataStore, never()).get(lockPath);
+            } else {
+                verify(metadataStore).get(lockPath);
+            }
+            if (scenario.equals("unloadedDuringLookup")) {
+                when(brokerService.getTopicReference(segment.toString())).thenReturn(Optional.empty());
+            }
+            if (scenario.equals("lookupFailure")) {
+                lookup.completeExceptionally(new MetadataStoreException("owner lookup failed"));
+            } else {
+                lookup.complete(scenario.equals("present") ? Optional.of(mock(GetResult.class)) : Optional.empty());
+            }
+            if (scenario.equals("absent")) {
+                verify(scalableTopicsAdmin).getStatsAsync(parent.toString());
+            } else {
+                verify(scalableTopicsAdmin, never()).getStatsAsync(anyString());
+            }
+            verifyNoMoreInteractions(timer);
+        } finally {
+            checker.close();
+        }
+    }
+
+    @Test
+    public void testCoalesceControllerStatsPerParent() {
+        TopicName parent = scalableTopic("owner-check");
+        TopicName other = scalableTopic("other");
+        var pending = new CompletableFuture<ScalableTopicStats>();
+        when(scalableTopicsAdmin.getStatsAsync(parent.toString())).thenReturn(pending);
+        when(scalableTopicsAdmin.getStatsAsync(other.toString()))
+                .thenReturn(CompletableFuture.completedFuture(new ScalableTopicStats()));
+
+        // All four segments see an absent lock before the first stats request finishes.
+        runOwnerChecks(parent, 4);
+        verify(scalableTopicsAdmin).getStatsAsync(parent.toString());
+        runOwnerChecks(other, 1);
+        verify(scalableTopicsAdmin).getStatsAsync(other.toString());
+
+        pending.complete(new ScalableTopicStats());
+        runOwnerChecks(parent, 1);
+        verify(scalableTopicsAdmin, times(2)).getStatsAsync(parent.toString());
+    }
+
+    @Test
+    public void testControllerStatsFailureAllowsLaterLoads() {
+        TopicName parent = scalableTopic("owner-check");
+        var pending = new CompletableFuture<ScalableTopicStats>();
+        when(scalableTopicsAdmin.getStatsAsync(parent.toString()))
+                .thenThrow(new IllegalStateException("failed to start request"))
+                .thenReturn(pending)
+                .thenReturn(CompletableFuture.completedFuture(new ScalableTopicStats()));
+
+        // The first call throws, the second starts a request and the remaining two checks skip it.
+        runOwnerChecks(parent, 4);
+        verify(scalableTopicsAdmin, times(2)).getStatsAsync(parent.toString());
+
+        pending.completeExceptionally(new IllegalStateException("request failed"));
+        runOwnerChecks(parent, 1);
+        verify(scalableTopicsAdmin, times(3)).getStatsAsync(parent.toString());
+    }
+
+    private void runOwnerChecks(TopicName parent, int segmentCount) {
+        var timer = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(timer);
+        when(pulsar.isRunning()).thenReturn(true);
+        var layout = ScalableTopicController.createInitialMetadata(segmentCount, segmentCount, Map.of());
+        for (var info : layout.getSegments().values()) {
+            TopicName segment = SegmentTopicName.fromParent(parent, info.hashRange(), info.segmentId());
+            var loaded = mock(PersistentTopic.class);
+            when(brokerService.getTopicReference(segment.toString())).thenReturn(Optional.of(loaded));
+            service.scheduleControllerOwnerCheck(segment, loaded);
+        }
+        var tasks = ArgumentCaptor.forClass(Runnable.class);
+        verify(timer, times(segmentCount)).schedule(tasks.capture(), eq(5L), eq(TimeUnit.MINUTES));
+        tasks.getAllValues().forEach(Runnable::run);
+    }
+
+    @Test
+    public void testControllerOwnerCheckToleratesSchedulerShutdown() {
+        TopicName segment = SegmentTopicName.fromParent(scalableTopic("owner-check"), HashRange.of(0, 0xffff), 0);
+        var loaded = mock(PersistentTopic.class);
+        scheduler.shutdown();
+        assertThatCode(() -> service.scheduleControllerOwnerCheck(segment, loaded)).doesNotThrowAnyException();
     }
 
     @Test
@@ -250,12 +400,12 @@ public class ScalableTopicServiceTest {
     }
 
     private Double prometheusValue(String suffix) {
-        return CollectorRegistry.defaultRegistry.getSampleValue("pulsar_scalable_topic_" + suffix,
+        return getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_" + suffix,
                 new String[]{"cluster"}, new String[]{clusterName});
     }
 
     private Double prometheusSegments(String state) {
-        return CollectorRegistry.defaultRegistry.getSampleValue("pulsar_scalable_topic_segment_count",
+        return getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_segment_count",
                 new String[]{"cluster", "segment_state"}, new String[]{clusterName, state});
     }
 
@@ -596,7 +746,7 @@ public class ScalableTopicServiceTest {
     public void testOnConsumerDisconnectIsNoopIfNoLocalController() {
         TopicName tn = scalableTopic("t-no-controller");
         // No controller has been created for this topic → call should be a silent no-op.
-        service.onConsumerDisconnect(tn, "sub", "c1");
+        service.onConsumerDisconnect(tn, "sub", "c1", mock(TransportCnx.class));
     }
 
     // --- deleteScalableTopic ---
@@ -683,7 +833,7 @@ public class ScalableTopicServiceTest {
             assertTrue(withoutMetrics.getOrCreateController(topic).get().isLeader());
             assertEquals(withoutMetrics.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 0, 0, 0));
             // The healthy service's existing registration and counters must remain untouched.
-            assertEquals(CollectorRegistry.defaultRegistry.getSampleValue("pulsar_scalable_topic_rebalance_total",
+            assertEquals(getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_rebalance_total",
                     new String[]{"cluster", "rebalance_reason"}, new String[]{clusterName, "consumer_join"}), 0.0);
         } finally {
             withoutMetrics.close();
@@ -696,21 +846,21 @@ public class ScalableTopicServiceTest {
         TopicName second = scalableTopic("metrics-second");
         service.createScalableTopic(first, 1).get();
         service.createScalableTopic(second, 1).get();
-        service.registerConsumer(first, "stream", "one", 1, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+        TransportCnx oneCnx = mock(TransportCnx.class);
+        service.registerConsumer(first, "stream", "one", 1, ScalableConsumerType.STREAM, oneCnx).get();
         service.registerConsumer(second, "checkpoint", "two", 2, ScalableConsumerType.CHECKPOINT,
                 mock(TransportCnx.class)).get();
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(2, 0, 0, 0));
-        service.onConsumerDisconnect(first, "stream", "one");
+        service.onConsumerDisconnect(first, "stream", "one", oneCnx);
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 0, 1, 0));
         service.releaseController(first).get();
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 0, 0, 0));
         service.releaseController(second).get();
         assertEquals(service.consumerStats(), SubscriptionCoordinator.ConsumerStats.EMPTY);
-        assertEquals(CollectorRegistry.defaultRegistry.getSampleValue("pulsar_scalable_topic_rebalance_total",
+        assertEquals(getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_rebalance_total",
                 new String[]{"cluster", "rebalance_reason"}, new String[]{clusterName, "consumer_join"}), 2.0);
         service.start(); // Idempotent: must not reset counters or register another collector.
-        assertEquals(CollectorRegistry.defaultRegistry.getSampleValue("pulsar_scalable_topic_rebalance_total",
+        assertEquals(getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_rebalance_total",
                 new String[]{"cluster", "rebalance_reason"}, new String[]{clusterName, "consumer_join"}), 2.0);
     }
 
@@ -725,7 +875,7 @@ public class ScalableTopicServiceTest {
         assertTrue(controller.isLeader());
         assertEquals(resources.listConsumersAsync(topic, "checkpoint").get(), List.of("one"));
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 0, 0, 0));
-        assertEquals(CollectorRegistry.defaultRegistry.getSampleValue("pulsar_scalable_topic_consumer_count",
+        assertEquals(getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_consumer_count",
                 new String[]{"cluster", "consumer_state"}, new String[]{clusterName, "active"}), null);
         service.registerConsumer(topic, "checkpoint", "two", 2, ScalableConsumerType.CHECKPOINT,
                 mock(TransportCnx.class)).get();
