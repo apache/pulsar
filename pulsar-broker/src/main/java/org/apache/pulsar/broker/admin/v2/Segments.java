@@ -515,6 +515,7 @@ public class Segments extends AdminResource {
         TopicName segmentTopic = segmentTopicName(tenant, namespace, encodedTopic, descriptor);
 
         validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
                 .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(segmentTopic.toString()))
                 .thenCompose(optTopic -> {
