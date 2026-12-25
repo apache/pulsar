@@ -3760,10 +3760,9 @@ public class BrokerService implements Closeable {
     }
 
     /**
-     * Like {@link #cleanUnloadedTopicFromCache(NamespaceBundle, Map)}, but only removes the topics that are still
-     * being closed (fenced), and leaves a topic whose close failed open and cached. Use it when the unload failed
-     * and the bundle ownership stays with this broker, so that the topic keeps serving until a later unload of the
-     * bundle closes it.
+     * Cleans up a failed transfer while the bundle remains on this broker. Finish closing transferring topics
+     * even if a failed close unfenced them, since they still ignore sends and acknowledgments. Leave other
+     * unfenced topics cached so they can keep serving clients.
      */
     public void cleanFencedTopicsFromCache(NamespaceBundle serviceUnit,
             Map<String, CompletableFuture<Optional<Topic>>> topicFutures) {
@@ -3781,14 +3780,11 @@ public class BrokerService implements Closeable {
                 // Not loaded, or already removed or superseded by a newer ownership generation.
                 return;
             }
-            if (!(topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced())) {
-                if (!closeFailedTopics) {
-                    return;
-                }
+            boolean fenced = topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced();
+            if (closeFailedTopics ? !fenced : topicRef.get().isTransferring()) {
                 forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
-            } else if (!closeFailedTopics && topicRef.get().isTransferring()) {
-                // A later unload cannot disconnect the clients of a half-closed topic once it leaves the cache.
-                forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
+            } else if (!fenced) {
+                return;
             }
             log.info()
                     .attr("value", serviceUnit.toString())

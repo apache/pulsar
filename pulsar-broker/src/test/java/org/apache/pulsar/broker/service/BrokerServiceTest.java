@@ -3389,6 +3389,32 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    public void testCleanFencedTopicsFromCacheRetriesFailedTransferClose() throws Exception {
+        String name = "persistent://prop/ns-abc/failed-transfer-" + UUID.randomUUID();
+        BrokerService broker = pulsar.getBrokerService();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+            NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(name));
+            PersistentTopic topic = (PersistentTopic) broker.getTopicReference(name).orElseThrow();
+            var snapshot = broker.getTopicFuturesInBundle(bundle);
+            PersistentSubscription sub = mock(PersistentSubscription.class);
+            doReturn(CompletableFuture.failedFuture(new RuntimeException("Failed to close subscription")))
+                    .when(sub).close(false, Optional.empty());
+            doReturn(CompletableFuture.completedFuture(null)).when(sub).disconnect(any());
+            topic.getSubscriptions().put("failing-sub", sub);
+            var unload = broker.unloadServiceUnit(bundle, false, true, 10, TimeUnit.SECONDS, snapshot);
+            expectThrows(ExecutionException.class, () -> unload.get(10, TimeUnit.SECONDS));
+            assertFalse(topic.isFenced());
+            assertTrue(topic.isTransferring());
+
+            broker.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            assertThat(broker.getTopics().get(name)).isNotSameAs(snapshot.get(name));
+            producer.send(new byte[1]);
+            assertNotSame(broker.getTopicReference(name).orElseThrow(), topic);
+        }
+    }
+
+    @Test
     public void testCleanFencedTopicsFromCacheKeepsTopicWhoseCloseFailed() throws Exception {
         final String unfencedTopicName = "persistent://prop/ns-abc/cleanFencedKeepsUnfenced-" + UUID.randomUUID();
         final String fencedTopicName = "persistent://prop/ns-abc/cleanFencedRemovesFenced-" + UUID.randomUUID();
