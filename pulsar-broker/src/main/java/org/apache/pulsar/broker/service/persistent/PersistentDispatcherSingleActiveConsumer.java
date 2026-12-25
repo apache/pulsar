@@ -22,6 +22,8 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.readEntriesW
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.MESSAGE_RATE_BACKOFF_MS;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -50,6 +52,7 @@ import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -188,20 +191,6 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         Consumer currentConsumer = getActiveConsumer();
 
-        if (isKeyHashRangeFiltered) {
-            Iterator<Entry> iterator = entries.iterator();
-            while (iterator.hasNext()) {
-                Entry entry = iterator.next();
-                byte[] key = peekStickyKey(entry);
-                Consumer consumer = stickyKeyConsumerSelector.select(key);
-                // Skip the entry if it's not for current active consumer.
-                if (consumer == null || currentConsumer != consumer) {
-                    entry.release();
-                    iterator.remove();
-                }
-            }
-        }
-
         if (currentConsumer == null || readConsumer != currentConsumer || topic.isTransferring()) {
             readFailureBackoff.reduceToHalf();
             // Active consumer has changed since the read request has been issued, or the topic is being transferred to
@@ -222,6 +211,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 readMoreEntries(currentConsumer);
             }
         } else {
+            if (isKeyHashRangeFiltered) {
+                dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
+            }
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
@@ -241,6 +233,35 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             // Filter failures retry with the same backoff as read failures.
             readFailureBackoff.reduceToHalf();
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
+        }
+    }
+
+    /**
+     * Release and remove the entries that are outside of the key hash range of the active consumer.
+     * <p>
+     * The consumer never gets these entries, so it can't acknowledge them. The ones after the last message in its
+     * range would stay in the backlog, and the end of a terminated topic would never be reported. So they are
+     * acknowledged here, except for:
+     * <ul>
+     * <li>A durable cursor, because the next consumer of the subscription can have another range.
+     * <li>A consumer that reads compacted data, because the backlog doesn't count the compacted messages of trimmed
+     * ledgers. The end could be reported before the consumer has read them.
+     * </ul>
+     */
+    private void dropEntriesOutsideOfKeyHashRange(List<Entry> entries, Consumer currentConsumer) {
+        List<Position> droppedPositions = new ArrayList<>();
+        Iterator<Entry> iterator = entries.iterator();
+        while (iterator.hasNext()) {
+            Entry entry = iterator.next();
+            Consumer consumer = stickyKeyConsumerSelector.select(peekStickyKey(entry));
+            if (consumer != currentConsumer) {
+                droppedPositions.add(entry.getPosition());
+                entry.release();
+                iterator.remove();
+            }
+        }
+        if (!droppedPositions.isEmpty() && !cursor.isDurable() && !currentConsumer.readCompacted()) {
+            subscription.acknowledgeMessage(droppedPositions, AckType.Individual, Collections.emptyMap());
         }
     }
 
