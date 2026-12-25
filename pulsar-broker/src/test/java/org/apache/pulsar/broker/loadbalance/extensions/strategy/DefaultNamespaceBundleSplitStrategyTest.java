@@ -417,6 +417,19 @@ public class DefaultNamespaceBundleSplitStrategyTest {
         }
     }
 
+    public void testBundleBandwidthThreshold() {
+        config.setLoadBalancerNamespaceBundleSplitConditionHitCountThreshold(0);
+        var strategy = new DefaultNamespaceBundleSplitStrategyImpl(new SplitCounter());
+        var stats = bundleStats.get(bundle1);
+        for (int limit : new int[]{2047, 2048, 4096}) {
+            config.setLoadBalancerNamespaceBundleMaxBandwidthMbytes(limit);
+            stats.msgThroughputIn = (long) limit * LoadManagerShared.MIBI;
+            assertEquals(strategy.findBundlesToSplit(loadManagerContext, pulsar), Set.of(), "At " + limit + " MiB/s");
+            stats.msgThroughputIn++;
+            assertEquals(strategy.findBundlesToSplit(loadManagerContext, pulsar).size(), 1);
+        }
+    }
+
     public void testMaxBandwidthMbytes() {
         var counter = spy(new SplitCounter());
         var strategy = new DefaultNamespaceBundleSplitStrategyImpl(counter);
