@@ -275,6 +275,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // Guarded by this. Set when closing the current ledger to terminate failed: a BookKeeper write handle replays the
     // failure of its first close, so a retry recovers the ledger instead of closing that handle again.
     private boolean terminationLedgerCloseFailed;
+    // A terminated ledger never rolls over. Only a read handle retained on reopen or recovery is safe to close
+    // after fencing, since closing a write handle can change the ledger metadata.
+    private volatile boolean hasTerminationReadHandle;
 
     private long lastOffloadLedgerId = 0;
     private volatile long lastOffloadSuccessTimestamp = 0;
@@ -516,6 +519,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                 boolean retainHandle = State.Terminated.equals(state);
                                 if (retainHandle) {
                                     currentLedger = lh;
+                                    hasTerminationReadHandle = true;
                                 }
                                 ledgers.compute(id, (ledgerId, oldInfo) -> {
                                     LedgerInfo.Builder info = oldInfo != null
@@ -1703,6 +1707,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (state == State.Terminated) {
                     adopted = true;
                     currentLedger = recovered;
+                    hasTerminationReadHandle = true;
                     terminationLedgerCloseFailed = false;
                     lastConfirmedEntry = PositionFactory.create(ledgerId, recovered.getLastAddConfirmed());
                 }
@@ -1858,6 +1863,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             cancelScheduledTasks();
             factory.close(this);
             invalidateAllReadHandles();
+            if (hasTerminationReadHandle) {
+                closeReadHandleAsync(currentLedger, log);
+            }
             callback.closeFailed(new ManagedLedgerFencedException(), ctx);
             return;
         } else if (state == State.Closed) {
