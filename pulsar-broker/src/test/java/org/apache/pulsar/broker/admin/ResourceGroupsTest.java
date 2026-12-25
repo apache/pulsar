@@ -22,6 +22,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -126,12 +127,8 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         assertEquals(gotRgNames, expectedRgNames);
 
         // delete a non existent resourcegroup
-        try {
-            resourcegroups.deleteResourceGroup("test-resourcegroup-invalid");
-            fail("should have failed");
-        } catch (RestException e) {
-            //Ok
-        }
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-invalid"));
 
         // delete the ResourceGroups we created.
         Iterator<String> rgIterator = expectedRgNames.iterator();
