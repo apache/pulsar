@@ -2949,6 +2949,12 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         pulsarTestContext.getMockBookKeeper().setDefaultReadEntriesDelayMillis(1);
 
+        // Reading prefetched messages before resubscribing would advance the reader's start message ID.
+        Awaitility.await().untilAsserted(() -> {
+            final var subscription = persistentTopic.getSubscription(subName);
+            assertNotNull(subscription);
+            assertFalse(subscription.getConsumers().isEmpty());
+        });
         while (reader.hasMessageAvailable()) {
             final var msg = reader.readNextAsync().get(3, TimeUnit.SECONDS);
             log.info().attr("id", msg.getMessageId()).attr("key", msg.getKey())
