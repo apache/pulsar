@@ -465,6 +465,43 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testInactiveShadowDoesNotRollOver() throws Exception {
+        ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_inactive", defaultConfig());
+        byte[] data = new byte[10];
+        sourceML.addEntry(data);
+        ManagedLedgerConfig shadowConfig = defaultConfig();
+        shadowConfig.setInactiveLedgerRollOverTime(1, TimeUnit.MILLISECONDS);
+        ShadowManagedLedgerImpl shadowML =
+                openShadowManagedLedger("shadow_inactive", "source_inactive", shadowConfig);
+
+        Position position = sourceML.addEntry(data);
+        CompletableFuture<Position> future = new CompletableFuture<>();
+        shadowML.asyncAddEntry(data, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position pos, ByteBuf entryData, Object ctx) {
+                future.complete(pos);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, position);
+        assertEquals(future.get(5, TimeUnit.SECONDS), position);
+
+        // The current ledger has entries and is inactive for longer than the rollover time.
+        assertThat(shadowML.currentLedgerEntries).isPositive();
+        Awaitility.await().until(() -> System.currentTimeMillis()
+                > shadowML.getLastAddEntryTime() + shadowConfig.getInactiveLedgerRollOverTimeMs());
+
+        assertThat(shadowML.checkInactiveLedgerAndRollOver())
+                .as("the shadow must leave the rollover to its source").isFalse();
+        assertThat(shadowML.getState()).isEqualTo(ManagedLedgerImpl.State.LedgerOpened);
+        assertThat(shadowML.currentLedger.getId()).isEqualTo(sourceML.currentLedger.getId());
+        assertThat(ledgerIds(shadowML)).isEqualTo(ledgerIds(sourceML));
+    }
+
+    @Test
     public void testShadowOffloadKeepsSourceOffloadedData() throws Exception {
         // The offload of the source never completes, so its ledger metadata keeps an offload id that is in use.
         OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader() {
