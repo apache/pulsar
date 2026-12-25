@@ -345,8 +345,9 @@ public class ShadowTopicTest extends BrokerTestBase {
         return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
-    @Test
-    public void testShadowTopicSubscriptionDeletionDeletesPendingAckStoreLedgers() throws Exception {
+    @Test(dataProvider = "trueFalse")
+    public void testShadowTopicSubscriptionDeletionDeletesPendingAckStoreLedgers(boolean transactionsEnabled)
+            throws Exception {
         String sourceTopic = newTopicName();
         String shadowTopic = sourceTopic + "-shadow";
         admin.topics().createNonPartitionedTopic(sourceTopic);
@@ -356,7 +357,7 @@ public class ShadowTopicTest extends BrokerTestBase {
         Set<Long> pendingAckLedgerIds1 = createClosedPendingAckStore(shadowTopic, "sub-1");
         Set<Long> pendingAckLedgerIds2 = createClosedPendingAckStore(shadowTopic, "sub-2");
 
-        pulsar.getConfiguration().setTransactionCoordinatorEnabled(true);
+        pulsar.getConfiguration().setTransactionCoordinatorEnabled(transactionsEnabled);
         try {
             admin.topics().deleteSubscription(shadowTopic, "sub-1");
             assertPendingAckStoreDeleted(shadowTopic, "sub-1", pendingAckLedgerIds1);
