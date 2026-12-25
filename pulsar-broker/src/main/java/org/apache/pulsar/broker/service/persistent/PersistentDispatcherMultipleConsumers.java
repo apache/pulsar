@@ -1612,8 +1612,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                     topic.getBrokerService().unblockDispatchersOnUnAckMessages(Lists.newArrayList(this));
                 }
             }
-        } else if (blockedDispatcherOnUnackedMsgs == TRUE && unAckedMessages < maxUnackedMessages / 2) {
-            // unblock dispatcher if it acks back enough messages
+        } else if (blockedDispatcherOnUnackedMsgs == TRUE
+                && (unAckedMessages < maxUnackedMessages / 2 || (maxUnackedMessages == 1 && unAckedMessages == 0))) {
+            // For a limit of one, half the limit rounds down to zero, so resume once drained.
             if (BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, TRUE, FALSE)) {
                 log.debug("Dispatcher is unblocked");
                 readMoreEntriesAsync();

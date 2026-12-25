@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.api;
 
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
@@ -49,6 +50,7 @@ import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -81,6 +83,58 @@ public class DispatcherBlockConsumerTest extends ProducerConsumerBase {
     @DataProvider(name = "gracefulUnload")
     public Object[][] bundleUnloading() {
         return new Object[][] { { Boolean.TRUE }, { Boolean.FALSE } };
+    }
+
+    @DataProvider
+    public Object[][] smallSubscriptionUnackedLimits() {
+        return new Object[][] { { 1 }, { 2 } };
+    }
+
+    @Test(dataProvider = "smallSubscriptionUnackedLimits", timeOut = 60_000)
+    public void testSharedDispatchResumesAfterAcknowledgingAllMessages(int limit) throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                     .topic(topicName).subscriptionName(subscriptionName).subscriptionType(SubscriptionType.Shared)
+                     .receiverQueueSize(1).isAckReceiptEnabled(true)
+                     .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).subscribe();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topicName).enableBatching(false).create()) {
+            var broker = pulsar.getBrokerService();
+            var topic = (PersistentTopic) broker.getTopicReference(topicName).orElseThrow();
+            var dispatcher = (PersistentDispatcherMultipleConsumers) topic.getSubscription(subscriptionName)
+                    .getDispatcher();
+            admin.topicPolicies().setMaxUnackedMessagesOnSubscription(topicName, limit);
+            Awaitility.await().until(() -> topic.getMaxUnackedMessagesOnSubscription() == limit);
+
+            List<Message<String>> messages = new ArrayList<>();
+            for (int i = 0; i < limit; i++) {
+                producer.send("message-" + i);
+                Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).as("delivery %s before reaching the limit", i).isNotNull();
+                messages.add(message);
+            }
+            Awaitility.await().until(dispatcher::isBlockedDispatcherOnUnackedMsgs);
+            assertThat(dispatcher.getTotalUnackedMessages()).isEqualTo(limit);
+            assertThat(broker.isBrokerDispatchingBlocked()).isFalse();
+
+            for (int remaining = limit - 1; remaining >= 0; remaining--) {
+                consumer.acknowledge(messages.get(remaining));
+                int expectedUnacked = remaining;
+                Awaitility.await().until(() -> dispatcher.getTotalUnackedMessages() == expectedUnacked);
+                if (remaining > 0) {
+                    assertThat(dispatcher.isBlockedDispatcherOnUnackedMsgs()).as("one message is still unacked")
+                            .isTrue();
+                }
+            }
+
+            producer.send("after-ack");
+            Message<String> next = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(next).as("delivery after draining a subscription with limit %s", limit).isNotNull();
+            assertThat(next.getValue()).isEqualTo("after-ack");
+            consumer.acknowledge(next);
+        }
     }
 
     /**
