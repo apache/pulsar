@@ -970,6 +970,53 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 30000)
+    public void testReadWaitsForManagedLedgerConfirmationAfterRollover() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("read-confirmation-after-rollover",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        ledger.addEntry(new byte[] {0});
+        Position previousTail = ledger.addEntry(new byte[] {1});
+        Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > previousTail.getLedgerId());
+        cursor.markDelete(previousTail);
+        cursor.rewind();
+        Position first = PositionFactory.create(ledger.getCurrentLedger().getId(), 0);
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+
+        // Hold the add response after BookKeeper stores the entry, before it reaches the cache.
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        CompletableFuture<List<Entry>> waitingRead;
+        var add = cachedExecutor.submit(() -> ledger.addEntry(new byte[] {2}));
+        try {
+            Awaitility.await().until(() -> responseGate.getNumberOfDependents() > 0);
+            assertThat(ledger.getCurrentLedger().getLastAddConfirmed()).isZero();
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(previousTail);
+            List<Entry> entries = cursor.readEntries(1);
+            try {
+                assertThat(entries).extracting(Entry::getPosition).isEmpty();
+            } finally {
+                entries.forEach(Entry::release);
+            }
+            assertThat(cursor.getReadPosition()).isEqualTo(first);
+            waitingRead = ManagedLedgerUtils.readEntriesWithSkipOrWait(
+                    cursor, 1, NO_MAX_SIZE_LIMIT, PositionFactory.LATEST, null);
+            assertThat(waitingRead).isNotDone();
+        } finally {
+            responseGate.complete(null);
+        }
+
+        List<Entry> entries = waitingRead.get(5, TimeUnit.SECONDS);
+        try {
+            assertThat(add.get(5, TimeUnit.SECONDS)).isEqualTo(first);
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(first);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        cursor.delete(first);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
+    }
+
+    @Test(timeOut = 30000)
     public void testCloseManagedLedgerAfterRollover() throws Exception {
         ManagedLedgerFactoryConfig config = new ManagedLedgerFactoryConfig();
         config.setMaxCacheSize(0);

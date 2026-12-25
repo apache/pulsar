@@ -126,6 +126,54 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         }
     }
 
+    @DataProvider
+    public Object[][] replicationQueues() {
+        return new Object[][] {{true, 1}, {false, 1}, {true, 1000}, {false, 1000}};
+    }
+
+    @Test(dataProvider = "replicationQueues")
+    public void testFinalAckResumesReadsAfterBackpressure(boolean geo, int queueSize) throws Exception {
+        ReplicatorFixture fixture = newReplicatorFixture();
+        fixture.brokerService.pulsar().getConfiguration().setReplicationProducerQueueSize(queueSize);
+        ProducerImpl<?> producer = mock(ProducerImpl.class);
+        when(producer.isWritable()).thenReturn(true);
+        PersistentReplicator replicator;
+        if (geo) {
+            // Only the first entry is sent, before the fixture's second schema lookup would fail.
+            SchemaFailingGeoReplicator geoReplicator = new SchemaFailingGeoReplicator(fixture, false);
+            geoReplicator.startForTest(producer);
+            replicator = geoReplicator;
+        } else {
+            TestShadowReplicator shadowReplicator = new TestShadowReplicator(fixture);
+            shadowReplicator.startForTest(producer);
+            replicator = shadowReplicator;
+        }
+
+        EntryFixture entry = entry(0);
+        try {
+            ReadRequest request = requestRead(fixture, replicator);
+            when(producer.isWritable()).thenReturn(false);
+            request.callback.readEntriesComplete(List.of(entry.entry), request.context);
+            SendCallback callback = capturedCallback(producer);
+            assertThat(replicator.getPermitsIfNoPendingRead()).isEqualTo(queueSize - 1);
+            verify(fixture.executor, never()).execute(any(Runnable.class));
+            verify(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+            // Deliver the ACK only after the batch has paused without requesting another read.
+            when(producer.isWritable()).thenReturn(true);
+            callback.sendComplete(null, null);
+            assertThat(replicator.getPermitsIfNoPendingRead()).isEqualTo(queueSize);
+
+            verify(fixture.executor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+            ArgumentCaptor<Runnable> resume = ArgumentCaptor.forClass(Runnable.class);
+            verify(fixture.executor).execute(resume.capture());
+            resume.getValue().run();
+            verify(fixture.cursor, times(2)).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+        } finally {
+            entry.releaseBuffer();
+        }
+    }
+
     @Test
     public void testCompletedExceptionalSchemaSchedulesRetryWithoutImmediateRead() throws Exception {
         ReplicatorFixture fixture = newReplicatorFixture();

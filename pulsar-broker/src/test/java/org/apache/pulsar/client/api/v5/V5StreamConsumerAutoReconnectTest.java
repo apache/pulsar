@@ -73,7 +73,7 @@ public class V5StreamConsumerAutoReconnectTest extends V5ClientBaseTest {
 
         @Cleanup
         StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
-                .topic(topic)
+                .topic(topic.replace("topic://", "persistent://"))
                 .subscriptionName(subscription)
                 .consumerName("solo")
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)

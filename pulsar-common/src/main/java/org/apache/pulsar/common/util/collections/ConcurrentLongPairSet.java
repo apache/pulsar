@@ -442,8 +442,8 @@ public class ConcurrentLongPairSet implements LongPairSet {
             } finally {
                 if (usedBuckets > resizeThresholdUp) {
                     try {
-                        // Expand the hashmap
-                        int newCapacity = alignToPowerOfTwo((int) (capacity * expandFactor));
+                        // Rounding down must still leave an empty bucket for unsuccessful lookups.
+                        int newCapacity = alignToPowerOfTwo(Math.max(capacity + 1, (int) (capacity * expandFactor)));
                         rehash(newCapacity);
                     } finally {
                         unlockWrite(stamp);

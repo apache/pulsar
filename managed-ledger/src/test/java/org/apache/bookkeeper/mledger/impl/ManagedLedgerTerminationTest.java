@@ -52,6 +52,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedCursor.FindPositionConstraint;
+import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -60,6 +61,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerTermina
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
@@ -204,6 +206,91 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void skipIntoLastLedgerAfterReopeningTerminatedLedger() throws Exception {
+        String name = "terminated-skip-into-last-ledger";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setMaxEntriesPerLedger(3);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedger ledger = factory.open(name, config);
+        Position firstInLastLedger;
+        try {
+            ledger.openCursor("c");
+            for (int i = 0; i < 3; i++) {
+                ledger.addEntry(new byte[1]);
+            }
+            firstInLastLedger = ledger.addEntry(new byte[10]);
+            ledger.addEntry(new byte[10]);
+            ledger.terminate();
+        } finally {
+            ledger.close();
+        }
+
+        ManagedLedgerInfo.LedgerInfo stored = factory.getManagedLedgerInfo(name).ledgers.getLast();
+        assertThat(stored.ledgerId).isEqualTo(firstInLastLedger.getLedgerId());
+        assertThat(stored.entries).isEqualTo(2);
+        assertThat(stored.size).isEqualTo(20);
+
+        @Cleanup
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
+        @Cleanup
+        ManagedCursor cursor = reopened.openCursor("c");
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(5);
+        cursor.skipEntries(4, IndividualDeletedEntries.Exclude);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(firstInLastLedger);
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(1);
+        assertThat(reopened.getEstimatedBacklogSize(firstInLastLedger)).isEqualTo(10);
+        assertThat(reopened.getCurrentLedgerEntries()).isEqualTo(2);
+        assertThat(reopened.getCurrentLedgerSize()).isEqualTo(20);
+    }
+
+    @Test(timeOut = 20000)
+    public void reopenAfterDroppingEmptyTerminalLedger() throws Exception {
+        String name = "terminated-dropped-empty-tail";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setMaxEntriesPerLedger(3);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        config.setRetentionTime(-1, TimeUnit.HOURS);
+        config.setRetentionSizeInMB(-1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        Position first;
+        Position second;
+        Position last;
+        Position terminal;
+        try {
+            first = ledger.addEntry(new byte[1]);
+            second = ledger.addEntry(new byte[2]);
+            last = ledger.addEntry(new byte[3]);
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.LedgerOpened);
+                assertThat(ledger.getCurrentLedger().getId()).isGreaterThan(last.getLedgerId());
+            });
+            terminal = ledger.terminate();
+            assertThat(terminal.getEntryId()).isEqualTo(-1);
+        } finally {
+            ledger.close();
+        }
+
+        // Recovery drops the empty ledger. A property update persists the shorter ledger list.
+        ManagedLedger recovered = factory.open(name, config);
+        try {
+            recovered.setProperty("key", "value");
+        } finally {
+            recovered.close();
+        }
+
+        @Cleanup ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
+        assertThat(reopened.getLastConfirmedEntry()).isEqualTo(terminal);
+        assertThat(reopened.getCurrentLedger()).isNull();
+        assertThat(reopened.getCurrentLedgerEntries()).isZero();
+        assertThat(reopened.getCurrentLedgerSize()).isZero();
+        assertThat(reopened.getNumberOfEntries()).isEqualTo(3);
+        assertThat(reopened.getTotalSize()).isEqualTo(6);
+        @Cleanup ManagedCursor cursor = reopened.newNonDurableCursor(first);
+        assertThat(cursor.getReadPosition()).isEqualTo(second);
+        assertThat(reopened.getPositionAfterN(first, 3, PositionBound.startExcluded)).isEqualTo(last);
+    }
+
+    @Test(timeOut = 20000)
     public void resetPastEndOfReopenedTerminatedLedgerDoesNotReplayLastLedger() throws Exception {
         String name = "terminated-reset-past-end";
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
@@ -334,6 +421,10 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertTrue(reopened.isTerminated());
         // Recovery discards the empty data ledger and creates no new ledger after termination.
         assertTrue(reopened.getLedgersInfo().isEmpty());
+        assertThat(reopened.getCurrentLedgerEntries()).isZero();
+        assertThat(reopened.getCurrentLedgerSize()).isZero();
+        assertThat(reopened.getPositionAfterN(PositionFactory.EARLIEST, 1, PositionBound.startIncluded))
+                .isEqualTo(terminatedPosition);
 
         AtomicBoolean ledgerPredicateInvoked = new AtomicBoolean();
         CompletableFuture<Position> ledgerPosition = reopened.asyncFindPosition(entry -> {
