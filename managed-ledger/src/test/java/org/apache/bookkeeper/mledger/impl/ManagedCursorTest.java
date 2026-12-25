@@ -127,6 +127,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
@@ -1939,14 +1940,29 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     void testFailedDeletionKeepsCursorClosedOnFencedLedger() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cursor_failed_deletion_fenced", defaultConfig());
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        metadataStore.failConditional(new MetadataStoreException("error"), (op, path) -> {
+            if (op != FaultInjectionMetadataStore.OperationType.DELETE
+                    || !path.equals("/managed-ledgers/cursor_failed_deletion_fenced/c1")) {
+                return false;
+            }
+            // The delete has already been admitted. A failure must not reopen the cursor after fencing.
+            ledger.setFenced();
+            return true;
+        });
+        expectThrows(MetaStoreException.class, () -> ledger.deleteCursor("c1"));
+        assertThat(cursor.getState()).isEqualTo("DeletingFailed");
+    }
+
+    @Test(timeOut = 20000)
+    void testFencedLedgerRejectsCursorDeletionBeforeSubmission() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cursor_deletion_after_fence", defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        String initialState = cursor.getState();
         ledger.setFenced();
 
-        metadataStore.failConditional(new MetadataStoreException("error"), (op, path) ->
-                path.equals("/managed-ledgers/cursor_failed_deletion_fenced/c1")
-                        && op == FaultInjectionMetadataStore.OperationType.DELETE
-        );
-        expectThrows(ManagedLedgerException.MetaStoreException.class, () -> ledger.deleteCursor("c1"));
-        assertThat(cursor.getState()).isEqualTo("DeletingFailed");
+        expectThrows(ManagedLedgerFencedException.class, () -> ledger.deleteCursor("c1"));
+        assertThat(cursor.getState()).isEqualTo(initialState);
+        assertThat(metadataStore.get("/managed-ledgers/cursor_deletion_after_fence/c1").get()).isPresent();
     }
 
     @Test(timeOut = 20000)
