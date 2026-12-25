@@ -2754,6 +2754,28 @@ public class ConsumerImplTest {
         };
     }
 
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testSkipRedeliveredBatchWithPendingAcknowledgments(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MINUTES.toMicros(1));
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        byte[] batch = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, description);
+        for (String value : List.of("first", "second")) {
+            @Cleanup("release")
+            Message<byte[]> message = receiveAndAssertPayload(value, description);
+            consumer.acknowledge(message);
+        }
+
+        int permits = consumer.getAvailablePermits();
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, 1, description);
+        assertThat(consumer.numMessagesInQueue()).as("acknowledged messages redelivered").isZero();
+        assertThat(consumer.getAvailablePermits() - permits).as("permits returned for duplicates").isEqualTo(2);
+    }
+
     @DataProvider
     public Object[][] truncatedBatchModes() {
         return new Object[][] {

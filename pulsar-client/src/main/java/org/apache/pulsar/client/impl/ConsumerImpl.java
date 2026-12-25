@@ -1774,6 +1774,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
                     // handed off to the pinned executor.
                     MessageId deliveredMessageId = msgImpl.getMessageId();
+                    if (deliveredMessageId instanceof BatchMessageIdImpl
+                            && acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
+                        msgImpl.release();
+                        skippedMessages.incrementAndGet();
+                        return;
+                    }
                     executeNotifyCallback(msgImpl);
                     if (deliveredMessageId instanceof MessageIdAdv msgIdAdv
                             && MessageIdAdvUtils.isBatch(msgIdAdv)
