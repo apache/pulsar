@@ -418,7 +418,7 @@ public class NamespaceResources extends BaseResources<Policies> {
                         mdFound = false;
                     } else {
                         log.error().attr("topic", topic).exception(markExc).log("Failed to mark the topic as deleted");
-                        future.completeExceptionally(cause);
+                        future.completeExceptionally(markExc);
                         return;
                     }
                 } else {
@@ -426,20 +426,19 @@ public class NamespaceResources extends BaseResources<Policies> {
                 }
 
                 supplier.get().whenComplete((deleteResult, deleteExc) -> {
-                    Throwable deleteCause = FutureUtil.unwrapCompletionException(deleteExc);
-                    if (deleteCause != null && mdFound) {
+                    if (deleteExc != null && mdFound) {
                         unmarkPartitionedTopicDeletedAsync(topic)
-                                .thenRun(() -> future.completeExceptionally(deleteCause))
+                                .thenRun(() -> future.completeExceptionally(deleteExc))
                                 .exceptionally(ex -> {
                                     log.warn()
                                             .attr("topic", topic)
                                             .exception(ex)
                                             .log("Failed to unmark the topic as deleted");
-                                    future.completeExceptionally(deleteCause);
+                                    future.completeExceptionally(deleteExc);
                                     return null;
                                 });
-                    } else if (deleteCause != null) {
-                        future.completeExceptionally(deleteCause);
+                    } else if (deleteExc != null) {
+                        future.completeExceptionally(deleteExc);
                     } else {
                         future.complete(deleteResult);
                     }
