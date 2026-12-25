@@ -41,6 +41,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -69,6 +70,7 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -103,6 +105,20 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertFalse(shadowLedger.isMigrated());
         assertEquals(shadowLedger.getProperties(), originalInfo.properties);
         assertEquals(factory.getManagedLedgerInfo(shadowName).version, originalInfo.version);
+    }
+
+    @Test
+    public void testForceRecoveryDoesNotSkipTheLastLedgerOfTheSource() throws Exception {
+        ManagedLedger sourceML = factory.open("source_force_recovery", defaultConfig());
+        sourceML.addEntry("entry".getBytes());
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setLedgerForceRecovery(true);
+        // Opening the source's last ledger for the shadow succeeds, opening it again in
+        // ManagedLedgerImpl#initialize fails
+        bkc.failAfter(1, BKException.Code.LedgerRecoveryException);
+        assertThatThrownBy(() -> openShadowManagedLedger("shadow_force_recovery", "source_force_recovery", config))
+                .isInstanceOf(ManagedLedgerException.class);
     }
 
     @Test(timeOut = 30000)
@@ -290,7 +306,11 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     private static CompletableFuture<List<Position>> readOne(ManagedCursor cursor, Position limit) {
-        return ManagedLedgerUtils.readEntries(cursor, 1, limit).thenApply(entries -> {
+        return readPositions(cursor, 1, limit);
+    }
+
+    private static CompletableFuture<List<Position>> readPositions(ManagedCursor cursor, int count, Position limit) {
+        return ManagedLedgerUtils.readEntries(cursor, count, limit).thenApply(entries -> {
             try {
                 return entries.stream().map(Entry::getPosition).toList();
             } finally {
@@ -390,18 +410,88 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertThat(readOne(cursor, end).get(5, TimeUnit.SECONDS)).containsExactly(first.getNext());
     }
 
-    @Test
-    public void testForceRecoveryDoesNotSkipTheLastLedgerOfTheSource() throws Exception {
-        ManagedLedger sourceML = factory.open("source_force_recovery", defaultConfig());
-        sourceML.addEntry("entry".getBytes());
+    @DataProvider
+    public Object[][] shadowNavigationSeeds() {
+        Object[][] seeds = new Object[3][1];
+        for (int i = 0; i < seeds.length; i++) {
+            seeds[i][0] = 0x5A0000L + i * 104729L;
+        }
+        return seeds;
+    }
 
-        ManagedLedgerConfig config = defaultConfig();
-        config.setLedgerForceRecovery(true);
-        // Opening the source's last ledger for the shadow succeeds, opening it again in
-        // ManagedLedgerImpl#initialize fails
-        bkc.failAfter(1, BKException.Code.LedgerRecoveryException);
-        assertThatThrownBy(() -> openShadowManagedLedger("shadow_force_recovery", "source_force_recovery", config))
-                .isInstanceOf(ManagedLedgerException.class);
+    @Test(dataProvider = "shadowNavigationSeeds", timeOut = 30000)
+    public void testRandomizedShadowNavigation(long seed) throws Exception {
+        Random random = new Random(seed);
+        int capacity = random.nextInt(2, 6);
+        @Cleanup
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open("source_navigation", defaultConfig()
+                .setMaxEntriesPerLedger(capacity).setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        List<Position> written = new ArrayList<>();
+        written.add(source.addEntry(new byte[] {0}));
+        PulsarMockBookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        ShadowManagedLedgerImpl shadow = openShadowWithFailingSubsequentOpens(source, shadowFactory, shadowBookKeeper);
+        ManagedCursor cursor = shadow.openCursor("cursor");
+        for (int i = 1; i < capacity; i++) {
+            written.add(source.addEntry(new byte[] {(byte) i}));
+        }
+        long original = written.getFirst().getLedgerId();
+        Awaitility.await().until(() -> shadow.getNextValidLedger(original) != null);
+        long discarded = shadow.getNextValidLedger(original);
+
+        // The shadow sees the empty successor, then receives all later rollovers and termination together.
+        var updates = shadow.getSourceManagedLedgerInfoCallback();
+        shadowFactory.getMetaStore().unwatchManagedLedgerInfo(source.getName(), updates);
+        int fullLedgers = random.nextInt(3, 9);
+        int count = capacity * fullLedgers + random.nextInt(1, capacity);
+        for (int i = capacity; i < count; i++) {
+            if (i % capacity == 0 && (i == capacity || random.nextBoolean())) {
+                bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+            }
+            written.add(source.addEntry(new byte[] {(byte) i}));
+        }
+        assertThat(written.get(capacity).getLedgerId()).isGreaterThan(discarded);
+        assertThat(source.terminate()).isEqualTo(written.getLast());
+        updates.onUpdate(source.getManagedLedgerInfo(), source.ledgersStat);
+        awaitExecutorTasks(shadow);
+        doCallRealMethod().when(shadowBookKeeper).newOpenLedgerOp();
+        assertThat(shadow.getCurrentLedger().getId()).isEqualTo(original);
+        assertThat(shadow.getLastConfirmedEntry()).isEqualTo(written.getLast());
+        assertThat(shadow.getNextValidPosition(written.get(capacity - 1))).isEqualTo(written.get(capacity));
+
+        // Skip from the original handle into later ledgers. Only read entries from the new ledgers.
+        int start = 1;
+        for (int ledger = 1; ledger < fullLedgers; ledger++) {
+            int next = ledger * capacity + random.nextInt(capacity);
+            String context = "seed=" + seed + ", start=" + start + ", next=" + next + ", written=" + written;
+            cursor.skipEntries(next - start, ManagedCursor.IndividualDeletedEntries.Exclude);
+            Position markDelete = cursor.getMarkDeletedPosition();
+            assertThat(written.stream().filter(p -> p.compareTo(markDelete) <= 0).count()).as(context).isEqualTo(next);
+            cursor.rewind();
+            assertThat(cursor.getReadPosition()).as(context).isEqualTo(written.get(next));
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).as(context).isEqualTo(count - next);
+
+            // Search only the unacknowledged suffix, including a threshold just before it.
+            for (int index : new int[] {next - 1, next, random.nextInt(next, count), count - 1}) {
+                Position threshold = written.get(index);
+                Position match = cursor.findNewestMatching(entry -> {
+                    try {
+                        return entry.getPosition().compareTo(threshold) <= 0;
+                    } finally {
+                        entry.release();
+                    }
+                });
+                assertThat(match).as(context).isEqualTo(index < next ? null : threshold);
+            }
+            int limit = random.nextInt(next, count - 1);
+            assertThat(readPositions(cursor, count, written.get(limit)).get(5, TimeUnit.SECONDS))
+                    .as(context).isEqualTo(written.subList(next, limit + 1));
+            // Widen without rewinding so a skipped boundary entry cannot be recovered by the test itself.
+            assertThat(readPositions(cursor, count, PositionFactory.LATEST).get(5, TimeUnit.SECONDS))
+                    .as(context).isEqualTo(written.subList(limit + 1, count));
+            start = next;
+        }
     }
 
     @Test

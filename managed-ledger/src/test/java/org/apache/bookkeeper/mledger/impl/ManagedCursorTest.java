@@ -4611,6 +4611,88 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider
+    public Object[][] boundedReadSequences() {
+        return IntStream.range(0, 3).mapToObj(i -> new Object[] {0xBD0000L + i * 104729L}).toArray(Object[][]::new);
+    }
+
+    @Test(dataProvider = "boundedReadSequences", timeOut = 30000)
+    public void testRandomizedBoundedReadsWithAckGaps(long seed) throws Exception {
+        Random random = new Random(seed);
+        int capacity = List.of(1, 3, 7, 2, 5, 11).get((int) (seed % 6));
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(capacity)
+                .setReadEntriesCallbackInline((seed / 6 & 1) == 0)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        @Cleanup ManagedLedger ledger = factory.open("bounded-reads-" + seed, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        EntryModel model = new EntryModel();
+        appendEntries(ledger, model, capacity);
+        // Discard the first empty successor and also fail a write at a random offset further on.
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        appendEntries(ledger, model, 2 * capacity);
+        bkc.addEntryFailAfter(random.nextInt(capacity), BKException.Code.BookieHandleNotAvailableException);
+        appendEntries(ledger, model, 8 * capacity + 9);
+        List<Position> written = model.positions;
+        assertThat(written.get(capacity).getLedgerId()).isGreaterThan(written.getFirst().getLedgerId() + 1);
+        assertThat(readPositions(cursor, written.size())).containsExactlyElementsOf(written);
+
+        // Keep the first entry outstanding. ACK a whole ledger, a random suffix and scattered entries.
+        List<Position> acks = new ArrayList<>();
+        List<Position> expected = new ArrayList<>();
+        List<Position> bounds = new ArrayList<>();
+        int density = 10 + random.nextInt(81);
+        int suffix = written.size() - random.nextInt(capacity + 1);
+        for (int i = 0; i < written.size(); i++) {
+            Position position = written.get(i);
+            boolean wholeLedger = position.getLedgerId() == written.get(capacity).getLedgerId();
+            if (i > 0 && (wholeLedger || i >= suffix || random.nextInt(100) < density)) {
+                acks.add(position);
+            } else {
+                expected.add(position);
+            }
+            if (i > 0 && position.getLedgerId() != written.get(i - 1).getLedgerId()) {
+                Position tail = written.get(i - 1);
+                Position boundary = PositionFactory.create(position.getLedgerId(), -1);
+                bounds.add(List.of(tail, tail.getNext(), boundary, position).get(random.nextInt(4)));
+            }
+        }
+        Collections.shuffle(acks, random);
+        cursor.delete(acks);
+        cursor.rewind();
+        bounds.add(acks.getFirst());
+        bounds.add(written.get(capacity - 1).getNext());
+        bounds.add(written.get(capacity));
+        bounds.add(written.getLast());
+        bounds.add(PositionFactory.LATEST);
+        Collections.sort(bounds);
+
+        // Do not rewind again. Drain each inclusive limit, then widen it without losing the next entry.
+        List<Position> actual = new ArrayList<>();
+        for (Position limit : bounds) {
+            int end = (int) expected.stream().filter(p -> p.compareTo(limit) <= 0).count();
+            String context = "seed=" + seed + ", limit=" + limit + ", offset=" + actual.size() + ", ACKs=" + acks;
+            for (int attempt = 0; attempt <= written.size(); attempt++) {
+                int count = 1 + random.nextInt(capacity + 3);
+                List<Position> batch = ManagedLedgerUtils.readEntries(cursor, count, limit)
+                        .thenApply(ManagedCursorTest::positionsAndRelease).get(5, TimeUnit.SECONDS);
+                assertThat(cursor.getPendingReadOpsCount()).as(context).isZero();
+                assertThat(batch).as(context).hasSizeLessThanOrEqualTo(count);
+                if (batch.isEmpty()) {
+                    break;
+                }
+                actual.addAll(batch);
+                assertThat(actual.size()).as(context).isLessThanOrEqualTo(end);
+            }
+            assertThat(actual).as(context).isEqualTo(expected.subList(0, end));
+            if (end < expected.size()) {
+                assertThat(cursor.getReadPosition()).as(context).isLessThanOrEqualTo(expected.get(end));
+            }
+        }
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(expected.size());
+        Position appended = ledger.addEntry(payload(written.size()));
+        assertThat(readPositions(cursor, 2)).as("seed=%s after draining", seed).containsExactly(appended);
+    }
+
     @Test(dataProvider = "failedRolloverSequences", timeOut = 60000)
     public void testWaitingReadsAcrossFailedRollovers(long seed, int capacity) throws Exception {
         Random random = new Random(seed);
