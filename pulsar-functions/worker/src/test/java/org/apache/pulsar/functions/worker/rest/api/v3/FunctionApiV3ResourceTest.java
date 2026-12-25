@@ -340,6 +340,29 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
 
     }
 
+    @Test
+    public void testUpdateParallelismPreservesDisabledPropertyForwarding() {
+        FunctionConfig registration = createDefaultFunctionConfig();
+        registration.setForwardSourceMessageProperty(false);
+        registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, getPulsarApiExamplesNar().toURI().toString(),
+                registration);
+        ArgumentCaptor<FunctionMetaData> registered = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(registered.capture(), eq(false));
+        assertThat(registered.getValue().getFunctionDetails().getSink().isForwardSourceMessageProperty()).isFalse();
+
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, FUNCTION)).thenReturn(registered.getValue());
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> updated = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager, times(2)).updateFunctionOnLeader(updated.capture(), eq(false));
+        FunctionDetails details = updated.getValue().getFunctionDetails();
+        assertThat(details.getParallelism()).isEqualTo(PARALLELISM + 1);
+        assertThat(details.getSink().isForwardSourceMessageProperty()).isFalse();
+    }
+
     @DataProvider
     public Object[][] updatedSchemaProperties() {
         return new Object[][] {{"registered"}, {"updated"}};

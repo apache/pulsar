@@ -310,6 +310,9 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
 
         FunctionConfig existingFunctionConfig = FunctionConfigUtils
                 .convertFromDetails(existingComponent.getFunctionDetails());
+        // convertFromDetails leaves false unset, which would reapply the registration default on update.
+        existingFunctionConfig.setForwardSourceMessageProperty(
+                existingComponent.getFunctionDetails().getSink().isForwardSourceMessageProperty());
         // The rest end points take precedence over whatever is there in function config
         functionConfig.setTenant(tenant);
         functionConfig.setNamespace(namespace);
