@@ -375,8 +375,13 @@ public class ManagedLedgerWriter extends CmdBase{
         }
 
         factory.shutdown();
+        payloadBuffer.release();
 
         PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
+    }
+
+    long getTotalMessagesSent() {
+        return totalMessagesSent.sum();
     }
 
     public static <T> Map<Integer, List<T>> allocateToThreads(List<T> managedLedgers, int numThreads) {

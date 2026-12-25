@@ -236,7 +236,8 @@ public class PulsarPerfTestToolTest {
         });
         try {
             writer.run();
-            assertThat(exitCodes).containsExactly(0);
+            assertThat(writer.getTotalMessagesSent()).isEqualTo(1);
+            assertThat(exitCodes).allMatch(code -> code == 0);
         } finally {
             PerfClientUtils.setExitProcedure(System::exit);
         }
