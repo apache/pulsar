@@ -1470,6 +1470,31 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
     }
 
 
+    @Test
+    public void reopenedTerminatedLedgerDoesNotOffloadEmptyLastLedger() throws Exception {
+        MockLedgerOffloader offloader = new MockLedgerOffloader();
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        String name = "my_test_ledger" + UUID.randomUUID();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        long firstLedgerId = ledger.addEntry(buildEntry(10, "entry")).getLedgerId();
+        ledger.close();
+        // Opening the managed ledger creates a new ledger, which is still empty when the termination closes it.
+        ledger = (ManagedLedgerImpl) factory.open(name, config);
+        ledger.terminate();
+        ledger.close();
+
+        offloader.getOffloadPolicies().setManagedLedgerOffloadThresholdInSeconds(0L);
+        ledger = (ManagedLedgerImpl) factory.open(name, config);
+        CompletableFuture<Position> offloaded = new CompletableFuture<>();
+        ledger.maybeOffloadInBackground(offloaded);
+        offloaded.get(10, TimeUnit.SECONDS);
+
+        assertEquals(offloader.offloadedLedgers(), Set.of(firstLedgerId));
+    }
+
     static void assertEventuallyTrue(BooleanSupplier predicate) throws Exception {
         // wait up to 3 seconds
         for (int i = 0; i < 30 && !predicate.getAsBoolean(); i++) {
