@@ -434,6 +434,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
     // Guarded by pendingMarkDeleteOps and only meaningful while ledgerSwitchFuture is incomplete.
     private LedgerSwitchPhase ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
+    // Guarded by pendingMarkDeleteOps. Set by a close that overlaps position writes that fell back to the cursor
+    // z-node, and completed once the submitted mark-deletes have finished.
+    private CompletableFuture<Void> submittedMarkDeletesFinished;
     private static final AtomicIntegerFieldUpdater<ManagedCursorImpl> PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER =
         AtomicIntegerFieldUpdater.newUpdater(ManagedCursorImpl.class, "pendingMarkDeletedSubmittedCount");
     @SuppressWarnings("unused")
@@ -3494,20 +3497,31 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void asyncClose(final AsyncCallbacks.CloseCallback callback, final Object ctx) {
-        CompletableFuture<Void> switchFuture;
+        CompletableFuture<Void> readyToPersist;
         boolean alreadyClosing;
         final PendingLedgerSwitch pending;
         synchronized (pendingMarkDeleteOps) {
+            State previousState;
             // The cursor monitor keeps a retried ledger switch from being installed after the cursor starts closing.
             synchronized (this) {
-                State previousState = changeStateIfNotClosed(State.Closing);
+                previousState = changeStateIfNotClosed(State.Closing);
                 alreadyClosing = previousState.isClosed();
                 pending = pendingLedgerSwitch;
             }
-            // The state can already be Open after the new ledger is installed while mark-deletes queued during
-            // the switch are still being persisted. Keep waiting until the entire switch barrier is complete.
-            switchFuture = ledgerSwitchFuture.isDone()
-                    ? CompletableFuture.completedFuture(null) : ledgerSwitchFuture;
+            if (!ledgerSwitchFuture.isDone()) {
+                // The state can already be Open after the new ledger is installed while mark-deletes queued during
+                // the switch are still being persisted. Keep waiting until the entire switch barrier is complete.
+                readyToPersist = ledgerSwitchFuture;
+            } else if (previousState == State.NoLedger
+                    && PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) > 0) {
+                // A write to the cursor ledger failed and the position is being written to the cursor z-node instead.
+                // The closing write replaces the same z-node, so it needs the version that this write results in.
+                // Writes in progress to a working cursor ledger don't change the z-node: don't wait for bookies.
+                submittedMarkDeletesFinished = new CompletableFuture<>();
+                readyToPersist = submittedMarkDeletesFinished;
+            } else {
+                readyToPersist = CompletableFuture.completedFuture(null);
+            }
         }
         if (alreadyClosing) {
             log.info("[{}] [{}] State is already closed", ledger.getName(), name);
@@ -3519,7 +3533,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         closeWaitingCursor();
         setInactive();
-        switchFuture.thenRun(() -> persistPositionAndCompleteClose(callback, ctx));
+        readyToPersist.thenRun(() -> persistPositionAndCompleteClose(callback, ctx));
     }
 
     private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
@@ -4040,6 +4054,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                 updateIdlePersisted(lastActiveToPersist);
                 callback.operationComplete();
             } else {
+                // If we've had a write error, the ledger will be automatically closed, we need to create a new one,
+                // in the meantime the mark-delete will be queued.
+                // Do this before checking for a close: a close that starts later finds NoLedger and waits for the
+                // write to the metadata store below.
+                STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Open, State.NoLedger);
                 if (!ignoreClosedStateAfterFailure && state.isClosed()) {
                     // After closed the cursor, the in-progress persistence task will get a
                     // BKException.Code.LedgerClosedException.
@@ -4049,9 +4068,6 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
                 log.warn("[{}] Error updating cursor {} position {} in meta-ledger {}: {}", ledger.getName(), name,
                         position, lh1.getId(), BKException.getMessage(rc));
-                // If we've had a write error, the ledger will be automatically closed, we need to create a new one,
-                // in the meantime the mark-delete will be queued.
-                STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Open, State.NoLedger);
 
                 // Before giving up, try to persist the position in the metadata store.
                 persistPositionToMetaStore(mdEntry, callback);
@@ -4379,9 +4395,13 @@ public class ManagedCursorImpl implements ManagedCursor {
     void decrementPendingMarkDeleteCount() {
         boolean createLedger = false;
         CompletableFuture<Void> completedSwitch = null;
+        CompletableFuture<Void> finished = null;
         List<MarkDeleteEntry> failedMarkDeletes = Collections.emptyList();
         synchronized (pendingMarkDeleteOps) {
             int remaining = PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.decrementAndGet(this);
+            if (remaining == 0) {
+                finished = submittedMarkDeletesFinished;
+            }
             if (remaining == 0 && !ledgerSwitchFuture.isDone()) {
                 switch (ledgerSwitchPhase) {
                 case WAITING_FOR_PENDING_WRITES:
@@ -4412,6 +4432,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             createNewMetadataLedger();
         }
         completeLedgerSwitch(completedSwitch);
+        if (finished != null) {
+            finished.complete(null);
+        }
     }
 
     private void completeLedgerSwitch(CompletableFuture<Void> completedSwitch) {

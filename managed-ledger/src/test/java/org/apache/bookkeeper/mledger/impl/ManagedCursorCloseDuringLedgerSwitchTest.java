@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -35,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
@@ -46,6 +48,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTestCase {
@@ -238,6 +241,84 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         }
     }
 
+    @DataProvider
+    public Object[][] metadataFallbackSucceeds() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "metadataFallbackSucceeds")
+    public void testCloseWaitsForMetadataFallbackAfterLedgerWriteFailure(boolean fallbackSucceeds) throws Exception {
+        String ledgerName = "close-during-cursor-metadata-fallback-after-write-failure-" + fallbackSucceeds;
+        String cursorName = "cursor";
+        String cursorPath = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        // The fallback write commits or fails right away, but its response is held.
+        CompletableFuture<Void> responseGate = new CompletableFuture<>();
+        CountDownLatch metadataWriteFinished = new CountDownLatch(1);
+        AtomicBoolean interceptNextCursorPut = new AtomicBoolean();
+        FaultInjectionMetadataStore gatedStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (!interceptNextCursorPut.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> expectedVersion = invocation.getArgument(2);
+            CompletableFuture<Stat> write = fallbackSucceeds
+                    ? metadataStore.put(cursorPath, value, expectedVersion)
+                    : CompletableFuture.failedFuture(new MetadataStoreException("injected cursor metadata failure"));
+            return write.handle((stat, error) -> {
+                metadataWriteFinished.countDown();
+                return responseGate.thenCompose(__ -> write);
+            }).thenCompose(response -> response);
+        }).when(gatedStore).put(eq(cursorPath), any(byte[].class), any());
+
+        ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(gatedStore, bkc);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) gatedFactory.open(ledgerName, defaultConfig());
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+            Position first = ledger.addEntry("first".getBytes());
+            Position second = ledger.addEntry("second".getBytes());
+            Position third = ledger.addEntry("third".getBytes());
+            Position fourth = ledger.addEntry("fourth".getBytes());
+            markDelete(cursor, first).get(10, TimeUnit.SECONDS);
+            Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.Open);
+
+            // Takes the only limiter permit, fails in the cursor ledger and falls back to the metadata store.
+            cursor.setThrottleMarkDelete(0.001);
+            interceptNextCursorPut.set(true);
+            bkc.addEntryFailAfter(0, BKException.Code.NoBookieAvailableException);
+            CompletableFuture<Void> fallbackMarkDelete = markDelete(cursor, second);
+            assertThat(metadataWriteFinished.await(10, TimeUnit.SECONDS)).isTrue();
+            // This acknowledgement is throttled: it is reported as successful, but only the close persists it.
+            delete(cursor, fourth).get(10, TimeUnit.SECONDS);
+
+            CompletableFuture<Void> closeFuture = close(cursor);
+            assertThat(completesWithinOneSecond(closeFuture))
+                    .as("close must wait for the metadata store write")
+                    .isFalse();
+            responseGate.complete(null);
+
+            closeFuture.get(10, TimeUnit.SECONDS);
+            assertThat(fallbackMarkDelete.handle((ignored, error) -> error == null).get(10, TimeUnit.SECONDS))
+                    .isEqualTo(fallbackSucceeds);
+            ledger.close();
+
+            ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+            ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor(cursorName);
+            List<Entry> entries = reopenedCursor.readEntries(10);
+            try {
+                assertThat(entries.stream().map(Entry::getPosition).toList())
+                        .as("the acknowledged entries must not be replayed after recovery")
+                        .containsExactly(third);
+            } finally {
+                entries.forEach(Entry::release);
+                reopenedLedger.close();
+            }
+        } finally {
+            responseGate.complete(null);
+            gatedFactory.shutdown();
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testClosePersistsFinalPositionAfterQueuedMarkDeleteFailure() throws Exception {
         String ledgerName = "close-after-queued-mark-delete-failure";
@@ -423,6 +504,22 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         oldLedgerWrite.get(10, TimeUnit.SECONDS);
         assertThat(queuedMarkDelete.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
         assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgersBeforeSwitch);
+    }
+
+    private CompletableFuture<Void> delete(ManagedCursorImpl cursor, Position position) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        cursor.asyncDelete(position, new AsyncCallbacks.DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+                future.complete(null);
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, null);
+        return future;
     }
 
     private CompletableFuture<Void> markDelete(ManagedCursorImpl cursor, Position position) {
