@@ -34,6 +34,7 @@ import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
+import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.EncodedAuthenticationParameterSupport;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -54,6 +55,34 @@ public class ClientBuilderImplTest {
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testClientBuilderWithServiceUrlAndServiceUrlProviderNotSet() throws PulsarClientException {
         PulsarClient.builder().build();
+    }
+
+    @Test
+    public void testBuildRejectsMaxLookupRequestsNotGreaterThanMaxConcurrentLookupRequests() {
+        // The defaults are 50000 and 5000, so changing only one of the two settings is enough
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().maxLookupRequests(1000), 1000, 5000);
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().maxLookupRequests(5000), 5000, 5000);
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().maxConcurrentLookupRequests(60000), 50000, 60000);
+        assertThatBuildRejectsLookupLimits(PulsarClient.builder().loadConf(Map.of("maxLookupRequest", 1000)),
+                1000, 5000);
+    }
+
+    @Test
+    public void testLookupLimitsCanBeSetInAnyOrder() throws PulsarClientException {
+        // In both cases, the pair is only valid after the second call
+        @Cleanup PulsarClient lowered = PulsarClient.builder().serviceUrl("pulsar://localhost:6650")
+                .maxLookupRequests(1000).maxConcurrentLookupRequests(999).build();
+        @Cleanup PulsarClient raised = PulsarClient.builder().serviceUrl("pulsar://localhost:6650")
+                .maxConcurrentLookupRequests(60000).maxLookupRequests(60001).build();
+    }
+
+    private static void assertThatBuildRejectsLookupLimits(ClientBuilder builder, int maxLookupRequests,
+                                                           int maxConcurrentLookupRequests) {
+        assertThatThrownBy(() -> {
+            @Cleanup PulsarClient ignored = builder.serviceUrl("pulsar://localhost:6650").build();
+        }).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maxLookupRequests (" + maxLookupRequests + ")")
+                .hasMessageContaining("maxConcurrentLookupRequests (" + maxConcurrentLookupRequests + ")");
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
