@@ -56,10 +56,15 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.ThreadSafe;
 import lombok.Getter;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.pulsar.broker.delayed.AbstractDelayedDeliveryTracker;
@@ -69,6 +74,7 @@ import org.apache.pulsar.broker.delayed.proto.DelayedIndex;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.LongBitmap;
 import org.apache.pulsar.common.util.collections.TripleLongPriorityQueue;
@@ -154,6 +160,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     // calls cannot leave a window where the second reset looks like it is not running. Mutated under
     // the tracker lock.
     private int clearInProgress;
+    private volatile boolean closed;
 
     // Buckets no longer in immutableBuckets whose snapshot is still stored: a failed delete, or the source
     // buckets of a failed merge. clear() deletes them.
@@ -1239,6 +1246,16 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         bucket.setCurrentSegmentEntryId(segmentEntryId);
                         invalidateMinUnloadedSegmentTimestamp();
                     }
+                }).exceptionallyCompose(error -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(error);
+                    boolean missingEntry = cause instanceof BucketSnapshotPersistenceException
+                            && cause.getCause() instanceof BKException bk
+                            && (bk.getCode() == BKException.Code.NoSuchEntryException
+                                    || Errors.isNoSuchLedgerExistsException(bk.getCode()));
+                    if (cause instanceof BucketNotExistException || missingEntry) {
+                        return rebuildBucket(bucket);
+                    }
+                    return CompletableFuture.failedFuture(error);
                 }).whenComplete((__, ex) -> {
                     if (ex != null) {
                         log.error()
@@ -1270,6 +1287,82 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 context.triggerReadMoreEntries();
             }
         });
+    }
+
+    // The bitmap covers the entire bucket, including positions already delivered. Recover only
+    // outstanding positions, one topic entry at a time, and keep the ordering barrier until all
+    // timestamps are known. A failed read leaves the bucket unchanged for the next round.
+    private CompletableFuture<Void> rebuildBucket(ImmutableBucket bucket) {
+        Range<Long> range = Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId());
+        List<DelayedIndex> pending = new ArrayList<>();
+        synchronized (this) {
+            if (closed || clearInProgress > 0 || !isCurrentBucket(range, bucket)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            bucket.getDelayedIndexBitMap().forEach((ledgerId, bitmap) -> bitmap.forEachLong(entryId -> {
+                if (index.contains(ledgerId, entryId)) {
+                    pending.add(new DelayedIndex().setLedgerId(ledgerId).setEntryId(entryId));
+                }
+            }));
+        }
+        CompletableFuture<Void> reads = CompletableFuture.completedFuture(null);
+        for (DelayedIndex position : pending) {
+            reads = reads.thenCompose(__ -> readDeliveryTime(position));
+        }
+        return reads.thenRun(() -> {
+            synchronized (this) {
+                if (closed || clearInProgress > 0 || !isCurrentBucket(range, bucket)) {
+                    return;
+                }
+                for (DelayedIndex position : pending) {
+                    if (index.contains(position.getLedgerId(), position.getEntryId())) {
+                        sharedBucketPriorityQueue.add(position.getTimestamp(), position.getLedgerId(),
+                                position.getEntryId());
+                    }
+                }
+                bucket.setCurrentSegmentEntryId(bucket.getLastSegmentEntryId());
+                invalidateMinUnloadedSegmentTimestamp();
+                maybeDeleteDrainedBucket(bucket);
+            }
+        });
+    }
+
+    private CompletableFuture<Void> readDeliveryTime(DelayedIndex position) {
+        if (closed) {
+            return CompletableFuture.completedFuture(null);
+        }
+        Long firstLiveLedger = firstActiveLedgerId();
+        if (firstLiveLedger != null && position.getLedgerId() < firstLiveLedger) {
+            // Let the normal delivery loop discard orphaned positions without reading deleted ledgers.
+            position.setTimestamp(0);
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        Position key = PositionFactory.create(position.getLedgerId(), position.getEntryId());
+        context.getCursor().getManagedLedger().asyncReadEntry(key, new ReadEntryCallback() {
+            @Override
+            public void readEntryComplete(Entry entry, Object ctx) {
+                try {
+                    var metadata = Commands.peekMessageMetadata(entry.getDataBuffer(), null, -1);
+                    if (metadata == null || !metadata.hasDeliverAtTime()) {
+                        throw new IllegalStateException("Missing delivery time at " + key);
+                    }
+                    position.setTimestamp(metadata.getDeliverAtTime());
+                } catch (Exception e) {
+                    result.completeExceptionally(e);
+                    return;
+                } finally {
+                    entry.release();
+                }
+                result.complete(null);
+            }
+
+            @Override
+            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                result.completeExceptionally(exception);
+            }
+        }, null);
+        return result;
     }
 
     /**
@@ -1409,6 +1502,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     public CompletableFuture<Void> closeAsync() {
         List<CompletableFuture<Long>> completableFutures;
         synchronized (this) {
+            closed = true;
             super.close();
             lastMutableBucket.close();
             sharedBucketPriorityQueue.close();
