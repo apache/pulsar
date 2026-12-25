@@ -125,6 +125,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                 add = true;
             }
         }
+        boolean unregistering = delete;
         try {
             if (delete) {
                 log.info()
@@ -134,6 +135,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                 rgService.unRegisterNameSpace(current.resourceGroupName, ns);
             }
             if (add) {
+                unregistering = false;
                 log.info()
                         .attr("namespace", ns)
                         .attr("resourceGroup", policy.resource_group_name)
@@ -142,9 +144,9 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
             }
         } catch (PulsarAdminException e) {
             log.error()
-                    .attr("operation", delete ? "unregister" : "register")
+                    .attr("operation", unregistering ? "unregister" : "register")
                     .attr("namespace", ns)
-                    .attr("resourceGroup", policy.resource_group_name)
+                    .attr("resourceGroup", unregistering ? current.resourceGroupName : policy.resource_group_name)
                     .exception(e)
                     .log("Failed to update namespace with resource group");
         }
