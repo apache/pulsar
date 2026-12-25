@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -72,6 +73,7 @@ import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.client.util.ExecutorProvider.CleanupTask;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
 import org.apache.pulsar.common.naming.TopicName;
@@ -1498,7 +1500,6 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     // handling failure during subscribe new topic, unsubscribe success created partitions
-    @SuppressWarnings("unchecked")
     protected void handleSubscribeOneTopicError(String topicName,
                                               Throwable error,
                                               CompletableFuture<Void> subscribeFuture) {
@@ -1506,44 +1507,62 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 .exceptionMessage(error)
                 .log("Failed to subscribe for topic in topics consumer");
         if (getState() == State.Closing || getState() == State.Closed) {
-            // The close takes care of the consumers. Fail the subscribe right away instead of on the executor: when
-            // the client is closing, it drops the tasks that are still waiting for the executor's thread.
+            // The close takes care of the consumers. Fail the subscribe right away instead of on the executor, whose
+            // thread can be busy.
             subscribeFuture.completeExceptionally(error);
             return;
         }
-        client.externalExecutorProvider().getExecutor().execute(() -> {
-            AtomicInteger toCloseNum = new AtomicInteger(0);
-            List<ConsumerImpl> filterConsumers = consumers.values().stream().filter(consumer1 -> {
-                String consumerTopicName = consumer1.getTopic();
-                if (TopicName.get(consumerTopicName).getPartitionedTopicName()
-                        .equals(TopicName.get(topicName).getPartitionedTopicName())) {
-                    toCloseNum.incrementAndGet();
-                    return true;
-                } else {
-                    return false;
-                }
-            }).collect(Collectors.toList());
+        try {
+            // The client can close while the task waits for the executor's thread. It must not drop the task then:
+            // nothing else completes the subscribe.
+            client.externalExecutorProvider().getExecutor().execute((CleanupTask) () ->
+                    closeConsumersOfFailedSubscribe(topicName, error, subscribeFuture));
+        } catch (RejectedExecutionException rejected) {
+            // The client has shut down already, before it could close this consumer
+            subscribeFuture.completeExceptionally(error);
+        }
+    }
 
-            if (filterConsumers.isEmpty()) {
-                subscribeFuture.completeExceptionally(error);
-                return;
+    @SuppressWarnings("unchecked")
+    private void closeConsumersOfFailedSubscribe(String topicName,
+                                                 Throwable error,
+                                                 CompletableFuture<Void> subscribeFuture) {
+        if (getState() == State.Closing || getState() == State.Closed) {
+            // The close takes care of the consumers
+            subscribeFuture.completeExceptionally(error);
+            return;
+        }
+        AtomicInteger toCloseNum = new AtomicInteger(0);
+        List<ConsumerImpl> filterConsumers = consumers.values().stream().filter(consumer1 -> {
+            String consumerTopicName = consumer1.getTopic();
+            if (TopicName.get(consumerTopicName).getPartitionedTopicName()
+                    .equals(TopicName.get(topicName).getPartitionedTopicName())) {
+                toCloseNum.incrementAndGet();
+                return true;
+            } else {
+                return false;
             }
+        }).collect(Collectors.toList());
 
-            filterConsumers.forEach(consumer2 -> {
-                // Before the close, which would fail a pending subscribe with an error that hides this one
-                consumer2.subscribeFuture().completeExceptionally(error);
-                consumer2.closeAsync().whenComplete((r, ex) -> {
-                    allTopicPartitionsNumber.decrementAndGet();
-                    consumers.remove(consumer2.getTopic());
-                    if (toCloseNum.decrementAndGet() == 0) {
-                        log.warn().attr("topic", topicName)
-                                .exceptionMessage(error)
-                                .log("Failed to subscribe for topic in topics consumer, subscribe error");
-                        removeTopic(topicName);
-                        subscribeFuture.completeExceptionally(error);
-                    }
-                    return;
-                });
+        if (filterConsumers.isEmpty()) {
+            subscribeFuture.completeExceptionally(error);
+            return;
+        }
+
+        filterConsumers.forEach(consumer2 -> {
+            // Before the close, which would fail a pending subscribe with an error that hides this one
+            consumer2.subscribeFuture().completeExceptionally(error);
+            consumer2.closeAsync().whenComplete((r, ex) -> {
+                allTopicPartitionsNumber.decrementAndGet();
+                consumers.remove(consumer2.getTopic());
+                if (toCloseNum.decrementAndGet() == 0) {
+                    log.warn().attr("topic", topicName)
+                            .exceptionMessage(error)
+                            .log("Failed to subscribe for topic in topics consumer, subscribe error");
+                    removeTopic(topicName);
+                    subscribeFuture.completeExceptionally(error);
+                }
+                return;
             });
         });
     }

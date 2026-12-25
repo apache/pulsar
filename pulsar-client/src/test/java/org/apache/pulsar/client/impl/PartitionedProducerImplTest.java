@@ -469,8 +469,7 @@ public class PartitionedProducerImplTest {
         first.producerCreatedFuture().complete(first);
         assertEquals(producer.getState(), HandlerState.State.Closed);
 
-        // The late producer is closed and stays in the map, like every other closed partition producer: closeAsync()
-        // sizes its counter with the map size, so removing it could leave the close future pending.
+        // The late producer is closed and stays in the map, like every other closed partition producer
         assertEquals(producer.getProducers().size(), 2);
         assertTrue(created.isCompletedExceptionally(), "the creation future must not be left pending");
         for (ProducerImpl<byte[]> partitionProducer : producer.getProducers()) {
