@@ -487,6 +487,15 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
                 .describedAs("notifications of the consumer that joined after the termination").hasValue(1));
         assertThat(consumer2.hasReachedEndOfTopic()).isTrue();
 
+        // A later flow request must not notify a consumer again
+        var brokerConsumers = getTopicReference(topicName).get().getSubscription(SUBSCRIPTION).getConsumers();
+        assertThat(brokerConsumers).hasSize(2);
+        for (var brokerConsumer : brokerConsumers) {
+            int permitsBefore = brokerConsumer.getAvailablePermitsForDispatcherRemoval();
+            brokerConsumer.flowPermits(1);
+            // These permits are only counted once the dispatcher handles the flow request
+            Awaitility.await().until(() -> brokerConsumer.getAvailablePermitsForDispatcherRemoval() > permitsBefore);
+        }
         assertNotifiedOnce(listener1, listener2);
     }
 
