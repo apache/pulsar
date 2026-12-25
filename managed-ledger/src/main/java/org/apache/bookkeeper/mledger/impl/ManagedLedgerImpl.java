@@ -2136,12 +2136,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return;
             }
             boolean adopted = false;
+            boolean hasNewEntries = false;
             synchronized (ManagedLedgerImpl.this) {
                 if (state == State.Terminated) {
                     adopted = true;
                     currentLedger = recovered;
                     terminationLedgerCloseFailed = false;
                     long lastAddConfirmed = recovered.getLastAddConfirmed();
+                    hasNewEntries = lastAddConfirmed >= 0
+                            && lastConfirmedEntry.compareTo(ledgerId, lastAddConfirmed) < 0;
                     lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
                     updateClosedLedgerInfo(recovered, lastAddConfirmed, false);
                     terminationPositionReady = true;
@@ -2157,6 +2160,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 });
             }
             storeTerminatedPosition(result);
+            if (hasNewEntries) {
+                notifyCursors();
+            }
         };
         bookKeeper.newOpenLedgerOp()
                 .withRecovery(true)
