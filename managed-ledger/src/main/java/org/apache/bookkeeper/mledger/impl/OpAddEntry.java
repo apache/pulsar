@@ -73,7 +73,8 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             .newUpdater(OpAddEntry.class, "addOpCount");
     private boolean closeWhenDone;
     private long startTime;
-    volatile long lastInitTime;
+    // -1 until the add is initiated: the add timeout check skips an add that still waits for a ledger
+    volatile long lastInitTime = -1;
     @SuppressWarnings("unused")
     ByteBuf data;
     private int dataLength;
