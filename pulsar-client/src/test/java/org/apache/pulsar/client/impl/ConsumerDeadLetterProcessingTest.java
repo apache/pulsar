@@ -176,6 +176,14 @@ public class ConsumerDeadLetterProcessingTest {
     }
 
     @DataProvider
+    public Object[][] payloadProcessorFailures() {
+        return new Object[][] {
+                {MAX_REDELIVERIES, false}, {MAX_REDELIVERIES, true},
+                {MAX_REDELIVERIES + 1, false}, {MAX_REDELIVERIES + 1, true}
+        };
+    }
+
+    @DataProvider
     public Object[][] chunkTimeouts() {
         return new Object[][] {{ChunkTimeout.SINGLE_TOPIC}, {ChunkTimeout.WITH_BACKOFF}};
     }
@@ -409,21 +417,32 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testDirectDeadLetterFailureBatchesChunkRedelivery() throws Exception {
+    @DataProvider
+    public Object[][] chunkRedeliveryCounts() {
+        return new Object[][] {{MAX_REDELIVERIES}, {MAX_REDELIVERIES + 1}};
+    }
+
+    @Test(dataProvider = "chunkRedeliveryCounts", timeOut = 30000)
+    public void testDeadLetterFailureBatchesChunkRedelivery(int redeliveryCount) throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
             fixture.sourceEntries.clear();
-            for (long entry = 1; entry <= 1001; entry++) {
-                fixture.sourceEntries.add(entry);
+            for (long i = 0; i < 1001; i++) {
+                fixture.sourceEntries.add(2 * i + 1);
             }
-            fixture.deliverChunks(MAX_REDELIVERIES + 1);
+            fixture.deliverChunks(redeliveryCount);
+            if (redeliveryCount == MAX_REDELIVERIES) {
+                assertThat(fixture.sends).isEmpty();
+                expireMessage(fixture.consumer, fixture.receiveChunk());
+            }
             assertThat(fixture.sends).hasSize(1);
-            assertThat(fixture.redeliveries).isZero();
+            assertThat(fixture.writtenEntries).isEmpty();
             fixture.completeSend(0, SendCompletion.FAILURE);
 
             assertThat(fixture.acknowledgments).isEmpty();
             fixture.assertEntries(fixture.writtenEntries.stream().flatMap(List::stream).toList());
-            assertThat(fixture.writtenEntries).extracting(List::size).allMatch(size -> size > 0 && size <= 1000);
+            assertThat(fixture.writtenEntries).extracting(List::size)
+                    .hasSizeGreaterThan(1)
+                    .allMatch(size -> size > 0 && size <= 1000);
             // The fixture normally checks each command against the entire sequence on close.
             fixture.writtenEntries.clear();
         }
@@ -745,8 +764,10 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testPayloadProcessorFailureDeliversEmittedMessagesWithoutCachingThem() throws Exception {
+    @Test(dataProvider = "payloadProcessorFailures", timeOut = 30000)
+    public void testMessagesEmittedBeforePayloadProcessorFailureAreDeadLettered(int redeliveryCount,
+                                                                                boolean batchIndexAckEnabled)
+            throws Exception {
         MessagePayloadProcessor failingProcessor = new MessagePayloadProcessor() {
             @Override
             public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
@@ -756,15 +777,34 @@ public class ConsumerDeadLetterProcessingTest {
             }
         };
         try (Fixture fixture = new Fixture(true).withPayloadProcessor(failingProcessor)) {
-            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES);
-            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
-            assertThat(message).as("message emitted before the failure").isNotNull();
-            assertThat(message.getData()).isEqualTo(PAYLOAD);
-            message.release();
+            fixture.consumer.conf.setBatchIndexAckEnabled(batchIndexAckEnabled);
+            ByteBuf frame = fixture.deliver(redeliveryCount);
+            // Without batch index acknowledgment, the rest is discarded with the acknowledgment of the entry
+            int discards = batchIndexAckEnabled ? 1 : 0;
+            assertThat(fixture.acknowledgments).as("discard of the message that was not emitted").hasSize(discards);
+            if (batchIndexAckEnabled) {
+                MessageIdData discarded = fixture.acknowledgments.get(0).getAck().getMessageIdAt(0);
+                assertThat(discarded.getAckSetsCount()).isEqualTo(1);
+                assertThat(discarded.getAckSetAt(0)).as("the emitted message stays unacknowledged").isEqualTo(1);
+            }
+            if (redeliveryCount == MAX_REDELIVERIES) {
+                Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+                assertThat(message).as("message emitted before the failure").isNotNull();
+                assertThat(message.getData()).isEqualTo(PAYLOAD);
+                message.release();
+                assertThat(fixture.sends).isEmpty();
+                fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            }
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(fixture.consumer.getAvailablePermits()).as("permits of both messages").isEqualTo(2);
             assertThat(frame.refCnt()).isZero();
-            assertThat(fixture.acknowledgments).as("the entry is discarded").hasSize(1);
+
+            fixture.assertSentMetadata(0);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.acknowledgments).hasSize(discards + 1);
+            fixture.assertLastAcknowledgmentCoversEntry();
             assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
-            assertThat(fixture.sends).isEmpty();
+            assertThat(fixture.redeliveries).isZero();
         }
     }
 
