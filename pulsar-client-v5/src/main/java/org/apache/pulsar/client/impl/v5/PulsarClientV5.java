@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.apache.pulsar.client.api.v5.CheckpointConsumerBuilder;
 import org.apache.pulsar.client.api.v5.ProducerBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -52,6 +54,22 @@ final class PulsarClientV5 implements PulsarClient {
      */
     private final Set<ScalableTopicProducer<?>> producers = ConcurrentHashMap.newKeySet();
 
+    /**
+     * The V5 consumers, until their close completes. Closing the v4 client closes the per-segment v4
+     * consumers but not these, whose pending receives would then never complete: they are closed first,
+     * like the producers.
+     */
+    @VisibleForTesting
+    final Set<TrackedConsumer> consumers = ConcurrentHashMap.newKeySet();
+
+    /** Set before the producers and consumers are closed: a consumer registered later is closed at once. */
+    private volatile boolean closing = false;
+
+    /** A V5 consumer of any type, which the client closes when it is closed. */
+    interface TrackedConsumer {
+        CompletableFuture<Void> closeAsync();
+    }
+
     PulsarClientV5(PulsarClientImpl v4Client, String description, Duration transactionTimeout) {
         this.v4Client = v4Client;
         this.description = description;
@@ -73,10 +91,28 @@ final class PulsarClientV5 implements PulsarClient {
         producers.remove(producer);
     }
 
-    /** Close the V5 producers, before the v4 client and its executors. Never fails. */
-    private CompletableFuture<Void> closeProducersAsync() {
-        return CompletableFuture.allOf(producers.stream()
-                .map(producer -> producer.closeAsync().exceptionally(__ -> null))
+    /**
+     * Track a consumer from before its initial subscribe, so that closing the client also closes one that
+     * is still being created. One that registers too late to be seen by that close is closed here.
+     */
+    void registerConsumer(TrackedConsumer consumer) {
+        consumers.add(consumer);
+        if (closing) {
+            consumer.closeAsync();
+        }
+    }
+
+    void deregisterConsumer(TrackedConsumer consumer) {
+        consumers.remove(consumer);
+    }
+
+    /** Close the V5 producers and consumers, before the v4 client and its executors. Never fails. */
+    private CompletableFuture<Void> closeProducersAndConsumersAsync() {
+        closing = true;
+        return CompletableFuture.allOf(Stream.concat(
+                        producers.stream().map(ScalableTopicProducer::closeAsync),
+                        consumers.stream().map(TrackedConsumer::closeAsync))
+                .map(closed -> closed.exceptionally(__ -> null))
                 .toArray(CompletableFuture[]::new));
     }
 
@@ -125,12 +161,12 @@ final class PulsarClientV5 implements PulsarClient {
     @Override
     public void close() throws PulsarClientException {
         try {
-            closeProducersAsync().get();
+            closeProducersAndConsumersAsync().get();
         } catch (InterruptedException e) {
             // Close the v4 client all the same.
             Thread.currentThread().interrupt();
         } catch (ExecutionException e) {
-            // Not reached: closeProducersAsync never fails.
+            // Not reached: closeProducersAndConsumersAsync never fails.
         }
         try {
             v4Client.close();
@@ -141,15 +177,15 @@ final class PulsarClientV5 implements PulsarClient {
 
     @Override
     public CompletableFuture<Void> closeAsync() {
-        return closeProducersAsync().thenCompose(__ -> v4Client.closeAsync())
+        return closeProducersAndConsumersAsync().thenCompose(__ -> v4Client.closeAsync())
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
     @Override
     public void shutdown() {
-        // Without waiting: this fails the sends waiting for a layout right away, and the v4 shutdown
-        // fails the ones in flight.
-        closeProducersAsync();
+        // Without waiting: this fails the sends waiting for a layout and the pending receives right
+        // away, and the v4 shutdown fails the sends in flight.
+        closeProducersAndConsumersAsync();
         try {
             v4Client.shutdown();
         } catch (org.apache.pulsar.client.api.PulsarClientException e) {

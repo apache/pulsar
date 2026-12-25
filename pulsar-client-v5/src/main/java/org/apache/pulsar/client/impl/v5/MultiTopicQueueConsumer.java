@@ -132,7 +132,11 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         MultiTopicQueueConsumer<T> consumer = new MultiTopicQueueConsumer<>(
                 client, v5Schema, consumerConf, namespace, propertyFilters, dlqPolicy, watcher);
         return watcher.start()
-                .thenCompose(initial -> consumer.openInitial(initial))
+                .thenCompose(initial -> {
+                    // Not before: a watcher that is closed while it starts never completes its start.
+                    client.registerConsumer(consumer);
+                    return consumer.openInitial(initial);
+                })
                 .thenApply(__ -> {
                     watcher.setListener(consumer.new WatcherListener());
                     return (QueueConsumer<T>) consumer;
@@ -401,7 +405,8 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         for (var topic : new HashSet<>(perTopic.keySet())) {
             closes.add(closeTopic(topic));
         }
-        return CompletableFuture.allOf(closes.toArray(CompletableFuture[]::new));
+        return CompletableFuture.allOf(closes.toArray(CompletableFuture[]::new))
+                .whenComplete((__, ___) -> client.deregisterConsumer(this));
     }
 
     // --- Watcher listener ---

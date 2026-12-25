@@ -45,6 +45,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -285,6 +286,43 @@ public class V5ReceiveQueueTest {
         queue.close();
         ExecutionException ex = expectThrows(ExecutionException.class,
                 () -> queue.receiveAsync().get(5, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof PulsarClientException.AlreadyClosedException);
+    }
+
+    @Test
+    public void closeFailsReceivesWhenTheBusyExecutorIsShutDown() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        ExecutorService busyExecutor = provider.getExecutor();
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(busyExecutor, timer, 4);
+        CompletableFuture<Message<Integer>> registered = q.receiveAsync();
+        busyExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        // A receive callback of the application that is still running when the client is closed.
+        busyExecutor.execute(() -> {
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        List<CompletableFuture<?>> receives = List.of(registered, q.receiveAsync(),
+                q.receiveAsync(Duration.ofMinutes(1)), q.receiveMultiAsync(2, Duration.ofMinutes(1)));
+
+        q.close();
+        // As the client does: discards the tasks queued behind the callback.
+        provider.shutdownNow();
+
+        for (CompletableFuture<?> receive : receives) {
+            assertFailsWithAlreadyClosed(receive);
+        }
+        // The executor is gone now.
+        q.close();
+        assertFailsWithAlreadyClosed(q.receiveAsync());
+        assertFailsWithAlreadyClosed(q.receiveAsync(Duration.ofMinutes(1)));
+        assertFailsWithAlreadyClosed(q.receiveMultiAsync(2, Duration.ofMinutes(1)));
+    }
+
+    private static void assertFailsWithAlreadyClosed(CompletableFuture<?> receive) {
+        ExecutionException ex = expectThrows(ExecutionException.class, () -> receive.get(5, TimeUnit.SECONDS));
         assertTrue(ex.getCause() instanceof PulsarClientException.AlreadyClosedException);
     }
 
