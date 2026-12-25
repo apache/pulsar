@@ -1791,7 +1791,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     if (possibleToDeadLetter == null) {
                         executeNotifyCallback(msgImpl);
                     } else if (acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
-                        // Acknowledged already, but the acknowledgment has not been sent to the broker yet
+                        // Acknowledged already, but the acknowledgment has not been sent to the broker yet. Clear it in
+                        // the ack set of this delivery too, or acknowledging the rest would not complete the entry.
+                        MessageIdAdvUtils.acknowledge((MessageIdAdv) deliveredMessageId, true);
                         msgImpl.release();
                         skippedMessages.incrementAndGet();
                         return;
@@ -1855,18 +1857,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                   int redeliveryCount, ClientCnx cnx) {
         final Deque<MessageImpl<T>> pendingDeliveries = new ArrayDeque<>(messages);
         try {
+            // The application may release a pooled message before it is sent to the DLQ
             final List<MessageImpl<T>> possibleToDeadLetter = new ArrayList<>(messages.size());
             for (MessageImpl<T> message : messages) {
-                // The ack set is sized from the metadata, which may lack the number of messages for other formats than
-                // Pulsar's. A message that it does not cover would count as acknowledged and not be sent to the DLQ.
-                final MessageIdAdv id = (MessageIdAdv) message.getMessageId();
-                final BitSet ackSet = id.getAckSet();
-                if (MessageIdAdvUtils.isBatch(id) && ackSet != null) {
-                    synchronized (ackSet) {
-                        ackSet.set(id.getBatchIndex());
-                    }
-                }
-                // The application may release a pooled message before it is sent to the DLQ
                 possibleToDeadLetter.add(message.unpooledCopy());
             }
             cacheAndDeliverPossibleDeadLetterMessages(entryId, possibleToDeadLetter, pendingDeliveries,

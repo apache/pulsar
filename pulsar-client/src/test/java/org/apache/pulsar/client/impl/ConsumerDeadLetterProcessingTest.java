@@ -72,6 +72,7 @@ import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.DeadLetterProducerBuilderCustomizer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessagePayload;
 import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
@@ -761,6 +762,32 @@ public class ConsumerDeadLetterProcessingTest {
             assertThat(fixture.sends).isEmpty();
             assertThat(fixture.acknowledgments).isEmpty();
             assertThat(frame.refCnt()).isZero();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testAcknowledgingRestOfPayloadProcessorBatchRemovesDeadLetterCandidates() throws Exception {
+        try (Fixture fixture = new Fixture(true, true).withPayloadProcessor(MessagePayloadProcessor.DEFAULT)) {
+            fixture.deliver(MAX_REDELIVERIES - 1);
+            MessageId first = fixture.receiveAndReleaseApplicationMessages().get(0);
+            fixture.consumer.acknowledgeAsync(first).get(1, TimeUnit.SECONDS);
+
+            // The acknowledgment of the first message is still pending, so only the second one is delivered again
+            fixture.deliver(MAX_REDELIVERIES);
+            Message<byte[]> second = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(second).isNotNull();
+            MessageId secondMessageId = second.getMessageId();
+            second.release();
+            assertThat(((MessageIdAdv) secondMessageId).getBatchIndex()).isEqualTo(1);
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages().get(ORIGINAL_ID)).hasSize(1);
+
+            fixture.consumer.acknowledgeAsync(secondMessageId).get(1, TimeUnit.SECONDS);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages())
+                    .as("DLQ candidates after all messages of the batch are acknowledged").isEmpty();
+            fixture.consumer.getAcknowledgmentsGroupingTracker().flush();
+            assertThat(fixture.acknowledgments).hasSize(1);
+            fixture.assertLastAcknowledgmentCoversEntry();
         }
     }
 

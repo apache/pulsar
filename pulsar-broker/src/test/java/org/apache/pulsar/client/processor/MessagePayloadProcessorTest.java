@@ -30,6 +30,7 @@ import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
@@ -240,15 +241,7 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
                 .subscriptionName("dlq-sub")
                 .subscribe();
         @Cleanup
-        final Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
-                .topic(topic)
-                .subscriptionName("sub")
-                .subscriptionType(SubscriptionType.Shared)
-                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder()
-                        .maxRedeliverCount(maxRedeliverCount)
-                        .deadLetterTopic(deadLetterTopic)
-                        .build())
+        final Consumer<String> consumer = newConsumerWithDeadLetterPolicy(topic, deadLetterTopic, maxRedeliverCount)
                 .messagePayloadProcessor(customFormat
                         ? new CustomBatchPayloadProcessor() : MessagePayloadProcessor.DEFAULT)
                 .subscribe();
@@ -286,17 +279,94 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
             consumer.negativeAcknowledge(message);
         }
 
-        for (String value : values) {
-            final Message<String> deadLetter = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
-            assertThat(deadLetter).as("%s in the dead letter topic", value).isNotNull();
-            assertThat(deadLetter.getValue()).isEqualTo(value);
-            deadLetterConsumer.acknowledge(deadLetter);
-        }
+        receiveDeadLetters(deadLetterConsumer, values);
         Awaitility.await().untilAsserted(() ->
                 assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
                         .as("backlog after the entry is sent to the dead letter topic").isZero());
         assertThat(consumer.receive(500, TimeUnit.MILLISECONDS))
                 .as("message delivered above the maximum redelivery count").isNull();
+    }
+
+    /**
+     * Only the message with a pending acknowledgment may be left out when the entry reaches the maximum redelivery
+     * count. The entries of {@link CustomBatchProducer} have no num_messages_in_batch in their metadata.
+     */
+    @Test
+    public void testUnacknowledgedMessagesOfCustomBatchAreSentToDeadLetterTopic() throws Exception {
+        // CustomBatchProducer writes entries without a producer name, which deduplication does not support
+        admin.namespaces().setDeduplicationStatus(getNamespace(), false);
+        final String topic = newTopicName();
+        final String deadLetterTopic = topic + "-DLQ";
+        final int numMessages = 3;
+
+        @Cleanup
+        final Consumer<String> deadLetterConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(deadLetterTopic)
+                .subscriptionName("dlq-sub")
+                .subscribe();
+        @Cleanup
+        final Consumer<String> consumer = newConsumerWithDeadLetterPolicy(topic, deadLetterTopic, 1)
+                .enableBatchIndexAcknowledgment(true)
+                .acknowledgmentGroupTime(1, TimeUnit.MINUTES)
+                .messagePayloadProcessor(new CustomBatchPayloadProcessor())
+                .subscribe();
+        final CustomBatchProducer producer = new CustomBatchProducer(
+                (PersistentTopic) getTopicIfExists(topic).get().orElseThrow(), numMessages);
+        for (int i = 0; i < numMessages; i++) {
+            producer.sendAsync("msg-" + i);
+        }
+
+        Message<String> failed = null;
+        for (int i = 0; i < numMessages; i++) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s of the entry", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo("msg-" + i);
+            if (i == 0) {
+                failed = message;
+            } else if (i == 1) {
+                consumer.acknowledge(message);
+            }
+        }
+        consumer.negativeAcknowledge(failed);
+
+        final List<String> unacknowledged = List.of("msg-0", "msg-2");
+        for (String expected : unacknowledged) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("%s was not acknowledged and must be redelivered", expected).isNotNull();
+            assertThat(message.getValue()).as("next redelivered message").isEqualTo(expected);
+            assertThat(message.getRedeliveryCount()).isEqualTo(1);
+            failed = message;
+        }
+        consumer.negativeAcknowledge(failed);
+
+        receiveDeadLetters(deadLetterConsumer, unacknowledged);
+        consumer.close();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
+                        .as("backlog after the rest of the entry is sent to the dead letter topic").isZero());
+    }
+
+    private ConsumerBuilder<String> newConsumerWithDeadLetterPolicy(String topic, String deadLetterTopic,
+                                                                    int maxRedeliverCount) {
+        return pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(maxRedeliverCount)
+                        .deadLetterTopic(deadLetterTopic)
+                        .build());
+    }
+
+    private static void receiveDeadLetters(Consumer<String> deadLetterConsumer, List<String> expectedValues)
+            throws PulsarClientException {
+        for (String value : expectedValues) {
+            final Message<String> deadLetter = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(deadLetter).as("%s in the dead letter topic", value).isNotNull();
+            assertThat(deadLetter.getValue()).isEqualTo(value);
+            deadLetterConsumer.acknowledge(deadLetter);
+        }
     }
 
     /**
