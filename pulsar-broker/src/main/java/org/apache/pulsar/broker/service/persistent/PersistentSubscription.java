@@ -608,13 +608,7 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }
 
-        if (topic.getManagedLedger().isTerminated() && !cursor.hasBacklog(false)) {
-            // Notify all consumer that the end of topic was reached
-            if (dispatcher != null) {
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
-        }
-
+        checkEndOfTopic();
         return future;
     }
 
@@ -956,6 +950,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 if (ex != null) {
                                     future.completeExceptionally(ex);
                                 } else {
+                                    checkEndOfTopic();
                                     future.complete(null);
                                 }
                             });
@@ -1053,6 +1048,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 .attr("numMessagesToSkip", numMessagesToSkip)
                                 .attr("entriesInBacklog", cursor.getNumberOfEntriesInBacklog(false))
                                 .log("Skipped messages");
+                        checkEndOfTopic();
                         future.complete(null);
                         if (dispatcher != null) {
                             dispatcher.markDeletePositionMoveForward();
@@ -1974,13 +1970,16 @@ public class PersistentSubscription extends AbstractSubscription {
         topic.markBatchMessagePublished();
     }
 
+    public void checkEndOfTopic() {
+        if (topic.getManagedLedger().isTerminated()) {
+            topicTerminated();
+        }
+    }
+
     void topicTerminated() {
-        if (!cursor.hasBacklog(false)) {
-            // notify the consumers if there are consumers connected to this topic.
-            if (null != dispatcher) {
-                // Immediately notify the consumer that there are no more available messages
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
+        Dispatcher currentDispatcher = dispatcher;
+        if (currentDispatcher != null && !cursor.hasBacklog(true)) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(topic, currentDispatcher.getConsumers());
         }
     }
 

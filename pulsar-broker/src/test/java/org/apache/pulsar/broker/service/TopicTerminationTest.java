@@ -33,6 +33,8 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotAllowedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -44,14 +46,67 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderListener;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.policies.data.BacklogQuota;
+import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class TopicTerminationTest extends SharedPulsarBaseTest {
+
+    @DataProvider
+    public Object[][] backlogRemoval() {
+        return new Object[][] {
+                {SubscriptionType.Shared, "clear"},
+                {SubscriptionType.Failover, "clear"},
+                {SubscriptionType.Exclusive, "skip"},
+                {SubscriptionType.Key_Shared, "expire"},
+                {SubscriptionType.Shared, "ttl"},
+                {SubscriptionType.Shared, "quota"}
+        };
+    }
+
+    @Test(dataProvider = "backlogRemoval")
+    public void testEndAfterBacklogRemoval(SubscriptionType type, String operation) throws Exception {
+        String topic = newTopicName();
+        @Cleanup Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("sub").subscriptionType(type).subscribe();
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        MessageId first = producer.send(new byte[1]);
+        MessageId last = producer.send(new byte[1]);
+        assertEquals(consumer.receive(5, TimeUnit.SECONDS).getMessageId(), first);
+        assertEquals(consumer.receive(5, TimeUnit.SECONDS).getMessageId(), last);
+        BrokerService broker = getPulsar().getBrokerService();
+        PersistentTopic persistentTopic = (PersistentTopic) broker.getTopicReference(topic).orElseThrow();
+        var subscription = persistentTopic.getSubscription("sub");
+        Awaitility.await().until(((ManagedCursorImpl) subscription.getCursor())::hasPendingReadRequest);
+        admin.topics().terminateTopicAsync(topic).get();
+        admin.topics().skipMessages(topic, "sub", 1);
+        assertEquals(subscription.getNumberOfEntriesInBacklog(true), 1L);
+        assertFalse(consumer.hasReachedEndOfTopic());
+        switch (operation) {
+            case "clear" -> admin.topics().skipAllMessages(topic, "sub");
+            case "skip" -> admin.topics().skipMessages(topic, "sub", 1);
+            case "expire" -> admin.topics().expireMessages(topic, "sub", last, false);
+            case "ttl" -> Awaitility.await().until(() -> subscription.expireMessages(1));
+            case "quota" -> {
+                BacklogQuotaType quotaType = BacklogQuotaType.destination_storage;
+                persistentTopic.getHierarchyTopicPolicies().getBackLogQuotaMap().get(quotaType).updateTopicValue(
+                        BacklogQuota.builder().limitSize(0)
+                                .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction)
+                                .build(), false);
+                broker.getBacklogQuotaManager().handleExceededBacklogQuota(persistentTopic, quotaType, false);
+            }
+            default -> throw new AssertionError(operation);
+        }
+        Awaitility.await().until(() -> subscription.getNumberOfEntriesInBacklog(true) == 0);
+        Awaitility.await().until(consumer::hasReachedEndOfTopic);
+    }
 
     @Test
     public void testSimpleTermination() throws Exception {

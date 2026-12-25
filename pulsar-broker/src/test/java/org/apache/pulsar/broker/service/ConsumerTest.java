@@ -80,6 +80,15 @@ public class ConsumerTest {
     }
 
     @Test
+    public void testNotifyEndOfTopicOnce() {
+        PulsarCommandSender sender = mock(PulsarCommandSender.class);
+        when(cnx.getCommandSender()).thenReturn(sender);
+        consumer.reachedEndOfTopic();
+        consumer.reachedEndOfTopic();
+        verify(sender).sendReachedEndOfTopic(1);
+    }
+
+    @Test
     public void testUpdateAvgMessagesPerEntry() {
         assertEquals(consumer.getAvgMessagesPerEntry(), 0);
         consumer.updateAvgMessagesPerEntry(10, 1);

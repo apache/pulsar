@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
@@ -158,6 +159,34 @@ public class PersistentSubscriptionTest {
             pulsarTestContext.close();
             pulsarTestContext = null;
         }
+    }
+
+    @Test
+    public void testSkipNotifiesMigrationOnlyAfterSuccess() throws Exception {
+        PersistentTopic migratedTopic = spy(topic);
+        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isMigrated();
+        doReturn(CompletableFuture.completedFuture(Optional.empty())).when(migratedTopic).getMigratedClusterUrlAsync();
+        var subscription = new PersistentSubscription(migratedTopic, subName, cursorMock, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(List.of(consumerMock)).when(subscription.dispatcher).getConsumers();
+        List<AsyncCallbacks.SkipEntriesCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncSkipEntries(anyInt(), any(), any(), any());
+
+        var failed = subscription.skipMessages(1);
+        callbacks.get(0).skipEntriesFailed(new ManagedLedgerException("skip failed"), null);
+        assertThat(failed.isCompletedExceptionally()).isTrue();
+        verify(consumerMock, never()).topicMigrated(any());
+        verify(consumerMock, never()).reachedEndOfTopic();
+
+        var retry = subscription.skipMessages(1);
+        callbacks.get(1).skipEntriesComplete(null);
+        retry.get(5, TimeUnit.SECONDS);
+        verify(consumerMock).topicMigrated(any());
+        verify(consumerMock, never()).reachedEndOfTopic();
     }
 
     @Test

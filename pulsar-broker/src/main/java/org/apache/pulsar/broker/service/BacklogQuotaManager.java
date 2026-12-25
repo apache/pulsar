@@ -381,6 +381,9 @@ public class BacklogQuotaManager {
                 persistentTopic.getSubscriptions().get(Codec.decode(cursor.getName()));
         if (subscription != null && subscription.getDispatcher() != null) {
             subscription.getDispatcher().markDeletePositionMoveForward();
+            if (subscription.getCursor() == cursor) {
+                subscription.checkEndOfTopic();
+            }
         }
     }
 
