@@ -19,6 +19,10 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+import com.google.common.util.concurrent.RateLimiter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -88,6 +92,27 @@ public class PerformanceTransactionEndTest {
                 .as("transactions the summary reports as opened")
                 .isEqualTo(3);
         assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 60000)
+    public void acquiresPermitBeforeOpeningEachTransaction() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTransactions = 2;
+        workers.arguments.openTxnRate = 5;
+        List<Integer> openedAtAcquire = new ArrayList<>();
+        RateLimiter limiter = mock(RateLimiter.class);
+        when(limiter.acquire()).thenAnswer(invocation -> {
+            openedAtAcquire.add(workers.opened.size());
+            return 0.0;
+        });
+        try (var factory = mockStatic(RateLimiter.class)) {
+            factory.when(() -> RateLimiter.create(5)).thenReturn(limiter);
+            workers.run();
+        }
+
+        assertThat(openedAtAcquire).containsExactly(0, 1);
+        assertThat(workers.ended).containsExactly(1, 2);
     }
 
     /** When the test duration runs out, the transaction a test thread would run next is not opened. */

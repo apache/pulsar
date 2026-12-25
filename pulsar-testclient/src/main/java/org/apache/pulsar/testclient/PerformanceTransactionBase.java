@@ -368,6 +368,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         try {
             producers = buildProducers(client);
             consumers = buildConsumers(client);
+            if (!claimTransaction(rateLimiter, testEndTime)) {
+                return;
+            }
             if (!arguments.isDisableTransaction) {
                 // Opened along with the producers and consumers, so that failing to open it is
                 // fatal as failing to build them is; the later opens are retried.
@@ -385,18 +388,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             return;
         }
 
-        while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
-            if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
-                runEnded.countDown();
-                break;
-            }
-            // Claimed before each transaction runs, so that the test threads together run exactly
-            // -ntxn transactions.
-            if (arguments.numTransactions > 0
-                    && transactionsStarted.incrementAndGet() > arguments.numTransactions) {
-                runEnded.countDown();
-                break;
-            }
+        do {
             if (!arguments.isDisableTransaction && transaction == null) {
                 transaction = openTransaction(client);
                 if (transaction == null) {
@@ -453,9 +445,6 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 }
             }
 
-            if (rateLimiter != null) {
-                rateLimiter.tryAcquire();
-            }
             if (!arguments.isDisableTransaction) {
                 pendingTxnEnds.removeIf(CompletableFuture::isDone);
                 pendingTxnEnds.add(endTransaction(transaction));
@@ -465,12 +454,26 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 totalNumEndTxnOpSuccess.increment();
                 numTxnOpSuccess.increment();
             }
+        } while (claimTransaction(rateLimiter, testEndTime));
+    }
+
+    /** Claim one of the requested transactions or tasks before waiting for its permit. */
+    private boolean claimTransaction(RateLimiter rateLimiter, long testEndTime) {
+        if (Thread.currentThread().isInterrupted() || runEnded.getCount() == 0) {
+            return false;
         }
-        if (transaction != null) {
-            // The run ended before this thread used its first transaction, as when there are more
-            // test threads than -ntxn.
-            pendingTxnEnds.add(endTransaction(transaction));
+        if (arguments.numTransactions > 0 && transactionsStarted.incrementAndGet() > arguments.numTransactions) {
+            runEnded.countDown();
+            return false;
         }
+        if (rateLimiter != null) {
+            rateLimiter.acquire();
+        }
+        if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
+            runEnded.countDown();
+            return false;
+        }
+        return !Thread.currentThread().isInterrupted();
     }
 
     private void acknowledgeAndRecord(ConsumerT consumer, MessageT message, TxnT transaction) {
