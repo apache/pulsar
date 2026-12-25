@@ -380,14 +380,32 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            var details = functionMetaDataObj.getFunctionDetails();
+            if (sinkConfig.getSecrets() != null) {
+                details.clearSecretsMap();
+            }
+            details.getSource().clearCleanupSubscription();
+            if (sinkConfig.getMaxMessageRetries() != null) {
+                details.clearRetryDetails();
+            }
+            details.getSource().clearTimeoutMs().clearSubscriptionPosition();
+            if (isNotBlank(sinkConfig.getArchive())) {
+                details.getSink().clearBuiltin();
+            }
+            if (sinkConfig.getTransformFunction() != null) {
+                details.clearBuiltin();
+            }
+            if (sinkConfig.getTransformFunctionConfig() != null) {
+                details.clearUserConfig();
+            }
             // LightProto reuses input specs and skips zero values when copying into an existing queue size.
-            var source = functionMetaDataObj.getFunctionDetails().getSource();
+            var source = details.getSource();
             functionDetails.getSource().forEachInputSpecs((topic, input) -> {
                 if (input.hasReceiverQueueSize()) {
                     source.getInputSpecs(topic).clearReceiverQueueSize();
                 }
             });
-            functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            details.copyFrom(functionDetails);
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

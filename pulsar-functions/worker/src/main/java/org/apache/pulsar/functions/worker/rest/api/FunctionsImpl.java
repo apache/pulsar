@@ -372,13 +372,28 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            var details = functionMetaDataObj.getFunctionDetails();
+            if (functionConfig.getSecrets() != null) {
+                details.clearSecretsMap();
+            }
+            details.getSource().clearCleanupSubscription();
+            if (functionConfig.getMaxMessageRetries() != null) {
+                details.clearRetryDetails();
+            }
+            prepareProducerUpdate(details, functionDetails, functionConfig.getProducerConfig());
+            if (functionConfig.getUserConfig() != null) {
+                details.clearUserConfig();
+            }
+            if (functionConfig.getPulsarClientMemoryLimit() != null) {
+                details.clearPulsarClientMemoryLimit();
+            }
             // LightProto copyFrom merges entries and skips default values. Replace changed specs, including zeros.
             mergedConfig.getInputSpecs().forEach((topic, input) -> {
                 if (!input.equals(existingFunctionConfig.getInputSpecs().get(topic))) {
-                    functionMetaDataObj.getFunctionDetails().getSource().getInputSpecs(topic).clear();
+                    details.getSource().getInputSpecs(topic).clear();
                 }
             });
-            functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            details.copyFrom(functionDetails);
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

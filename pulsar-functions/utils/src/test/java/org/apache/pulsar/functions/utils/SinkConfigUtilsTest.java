@@ -153,6 +153,8 @@ public class SinkConfigUtilsTest {
                 new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
         assertEquals(SubscriptionType.SHARED, functionDetails.getSource().getSubscriptionType());
         SinkConfig convertedConfig = SinkConfigUtils.convertFromDetails(functionDetails);
+        // Registration resolves an omitted subscription position to Latest.
+        sinkConfig.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
         JSONAssert.assertEquals(
                 new Gson().toJson(convertedConfig),
                 new Gson().toJson(sinkConfig),

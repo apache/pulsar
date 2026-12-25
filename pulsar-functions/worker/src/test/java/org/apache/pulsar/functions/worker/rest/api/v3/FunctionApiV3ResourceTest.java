@@ -43,8 +43,11 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.MemoryLimit;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.proto.ConsumerSpec;
@@ -495,6 +498,37 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
+    public void testUpdateFunctionResetsDefaults() {
+        var details = mockedFunctionMetadata.getFunctionDetails();
+        details.getSource().setCleanupSubscription(true);
+        details.setUserConfig("{\"a\":\"b\"}");
+        details.setRetryDetails().setMaxMessageRetries(5);
+        details.setPulsarClientMemoryLimit().setLimitInBytes(1000000L);
+        details.getSink().putSchemaProperties("key", "value");
+        details.getSink().setProducerSpec().setUseThreadLocalProducers(true)
+                .setBatchingSpec().setEnabled(true).setBatchingMaxMessages(50);
+        FunctionConfig update = new FunctionConfig();
+        update.setCleanupSubscription(false);
+        update.setUserConfig(Map.of());
+        update.setMaxMessageRetries(0);
+        update.setPulsarClientMemoryLimit(new MemoryLimit().setPercentOfMaxDirectMemory(50.0));
+        update.setProducerConfig(ProducerConfig.builder().useThreadLocalProducers(false)
+                .batchingConfig(BatchingConfig.builder().enabled(false).build()).build());
+
+        var result = updateAndGetDetails(update);
+        assertThat(result.getSource().isCleanupSubscription()).isFalse();
+        assertThat(result.getUserConfig()).isIn("", "{}");
+        assertThat(result.getRetryDetails().getMaxMessageRetries()).isZero();
+        assertThat(result.getPulsarClientMemoryLimit().getLimitInBytes()).isZero();
+        assertThat(result.getPulsarClientMemoryLimit().getPercentOfMaxDirectMemory()).isEqualTo(50.0);
+        assertThat(result.getSink().getSchemaProperties("key")).isEqualTo("value");
+        var producer = result.getSink().getProducerSpec();
+        assertThat(producer.isUseThreadLocalProducers()).isFalse();
+        assertThat(producer.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producer.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(50);
+    }
+
+    @Test
     public void testUpdateFunctionKeepsTopicsPatternWhenAlsoListedInInputs() {
         String pattern = "test_src";
         mockedFunctionMetadata.getFunctionDetails().getSource().getInputSpecs(pattern).setIsRegexPattern(true);
@@ -507,12 +541,16 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     private SourceSpec updateAndGetSource(FunctionConfig update) {
+        return updateAndGetDetails(update).getSource();
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
         updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
-        return metadata.getValue().getFunctionDetails().getSource();
+        return metadata.getValue().getFunctionDetails();
     }
 
     @Test
