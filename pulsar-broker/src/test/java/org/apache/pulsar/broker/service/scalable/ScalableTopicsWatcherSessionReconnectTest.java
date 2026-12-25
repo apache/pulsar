@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -37,6 +38,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -75,6 +77,7 @@ public class ScalableTopicsWatcherSessionReconnectTest {
     private ScalableTopicsWatcherSession session;
     /** The flushes and retries the session scheduled: they run only in {@link #runScheduled()}. */
     private final Queue<Runnable> scheduled = new ConcurrentLinkedQueue<>();
+    private volatile ScheduledFuture<?> lastScheduledFuture;
     /** What the store changed, also while disconnected: the session has handled it, or has missed it. */
     private final Queue<Notification> notifications = new ConcurrentLinkedQueue<>();
     /** The session events the session has handled. */
@@ -103,8 +106,9 @@ public class ScalableTopicsWatcherSessionReconnectTest {
         });
         scheduler = mock(ScheduledExecutorService.class);
         when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            lastScheduledFuture = mock(ScheduledFuture.class);
             scheduled.add(invocation.getArgument(0));
-            return null;
+            return lastScheduledFuture;
         });
         session = newSession(Map.of());
     }
@@ -259,6 +263,38 @@ public class ScalableTopicsWatcherSessionReconnectTest {
     }
 
     @Test
+    public void closedSessionCancelsTheRetry() throws Exception {
+        start();
+        resources.listingFailures = 2;
+        reconnect(SessionEvent.Reconnected);
+        ScheduledFuture<?> retry = awaitScheduledRetry();
+
+        session.close();
+        verify(retry).cancel(false);
+
+        // A retry that had already started doesn't list again either.
+        runScheduled();
+        assertThat(resources.listingFailures).as("failures left").isEqualTo(1);
+    }
+
+    @Test
+    public void laterReconnectionCancelsTheRetry() throws Exception {
+        create(DELETED, Map.of());
+        start();
+        resources.listingFailures = 1;
+        reconnect(SessionEvent.Reconnected);
+        ScheduledFuture<?> retry = awaitScheduledRetry();
+
+        store.disconnect();
+        delete(DELETED);
+        create(CREATED, Map.of());
+        reconnect(SessionEvent.SessionReestablished);
+
+        awaitClientView(CREATED);
+        verify(retry).cancel(false);
+    }
+
+    @Test
     public void nodeWithoutRecordIsNotSent() throws Exception {
         start();
 
@@ -326,6 +362,12 @@ public class ScalableTopicsWatcherSessionReconnectTest {
     private void reconnect(SessionEvent reconnection) {
         store.reconnect(reconnection);
         Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sessionEvents.remove(reconnection));
+    }
+
+    /** The retry of the failed listing, which must be the only scheduled task. */
+    private ScheduledFuture<?> awaitScheduledRetry() {
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> scheduled.size() == 1);
+        return lastScheduledFuture;
     }
 
     private void runScheduled() {

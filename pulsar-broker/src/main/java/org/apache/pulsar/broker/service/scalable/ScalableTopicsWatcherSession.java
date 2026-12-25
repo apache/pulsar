@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Getter;
@@ -130,6 +131,13 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
     private Set<String> changedDuringResync;
     /** Only the latest resync is applied or retried. */
     private long lastResyncId;
+    /**
+     * The scheduled retry of the latest resync, once that failed. Cancelled as soon as the resync is
+     * obsolete, and not left to find that out when it is due: the scheduler is the broker's shared
+     * executor, and a graceful broker shutdown waits for the tasks queued there. Guarded by
+     * {@code currentSet}'s monitor.
+     */
+    private ScheduledFuture<?> scheduledResyncRetry;
     /** The metadata store reconnected while the initial listing was in flight. */
     private boolean resyncAfterListing;
 
@@ -367,6 +375,7 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                 return;
             }
             resyncId = ++lastResyncId;
+            cancelResyncRetry();
             changedDuringResync = new HashSet<>();
         }
         // A topic deleted meanwhile can have left a node that holds no record. Without filters,
@@ -384,17 +393,28 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
     }
 
     private void retryResync(long resyncId, Backoff retryBackoff, Throwable ex) {
-        if (!isLatestResync(resyncId)) {
-            return;
-        }
-        long retryDelayMs = retryBackoff.next().toMillis();
-        log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
-                .log("Failed to list the scalable topics after a metadata store reconnection, retrying");
-        scheduler.schedule(() -> {
-            if (isLatestResync(resyncId)) {
-                resync(retryBackoff);
+        synchronized (currentSet) {
+            if (!isLatestResync(resyncId)) {
+                return;
             }
-        }, retryDelayMs, TimeUnit.MILLISECONDS);
+            long retryDelayMs = retryBackoff.next().toMillis();
+            log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
+                    .log("Failed to list the scalable topics after a metadata store reconnection, retrying");
+            scheduledResyncRetry = scheduler.schedule(() -> {
+                // Cancelling the retry doesn't stop it once it has started.
+                if (isLatestResync(resyncId)) {
+                    resync(retryBackoff);
+                }
+            }, retryDelayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void cancelResyncRetry() {
+        // Caller holds currentSet's monitor.
+        if (scheduledResyncRetry != null) {
+            scheduledResyncRetry.cancel(false);
+            scheduledResyncRetry = null;
+        }
     }
 
     private void applyResync(long resyncId, List<String> listedTopics) {
@@ -510,6 +530,10 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         completeInitialRequest(false);
         stopMetricsTracking();
         resources.deregisterNamespaceListener(this);
+        synchronized (currentSet) {
+            // No retry is scheduled after this: that happens under the same monitor, in an open session.
+            cancelResyncRetry();
+        }
     }
 
     /** Stops counting this session without changing its lifecycle or request completion. */
