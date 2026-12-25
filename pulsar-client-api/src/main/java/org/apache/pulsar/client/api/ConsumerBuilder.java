@@ -869,6 +869,11 @@ public interface ConsumerBuilder<T> extends Cloneable {
      * If configured with a non-null value, the consumer uses the processor to process the payload, including
      * decoding it to messages and triggering the listener.
      *
+     * <p>The processor is not invoked for an encrypted message that cannot be decrypted. If the
+     * {@link #cryptoFailureAction(ConsumerCryptoFailureAction) cryptoFailureAction} or the
+     * {@link #decryptFailListener(DecryptFailListener) decryptFailListener} lets the application receive it, it is
+     * delivered in the same way as without a processor: as a single encrypted message, even if it is a batch.
+     *
      * <p><b>Special behavior when {@link #receiverQueueSize(int) receiverQueueSize=0}:</b>
      * When the consumer is configured with {@link #receiverQueueSize(int) receiverQueueSize=0}:
      * <ul>
