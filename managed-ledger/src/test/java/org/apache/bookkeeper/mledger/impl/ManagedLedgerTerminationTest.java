@@ -269,8 +269,9 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         } finally {
             ledger.close();
         }
+        bkc.deleteLedger(terminal.getLedgerId());
 
-        // Recovery drops the empty ledger. A property update persists the shorter ledger list.
+        // Recovery drops the lost ledger. A property update persists the shorter ledger list.
         ManagedLedger recovered = factory.open(name, config);
         try {
             recovered.setProperty("key", "value");
@@ -398,14 +399,15 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         }
     }
 
-    @DataProvider(name = "cursorDurability")
-    public Object[][] cursorDurability() {
-        return new Object[][] {{true}, {false}};
+    @DataProvider(name = "reopenedEmptyTerminatedLedgers")
+    public Object[][] reopenedEmptyTerminatedLedgers() {
+        return new Object[][] {{true, false}, {false, false}, {true, true}, {false, true}};
     }
 
-    @Test(timeOut = 20000, dataProvider = "cursorDurability")
-    public void openEarliestCursorOnReopenedEmptyTerminatedLedger(boolean durable) throws Exception {
-        String name = "empty-terminated-fresh-earliest-" + durable;
+    @Test(timeOut = 20000, dataProvider = "reopenedEmptyTerminatedLedgers")
+    public void openEarliestCursorOnReopenedEmptyTerminatedLedger(boolean durable, boolean ledgerLost)
+            throws Exception {
+        String name = "empty-terminated-fresh-earliest-" + durable + "-" + ledgerLost;
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
         Position terminatedPosition;
@@ -415,12 +417,19 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
             ledger.close();
         }
         assertEquals(terminatedPosition.getEntryId(), -1L);
+        if (ledgerLost) {
+            bkc.deleteLedger(terminatedPosition.getLedgerId());
+        }
 
         @Cleanup
         ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
         assertTrue(reopened.isTerminated());
-        // Recovery discards the empty data ledger and creates no new ledger after termination.
-        assertTrue(reopened.getLedgersInfo().isEmpty());
+        // Recovery creates no new ledger after termination, and discards the empty data ledger only if it is lost.
+        if (ledgerLost) {
+            assertThat(reopened.getLedgersInfo()).isEmpty();
+        } else {
+            assertThat(reopened.getLedgersInfo()).containsOnlyKeys(terminatedPosition.getLedgerId());
+        }
         assertThat(reopened.getCurrentLedgerEntries()).isZero();
         assertThat(reopened.getCurrentLedgerSize()).isZero();
         assertThat(reopened.getPositionAfterN(PositionFactory.EARLIEST, 1, PositionBound.startIncluded))
@@ -432,7 +441,8 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
             entry.release();
             return true;
         });
-        assertThat(ledgerPosition.get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(ledgerPosition.get(5, TimeUnit.SECONDS))
+                .isEqualTo(ledgerLost ? null : terminatedPosition.getNext());
         assertThat(ledgerPredicateInvoked.get()).as("the empty ledger has no entries to search").isFalse();
 
         @Cleanup
@@ -1138,4 +1148,46 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @Test(timeOut = 20000)
+    public void deleteReopenedTerminatedLedgerWithEmptyLastLedger() throws Exception {
+        String name = "delete-reopened-terminated-empty-ledger";
+        ManagedLedger ledger = factory.open(name);
+        ledger.terminate();
+        ledger.close();
+        assertThat(bkc.getLedgers()).hasSize(1);
+
+        ledger = factory.open(name);
+        assertTrue(ledger.isTerminated());
+        ledger.delete();
+
+        assertThat(bkc.getLedgers()).as("ledgers left after the delete").isEmpty();
+    }
+
+    @Test(timeOut = 20000)
+    public void metadataUpdateOfReopenedTerminatedLedgerKeepsEmptyLastLedger() throws Exception {
+        String name = "update-reopened-terminated-empty-ledger";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setRetentionTime(-1, TimeUnit.HOURS);
+        config.setRetentionSizeInMB(-1);
+        ManagedLedger ledger = factory.open(name, config);
+        Position entry = ledger.addEntry("entry-0".getBytes());
+        ledger.close();
+
+        // Opening the managed ledger creates a new ledger, which is still empty when the termination closes it.
+        ledger = factory.open(name, config);
+        Position terminated = ledger.terminate();
+        assertThat(terminated.getLedgerId()).isGreaterThan(entry.getLedgerId());
+        assertThat(terminated.getEntryId()).isEqualTo(-1);
+        ledger.close();
+
+        // The property update stores the ledger list of the reopened managed ledger.
+        ledger = factory.open(name, config);
+        ledger.setProperty("key", "value");
+        ledger.close();
+
+        // Deletes the ledgers of the stored list.
+        factory.delete(name);
+
+        assertThat(bkc.getLedgers()).as("ledgers left after the delete").isEmpty();
+    }
 }
