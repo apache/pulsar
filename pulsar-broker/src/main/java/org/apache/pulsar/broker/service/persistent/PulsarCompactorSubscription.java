@@ -20,9 +20,12 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.broker.service.AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -40,6 +43,10 @@ import org.slf4j.LoggerFactory;
 
 public class PulsarCompactorSubscription extends PersistentSubscription {
     private final CompactedTopic compactedTopic;
+
+    // Compacted ledgers that were replaced in memory by a compaction whose mark-delete failed. The stored cursor may
+    // still reference them, so they can only be deleted after a later mark-delete was persisted.
+    private final Queue<Long> replacedLedgers = new ConcurrentLinkedQueue<>();
 
     public PulsarCompactorSubscription(PersistentTopic topic, CompactedTopic compactedTopic,
                                        String subscriptionName, ManagedCursor cursor) {
@@ -95,12 +102,23 @@ public class PulsarCompactorSubscription extends PersistentSubscription {
         // And we can only delete the previous ledger after the mark delete succeed, otherwise we will loss the
         // compacted data if mark delete failed.
         compactedTopic.newCompactedLedger(position, compactedLedgerId).thenAccept(previousContext -> {
+            // Take only the ledgers replaced so far. If an overlapping acknowledgment fails, it adds the ledger that
+            // this mark-delete stores.
+            List<Long> earlierLedgers = drainReplacedLedgers();
+            Position persistedPosition = cursor.getPersistentMarkDeletedPosition();
             cursor.asyncMarkDelete(position, properties, new MarkDeleteCallback() {
                 @Override
                 public void markDeleteComplete(Object ctx) {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}][{}] Mark deleted messages until position on compactor subscription {}",
                                 topicName, subName, position);
+                    }
+                    // A throttled mark-delete completes without being persisted. The stored cursor may then still
+                    // reference one of the earlier ledgers.
+                    if (isPersisted(position, persistedPosition)) {
+                        earlierLedgers.forEach(compactedTopic::deleteCompactedLedger);
+                    } else {
+                        replacedLedgers.addAll(earlierLedgers);
                     }
                     if (previousContext != null) {
                         compactedTopic.deleteCompactedLedger(previousContext.getLedger().getId());
@@ -114,6 +132,10 @@ public class PulsarCompactorSubscription extends PersistentSubscription {
                         log.debug("[{}][{}] Failed to mark delete for position on compactor subscription {}",
                                 topicName, subName, ctx, exception);
                     }
+                    replacedLedgers.addAll(earlierLedgers);
+                    if (previousContext != null) {
+                        replacedLedgers.add(previousContext.getLedger().getId());
+                    }
                 }
             }, null);
         });
@@ -124,7 +146,28 @@ public class PulsarCompactorSubscription extends PersistentSubscription {
         }
     }
 
+    /**
+     * Checks whether the stored mark-delete position advanced to the given position since {@code previouslyPersisted}
+     * was read. If the position was already stored before, this can't tell and returns false.
+     */
+    private boolean isPersisted(Position position, Position previouslyPersisted) {
+        Position persisted = cursor.getPersistentMarkDeletedPosition();
+        return persisted != null && persisted.compareTo(position) >= 0
+                && (previouslyPersisted == null || previouslyPersisted.compareTo(position) < 0);
+    }
+
+    private List<Long> drainReplacedLedgers() {
+        List<Long> ledgers = new ArrayList<>();
+        Long ledgerId;
+        while ((ledgerId = replacedLedgers.poll()) != null) {
+            ledgers.add(ledgerId);
+        }
+        return ledgers;
+    }
+
     CompletableFuture<Void> cleanCompactedLedger() {
+        // The cursor was deleted, so nothing references these ledgers any more.
+        drainReplacedLedgers().forEach(compactedTopic::deleteCompactedLedger);
         final CompletableFuture<CompactedTopicContext> compactedTopicContextFuture;
         synchronized (compactedTopic) {
             compactedTopicContextFuture = ((CompactedTopicImpl) compactedTopic).getCompactedTopicContextFuture();
