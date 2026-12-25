@@ -22,10 +22,12 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URL;
 import java.time.Duration;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.impl.auth.oauth2.protocol.TokenEndpointAuthMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AuthenticationFactoryOAuth2Test {
@@ -77,6 +79,28 @@ public class AuthenticationFactoryOAuth2Test {
                 assertEquals(((AuthenticationOAuth2) authentication).flow.getClass(), TlsClientAuthFlow.class);
             }
         });
+    }
+
+    @DataProvider
+    public static Object[][] autoCertRefreshDurations() {
+        return new Object[][] {
+                {null, 300L},
+                {Duration.ZERO, 0L},
+                {Duration.ofNanos(1), 1L},
+                {Duration.ofMillis(500), 1L},
+                {Duration.ofMillis(1500), 1L},
+                {Duration.ofSeconds(123), 123L}
+        };
+    }
+
+    @Test(dataProvider = "autoCertRefreshDurations")
+    public void testAutoCertRefreshDurationInSeconds(Duration duration, long expectedSeconds) throws IOException {
+        URL url = URI.create("http://localhost").toURL();
+        try (Authentication authentication = AuthenticationFactoryOAuth2.clientCredentialsBuilder()
+                .issuerUrl(url).credentialsUrl(url).autoCertRefreshDuration(duration).build()) {
+            FlowBase flow = (FlowBase) ((AuthenticationOAuth2) authentication).flow;
+            assertEquals(flow.getAutoCertRefreshSeconds(), expectedSeconds);
+        }
     }
 
     @Test
