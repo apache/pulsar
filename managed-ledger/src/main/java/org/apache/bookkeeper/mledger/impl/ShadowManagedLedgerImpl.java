@@ -249,6 +249,27 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * Wakes up the waiting reads after the last confirmed entry moved forward without an add. A completed add wakes
+     * them up itself, but there may be none left, for example after the source is terminated.
+     */
+    private void notifyCursorsWithoutAdd() {
+        // A cursor can't move on to a ledger that is not open yet. A read that is woken up before that would be
+        // repeated without pause, so it keeps waiting until the ledger is open.
+        if (currentLedger == null || lastConfirmedEntry.getLedgerId() > currentLedger.getId()) {
+            return;
+        }
+        for (ManagedCursorImpl cursor : waitingCursors) {
+            // A read that can't get the new entries keeps waiting for the next add. It would complete empty, and its
+            // caller would read again. This is the case for the reads of a topic with a transaction buffer: they are
+            // limited to its max read position, which only an add moves forward.
+            if (cursor.hasEntriesForWaitingRead()) {
+                removeWaitingCursor(cursor);
+                executor.execute(cursor::notifyEntriesAvailable);
+            }
+        }
+    }
+
     @Override
     protected synchronized void internalAsyncAddEntry(OpAddEntry addOperation) {
         if (!beforeAddEntry(addOperation)) {
@@ -324,6 +345,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                     .attr("source", sourceMLName)
                     .attr("lastConfirmedEntry", lastConfirmedEntry)
                     .log("Process managed ledger terminated");
+            notifyCursorsWithoutAdd();
         }
 
         TreeMap<Long, LedgerInfo> newLedgerInfos = new TreeMap<>();
@@ -380,6 +402,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             initLastConfirmedEntry();
                             updateLedgersIdsComplete(null);
                             maybeUpdateCursorBeforeTrimmingConsumedLedger();
+                            notifyCursorsWithoutAdd();
                         } else if (isNoSuchLedgerExistsException(rc)) {
                             log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
                             ledgers.remove(lastLedgerId);

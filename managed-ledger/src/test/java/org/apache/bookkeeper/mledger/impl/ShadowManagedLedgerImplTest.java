@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -45,8 +46,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -632,5 +637,196 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    @Test
+    public void testWaitingReadCompletesWhenSourceIsTerminated() throws Exception {
+        ManagedLedgerImpl sourceML = openSourceForWaitingReads("source_ML_wait_terminated");
+        Position firstPosition = sourceML.addEntry(new byte[10]);
+        ShadowManagedLedgerImpl shadowML = openShadowForWaitingReads(factory, "source_ML_wait_terminated");
+        ManagedCursor cursor = shadowML.newNonDurableCursor(PositionFactory.EARLIEST);
+        assertThat(readEntriesOrWait(cursor)).succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(firstPosition));
+
+        // This entry is not replicated to the shadow
+        Position lastPosition = sourceML.addEntry(new byte[10]);
+        CompletableFuture<List<Position>> waitingRead = readEntriesOrWait(cursor);
+        assertThat(waitingRead).isNotDone();
+
+        assertEquals(sourceML.terminate(), lastPosition);
+        assertThat(waitingRead).as("a read that waits when the source is terminated")
+                .succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of(lastPosition));
+    }
+
+    @Test
+    public void testWaitingReadCompletesWhenNextSourceLedgerIsOpened() throws Exception {
+        ManagedLedgerImpl sourceML = openSourceForWaitingReads("source_ML_wait_next_ledger");
+        List<Position> positions = List.of(sourceML.addEntry(new byte[10]), sourceML.addEntry(new byte[10]));
+        ShadowManagedLedgerImpl shadowML = openShadowForWaitingReads(factory, "source_ML_wait_next_ledger");
+        ManagedCursor cursor = shadowML.newNonDurableCursor(PositionFactory.EARLIEST);
+        assertThat(readEntriesOrWait(cursor)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(positions);
+        CompletableFuture<List<Position>> waitingRead = readEntriesOrWait(cursor);
+        assertThat(waitingRead).isNotDone();
+
+        // This entry fills the ledger, but it is not replicated to the shadow
+        Position thirdPosition = sourceML.addEntry(new byte[10]);
+        assertEquals(thirdPosition.getLedgerId(), positions.get(0).getLedgerId());
+        assertThat(waitingRead).as("a read that waits when the shadow opens the next ledger")
+                .succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of(thirdPosition));
+    }
+
+    @Test
+    public void testWaitingReadIsNotRepeatedUntilLastSourceLedgerIsOpened() throws Exception {
+        ManagedLedgerImpl sourceML = openSourceForWaitingReads("source_ML_wait_last_ledger");
+        List<Position> positions = List.of(sourceML.addEntry(new byte[10]), sourceML.addEntry(new byte[10]));
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        ShadowManagedLedgerImpl shadowML = openShadowForWaitingReads(shadowFactory, "source_ML_wait_last_ledger");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) shadowML.newNonDurableCursor(PositionFactory.EARLIEST);
+        assertThat(readEntriesOrWait(cursor)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(positions);
+        CompletableFuture<List<Position>> waitingRead = readEntriesOrWait(cursor);
+
+        // These entries are not replicated to the shadow, which can't open the ledger of the last one for now
+        CompletableFuture<Void> ledgerOpens = holdLedgerOpens(shadowBookKeeper);
+        Position thirdPosition = sourceML.addEntry(new byte[10]);
+        Position lastPosition = sourceML.addEntry(new byte[10]);
+        assertNotEquals(lastPosition.getLedgerId(), thirdPosition.getLedgerId());
+        assertEquals(sourceML.terminate(), lastPosition);
+        // The source stores the number of entries of its last ledger with the termination
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(shadowML.ledgers.get(lastPosition.getLedgerId()).getEntries(), 1));
+        awaitExecutorTasks(shadowML);
+        assertThat(cursor.hasPendingReadRequest()).as("the read keeps waiting until the last ledger is open").isTrue();
+
+        ledgerOpens.complete(null);
+        assertThat(waitingRead).as("a read that waits when the last ledger is opened")
+                .succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of(thirdPosition, lastPosition));
+    }
+
+    @Test
+    public void testWaitingReadKeepsWaitingWhenOpenedSourceLedgerHasNoNewEntries() throws Exception {
+        ManagedLedgerImpl sourceML = openSourceForWaitingReads("source_ML_wait_empty_ledger");
+        List<Position> positions = List.of(sourceML.addEntry(new byte[10]), sourceML.addEntry(new byte[10]));
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        ShadowManagedLedgerImpl shadowML = openShadowForWaitingReads(shadowFactory, "source_ML_wait_empty_ledger");
+        ManagedCursor cursor = shadowML.newNonDurableCursor(PositionFactory.EARLIEST);
+        assertThat(readEntriesOrWait(cursor)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(positions);
+
+        // The shadow gets all entries of the ledger before it opens the next one, which is still empty
+        CompletableFuture<Void> ledgerOpens = holdLedgerOpens(shadowBookKeeper);
+        Position thirdPosition = sourceML.addEntry(new byte[10]);
+        replicate(shadowML, new byte[10], thirdPosition);
+        assertThat(readEntriesOrWait(cursor)).succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(thirdPosition));
+        CompletableFuture<List<Position>> waitingRead = readEntriesOrWait(cursor);
+        ledgerOpens.complete(null);
+        Awaitility.await().untilAsserted(() ->
+                assertNotEquals(shadowML.currentLedger.getId(), thirdPosition.getLedgerId()));
+
+        Position lastPosition = sourceML.addEntry(new byte[10]);
+        replicate(shadowML, new byte[10], lastPosition);
+        assertThat(waitingRead).as("a read must not complete before there are new entries")
+                .succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of(lastPosition));
+    }
+
+    @Test
+    public void testWaitingReadUpToMaxPositionIsNotWokenUpWithoutEntries() throws Exception {
+        ManagedLedgerImpl sourceML = openSourceForWaitingReads("source_ML_wait_max_position");
+        Position firstPosition = sourceML.addEntry(new byte[10]);
+        ShadowManagedLedgerImpl shadowML = openShadowForWaitingReads(factory, "source_ML_wait_max_position");
+        ManagedCursorImpl limitedCursor = (ManagedCursorImpl) shadowML.newNonDurableCursor(firstPosition);
+        ManagedCursor cursor = shadowML.newNonDurableCursor(firstPosition);
+        // The dispatchers limit their reads like this when the topic has a transaction buffer
+        CompletableFuture<List<Position>> limitedRead = readEntriesOrWait(limitedCursor, firstPosition);
+        CompletableFuture<List<Position>> waitingRead = readEntriesOrWait(cursor);
+
+        // This entry is not replicated to the shadow yet
+        Position lastPosition = sourceML.addEntry(new byte[10]);
+        assertEquals(sourceML.terminate(), lastPosition);
+        assertThat(waitingRead).as("a read without a max position").succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(lastPosition));
+        awaitExecutorTasks(shadowML);
+        assertThat(limitedCursor.hasPendingReadRequest())
+                .as("a read that can't get the new entry keeps waiting").isTrue();
+        assertThat(limitedRead).isNotDone();
+
+        // An add still wakes it up, so that the caller can read again with a new max position
+        replicate(shadowML, new byte[10], lastPosition);
+        assertThat(limitedRead).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(List.of());
+        assertThat(readEntriesOrWait(limitedCursor, lastPosition)).succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(List.of(lastPosition));
+    }
+
+    private ManagedLedgerImpl openSourceForWaitingReads(String name) throws Exception {
+        return (ManagedLedgerImpl) factory.open(name, defaultConfig()
+                .setMaxEntriesPerLedger(3)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+    }
+
+    private static ShadowManagedLedgerImpl openShadowForWaitingReads(ManagedLedgerFactoryImpl factory,
+                                                                     String sourceName) throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(sourceName);
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        // A read that finds no entries registers for the notification right away
+        config.setNewEntriesCheckDelayInMillis(0);
+        return (ShadowManagedLedgerImpl) factory.open("shadow_of_" + sourceName, config);
+    }
+
+    /**
+     * Holds back the ledger opens of a spied client until the returned future is completed.
+     */
+    @SuppressWarnings("unchecked")
+    private static CompletableFuture<Void> holdLedgerOpens(BookKeeper spiedBookKeeper) {
+        CompletableFuture<Void> ledgerOpens = new CompletableFuture<>();
+        doAnswer(newOpen -> {
+            OpenBuilder builder = spy((OpenBuilder) newOpen.callRealMethod());
+            doAnswer(execute -> ((CompletableFuture<ReadHandle>) execute.callRealMethod())
+                    .thenCombine(ledgerOpens, (handle, ignore) -> handle)).when(builder).execute();
+            return builder;
+        }).when(spiedBookKeeper).newOpenLedgerOp();
+        return ledgerOpens;
+    }
+
+    private static void replicate(ShadowManagedLedgerImpl shadowML, byte[] data, Position position) throws Exception {
+        CompletableFuture<Position> future = new CompletableFuture<>();
+        shadowML.asyncAddEntry(data, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                future.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, position);
+        assertEquals(future.get(10, TimeUnit.SECONDS), position);
+    }
+
+    private static CompletableFuture<List<Position>> readEntriesOrWait(ManagedCursor cursor) {
+        return readEntriesOrWait(cursor, PositionFactory.LATEST);
+    }
+
+    private static CompletableFuture<List<Position>> readEntriesOrWait(ManagedCursor cursor, Position maxPosition) {
+        CompletableFuture<List<Position>> future = new CompletableFuture<>();
+        cursor.asyncReadEntriesOrWait(10, new AsyncCallbacks.ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                List<Position> positions = entries.stream().map(Entry::getPosition).toList();
+                entries.forEach(Entry::release);
+                future.complete(positions);
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, null, maxPosition);
+        return future;
     }
 }
