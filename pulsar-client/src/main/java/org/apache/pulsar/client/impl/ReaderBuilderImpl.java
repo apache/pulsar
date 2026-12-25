@@ -219,7 +219,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                 "Cannot specify a null ofr an empty key hash ranges for a reader");
         for (int i = 0; i < ranges.length; i++) {
             Range range1 = ranges[i];
-            if (range1.getStart() < 0 || range1.getEnd() > DEFAULT_HASH_RANGE_SIZE) {
+            if (range1.getStart() < 0 || range1.getEnd() >= DEFAULT_HASH_RANGE_SIZE) {
                 throw new IllegalArgumentException("Ranges must be [0, 65535] but provided range is " + range1);
             }
             for (int j = 0; j < ranges.length; j++) {
