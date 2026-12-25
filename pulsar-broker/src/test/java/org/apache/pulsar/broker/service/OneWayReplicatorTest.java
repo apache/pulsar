@@ -1011,6 +1011,9 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         String topicName = BrokerTestUtil.newUniqueName("non-persistent://" + replicatedNamespace + "/tp_");
         @Cleanup
         Producer<byte[]> producer = client1.newProducer().topic(topicName).create();
+        if (config1.isDefaultTopicTypePartitioned()) {
+            topicName = TopicName.get(topicName).getPartition(0).toString();
+        }
         waitReplicatorStarted(topicName);
         Topic topic = broker1.getTopicReference(topicName).orElseThrow();
         var policies = admin1.namespaces().getPolicies(replicatedNamespace);
