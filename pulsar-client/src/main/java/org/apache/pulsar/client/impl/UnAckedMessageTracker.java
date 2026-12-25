@@ -57,6 +57,7 @@ public class UnAckedMessageTracker implements Closeable {
             new UnAckedMessageTrackerDisabled();
     protected final long ackTimeoutMillis;
     protected final long tickDurationInMs;
+    final int timePartitionCount;
     // An Exclusive or Failover consumer cannot redeliver single messages: when some of its messages time out, it
     // redelivers all of its unacked messages and clears this tracker.
     protected final boolean redeliversAllOnAckTimeout;
@@ -113,6 +114,7 @@ public class UnAckedMessageTracker implements Closeable {
         messageIdPartitionMap = null;
         this.ackTimeoutMillis = 0;
         this.tickDurationInMs = 0;
+        this.timePartitionCount = 0;
         this.redeliversAllOnAckTimeout = false;
         this.trackChunkDeliveries = false;
         this.consumerAckTimeoutsCounter = null;
@@ -155,7 +157,7 @@ public class UnAckedMessageTracker implements Closeable {
                                  ConsumerConfigurationData<?> conf) {
         this.ackTimeoutMillis = conf.getAckTimeoutMillis();
         this.tickDurationInMs = Math.min(conf.getTickDurationMillis(), conf.getAckTimeoutMillis());
-        checkArgument(tickDurationInMs > 0 && ackTimeoutMillis >= tickDurationInMs);
+        this.timePartitionCount = getTimePartitionCount(ackTimeoutMillis, tickDurationInMs);
         this.redeliversAllOnAckTimeout = conf.getSubscriptionType() != SubscriptionType.Shared
                 && conf.getSubscriptionType() != SubscriptionType.Key_Shared;
         this.trackChunkDeliveries = !redeliversAllOnAckTimeout && conf.getDeadLetterPolicy() != null;
@@ -174,8 +176,7 @@ public class UnAckedMessageTracker implements Closeable {
             this.messageIdPartitionMap = new HashMap<>();
             this.timePartitions = new ArrayDeque<>();
 
-            int blankPartitions = (int) Math.ceil((double) this.ackTimeoutMillis / this.tickDurationInMs);
-            for (int i = 0; i < blankPartitions + 1; i++) {
+            for (int i = 0; i < timePartitionCount; i++) {
                 timePartitions.add(new HashSet<>(16, 1));
             }
             timeout = client.timer().newTimeout(new TimerTask() {
@@ -228,6 +229,16 @@ public class UnAckedMessageTracker implements Closeable {
             this.messageIdPartitionMap = null;
             this.timePartitions = null;
         }
+    }
+
+    static int getTimePartitionCount(long ackTimeoutMillis, long tickDurationMillis) {
+        checkArgument(ackTimeoutMillis > 0 && tickDurationMillis > 0,
+                "ackTimeoutMillis and tickDurationMillis must be positive for ack timeout tracking");
+        long blankPartitions = (ackTimeoutMillis - 1) / tickDurationMillis + 1;
+        checkArgument(blankPartitions < Integer.MAX_VALUE,
+                "ackTimeoutMillis (%s) and tickDurationMillis (%s) require too many time partitions",
+                ackTimeoutMillis, tickDurationMillis);
+        return (int) blankPartitions + 1;
     }
 
     private void removeMessagesToRedeliver(HashSet<MessageId> partition, Set<MessageId> messageIds,
