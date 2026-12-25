@@ -457,23 +457,31 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         } while (claimTransaction(rateLimiter, testEndTime));
     }
 
-    /** Claim one of the requested transactions or tasks before waiting for its permit. */
+    /** Wait for a permit before claiming a transaction so shutdown cannot drop a queued claim. */
     private boolean claimTransaction(RateLimiter rateLimiter, long testEndTime) {
-        if (Thread.currentThread().isInterrupted() || runEnded.getCount() == 0) {
-            return false;
+        while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
+            if ((arguments.numTransactions > 0 && transactionsStarted.get() >= arguments.numTransactions)
+                    || (arguments.testTime > 0 && System.nanoTime() >= testEndTime)) {
+                runEnded.countDown();
+                return false;
+            }
+            if (rateLimiter == null || rateLimiter.tryAcquire()) {
+                if (arguments.numTransactions <= 0
+                        || transactionsStarted.incrementAndGet() <= arguments.numTransactions) {
+                    return true;
+                }
+                runEnded.countDown();
+                return false;
+            }
+            // RateLimiter.acquire() ignores interrupts and may outlive the test deadline.
+            try {
+                runEnded.await(1, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
         }
-        if (arguments.numTransactions > 0 && transactionsStarted.incrementAndGet() > arguments.numTransactions) {
-            runEnded.countDown();
-            return false;
-        }
-        if (rateLimiter != null) {
-            rateLimiter.acquire();
-        }
-        if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
-            runEnded.countDown();
-            return false;
-        }
-        return !Thread.currentThread().isInterrupted();
+        return false;
     }
 
     private void acknowledgeAndRecord(ConsumerT consumer, MessageT message, TxnT transaction) {

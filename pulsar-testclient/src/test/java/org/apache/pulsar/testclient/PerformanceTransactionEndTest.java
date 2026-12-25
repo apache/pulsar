@@ -102,9 +102,9 @@ public class PerformanceTransactionEndTest {
         workers.arguments.openTxnRate = 5;
         List<Integer> openedAtAcquire = new ArrayList<>();
         RateLimiter limiter = mock(RateLimiter.class);
-        when(limiter.acquire()).thenAnswer(invocation -> {
+        when(limiter.tryAcquire()).thenAnswer(invocation -> {
             openedAtAcquire.add(workers.opened.size());
-            return 0.0;
+            return true;
         });
         try (var factory = mockStatic(RateLimiter.class)) {
             factory.when(() -> RateLimiter.create(5)).thenReturn(limiter);
@@ -113,6 +113,40 @@ public class PerformanceTransactionEndTest {
 
         assertThat(openedAtAcquire).containsExactly(0, 1);
         assertThat(workers.ended).containsExactly(1, 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void finishesAllTransactionsWhenPermitWaitsExceedTheTransactionTimeout() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTestThreads = 8;
+        workers.arguments.numTransactions = 6;
+        workers.arguments.openTxnRate = 2;
+        workers.arguments.transactionTimeout = 1;
+
+        workers.run();
+
+        assertThat(workers.opened).hasSize(6);
+        assertThat(workers.ended).containsExactlyInAnyOrderElementsOf(workers.opened);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 30000)
+    public void stopsWaitingForPermitsAtTheTestDeadline() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTestThreads = 8;
+        workers.arguments.testTime = 1;
+        workers.arguments.openTxnRate = 1;
+        workers.arguments.transactionTimeout = 3;
+
+        long start = System.nanoTime();
+        workers.run();
+
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(4));
+        assertThat(workers.opened).hasSize(1);
+        assertThat(workers.ended).containsExactlyElementsOf(workers.opened);
+        assertThat(exitCodes).containsExactly(0);
     }
 
     /** When the test duration runs out, the transaction a test thread would run next is not opened. */
