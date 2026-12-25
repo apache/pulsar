@@ -568,6 +568,22 @@ public class OpenLongPairRangeSetTest {
     }
 
     @Test(dataProvider = "longPairRangeSets")
+    public void testContainsNegativeValue(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, -1, 1, 5);
+        assertFalse(set.contains(1, -1));
+        assertFalse(set.contains(1, -2));
+        assertTrue(set.contains(1, 0));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testRangeContainingNegativeValue(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, -1, 1, 5);
+        assertNull(set.rangeContaining(1, -1));
+        assertNull(set.rangeContaining(1, -2));
+        assertEquals(set.rangeContaining(1, 0), Range.closed(new LongPair(1, 0), new LongPair(1, 5)));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
     public void testAddEmptyRangeIsNoOp(LongPairRangeSet<LongPair> set) {
         set.addOpenClosed(1, 5, 1, 5);
         assertTrue(set.isEmpty());

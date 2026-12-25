@@ -126,7 +126,7 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
     public boolean contains(long key, long value) {
 
         BitSet rangeBitSet = rangeBitSetMap.get(key);
-        if (rangeBitSet != null) {
+        if (rangeBitSet != null && value >= 0) {
             return rangeBitSet.get(getSafeEntry(value));
         }
         return false;
@@ -135,7 +135,7 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
     @Override
     public Range<T> rangeContaining(long key, long value) {
         BitSet rangeBitSet = rangeBitSetMap.get(key);
-        if (rangeBitSet != null) {
+        if (rangeBitSet != null && value >= 0) {
             if (!rangeBitSet.get(getSafeEntry(value))) {
                 // if position is not part of any range then return null
                 return null;
