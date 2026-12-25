@@ -592,6 +592,7 @@ public class Segments extends AdminResource {
         // stale layout that still has the segment active would leave its state behind for good
         return resources.getScalableTopicMetadataAsync(SegmentTopicName.getParentTopicName(segmentTopic), true)
                 .thenApply(optMd -> optMd
+                        .filter(md -> !md.isDeleted())
                         .map(md -> md.getSegments().get(SegmentTopicName.getSegmentId(segmentTopic)))
                         .map(seg -> seg.isActive())
                         .orElse(false));

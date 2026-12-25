@@ -50,6 +50,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
@@ -66,6 +67,7 @@ import org.apache.pulsar.broker.service.scalable.SegmentTopicStatsBuilder;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
@@ -890,7 +892,7 @@ public class ScalableTopics extends AdminResource {
         // one that stops it below.
         validateNamespaceOperationAsync(namespaceName, NamespaceOperation.DELETE_TOPIC)
                 .thenCompose(__ -> redirectToControllerLeaderIfNeeded(tn))
-                .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
+                .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn, true))
                 .thenCompose(optMd -> {
                     if (optMd.isEmpty()) {
                         // The node with no record that a write under the topic leaves after its delete is no
@@ -903,41 +905,30 @@ public class ScalableTopics extends AdminResource {
                             return null;
                         });
                     }
-                    // Stop the controller before deleting the metadata: still running, its
-                    // leader election re-acquires the lock the delete removes, under the deleted
-                    // path, and it keeps serving consumers from the deleted layout. Mark the
-                    // topic deleted first, so the controllers following it on other brokers
-                    // don't take the lock over once it is released. Then remove the permissions
-                    // granted on the topic, as deleting a regular topic does, so a topic created
-                    // again with the same name doesn't inherit them (a failure leaves the topic
-                    // marked, for a retried delete). The topic policies are removed for the same
-                    // reason, best-effort. Then delete metadata, then best-effort clean
-                    // up segment topics and the schema they share (deleting a segment topic
-                    // leaves the schema in place). The segments are read again after the
-                    // release, to include those of a split that was still in flight.
-                    return resources().markScalableTopicDeletedAsync(tn)
-                            .thenCompose(__ -> releaseController(tn))
-                            .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn, true))
-                            .thenCompose(latest -> getAuthorizationService().removePermissionsAsync(tn)
-                                    // Skip -partition-N names: the policies service would delete the base topic's
-                                    .thenCompose(__ -> tn.isPartitioned()
-                                            ? CompletableFuture.<Void>completedFuture(null)
-                                            : pulsar().getTopicPoliciesService().deleteTopicPoliciesAsync(tn)
-                                                    .exceptionally(ex -> {
-                                                        log.warn().attr("topic", tn).exceptionMessage(ex)
-                                                                .log("Failed to delete topic policies of "
-                                                                        + "scalable topic");
-                                                        return null;
-                                                    }))
-                                    .thenCompose(__ -> resources().deleteScalableTopicAsync(tn))
-                                    .thenCompose(__ -> deleteSegmentTopics(tn, latest.orElse(optMd.get()),
-                                            force)))
+                    // Serialize deletes with creation and migration. Keep the marked record until every
+                    // segment is gone so a failed delete can be retried, including with force.
+                    return resources().runWithCreationLock(tn, lock -> validatePoliciesReadOnlyAccessAsync()
+                            .thenCompose(__ -> deleteSegmentTopics(tn, optMd.get(), force, lock))
+                            .thenCompose(__ -> lock.checkHeld())
+                            .thenCompose(__ -> getAuthorizationService().removePermissionsAsync(tn))
+                            // Skip -partition-N names: the policies service would delete the base topic's
+                            .thenCompose(__ -> tn.isPartitioned()
+                                    ? CompletableFuture.<Void>completedFuture(null)
+                                    : pulsar().getTopicPoliciesService().deleteTopicPoliciesAsync(tn)
+                                            .exceptionally(ex -> {
+                                                log.warn().attr("topic", tn).exceptionMessage(ex)
+                                                        .log("Failed to delete topic policies of "
+                                                                + "scalable topic");
+                                                return null;
+                                            }))
                             .thenCompose(__ -> pulsar().getBrokerService().deleteSchema(tn)
                                     .exceptionally(ex -> {
                                         log.warn().attr("topic", tn).exceptionMessage(ex)
                                                 .log("Failed to delete schema of scalable topic");
                                         return null;
-                                    }));
+                                    }))
+                            .thenCompose(__ -> lock.checkHeld())
+                            .thenCompose(__ -> resources().deleteScalableTopicAsync(tn)));
                 })
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId()).attr("topic", tn)
@@ -948,7 +939,7 @@ public class ScalableTopics extends AdminResource {
                     if (FutureUtil.unwrapCompletionException(ex)
                             instanceof MetadataStoreException.LockBusyException) {
                         asyncResponse.resume(new RestException(Response.Status.CONFLICT,
-                                "A migration or a creation of the scalable topic is in progress: " + tn));
+                                "Another operation on the scalable topic is in progress: " + tn));
                         return null;
                     }
                     if (isNot307And4xxException(ex)) {
@@ -1039,6 +1030,9 @@ public class ScalableTopics extends AdminResource {
                                 "Scalable topic not found: " + tn);
                     }
                     SegmentInfo segment = optMd.get().getSegments().get(segmentId);
+                    if (segment == null && optMd.get().getPendingLayoutTransition() != null) {
+                        segment = optMd.get().getPendingLayoutTransition().replacements().get(segmentId);
+                    }
                     if (segment == null) {
                         throw new RestException(Response.Status.NOT_FOUND,
                                 "Segment " + segmentId + " not found in scalable topic " + tn);
@@ -1544,14 +1538,15 @@ public class ScalableTopics extends AdminResource {
     }
 
     /**
-     * Best-effort delete the underlying topic for every segment in the DAG. Uses the
+     * Delete the underlying topic for every segment in the DAG. Uses the
      * segment-aware admin endpoint, which routes to the segment-owning broker via the
      * standard bundle-ownership lookup, and for a legacy segment of a migrated topic the
      * regular topic endpoint, which the {@code persistent://} topic it wraps needs.
      */
     private CompletableFuture<Void> deleteSegmentTopics(TopicName parentTopic,
                                                          ScalableTopicMetadata metadata,
-                                                         boolean force) {
+                                                         boolean force,
+                                                         ScalableTopicResources.CreationLock lock) {
         try {
             var admin = pulsar().getAdminClient();
             Map<Long, SegmentInfo> segments = new LinkedHashMap<>(metadata.getSegments());
@@ -1559,25 +1554,47 @@ public class ScalableTopics extends AdminResource {
                 // Successors can already exist even though their DAG has not been published.
                 segments.putAll(metadata.getPendingLayoutTransition().replacements());
             }
-            CompletableFuture<?>[] futures = segments.values().stream()
-                    .map(seg -> {
-                        String segmentTopicName = SegmentTopicName.backingTopicName(parentTopic, seg);
-                        CompletableFuture<Void> delete = seg.isLegacy()
-                                ? admin.topics().deleteAsync(segmentTopicName, force)
-                                : admin.scalableTopics().deleteSegmentAsync(segmentTopicName, force);
-                        return delete
-                                .exceptionally(ex -> {
-                                    log.warn().attr("segment", segmentTopicName).exceptionMessage(ex)
-                                            .log("Failed to delete segment topic");
-                                    return null;
-                                });
-                    })
-                    .toArray(CompletableFuture[]::new);
-            return CompletableFuture.allOf(futures);
+            // Check all owners before marking the topic or deleting even an idle segment. The stats
+            // endpoint resolves legacy segments to their persistent backing topics too.
+            CompletableFuture<Void> checked = force ? CompletableFuture.completedFuture(null)
+                    : FutureUtil.waitForAll(segments.keySet().stream()
+                            .map(id -> admin.scalableTopics().getSegmentStatsAsync(parentTopic.toString(), id)
+                                    .thenAccept(stats -> {
+                                        if (!stats.getProducers().isEmpty() || stats.getSubscriptions().values()
+                                                .stream().anyMatch(sub -> !sub.getConsumers().isEmpty())) {
+                                            throw new RestException(Response.Status.PRECONDITION_FAILED,
+                                                    "Segment " + id + " has connected clients");
+                                        }
+                                    }).exceptionallyCompose(ScalableTopics::ignoreMissingSegment))
+                            .toList());
+            return checked.thenCompose(__ -> lock.checkHeld())
+                    .thenCompose(__ -> resources().updateScalableTopicAsync(parentTopic, current -> {
+                        // A split may have reserved or published successors during the checks.
+                        if (!Objects.equals(current.getIncarnationId(), metadata.getIncarnationId())
+                                || !current.getSegments().equals(metadata.getSegments())
+                                || !Objects.equals(current.getPendingLayoutTransition(),
+                                        metadata.getPendingLayoutTransition())) {
+                            throw new RestException(Response.Status.CONFLICT, "Topic layout changed, retry deletion");
+                        }
+                        return current.toBuilder().deleted(true).build();
+                    }))
+                    .thenCompose(__ -> releaseController(parentTopic))
+                    .thenCompose(__ -> lock.checkHeld())
+                    .thenCompose(__ -> FutureUtil.waitForAll(segments.values().stream().map(seg -> {
+                        String name = SegmentTopicName.backingTopicName(parentTopic, seg);
+                        // A client can still connect after the check. The owner still checks on delete.
+                        return seg.isLegacy()
+                                ? admin.topics().deleteAsync(name, force)
+                                        .exceptionallyCompose(ScalableTopics::ignoreMissingSegment)
+                                : admin.scalableTopics().deleteSegmentAsync(name, force);
+                    }).toList()));
         } catch (Exception e) {
-            log.warn().attr("topic", parentTopic).exceptionMessage(e)
-                    .log("Failed to get admin client for segment cleanup");
-            return CompletableFuture.completedFuture(null);
+            return CompletableFuture.failedFuture(e);
         }
+    }
+
+    private static CompletableFuture<Void> ignoreMissingSegment(Throwable ex) {
+        return FutureUtil.unwrapCompletionException(ex) instanceof PulsarAdminException.NotFoundException
+                ? CompletableFuture.completedFuture(null) : CompletableFuture.failedFuture(ex);
     }
 }
