@@ -209,6 +209,23 @@ public class PositionRangeSetTest {
         assertEquals(ranges.get(count), Range.openClosed(pos(2, -1), pos(2, 10)));
     }
 
+    @DataProvider
+    public Object[][] rangesStartingAtZero() {
+        return new Object[][] {
+                {Range.closed(pos(1, -1), pos(1, 5))},
+                {Range.atMost(pos(1, 5))}
+        };
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testAddRangeStartingAtZero(Range<Position> range) {
+        PositionRangeSet set = newSet();
+        set.add(range);
+        Range<Position> expected = Range.openClosed(pos(1, -1), pos(1, 5));
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.firstRange(), expected);
+    }
+
     @Test
     public void testAddCompareCompareWithGuava() {
         PositionRangeSet set = newSet();

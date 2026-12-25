@@ -198,13 +198,13 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> processingTimeout(ProcessingTimeoutPolicy policy) {
-        conf.setAckTimeoutMillis(policy.timeout().toMillis());
+        conf.setAckTimeoutMillis(V5Utils.toMillisKeepingPositive(policy.timeout()));
         BackoffPolicy backoff = policy.redeliveryBackoff();
         if (backoff != null) {
             conf.setAckTimeoutRedeliveryBackoff(
                     org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff.builder()
-                            .minDelayMs(backoff.initialInterval().toMillis())
-                            .maxDelayMs(backoff.maxInterval().toMillis())
+                            .minDelayMs(V5Utils.toMillisKeepingPositive(backoff.initialInterval()))
+                            .maxDelayMs(V5Utils.toMillisKeepingPositive(backoff.maxInterval()))
                             .multiplier(backoff.multiplier())
                             .build());
         } else {
@@ -229,8 +229,8 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
     public QueueConsumerBuilderV5<T> negativeAckRedeliveryBackoff(BackoffPolicy backoff) {
         conf.setNegativeAckRedeliveryBackoff(
                 org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff.builder()
-                        .minDelayMs(backoff.initialInterval().toMillis())
-                        .maxDelayMs(backoff.maxInterval().toMillis())
+                        .minDelayMs(V5Utils.toMillisKeepingPositive(backoff.initialInterval()))
+                        .maxDelayMs(V5Utils.toMillisKeepingPositive(backoff.maxInterval()))
                         .multiplier(backoff.multiplier())
                         .build());
         return this;
@@ -266,5 +266,10 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
     public QueueConsumerBuilderV5<T> properties(Map<String, String> properties) {
         conf.getProperties().putAll(properties);
         return this;
+    }
+
+    /** @return the underlying v4 configuration data; for tests in this package only. */
+    ConsumerConfigurationData<T> getConfForTesting() {
+        return conf;
     }
 }
