@@ -2199,6 +2199,35 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
         assertFalse(pulsar.getLocalMetadataStore().exists(bundleDataPath).join());
     }
 
+    @Test
+    public void testDeleteTenantWithRemainingNamespaceMetadata() throws Exception {
+        String tenant = newUniqueName("test-tenant-1");
+        assertFalse(admin.tenants().getTenants().contains(tenant));
+
+        // create tenant
+        admin.tenants().createTenant(tenant,
+                new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test")));
+        assertTrue(admin.tenants().getTenants().contains(tenant));
+
+        // simulate metadata left behind after namespace deletion
+        final String namespacePath = "/namespace/" + tenant;
+        final String partitionedTopicPath = "/admin/partitioned-topics/" + tenant;
+        pulsar.getConfigurationMetadataStore().put(namespacePath + "/test-ns-1", new byte[0], Optional.of(-1L)).join();
+        pulsar.getConfigurationMetadataStore().put(partitionedTopicPath + "/test-ns-1/persistent",
+                new byte[0], Optional.of(-1L)).join();
+        assertTrue(admin.namespaces().getNamespaces(tenant).isEmpty());
+
+        // delete tenant
+        admin.tenants().deleteTenant(tenant);
+        assertFalse(admin.tenants().getTenants().contains(tenant));
+
+        assertFalse(pulsar.getConfigurationMetadataStore().exists(namespacePath).join());
+        assertFalse(pulsar.getConfigurationMetadataStore().exists(partitionedTopicPath).join());
+        assertFalse(pulsar.getConfigurationMetadataStore().exists(namespacePath + "/test-ns-1").join());
+        assertFalse(pulsar.getConfigurationMetadataStore()
+                .exists(partitionedTopicPath + "/test-ns-1/persistent").join());
+    }
+
     @Data
     @AllArgsConstructor
     private static class NamespaceAttr {

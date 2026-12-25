@@ -187,7 +187,7 @@ public class NamespaceResources extends BaseResources<Policies> {
     // clear resource of `/namespace/{tenant}` for zk-node
     public CompletableFuture<Void> deleteTenantAsync(String tenant) {
         final String tenantPath = joinPath(NAMESPACE_BASE_PATH, tenant);
-        return deleteIfExistsAsync(tenantPath);
+        return getStore().deleteRecursive(tenantPath);
     }
 
     public static NamespaceName namespaceFromPath(String path) {
