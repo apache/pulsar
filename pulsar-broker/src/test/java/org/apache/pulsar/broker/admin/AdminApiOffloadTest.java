@@ -128,6 +128,18 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testScanOffloadedLedgersForMissingNamespace() {
+        String url = pulsar.getWebServiceAddress() + "/admin/v2/namespaces/" + testTenant
+                + "/missing/scanOffloadedLedgers";
+        Client client = ClientBuilder.newClient();
+        try (Response response = client.target(url).request().get()) {
+            assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
     public void testScanOffloadedLedgersUsesMergedNamespaceOffloadPolicies() throws Exception {
         pulsar.getConfig().getProperties().setProperty("managedLedgerOffloadDriver", "aws-s3");
         pulsar.getConfig().getProperties().setProperty("managedLedgerOffloadBucket", "broker-bucket");
