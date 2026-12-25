@@ -1289,6 +1289,13 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         namespaceService, bundleFactory, parentBundle, namespaceBundles))
                 .thenAccept(__ -> // Update bundled_topic cache for load-report-generation
                         pulsar.getBrokerService().refreshTopicToStatsMaps(parentBundle))
+                // Cleanup can assign the parent and its children independently. Close topics loaded
+                // during takeover only after lookups use the new ranges.
+                .thenCompose(__ -> FutureUtil.waitForAll(childBundles.stream()
+                        .map(NamespaceBundle::toString)
+                        .filter(child -> getAssigned(child).filter(owner -> !isTargetBroker(owner)).isPresent())
+                        .map(child -> closeServiceUnit(child, true))
+                        .toList()))
                 .thenAccept(__ -> pubAsync(parentBundle.toString(), new ServiceUnitStateData(
                         Deleted, null, parentData.sourceBroker(), getNextVersionId(parentData))))
                 .thenAccept(__ -> {

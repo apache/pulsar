@@ -50,6 +50,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
@@ -139,6 +140,8 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.apache.pulsar.policies.data.loadbalancer.ResourceUsage;
 import org.apache.pulsar.policies.data.loadbalancer.SystemResourceUsage;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.AssertJUnit;
@@ -928,6 +931,33 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
     protected void checkOwnershipState(String broker, NamespaceBundle bundle)
             throws ExecutionException, InterruptedException {
         checkOwnershipState(broker, bundle, primaryLoadManager, secondaryLoadManager, pulsar1);
+    }
+
+    @Test(timeOut = 60000)
+    public void testSplitWithRemoteChild() throws Exception {
+        String namespace = "public/split-takeover";
+        admin.namespaces().createNamespace(namespace, 1);
+        String parent = "0x00000000_0xffffffff";
+        // Cleanup assigned the unfinished split and one of its children to different brokers.
+        channel1.publishAssignEventAsync(namespace + "/" + parent, pulsar1.getBrokerId()).get();
+        String child = "0x00000000_0x7fffffff";
+        channel1.publishAssignEventAsync(namespace + "/" + child, pulsar2.getBrokerId()).get();
+        var remote = pulsar1.getNamespaceService().getNamespaceBundleFactory().getBundle(namespace, child);
+        String topic = "persistent://" + namespace + "/a";
+        String other = "persistent://" + namespace + "/b";
+        assertTrue(remote.includes(TopicName.get(topic)));
+        assertFalse(remote.includes(TopicName.get(other)));
+        var broker = pulsar1.getBrokerService();
+        broker.getOrCreateTopic(topic).get();
+        var local = broker.getOrCreateTopic(other).get();
+        mockZooKeeper.failConditional(KeeperException.Code.BADVERSION, (op, path) ->
+                op == MockZooKeeper.Op.SET && path.equals("/admin/local-policies/" + namespace));
+
+        admin.namespaces().splitNamespaceBundle(namespace, parent, false, null);
+
+        assertTrue(broker.getTopicReference(topic).isEmpty());
+        assertSame(broker.getTopicReference(other).orElseThrow(), local);
+        pulsar2.getBrokerService().getOrCreateTopic(topic).get();
     }
 
     @Test(timeOut = 30 * 1000)
