@@ -3108,7 +3108,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_ML,
-        doc = "Skip managed ledger failure to forcefully recover managed ledger."
+        doc = "Skip managed ledger failure to forcefully recover managed ledger.\n\n"
+            + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
+            + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
+            + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
+            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(

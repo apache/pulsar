@@ -23,6 +23,7 @@ import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import java.io.IOException;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
@@ -43,7 +44,7 @@ public class RawBatchConverterTest {
             // A pooled retained slice has its own reference count, independent of the original batch.
             ByteBuf payload = message.getHeadersAndPayload();
             int before = payload.refCnt();
-            expectThrows(IndexOutOfBoundsException.class,
+            expectThrows(IOException.class,
                     () -> RawBatchConverter.extractMessageCompactionData(message, null));
             assertEquals(payload.refCnt(), before, "Truncated batch leaked a decoded buffer reference");
         }
