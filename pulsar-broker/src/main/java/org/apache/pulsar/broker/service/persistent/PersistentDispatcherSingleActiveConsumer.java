@@ -25,6 +25,7 @@ import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -78,6 +79,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+    // The mark-delete position when the most recent first read (see isFirstRead) was issued. Guarded by "this".
+    private Position firstReadMarkDeletePosition;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -116,7 +119,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (subscriptionType != SubType.Failover || serviceConfig.getActiveConsumerFailoverDelayTimeMillis() <= 0) {
             log.debug("Rewind cursor and read more entries without delay");
             Consumer activeConsumer = getActiveConsumer();
-            cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+            rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
 
             notifyActiveConsumerChanged(activeConsumer);
             readMoreEntries(activeConsumer);
@@ -138,7 +141,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                         .log("Rewind cursor and read more entries after ms delay");
                 Consumer activeConsumer = getActiveConsumer();
                 try {
-                    cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+                    rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
                 } finally {
                     // Keep the handoff marker set until the cursor has been rewound. This prevents a concurrent
                     // FLOW callback from issuing a read from the old cursor position between marker cleanup and
@@ -150,6 +153,16 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
         }, serviceConfig.getActiveConsumerFailoverDelayTimeMillis(), TimeUnit.MILLISECONDS);
 
+    }
+
+    private void rewindCursor(boolean readCompacted) {
+        cursor.rewind(readCompacted);
+        // The compacted ledger can have unacknowledged messages before the mark-delete position, because a new cursor
+        // starts at the first retained ledger. The first read starts before them, so repeat it as long as the
+        // mark-delete position did not move. After that, it would deliver acknowledged messages again.
+        if (Objects.equals(cursor.getMarkDeletedPosition(), firstReadMarkDeletePosition)) {
+            isFirstRead = true;
+        }
     }
 
     @Override
@@ -243,7 +256,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 log.debug("rewind because topic is transferring");
             }
             entries.forEach(Entry::release);
-            cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
+            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
             if (currentConsumer != null) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
@@ -373,7 +386,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
-        cursor.rewind(consumer.readCompacted());
+        rewindCursor(consumer.readCompacted());
         log.debug()
                 .attr("consumer", consumer)
                 .log("Cursor rewound, redelivering unacknowledged messages.");
@@ -453,6 +466,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final var epoch = consumer.readCompacted() ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
+                if (isFirstRead) {
+                    firstReadMarkDeletePosition = cursor.getMarkDeletedPosition();
+                }
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
