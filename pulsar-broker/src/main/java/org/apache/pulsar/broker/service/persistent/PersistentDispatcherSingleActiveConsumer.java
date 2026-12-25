@@ -602,12 +602,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
-                || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+                || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
             log.debug()
                     .exceptionMessage(exception)
                     .attr("retryInSeconds", waitTimeMillis / 1000.0)
-                    .log("Error reading transaction entries - Retrying to read");
+                    .log("Error reading entries - Retrying to read");
         } else if (!(exception instanceof TooManyRequestsException)) {
             log.error()
                     .attr("consumer", consumer)
