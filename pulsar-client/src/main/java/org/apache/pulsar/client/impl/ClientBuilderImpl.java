@@ -62,6 +62,10 @@ public class ClientBuilderImpl implements ClientBuilder {
                 "service URL or service URL provider needs to be specified on the ClientBuilder object.");
         checkArgument(StringUtils.isBlank(conf.getServiceUrl())  || conf.getServiceUrlProvider() == null,
                 "Can only chose one way service URL or service URL provider.");
+        // Checked here and not in the setters, so that the order in which they are called doesn't matter
+        checkArgument(conf.getMaxLookupRequest() > conf.getConcurrentLookupRequest(),
+                "maxLookupRequests (%s) needs to be greater than maxConcurrentLookupRequests (%s)",
+                conf.getMaxLookupRequest(), conf.getConcurrentLookupRequest());
 
         if (conf.getServiceUrlProvider() != null) {
             checkArgument(StringUtils.isNotBlank(conf.getServiceUrlProvider().getServiceUrl()),
@@ -97,7 +101,11 @@ public class ClientBuilderImpl implements ClientBuilder {
     public ClientBuilder loadConf(Map<String, Object> config) {
         // PIP-478: reject a stale, removed PIP-337 sslFactoryPlugin key with an actionable message.
         ConfigurationDataUtils.rejectRemovedPip337TlsFactoryKeys(config);
-        conf = ConfigurationDataUtils.updateData(config, conf.clone());
+        ClientConfigurationData updated = ConfigurationDataUtils.updateData(config, conf.clone());
+        checkConnectionTimeout(updated.getConnectionTimeoutMs(), TimeUnit.MILLISECONDS);
+        updated.setInitialBackoffIntervalNanos(
+                normalizeStartingBackoffInterval(updated.getInitialBackoffIntervalNanos()));
+        conf = updated;
         // The authentication set on the builder is kept, unless the map changes the properties it is created from
         if (ConfigurationDataUtils.containsAuthenticationKeys(config)) {
             conf.setAuthentication(null);
@@ -128,7 +136,8 @@ public class ClientBuilderImpl implements ClientBuilder {
                                                           TimeUnit unit) {
         checkArgument(serviceUrlQuarantineInitDuration >= 0,
                 "serviceUrlQuarantineInitDuration needs to be >= 0");
-        conf.setServiceUrlQuarantineInitDurationMs(unit.toMillis(serviceUrlQuarantineInitDuration));
+        conf.setServiceUrlQuarantineInitDurationMs(
+                convertKeepingPositive(serviceUrlQuarantineInitDuration, unit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -137,7 +146,8 @@ public class ClientBuilderImpl implements ClientBuilder {
                                                          TimeUnit unit) {
         checkArgument(serviceUrlQuarantineMaxDuration >= 0,
                 "serviceUrlQuarantineMaxDuration needs to be >= 0");
-        conf.setServiceUrlQuarantineMaxDurationMs(unit.toMillis(serviceUrlQuarantineMaxDuration));
+        conf.setServiceUrlQuarantineMaxDurationMs(
+                convertKeepingPositive(serviceUrlQuarantineMaxDuration, unit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -359,7 +369,7 @@ public class ClientBuilderImpl implements ClientBuilder {
     @SuppressWarnings("deprecation")
     @Override
     public ClientBuilder statsInterval(long statsInterval, TimeUnit unit) {
-        conf.setStatsIntervalSeconds(unit.toSeconds(statsInterval));
+        conf.setStatsIntervalSeconds(convertKeepingPositive(statsInterval, unit, TimeUnit.SECONDS));
         return this;
     }
 
@@ -389,20 +399,32 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder keepAliveInterval(int keepAliveInterval, TimeUnit unit) {
-        conf.setKeepAliveIntervalSeconds((int) unit.toSeconds(keepAliveInterval));
+        conf.setKeepAliveIntervalSeconds((int) convertKeepingPositive(keepAliveInterval, unit, TimeUnit.SECONDS));
         return this;
     }
 
     @Override
     public ClientBuilder connectionTimeout(int duration, TimeUnit unit) {
-        conf.setConnectionTimeoutMs((int) unit.toMillis(duration));
+        checkConnectionTimeout(duration, unit);
+        conf.setConnectionTimeoutMs((int) convertKeepingPositive(duration, unit, TimeUnit.MILLISECONDS));
         return this;
+    }
+
+    private static void checkConnectionTimeout(int duration, TimeUnit unit) {
+        checkArgument(duration >= 0 && unit.toMillis(duration) <= Integer.MAX_VALUE,
+                "connectionTimeout must be between 0 and %s ms", Integer.MAX_VALUE);
     }
 
     @Override
     public ClientBuilder startingBackoffInterval(long duration, TimeUnit unit) {
-        conf.setInitialBackoffIntervalNanos(unit.toNanos(duration));
+        conf.setInitialBackoffIntervalNanos(normalizeStartingBackoffInterval(unit.toNanos(duration)));
         return this;
+    }
+
+    private static long normalizeStartingBackoffInterval(long nanos) {
+        checkArgument(nanos > 0, "startingBackoffInterval must be > 0");
+        // Lookup retries interpret a delay of zero milliseconds as a timeout.
+        return Math.max(TimeUnit.MILLISECONDS.toNanos(1), nanos);
     }
 
     @Override
@@ -415,6 +437,15 @@ public class ClientBuilderImpl implements ClientBuilder {
     public ClientBuilder enableBusyWait(boolean enableBusyWait) {
         conf.setEnableBusyWait(enableBusyWait);
         return this;
+    }
+
+    /**
+     * Convert a duration for a setting that 0 turns off. A positive duration below one target unit becomes 1, so that
+     * it doesn't turn the setting off.
+     */
+    private static long convertKeepingPositive(long duration, TimeUnit unit, TimeUnit targetUnit) {
+        long converted = targetUnit.convert(duration, unit);
+        return duration > 0 ? Math.max(1L, converted) : converted;
     }
 
     public ClientConfigurationData getClientConfigurationData() {

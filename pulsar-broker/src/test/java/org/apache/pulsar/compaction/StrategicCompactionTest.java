@@ -38,10 +38,13 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -53,10 +56,12 @@ import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.TableView;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
@@ -64,9 +69,11 @@ import org.apache.pulsar.common.topics.TopicCompactionStrategy;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-compaction")
@@ -247,6 +254,138 @@ public class StrategicCompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(received, messages);
         }
 
+    }
+
+    private PersistentTopic getTopic(String topic) {
+        return (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+    }
+
+    private ManagedCursor getCompactionCursor(String topic) {
+        return getTopic(topic).getSubscription(Compactor.COMPACTION_SUBSCRIPTION).getCursor();
+    }
+
+    private boolean ledgerExists(long ledgerId) {
+        return pulsarTestContext.getMockBookKeeper().getLedgerMap().containsKey(ledgerId);
+    }
+
+    private void sendWithKey(String topic, String key, int value) throws PulsarClientException {
+        try (Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32).topic(topic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key(key).value(value).send();
+        }
+    }
+
+    private long compactAndAwaitAck(String topic) throws Exception {
+        long ledgerId = compact(topic);
+        Awaitility.await().untilAsserted(() -> assertThat(getCompactionCursor(topic).getProperties())
+                .containsEntry(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, ledgerId));
+        return ledgerId;
+    }
+
+    /**
+     * Compacts the topic while the cursor can store the mark-delete neither in its ledger nor in the metadata store.
+     */
+    @SuppressWarnings("unchecked")
+    private long compactWithFailedMarkDelete(String topic) throws Exception {
+        String cursorPath = TopicName.get(topic).getPersistenceNamingEncoding() + "/"
+                + Compactor.COMPACTION_SUBSCRIPTION;
+        AtomicLong compactedLedger = new AtomicLong();
+        AtomicBoolean metadataWriteFailed = new AtomicBoolean();
+        StrategicTwoPhaseCompactor failingCompactor =
+                new StrategicTwoPhaseCompactor(conf, pulsarClient, bk, compactionScheduler) {
+                    @Override
+                    protected CompletableFuture<Void> closeLedger(LedgerHandle ledger) {
+                        compactedLedger.set(ledger.getId());
+                        // The next write to BookKeeper stores the mark-delete.
+                        return super.closeLedger(ledger).thenRun(() -> {
+                            mockZooKeeper.failConditional(KeeperException.Code.SESSIONEXPIRED,
+                                    (op, path) -> op == MockZooKeeper.Op.SET && path.endsWith(cursorPath)
+                                            && metadataWriteFailed.compareAndSet(false, true));
+                            pulsarTestContext.getMockBookKeeper()
+                                    .addEntryFailAfter(0, BKException.Code.NotEnoughBookiesException);
+                        });
+                    }
+                };
+        // Only the broker side matters here, not whether the compactor notices the failure.
+        failingCompactor.compact(topic, strategy).exceptionally(e -> null).get();
+        Awaitility.await().untilTrue(metadataWriteFailed);
+        return compactedLedger.get();
+    }
+
+    @Test(timeOut = 60000)
+    public void testReplacedLedgersAreDeletedAfterFailedMarkDeletes() throws Exception {
+        String topic = "persistent://my-property/my-ns/replaced-ledgers-" + UUID.randomUUID();
+        sendWithKey(topic, "key1", 1);
+        long storedLedger = compactAndAwaitAck(topic);
+        // A throttled mark-delete would complete without being persisted.
+        getCompactionCursor(topic).setThrottleMarkDelete(0);
+
+        sendWithKey(topic, "key2", 2);
+        long firstUnstoredLedger = compactWithFailedMarkDelete(topic);
+        sendWithKey(topic, "key3", 3);
+        long secondUnstoredLedger = compactWithFailedMarkDelete(topic);
+        assertThat(ledgerExists(storedLedger)).as("ledger that the stored cursor references exists").isTrue();
+
+        sendWithKey(topic, "key4", 4);
+        long newLedger = compactAndAwaitAck(topic);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledgerExists(storedLedger)).as("ledger replaced by the first failure exists").isFalse();
+            assertThat(ledgerExists(firstUnstoredLedger)).as("ledger replaced by the second failure exists").isFalse();
+            assertThat(ledgerExists(secondUnstoredLedger)).as("previous ledger exists").isFalse();
+        });
+        assertThat(ledgerExists(newLedger)).as("current ledger exists").isTrue();
+    }
+
+    @DataProvider
+    public Object[][] newMessagesBetweenCompactions() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "newMessagesBetweenCompactions")
+    public void testStoredLedgerIsKeptWhenNextMarkDeleteIsThrottled(boolean newMessages) throws Exception {
+        String topic = "persistent://my-property/my-ns/throttled-mark-delete-" + UUID.randomUUID();
+        sendWithKey(topic, "key1", 1);
+        long storedLedger = compactAndAwaitAck(topic);
+        // A new rate limiter grants the first mark-delete, which fails, and throttles the ones after it.
+        ManagedCursor cursor = getCompactionCursor(topic);
+        cursor.setThrottleMarkDelete(0);
+        cursor.setThrottleMarkDelete(0.0001);
+
+        if (newMessages) {
+            sendWithKey(topic, "key2", 2);
+        }
+        long unstoredLedger = compactWithFailedMarkDelete(topic);
+        if (newMessages) {
+            sendWithKey(topic, "key3", 3);
+        }
+        compactAndAwaitAck(topic);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(ledgerExists(unstoredLedger)).as("previous ledger exists").isFalse());
+        assertThat(ledgerExists(storedLedger)).as("ledger that the stored cursor references exists").isTrue();
+
+        cursor.setThrottleMarkDelete(0);
+        sendWithKey(topic, "key4", 4);
+        compactAndAwaitAck(topic);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(ledgerExists(storedLedger)).as("ledger that is no longer referenced exists").isFalse());
+    }
+
+    @Test(timeOut = 60000)
+    public void testReplacedLedgersAreDeletedWithTheTopic() throws Exception {
+        String topic = "persistent://my-property/my-ns/replaced-ledgers-topic-deletion-" + UUID.randomUUID();
+        sendWithKey(topic, "key1", 1);
+        long storedLedger = compactAndAwaitAck(topic);
+        getCompactionCursor(topic).setThrottleMarkDelete(0);
+        sendWithKey(topic, "key2", 2);
+        long unstoredLedger = compactWithFailedMarkDelete(topic);
+
+        admin.topics().delete(topic, true);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledgerExists(storedLedger)).as("replaced ledger exists").isFalse();
+            assertThat(ledgerExists(unstoredLedger)).as("current ledger exists").isFalse();
+        });
     }
 
     @Test(timeOut = 60000)
