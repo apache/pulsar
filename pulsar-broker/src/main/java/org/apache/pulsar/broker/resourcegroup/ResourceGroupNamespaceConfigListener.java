@@ -18,6 +18,10 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
@@ -26,6 +30,7 @@ import org.apache.pulsar.broker.resources.TenantResources;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 
@@ -46,6 +51,9 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     private final TenantResources tenantResources;
     private final ResourceGroupConfigListener rgConfigListener;
     private final Runnable cancelListener;
+    // Namespaces with a scheduled retry, so that repeated reloads don't add more retries for the same namespace
+    private final Set<NamespaceName> pendingRetries = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
     public ResourceGroupNamespaceConfigListener(ResourceGroupService rgService, PulsarService pulsarService,
             ResourceGroupConfigListener rgConfigListener) {
@@ -63,6 +71,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
      */
     @Override
     public void close() {
+        closed = true;
         cancelListener.run();
     }
 
@@ -89,18 +98,40 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                         log.error().exception(ex1).log("Exception when fetching namespaces");
                     } else {
                         for (String ns : nsList) {
-                            NamespaceName nsn = NamespaceName.get(ts, ns);
-                            namespaceResources.namespaceExistsAsync(nsn)
-                                    .thenAccept(exists -> {
-                                        if (exists) {
-                                            updateNamespaceResourceGroup(NamespaceName.get(ts, ns));
-                                        }
-                                    });
+                            loadNamespaceResourceGroup(NamespaceName.get(ts, ns), Backoff.create());
                         }
                     }
                 });
             }
         });
+    }
+
+    private void loadNamespaceResourceGroup(NamespaceName nsName, Backoff backoff) {
+        namespaceResources.namespaceExistsAsync(nsName).whenComplete((exists, ex) -> {
+            if (ex != null) {
+                retryLoadNamespaceResourceGroup(nsName, backoff, ex);
+            } else if (exists) {
+                updateNamespaceResourceGroup(nsName);
+            }
+        });
+    }
+
+    private void retryLoadNamespaceResourceGroup(NamespaceName nsName, Backoff backoff, Throwable ex) {
+        if (closed || !pendingRetries.add(nsName)) {
+            return;
+        }
+        long delayMs = backoff.next().toMillis();
+        log.warn()
+                .attr("namespace", nsName)
+                .attr("afterMs", delayMs)
+                .exception(ex)
+                .log("Failed to check if the namespace exists while loading its resource group, retrying later");
+        pulsarService.getExecutor().schedule(catchingAndLoggingThrowables(() -> {
+            pendingRetries.remove(nsName);
+            if (!closed) {
+                loadNamespaceResourceGroup(nsName, backoff);
+            }
+        }), delayMs, TimeUnit.MILLISECONDS);
     }
 
     public void reloadAllNamespaceResourceGroups() {
