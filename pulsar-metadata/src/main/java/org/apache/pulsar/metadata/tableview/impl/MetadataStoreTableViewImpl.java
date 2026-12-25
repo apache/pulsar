@@ -457,12 +457,12 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
             }
         }).thenCompose(__ -> doHandleNotification(path)) // immediately notify local tableview
         .exceptionally(e -> {
-            if (e.getCause() instanceof MetadataStoreException.BadVersionException) {
+            if (FutureUtil.unwrapCompletionException(e) instanceof MetadataStoreException.BadVersionException) {
                 throw FutureUtil.wrapToCompletionException(new ConflictException(
                         String.format("Failed to update to value:%s", value)));
             }
 
-            throw FutureUtil.wrapToCompletionException(e.getCause());
+            throw FutureUtil.wrapToCompletionException(e);
         });
     }
 

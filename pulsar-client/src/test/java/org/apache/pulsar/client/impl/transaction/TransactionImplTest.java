@@ -469,6 +469,60 @@ public class TransactionImplTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testAbortActionRunsOnlyOnNonCommitTermination() throws Exception {
+        // Committed transaction must discard abort cleanup.
+        Fixture commitFixture = new Fixture();
+        AtomicInteger commitAbortActions = new AtomicInteger();
+        commitFixture.transaction.registerAbortAction(commitAbortActions::incrementAndGet);
+        CompletableFuture<Void> commit = commitFixture.transaction.commit();
+        commitFixture.commitResponse.complete(null);
+        commit.get(1, TimeUnit.SECONDS);
+        assertThat(commitAbortActions).as("commit must not run abort cleanup").hasValue(0);
+
+        // Aborted transaction runs abort cleanup before abort future completes; late registration runs immediately.
+        Fixture abortFixture = new Fixture();
+        AtomicInteger abortActions = new AtomicInteger();
+        abortFixture.transaction.registerAbortAction(() -> {
+            assertThat(abortFixture.transaction.getState()).isEqualTo(State.ABORTED);
+            abortActions.incrementAndGet();
+        });
+        CompletableFuture<Void> abort = abortFixture.transaction.abort();
+        AtomicInteger actionsObservedAtAbort = new AtomicInteger(-1);
+        abort.thenRun(() -> actionsObservedAtAbort.set(abortActions.get()));
+        assertThat(abortActions).hasValue(0);
+        abortFixture.abortResponse.complete(null);
+        abort.get(1, TimeUnit.SECONDS);
+        assertThat(abortActions).as("abort runs abort cleanup").hasValue(1);
+        assertThat(actionsObservedAtAbort).as("abort cleanup completes before abort future").hasValue(1);
+        abortFixture.transaction.registerAbortAction(abortActions::incrementAndGet);
+        assertThat(abortActions).as("late abort action observes already aborted state").hasValue(2);
+
+        // Timed-out transaction runs abort cleanup.
+        Fixture timeoutFixture = new Fixture();
+        AtomicInteger timeoutActions = new AtomicInteger();
+        timeoutFixture.transaction.registerAbortAction(timeoutActions::incrementAndGet);
+        timeoutFixture.transaction.run(timeoutFixture.timeout);
+        assertThat(timeoutActions).as("timeout runs abort cleanup").hasValue(1);
+    }
+
+    @Test(dataProvider = "terminalCoordinatorFailures", timeOut = 30000)
+    public void testAbortActionRunsOnTerminalCoordinatorFailure(
+            boolean commitOperation, TransactionCoordinatorClientException failure) {
+        Fixture fixture = new Fixture();
+        AtomicInteger abortActions = new AtomicInteger();
+        fixture.transaction.registerAbortAction(abortActions::incrementAndGet);
+        CompletableFuture<Void> op = commitOperation ? fixture.transaction.commit() : fixture.transaction.abort();
+        if (commitOperation) {
+            fixture.commitResponse.completeExceptionally(failure);
+        } else {
+            fixture.abortResponse.completeExceptionally(failure);
+        }
+        assertThatThrownBy(() -> op.get(1, TimeUnit.SECONDS)).hasCause(failure);
+        assertThat(fixture.transaction.getState()).isEqualTo(State.ERROR);
+        assertThat(abortActions).as("terminal coordinator failure runs abort cleanup").hasValue(1);
+    }
+
     private static final class Fixture {
         private final TransactionCoordinatorClient coordinator = mock(TransactionCoordinatorClient.class);
         private final Timeout timeout = mock(Timeout.class);
