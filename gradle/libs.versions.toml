@@ -84,7 +84,7 @@ avro = "1.12.2"
 gson = "2.15.0"
 snakeyaml = "2.7"
 # Vert.x
-vertx = "4.5.37"
+vertx = "4.5.38"
 # Networking / HTTP
 asynchttpclient = "3.0.15"
 conscrypt = "2.9.0"
