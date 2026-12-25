@@ -113,6 +113,8 @@ public class ScalableTopicController {
     private final Duration gcInterval;
 
     private volatile SegmentLayout currentLayout;
+    private volatile String incarnationId;
+    private volatile boolean hasPendingDeletes;
     private ScalableTopicControllerMetrics metrics = ScalableTopicControllerMetrics.NOOP;
     /** Monotonic start of the election term, including takeover retry backoff. Guarded by this. */
     private long takeoverStartedNanos;
@@ -529,7 +531,14 @@ public class ScalableTopicController {
                     // An unpublished layout can already have durably terminated parents. Complete
                     // its exact reserved plan before restoring sessions or serving the old DAG.
                     return resources.ensureScalableTopicIncarnationAsync(topicName, () -> isCurrentTerm(term))
-                            .thenCompose(__ -> recoverPendingLayoutTransition(term))
+                            .thenCompose(id -> {
+                                synchronized (this) {
+                                    if (isCurrentTerm(term)) {
+                                        incarnationId = id;
+                                    }
+                                }
+                                return recoverPendingLayoutTransition(term);
+                            })
                             .thenCompose(__ -> refreshLayout(term, false))
                             .thenCompose(__ -> ensureActiveSegmentsExist())
                             .thenCompose(__ -> restoreSessionsFromStore(term))
@@ -1836,6 +1845,7 @@ public class ScalableTopicController {
                         new IllegalStateException("Scalable topic layout is not ready: " + topicName));
             }
             currentLayout = layout;
+            hasPendingDeletes = !md.getPendingSegmentDeletes().isEmpty();
             seedAutoScaleCooldownsFromLayout();
             // A term change closes these coordinators; a delayed callback must never look up
             // and update the replacement term's sessions with its old layout.
@@ -2521,6 +2531,20 @@ public class ScalableTopicController {
         if (!isLeader() || closed) {
             return CompletableFuture.completedFuture(null);
         }
+        if (hasPendingDeletes) {
+            // Retry even if retention has since changed or there are no new candidates.
+            long retryTerm;
+            synchronized (this) {
+                retryTerm = term;
+            }
+            return layoutMutations.sequential(() -> refreshAndCleanPrunedSegments(retryTerm, null)
+                    .thenApply(__ -> currentLayout)).thenCompose(__ -> isCurrentTerm(retryTerm)
+                            ? pruneExpiredSegments() : CompletableFuture.completedFuture(null));
+        }
+        return pruneExpiredSegments();
+    }
+
+    private CompletableFuture<Void> pruneExpiredSegments() {
         final SegmentLayout layout = currentLayout;
         if (layout == null) {
             return CompletableFuture.completedFuture(null);
@@ -2639,39 +2663,72 @@ public class ScalableTopicController {
                     .attr("sealedAtMs", s.sealedAtMs())
                     .log("GC: pruning sealed segment past retention");
         }
+        // Keep the retry enabled even if the write succeeds but its readback fails.
+        hasPendingDeletes = true;
         return resources.updateScalableTopicAsync(topicName, md -> {
-            if (!isCurrentTerm(operation.operationTerm) || md.isDeleted()) {
-                throw new IllegalStateException("Lost scalable topic leadership: " + topicName);
-            }
+            checkGcOwner(md, operation.operationTerm);
+            Map<Long, SegmentInfo> pending = new LinkedHashMap<>(md.getPendingSegmentDeletes());
             SegmentLayout latest = SegmentLayout.fromMetadata(md);
             SegmentLayout updated = latest;
             for (SegmentInfo s : drained) {
                 // Re-validate per segment: another writer (or a previous failed
                 // tick of this same loop) may have already pruned it.
                 if (updated.getAllSegments().containsKey(s.segmentId())) {
+                    pending.put(s.segmentId(), updated.getAllSegments().get(s.segmentId()));
                     updated = updated.pruneSegment(s.segmentId());
                 }
             }
             operation.layoutChanged = updated != latest;
-            return updated == latest ? md : updated.toMetadata(md);
+            return updated == latest ? md : updated.toMetadata(md).toBuilder().pendingSegmentDeletes(pending).build();
         }).thenRun(operation::committed)
-          .thenCompose(__ -> refreshLayout(operation.operationTerm, true))
-          .thenCompose(__ -> {
-              CompletableFuture<?>[] deletes = drained.stream()
-                      .map(s -> deleteSegmentBackingTopic(s, operation)
-                              // The segment is gone from the layout — drop its load record
-                              // too, or the .../segments/{id}/load entry leaks forever.
-                              .thenCompose(___ ->
-                                      resources.deleteSegmentLoadAsync(topicName, s.segmentId())))
-                      .toArray(CompletableFuture[]::new);
-              return CompletableFuture.allOf(deletes);
-          })
-          .thenAccept(__ -> {
-              for (SegmentInfo s : drained) {
-                  log.info().attr("segmentId", s.segmentId())
-                          .log("GC: segment pruned + backing topic deleted");
-              }
-          });
+          .thenCompose(__ -> refreshAndCleanPrunedSegments(operation.operationTerm, operation));
+    }
+
+    private CompletableFuture<Void> refreshAndCleanPrunedSegments(long gcTerm, LayoutOperation operation) {
+        return readTopicRecord().thenCompose(record -> {
+            ScalableTopicMetadata md = record.orElseThrow();
+            checkGcOwner(md, gcTerm);
+            hasPendingDeletes = !md.getPendingSegmentDeletes().isEmpty();
+            return installLayoutIfChanged(gcTerm, md).thenCompose(__ -> cleanPrunedSegments(md, gcTerm, operation));
+        });
+    }
+
+    private void checkGcOwner(ScalableTopicMetadata md, long gcTerm) {
+        if (!isCurrentTerm(gcTerm) || md.isDeleted() || !incarnationId.equals(md.getIncarnationId())) {
+            throw new IllegalStateException("Lost scalable topic leadership: " + topicName);
+        }
+    }
+
+    private CompletableFuture<Void> cleanPrunedSegments(ScalableTopicMetadata md, long gcTerm,
+                                                        LayoutOperation operation) {
+        checkGcOwner(md, gcTerm);
+        var targets = operation == null ? md.getPendingSegmentDeletes().keySet() : operation.segmentIds;
+        Set<Long> completed = ConcurrentHashMap.newKeySet();
+        CompletableFuture<?>[] deletes = targets.stream()
+                .filter(id -> md.getPendingSegmentDeletes().containsKey(id) && !md.getSegments().containsKey(id))
+                .map(md.getPendingSegmentDeletes()::get)
+                .map(seg -> deleteSegmentBackingTopic(seg, operation).thenCompose(gone -> {
+                    if (!gone || !isCurrentTerm(gcTerm)) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    completed.add(seg.segmentId());
+                    return resources.deleteSegmentLoadAsync(topicName, seg.segmentId());
+                })).toArray(CompletableFuture[]::new);
+        return CompletableFuture.allOf(deletes).thenCompose(__ -> {
+            if (completed.isEmpty()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return resources.updateScalableTopicAsync(topicName, latest -> {
+                checkGcOwner(latest, gcTerm);
+                Map<Long, SegmentInfo> remaining = new LinkedHashMap<>(latest.getPendingSegmentDeletes());
+                completed.forEach(remaining::remove);
+                return latest.toBuilder().pendingSegmentDeletes(remaining).build();
+            }).thenRun(() -> {
+                if (isCurrentTerm(gcTerm)) {
+                    hasPendingDeletes = completed.size() != md.getPendingSegmentDeletes().size();
+                }
+            });
+        });
     }
 
     /**
@@ -2724,33 +2781,30 @@ public class ScalableTopicController {
      * Delete the segment's backing storage via the {@code scalableTopics} admin
      * endpoint, which understands the {@code segment://} naming scheme and routes
      * to the segment's owning broker, or for a legacy segment the {@code persistent://}
-     * topic it wraps via the regular topic endpoint. Failures are best-effort: the controller
-     * has already pruned the segment from the layout (the point of no return),
-     * so a failed delete is just leaked storage that the next tick will retry.
+     * topic it wraps via the regular topic endpoint. Only acknowledge a successful delete or a missing topic.
      */
-    private CompletableFuture<Void> deleteSegmentBackingTopic(SegmentInfo seg, LayoutOperation operation) {
+    private CompletableFuture<Boolean> deleteSegmentBackingTopic(SegmentInfo seg, LayoutOperation operation) {
         String name = SegmentTopicName.backingTopicName(topicName, seg);
         try {
             PulsarAdmin admin = brokerService.getPulsar().getAdminClient();
             CompletableFuture<Void> delete = seg.isLegacy()
                     ? admin.topics().deleteAsync(name, /* force */ true)
                     : admin.scalableTopics().deleteSegmentAsync(name, /* force */ true);
-            return delete.thenRun(() -> operation.pendingStorageDeletes.decrementAndGet())
-                    .exceptionally(ex -> {
-                        Throwable cause =
-                                org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
-                        if (cause instanceof org.apache.pulsar.client.admin.PulsarAdminException
-                                .NotFoundException) {
-                            // Already gone — fine.
-                            operation.pendingStorageDeletes.decrementAndGet();
-                            return null;
-                        }
-                        operation.storageError = cause;
-                        log.warn().attr("segment", name).exceptionMessage(cause)
-                                .log("GC: failed to delete backing segment topic;"
-                                        + " will retry on next tick");
-                        return null;
-                    });
+            return delete.handle((__, ex) -> {
+                Throwable cause = ex == null ? null : FutureUtil.unwrapCompletionException(ex);
+                if (cause == null || cause instanceof PulsarAdminException.NotFoundException) {
+                    if (operation != null) {
+                        operation.pendingStorageDeletes.decrementAndGet();
+                    }
+                    return true;
+                }
+                if (operation != null) {
+                    operation.storageError = cause;
+                }
+                log.warn().attr("segment", name).exceptionMessage(cause)
+                        .log("GC: failed to delete backing segment topic; will retry on next tick");
+                return false;
+            });
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);
         }

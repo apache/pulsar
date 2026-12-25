@@ -1555,6 +1555,7 @@ public class ScalableTopics extends AdminResource {
         try {
             var admin = pulsar().getAdminClient();
             Map<Long, SegmentInfo> segments = new LinkedHashMap<>(metadata.getSegments());
+            segments.putAll(metadata.getPendingSegmentDeletes());
             if (metadata.getPendingLayoutTransition() != null) {
                 // Successors can already exist even though their DAG has not been published.
                 segments.putAll(metadata.getPendingLayoutTransition().replacements());

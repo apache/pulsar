@@ -81,6 +81,11 @@ public class ScalableTopicMetadata {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private PendingLayoutTransition pendingLayoutTransition;
 
+    /** Pruned segments whose backing topics have not yet been confirmed gone. */
+    @Builder.Default
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private Map<Long, SegmentInfo> pendingSegmentDeletes = Map.of();
+
     /**
      * The fixed plan of a layout operation, including its original source fingerprints.
      *
@@ -107,6 +112,6 @@ public class ScalableTopicMetadata {
 
     /** The admin metadata response exposes only the published layout, never a broker's recovery plan. */
     public ScalableTopicMetadata withoutRecoveryMetadata() {
-        return toBuilder().incarnationId(null).pendingLayoutTransition(null).build();
+        return toBuilder().incarnationId(null).pendingLayoutTransition(null).pendingSegmentDeletes(Map.of()).build();
     }
 }
