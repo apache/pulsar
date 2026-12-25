@@ -151,6 +151,6 @@ public class FunctionConfig {
     // Ignored by the worker's thread runtime, where all instances share one client configured by the worker.
     private MemoryLimit pulsarClientMemoryLimit;
 
-    @Builder.Default
-    private SubscriptionInitialPosition subscriptionPosition = SubscriptionInitialPosition.Latest;
+    // Leave omitted updates unset. The source spec defaults to Latest at creation.
+    private SubscriptionInitialPosition subscriptionPosition;
 }

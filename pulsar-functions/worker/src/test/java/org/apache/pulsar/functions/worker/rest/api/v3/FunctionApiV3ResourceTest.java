@@ -43,6 +43,7 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
@@ -52,6 +53,7 @@ import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.SourceSpec;
+import org.apache.pulsar.functions.proto.SubscriptionPosition;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.WorkerConfig;
@@ -506,13 +508,33 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
     }
 
+    @Test
+    public void testResetFunctionSourceOptions() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        existing.getSink().setForwardSourceMessageProperty(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        update.setForwardSourceMessageProperty(false);
+        update.setParallelism(PARALLELISM + 1);
+
+        FunctionDetails updated = updateAndGetDetails(update);
+        assertThat(updated.getSource().getSubscriptionPosition()).isEqualTo(SubscriptionPosition.LATEST);
+        assertThat(updated.getSink().isForwardSourceMessageProperty()).isFalse();
+        assertThat(updated.getParallelism()).isEqualTo(PARALLELISM + 1);
+    }
+
     private SourceSpec updateAndGetSource(FunctionConfig update) {
+        return updateAndGetDetails(update).getSource();
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
         updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
-        return metadata.getValue().getFunctionDetails().getSource();
+        return metadata.getValue().getFunctionDetails();
     }
 
     @Test

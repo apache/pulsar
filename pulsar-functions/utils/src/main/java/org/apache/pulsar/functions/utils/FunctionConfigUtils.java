@@ -1046,6 +1046,12 @@ public class FunctionConfigUtils {
         if (!existingConfig.getName().equals(newConfig.getName())) {
             throw new IllegalArgumentException("Function Names differ");
         }
+        if (newConfig.getSubscriptionPosition() != null) {
+            mergedConfig.setSubscriptionPosition(newConfig.getSubscriptionPosition());
+        }
+        if (newConfig.getForwardSourceMessageProperty() != null) {
+            mergedConfig.setForwardSourceMessageProperty(newConfig.getForwardSourceMessageProperty());
+        }
         if (!StringUtils.isEmpty(newConfig.getClassName())) {
             mergedConfig.setClassName(newConfig.getClassName());
         }

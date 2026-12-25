@@ -652,6 +652,7 @@ public class SchedulerManagerTest {
         function2.setPackageLocation().setPackagePath("/foo/bar1");
         function2.setFunctionDetails().setName("func-2")
                 .setNamespace("namespace-1").setTenant("tenant-1").setParallelism(3);
+        function2.getFunctionDetails().setSink().setForwardSourceMessageProperty(true);
         function2.setVersion(version);
         functionMetaDataList.add(function1);
         functionMetaDataList.add(function2);
