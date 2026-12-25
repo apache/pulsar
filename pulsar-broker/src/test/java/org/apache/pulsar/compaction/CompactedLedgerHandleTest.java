@@ -63,7 +63,7 @@ public class CompactedLedgerHandleTest extends SharedPulsarBaseTest {
         assertThat(openHandles(ledgerId, handles))
                 .as("only the loaded topic keeps a handle open")
                 .containsExactly(handles.get(handles.size() - 1));
-        // A read that got the handle before it was closed can still complete.
+        // A read issued after the handle was closed still completes.
         try (LedgerEntries entries = handles.get(0).readAsync(0, 0).get(10, TimeUnit.SECONDS)) {
             assertThat(entries.getEntry(0).getLength()).isPositive();
         }

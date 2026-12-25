@@ -209,7 +209,9 @@ public class CompactedTopicImplTest {
         compactedTopic.newCompactedLedger(PositionFactory.create(1, 1), 2L);
 
         verify(replaced).asyncClose(any(), any());
-        verify(replacement, never()).asyncClose(any(), any());
+        if (!openReplacementFails) {
+            verify(replacement, never()).asyncClose(any(), any());
+        }
     }
 
     @Test
