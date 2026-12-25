@@ -419,9 +419,7 @@ public class SchedulerManager implements AutoCloseable {
 
                 if (!Arrays.equals(assignment.getInstance().toByteArray(), instance.toByteArray())) {
                     Assignment updatedAssignment = new Assignment();
-                    updatedAssignment.copyFrom(assignment);
-                    // Replace the instance so copyFrom cannot retain old values when options return to defaults.
-                    updatedAssignment.clearInstance();
+                    updatedAssignment.setWorkerId(assignment.getWorkerId());
                     updatedAssignment.setInstance().copyFrom(instance);
                     functionMap.put(fullyQualifiedInstanceId, updatedAssignment);
                     Assignment newAssignment = new Assignment();

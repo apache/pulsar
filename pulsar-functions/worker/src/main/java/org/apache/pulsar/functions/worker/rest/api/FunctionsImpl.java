@@ -372,13 +372,6 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
-            // LightProto skips Latest and false when merging into existing details.
-            if (functionConfig.getSubscriptionPosition() != null) {
-                functionMetaDataObj.getFunctionDetails().getSource().clearSubscriptionPosition();
-            }
-            if (functionConfig.getForwardSourceMessageProperty() != null) {
-                functionMetaDataObj.getFunctionDetails().getSink().clearForwardSourceMessageProperty();
-            }
             // LightProto copyFrom merges entries and skips default values. Replace changed specs, including zeros.
             mergedConfig.getInputSpecs().forEach((topic, input) -> {
                 if (!input.equals(existingFunctionConfig.getInputSpecs().get(topic))) {
@@ -386,6 +379,16 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                 }
             });
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+
+            // LightProto copyFrom skips Latest and false. Apply explicit resets to the merged details.
+            if (functionConfig.getSubscriptionPosition() != null) {
+                functionMetaDataObj.getFunctionDetails().getSource()
+                        .setSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition());
+            }
+            if (functionConfig.getForwardSourceMessageProperty() != null) {
+                functionMetaDataObj.getFunctionDetails().getSink()
+                        .setForwardSourceMessageProperty(functionDetails.getSink().isForwardSourceMessageProperty());
+            }
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

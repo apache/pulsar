@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
+import static org.apache.pulsar.client.api.SubscriptionInitialPosition.Latest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -43,7 +44,6 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
-import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
@@ -514,7 +514,7 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
         existing.getSink().setForwardSourceMessageProperty(true);
         FunctionConfig update = new FunctionConfig();
-        update.setSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        update.setSubscriptionPosition(Latest);
         update.setForwardSourceMessageProperty(false);
         update.setParallelism(PARALLELISM + 1);
 
