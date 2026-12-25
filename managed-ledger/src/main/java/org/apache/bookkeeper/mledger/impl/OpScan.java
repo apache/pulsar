@@ -68,6 +68,17 @@ class OpScan implements ReadEntriesCallback {
     @Override
     public void readEntriesComplete(List<Entry> entries, Object ctx) {
         try {
+            if (entries.isEmpty()) {
+                // Skipping lost entries can advance the cursor without returning any entries.
+                Position nextPosition = cursor.getReadPosition();
+                if (nextPosition.compareTo(searchPosition) > 0 && cursor.hasMoreEntries(nextPosition)) {
+                    searchPosition = nextPosition;
+                    find();
+                } else {
+                    callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
+                }
+                return;
+            }
             Position lastPositionForBatch = entries.get(entries.size() - 1).getPosition();
             lastSeenPosition = lastPositionForBatch;
             for (Entry entry : entries) {
