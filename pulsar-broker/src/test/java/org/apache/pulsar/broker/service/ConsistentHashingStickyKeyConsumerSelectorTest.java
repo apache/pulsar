@@ -579,7 +579,7 @@ public class ConsistentHashingStickyKeyConsumerSelectorTest {
                         assertThat(rangeStartConsumer).as("added %s, range start %s", addedConsumer, range)
                                 .isEqualTo(entry.getKey());
                     }
-                    Consumer rangeEndConsumer = selector.select(range.getStart());
+                    Consumer rangeEndConsumer = selector.select(range.getEnd());
                     if (rangeEndConsumer != addedConsumer) {
                         assertThat(rangeEndConsumer).as("added %s, range end %s", addedConsumer, range)
                                 .isEqualTo(entry.getKey());
@@ -592,46 +592,31 @@ public class ConsistentHashingStickyKeyConsumerSelectorTest {
 
     @Test
     public void testShouldNotChangeSelectedConsumerWhenConsumerIsAdded() {
-        final ConsistentHashingStickyKeyConsumerSelector selector = new ConsistentHashingStickyKeyConsumerSelector(100);
-        final String consumerName = "consumer";
-        final int numOfInitialConsumers = 50;
-        List<Consumer> consumers = new ArrayList<>();
-        for (int i = 0; i < numOfInitialConsumers; i++) {
-            final Consumer consumer = createMockConsumer(consumerName, "index " + i, i);
-            consumers.add(consumer);
-            selector.addConsumer(consumer);
+        var selector = new ConsistentHashingStickyKeyConsumerSelector(100);
+        for (int i = 0; i < 50; i++) {
+            selector.addConsumer(createMockConsumer("consumer", "index " + i, i)).join();
         }
-
-        int hashRangeSize = selector.getKeyHashRange().size();
-        int validationPointCount = 200;
-        int increment = hashRangeSize / (validationPointCount + 1);
-        List<Consumer> selectedConsumerBeforeRemoval = new ArrayList<>();
-
-        for (int i = 0; i < validationPointCount; i++) {
-            selectedConsumerBeforeRemoval.add(selector.select(i * increment));
+        List<Integer> points = pointsToTest(200, selector.getKeyHashRange());
+        List<Consumer> owners = new ArrayList<>();
+        for (int point : points) {
+            owners.add(selector.select(point));
         }
-
-        for (int i = 0; i < validationPointCount; i++) {
-            Consumer selected = selector.select(i * increment);
-            Consumer expected = selectedConsumerBeforeRemoval.get(i);
-            assertThat(selected.consumerId()).as("validationPoint %d", i).isEqualTo(expected.consumerId());
-        }
-
-        Set<Consumer> addedConsumers = new HashSet<>();
-        for (int i = numOfInitialConsumers; i < numOfInitialConsumers * 2; i++) {
-            final Consumer addedConsumer = createMockConsumer(consumerName, "index " + i, i);
-            selector.addConsumer(addedConsumer);
-            addedConsumers.add(addedConsumer);
-            for (int j = 0; j < validationPointCount; j++) {
-                int hash = j * increment;
+        assertThat(owners).doesNotContainNull();
+        int moved = 0;
+        for (int i = 50; i < 100; i++) {
+            Consumer added = createMockConsumer("consumer", "index " + i, i);
+            selector.addConsumer(added).join();
+            for (int j = 0; j < points.size(); j++) {
+                int hash = points.get(j);
                 Consumer selected = selector.select(hash);
-                Consumer expected = selectedConsumerBeforeRemoval.get(j);
-                if (!addedConsumers.contains(addedConsumer)) {
-                    assertThat(selected.consumerId()).as("validationPoint %d, hash %d", j, hash)
-                            .isEqualTo(expected.consumerId());
+                Consumer previous = owners.set(j, selected);
+                if (selected != previous) {
+                    moved++;
+                    assertThat(selected).as("new consumer %d, hash %d", i, hash).isSameAs(added);
                 }
             }
         }
+        assertThat(moved).as("sampled hashes moved to new consumers").isPositive();
     }
 
     @Test
@@ -754,12 +739,12 @@ public class ConsistentHashingStickyKeyConsumerSelectorTest {
         final String consumerName = "consumer";
         final int numOfInitialConsumers = 50;
         final int validationPointCount = 200;
-        final List<Integer> pointsToTest = pointsToTest(validationPointCount, selector.getKeyHashRange().size());
+        final List<Integer> pointsToTest = pointsToTest(validationPointCount, selector.getKeyHashRange());
         List<Consumer> consumers = new ArrayList<>();
         for (int i = 0; i < numOfInitialConsumers; i++) {
             final Consumer consumer = createMockConsumer(consumerName, "index " + i, i);
             consumers.add(consumer);
-            selector.addConsumer(consumer);
+            selector.addConsumer(consumer).join();
         }
 
         // Mark original results.
@@ -771,14 +756,17 @@ public class ConsistentHashingStickyKeyConsumerSelectorTest {
 
         // All consumers leave (in any order)
         List<Consumer> randomOrderConsumers = new ArrayList<>(consumers);
-        Collections.shuffle(randomOrderConsumers);
+        Collections.shuffle(randomOrderConsumers, new Random(1));
         for (Consumer c : randomOrderConsumers) {
             selector.removeConsumer(c);
         }
 
+        for (int point : pointsToTest) {
+            assertThat(selector.select(point)).isNull();
+        }
         // All consumers reconnect in the same order as originally
         for (Consumer c : consumers) {
-            selector.addConsumer(c);
+            selector.addConsumer(c).join();
         }
 
         // Check that the same consumers are selected as before
@@ -791,13 +779,13 @@ public class ConsistentHashingStickyKeyConsumerSelectorTest {
         }
     }
 
-    private List<Integer> pointsToTest(int validationPointCount, int hashRangeSize) {
-        List<Integer> res = new ArrayList<>();
-        final int increment = hashRangeSize / (validationPointCount + 1);
-        for (int i = 0; i < validationPointCount; i++) {
-            res.add(Math.max(i * increment, hashRangeSize - 1));
+    private List<Integer> pointsToTest(int count, Range range) {
+        List<Integer> points = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            points.add(range.getStart() + (int) ((long) i * (range.size() - 1) / (count - 1)));
         }
-        return res;
+        assertThat(points).doesNotHaveDuplicates();
+        return points;
     }
 
     @Test(enabled = false)
