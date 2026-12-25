@@ -51,6 +51,7 @@ import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTestCase {
@@ -406,6 +407,86 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
             ledger.close();
         } finally {
             metadataGate.complete(null);
+            gatedFactory.shutdown();
+        }
+    }
+
+    @DataProvider
+    public Object[][] metadataFallbackSucceeds() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "metadataFallbackSucceeds")
+    public void testCloseWaitsForMetadataFallbackAfterLedgerWriteFailure(boolean fallbackSucceeds) throws Exception {
+        String ledgerName = "close-during-cursor-metadata-fallback-after-write-failure-" + fallbackSucceeds;
+        String cursorName = "cursor";
+        String cursorPath = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        // The fallback write commits or fails right away, but its response is held.
+        CompletableFuture<Void> responseGate = new CompletableFuture<>();
+        CountDownLatch metadataWriteFinished = new CountDownLatch(1);
+        AtomicBoolean interceptNextCursorPut = new AtomicBoolean();
+        FaultInjectionMetadataStore gatedStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (!interceptNextCursorPut.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> expectedVersion = invocation.getArgument(2);
+            Set<Option> options = invocation.getArgument(3);
+            CompletableFuture<Stat> write = fallbackSucceeds
+                    ? metadataStore.put(cursorPath, value, expectedVersion, options)
+                    : CompletableFuture.failedFuture(new MetadataStoreException("injected cursor metadata failure"));
+            return write.handle((stat, error) -> {
+                metadataWriteFinished.countDown();
+                return responseGate.thenCompose(__ -> write);
+            }).thenCompose(response -> response);
+        }).when(gatedStore).put(eq(cursorPath), any(byte[].class), any(),
+                org.mockito.ArgumentMatchers.<Set<Option>>any());
+
+        ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(gatedStore, bkc);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) gatedFactory.open(ledgerName, defaultConfig());
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+            Position first = ledger.addEntry("first".getBytes());
+            Position second = ledger.addEntry("second".getBytes());
+            Position third = ledger.addEntry("third".getBytes());
+            Position fourth = ledger.addEntry("fourth".getBytes());
+            markDelete(cursor, first).get(10, TimeUnit.SECONDS);
+            Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.Open);
+
+            // Takes the only limiter permit, fails in the cursor ledger and falls back to the metadata store.
+            cursor.setThrottleMarkDelete(0.001);
+            interceptNextCursorPut.set(true);
+            bkc.addEntryFailAfter(0, BKException.Code.NoBookieAvailableException);
+            CompletableFuture<Void> fallbackMarkDelete = markDelete(cursor, second);
+            assertThat(metadataWriteFinished.await(10, TimeUnit.SECONDS)).isTrue();
+            // This acknowledgement is throttled: it is reported as successful, but only the close persists it.
+            delete(cursor, fourth).get(10, TimeUnit.SECONDS);
+
+            CompletableFuture<Void> closeFuture = close(cursor);
+            assertThat(completesWithinOneSecond(closeFuture))
+                    .as("close must wait for the metadata store write")
+                    .isFalse();
+            responseGate.complete(null);
+
+            closeFuture.get(10, TimeUnit.SECONDS);
+            assertThat(fallbackMarkDelete.handle((ignored, error) -> error == null).get(10, TimeUnit.SECONDS))
+                    .isEqualTo(fallbackSucceeds);
+            ledger.close();
+
+            ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+            ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor(cursorName);
+            List<Entry> entries = reopenedCursor.readEntries(10);
+            try {
+                assertThat(entries.stream().map(Entry::getPosition).toList())
+                        .as("the acknowledged entries must not be replayed after recovery")
+                        .containsExactly(third);
+            } finally {
+                entries.forEach(Entry::release);
+                reopenedLedger.close();
+            }
+        } finally {
+            responseGate.complete(null);
             gatedFactory.shutdown();
         }
     }
