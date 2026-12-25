@@ -246,7 +246,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private RateLimiter markDeleteLimiter;
     // The cursor is considered "dirty" when there are mark-delete updates that are only applied in memory,
-    // because of the rate limiting.
+    // because of the rate limiting, or property changes that no mark-delete has persisted yet.
     private volatile boolean isDirty = false;
 
     // Serializes activity transitions, including changes to the ledger's active-cursor registration.
@@ -838,6 +838,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     @Override
     public boolean putProperty(String key, Long value) {
         return updateProperties(properties -> {
+            if (properties != null && Objects.equals(properties.get(key), value)) {
+                return properties;
+            }
             Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
             newProperties.put(key, value);
             return newProperties;
@@ -861,6 +864,9 @@ public class ManagedCursorImpl implements ManagedCursor {
      * a read or a metadata ledger switch. Queued entries can carry their own properties or inherit them from
      * the cursor when flushed. A queued reset replaces the acknowledgment state, including its properties,
      * so leave its snapshot unchanged.
+     * <p>
+     * Only the memory is updated here. A change marks the cursor as dirty, so that the next flush persists it even if
+     * no acknowledgment follows.
      *
      * @param update returns the new properties for the given ones, or the given instance when nothing changes
      * @return false if the cursor has no mark-delete entry yet
@@ -870,7 +876,12 @@ public class ManagedCursorImpl implements ManagedCursor {
             if (lastMarkDeleteEntry == null) {
                 return false;
             }
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> withUpdatedProperties(last, update));
+            MarkDeleteEntry previous = LAST_MARK_DELETE_ENTRY_UPDATER.getAndUpdate(this,
+                    last -> withUpdatedProperties(last, update));
+            // Set the flag after publishing the entry because flush() clears the flag before reading the entry.
+            if (lastMarkDeleteEntry != previous) {
+                isDirty = true;
+            }
             if (!pendingMarkDeleteOps.isEmpty()) {
                 List<MarkDeleteEntry> queued = drainPendingMarkDeletes();
                 for (MarkDeleteEntry entry : queued) {
