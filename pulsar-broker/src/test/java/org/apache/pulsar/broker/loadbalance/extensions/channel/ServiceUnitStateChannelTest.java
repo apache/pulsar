@@ -986,7 +986,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         Set<NamespaceBundle> ownedWhileLost;
         MetadataStoreSessionEventsForTest.send(store, SessionLost);
         try {
-            Awaitility.await().until(() -> view.entrySet().isEmpty());
+            Awaitility.await().until(() -> view.get(bundle1) == null && view.get(bundle2) == null);
             ownedWhileLost = Set.copyOf(channel1.getOwnedServiceUnits());
             // A deleted entry will not be seen again when the view refills.
             getTableView(channel2).delete(bundle3).get(10, TimeUnit.SECONDS);
