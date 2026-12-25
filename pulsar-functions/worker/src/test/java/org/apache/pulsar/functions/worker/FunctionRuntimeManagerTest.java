@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.worker;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
@@ -75,14 +76,20 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.functions.WorkerInfo;
+import org.apache.pulsar.common.policies.data.FunctionInstanceStatsImpl;
+import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
+import org.apache.pulsar.common.policies.data.WorkerFunctionInstanceStats;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.instance.AuthenticationConfig;
 import org.apache.pulsar.functions.proto.Assignment;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.FunctionState;
 import org.apache.pulsar.functions.proto.Instance;
+import org.apache.pulsar.functions.proto.MetricsData;
 import org.apache.pulsar.functions.runtime.RuntimeFactory;
+import org.apache.pulsar.functions.runtime.RuntimeSpawner;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntime;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntimeFactory;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntimeFactoryConfig;
@@ -91,6 +98,8 @@ import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
 import org.apache.pulsar.functions.secretsproviderconfigurator.SecretsProviderConfigurator;
 import org.apache.pulsar.functions.utils.FunctionCommon;
+import org.apache.pulsar.functions.worker.rest.api.WorkerImpl;
+import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedConstruction;
@@ -964,6 +973,54 @@ public class FunctionRuntimeManagerTest {
 
             // verify no errors occurred
             verify(errorNotifier, times(0)).triggerError(any());
+        }
+    }
+
+    @Test
+    public void testUnavailableKubernetesInstanceStats() throws Exception {
+        WorkerConfig config = new WorkerConfig().setWorkerId("worker-1")
+                .setFunctionRuntimeFactoryClassName(KubernetesRuntimeFactory.class.getName());
+        PulsarWorkerService worker = mock(PulsarWorkerService.class);
+        when(worker.isInitialized()).thenReturn(true);
+        when(worker.getWorkerConfig()).thenReturn(config);
+        KubernetesRuntimeFactory factory = mock(KubernetesRuntimeFactory.class);
+        when(factory.externallyManaged()).thenReturn(true);
+        KubernetesRuntime runtime = mock(KubernetesRuntime.class);
+        RuntimeSpawner spawner = mock(RuntimeSpawner.class);
+        when(spawner.getRuntime()).thenReturn(runtime);
+        when(spawner.getRuntimeFactory()).thenReturn(factory);
+        var unavailable = CompletableFuture.<MetricsData>failedFuture(new RuntimeException("unavailable"));
+        when(runtime.getMetrics(0)).thenReturn(unavailable);
+        when(runtime.getMetrics(1)).thenReturn(
+                CompletableFuture.completedFuture(new MetricsData().setReceivedTotal(7)));
+
+        try (MockedStatic<RuntimeFactory> factories = Mockito.mockStatic(RuntimeFactory.class)) {
+            factories.when(() -> RuntimeFactory.getFuntionRuntimeFactory(anyString())).thenReturn(factory);
+            @Cleanup
+            FunctionRuntimeManager manager = new FunctionRuntimeManager(config, worker, null, null, null, null,
+                    null, null, null);
+            when(worker.getFunctionRuntimeManager()).thenReturn(manager);
+            FunctionMetaData function = createFunctionMetaData("tenant", "ns", "fn");
+            function.getFunctionDetails().setParallelism(2);
+            Assignment assignment = createAssignment(config.getWorkerId(), function, -1);
+            manager.setAssignment(assignment);
+            manager.functionRuntimeInfos.put(FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()),
+                    new FunctionRuntimeInfo().setFunctionInstance(assignment.getInstance()).setRuntimeSpawner(spawner));
+
+            SoftAssertions softly = new SoftAssertions();
+            softly.assertThat(catchThrowable(() -> manager.getFunctionInstanceStats("tenant", "ns", "fn", 0, null)))
+                    .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+            FunctionStatsImpl stats = manager.getFunctionStats("tenant", "ns", "fn", null);
+            softly.assertThat(stats.getInstances()).extracting(FunctionInstanceStatsImpl::getInstanceId)
+                    .containsExactly(1);
+            softly.assertThat(stats.getReceivedTotal()).isEqualTo(7);
+            softly.assertThat(new WorkerImpl(() -> worker).getFunctionsMetrics(null))
+                    .extracting(WorkerFunctionInstanceStats::getName).containsExactly("tenant/ns/fn:1");
+
+            when(runtime.getMetrics(1)).thenReturn(unavailable);
+            softly.assertThat(catchThrowable(() -> manager.getFunctionStats("tenant", "ns", "fn", null)))
+                    .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+            softly.assertAll();
         }
     }
 
