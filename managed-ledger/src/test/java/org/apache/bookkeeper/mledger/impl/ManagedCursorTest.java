@@ -4584,6 +4584,57 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 "stack depth grew from " + firstDepth.get() + " to " + maxDepth.get() + " across batches");
     }
 
+    @Test(timeOut = 30000)
+    public void testScanWithLostLastEntry() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setAutoSkipNonRecoverableData(true);
+        @Cleanup ManagedLedger ledger = factory.open("scan-lost-last-entry", config);
+        // Write before opening the cursor so the reads go to BookKeeper.
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(new byte[1]));
+        }
+        @Cleanup ManagedCursor cursor = ledger.newNonDurableCursor(PositionFactory.EARLIEST);
+        bkc.setReadHandleInterceptor((ledgerId, first, last, entries) -> {
+            if (last == positions.getLast().getEntryId()) {
+                entries.close();
+                return CompletableFuture.failedFuture(new BKException.BKNoSuchEntryException());
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+
+        List<Position> seen = new ArrayList<>();
+        var outcome = cursor.scan(Optional.empty(), entry -> seen.add(entry.getPosition()),
+                2, Long.MAX_VALUE, Long.MAX_VALUE);
+        assertThat(outcome.get(10, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(seen).containsExactlyElementsOf(positions.subList(0, 4));
+    }
+
+    @Test(timeOut = 30000)
+    public void testScanResumesAfterLostEntriesBeforeMarkDelete() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setAutoSkipNonRecoverableData(true);
+        @Cleanup ManagedLedger ledger = factory.open("scan-lost-before-mark-delete", config);
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            positions.add(ledger.addEntry(new byte[1]));
+        }
+        @Cleanup ManagedCursor cursor = ledger.newNonDurableCursor(positions.getLast());
+        bkc.setReadHandleInterceptor((ledgerId, first, last, entries) -> {
+            if (first == 0 && last == 1) {
+                entries.close();
+                return CompletableFuture.failedFuture(new BKException.BKNoSuchEntryException());
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+
+        List<Position> seen = new ArrayList<>();
+        var outcome = cursor.scan(Optional.of(positions.getFirst()), entry -> seen.add(entry.getPosition()),
+                2, Long.MAX_VALUE, Long.MAX_VALUE);
+        assertThat(outcome.get(10, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(seen).containsExactlyElementsOf(positions.subList(2, 10));
+    }
+
     @Test(dataProvider = "testScanValues", timeOut = 30000)
     void testScan(int numEntries, int batchSize) throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger_scan_" + numEntries
