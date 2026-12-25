@@ -94,6 +94,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.ServiceUnitId;
@@ -824,33 +825,75 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                                     log.error(msg);
                                     return FutureUtil.failedFuture(new IllegalStateException(msg));
                                 }
-
-                                return getOwnershipAsync(Optional.empty(), bundle)
-                                        .thenCompose(brokerOpt -> {
-                                            if (brokerOpt.isEmpty()) {
-                                                String msg = String.format(
-                                                        "Namespace bundle: %s is not owned by any broker.",
-                                                        bundle);
-                                                log.warn(msg);
-                                                throw new IllegalStateException(msg);
-                                            }
-                                            String sourceBroker = brokerOpt.get();
-                                            SplitDecision splitDecision = new SplitDecision();
-                                            List<NamespaceBundle> splitBundles = splitBundlesPair.getRight();
-                                            Map<String, Optional<String>> splitServiceUnitToDestBroker =
-                                                    new HashMap<>();
-                                            splitBundles.forEach(splitBundle -> splitServiceUnitToDestBroker
-                                                    .put(splitBundle.getBundleRange(), Optional.empty()));
-                                            splitDecision.setSplit(
-                                                    new Split(bundle.toString(), sourceBroker,
-                                                            splitServiceUnitToDestBroker));
-                                            splitDecision.setLabel(Success);
-                                            splitDecision.setReason(Admin);
-                                            return splitAsync(splitDecision,
-                                                    conf.getNamespaceBundleUnloadingTimeoutMs(),
-                                                    TimeUnit.MILLISECONDS);
-                                        });
+                                // A Split has exactly two children, so split off one child at a time.
+                                List<NamespaceBundle> splitBundles = splitBundlesPair.getRight();
+                                CompletableFuture<Void> future = CompletableFuture.completedFuture(null);
+                                for (int i = 0; i < splitBundles.size() - 1; i++) {
+                                    List<NamespaceBundle> children = splitBundles.subList(i, splitBundles.size());
+                                    future = future.thenCompose(__ -> splitOffAsync(children));
+                                }
+                                if (splitBundles.size() > 2) {
+                                    // The wait for a split also ends when a concurrent split wins, and the next
+                                    // split then finds no owner for its bundle. Check the last split the same way.
+                                    // A request with one boundary is left as it was.
+                                    NamespaceBundle lastChild = splitBundles.get(splitBundles.size() - 1);
+                                    future = future.thenCompose(__ -> getOwnerOrFailAsync(lastChild))
+                                            .thenApply(__ -> null);
+                                }
+                                return future;
                             });
+                });
+    }
+
+    private CompletableFuture<Void> splitOffAsync(List<NamespaceBundle> children) {
+        NamespaceBundle child = children.get(0);
+        CompletableFuture<Split> future = getSplitAsync(child, children.get(children.size() - 1))
+                // If another split made this cut already, the lookup fails and there is nothing to split.
+                .exceptionallyCompose(ex -> getOwnershipAsync(Optional.empty(), child)
+                        .handle((owner, childEx) -> {
+                            if (childEx != null || owner.isEmpty()) {
+                                throw FutureUtil.wrapToCompletionException(ex);
+                            }
+                            return null;
+                        }));
+        // If another split made a later requested cut, the bundle to split ends there.
+        for (NamespaceBundle laterChild : children.subList(1, children.size() - 1)) {
+            future = future.exceptionallyCompose(ex -> getSplitAsync(child, laterChild)
+                    .exceptionallyCompose(__ -> FutureUtil.failedFuture(ex)));
+        }
+        return future.thenCompose(split -> {
+            if (split == null) {
+                return CompletableFuture.completedFuture(null);
+            }
+            SplitDecision splitDecision = new SplitDecision();
+            splitDecision.setSplit(split);
+            splitDecision.setLabel(Success);
+            splitDecision.setReason(Admin);
+            return splitAsync(splitDecision, conf.getNamespaceBundleUnloadingTimeoutMs(), TimeUnit.MILLISECONDS);
+        });
+    }
+
+    private CompletableFuture<Split> getSplitAsync(NamespaceBundle child, NamespaceBundle lastChild) {
+        NamespaceBundleFactory bundleFactory = pulsar.getNamespaceService().getNamespaceBundleFactory();
+        Long upperEndpoint = lastChild.getKeyRange().upperEndpoint();
+        NamespaceBundle parent = bundleFactory.getBundle(child.getNamespaceObject(),
+                NamespaceBundleFactory.getRange(child.getKeyRange().lowerEndpoint(), upperEndpoint));
+        NamespaceBundle rest = bundleFactory.getBundle(child.getNamespaceObject(),
+                NamespaceBundleFactory.getRange(child.getKeyRange().upperEndpoint(), upperEndpoint));
+        return getOwnerOrFailAsync(parent).thenApply(sourceBroker -> new Split(parent.toString(), sourceBroker,
+                Map.of(child.getBundleRange(), Optional.empty(), rest.getBundleRange(), Optional.empty())));
+    }
+
+    @VisibleForTesting
+    CompletableFuture<String> getOwnerOrFailAsync(NamespaceBundle bundle) {
+        return getOwnershipAsync(Optional.empty(), bundle)
+                .thenApply(brokerOpt -> {
+                    if (brokerOpt.isEmpty()) {
+                        String msg = String.format("Namespace bundle: %s is not owned by any broker.", bundle);
+                        log.warn(msg);
+                        throw new IllegalStateException(msg);
+                    }
+                    return brokerOpt.get();
                 });
     }
 
