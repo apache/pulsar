@@ -5662,13 +5662,21 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @VisibleForTesting
     CompletableFuture<Void> asyncDeleteLedger(long ledgerId, long retry) {
+        if (!ownsLedgerData()) {
+            log.debug().attr("ledgerId", ledgerId).log("Skipping deletion of ledger not owned by this managed ledger");
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         asyncDeleteLedgerWithRetry(future, ledgerId, retry);
         return future;
     }
 
+    /**
+     * Deletes a ledger without checking {@link #ownsLedgerData()}. The caller must make sure that the ledger doesn't
+     * belong to another managed ledger.
+     */
     private void asyncDeleteLedgerWithRetry(CompletableFuture<Void> future, long ledgerId, long retry) {
-        asyncDeleteLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
+        asyncDeleteOwnedLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
             if (isNoSuchLedgerExistsException(rc)) {
                 log.warn().attr("ledgerId", ledgerId).log("Ledger was already deleted");
                 future.complete(null);
@@ -5695,7 +5703,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Delete a ledger asynchronously, applying a concurrency limit if configured.
+     * Delete a ledger asynchronously, applying a concurrency limit if configured. Reports success without deleting the
+     * ledger if this managed ledger doesn't own the ledgers it lists.
      * @param ledgerId
      * @param cb
      * @param ctx
@@ -5708,6 +5717,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             cb.deleteComplete(BKException.Code.OK, ctx);
             return;
         }
+        asyncDeleteOwnedLedgerWithConcurrencyLimit(ledgerId, cb, ctx);
+    }
+
+    private void asyncDeleteOwnedLedgerWithConcurrencyLimit(long ledgerId, AsyncCallback.DeleteCallback cb,
+                                                            Object ctx) {
         if (deleteLedgerSemaphore != null) {
             AsyncCallback.DeleteCallback cbWrapper = (rc, ctx1) -> {
                 deleteLedgerSemaphore.release();
@@ -7083,7 +7097,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 if (rc == BKException.Code.OK) {
                     log.warn().attr("ledgerId", lh.getId()).log("Ledger creation timed-out, deleting ledger");
-                    asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
+                    // The ledger was just created for this managed ledger or one of its cursors, and nothing references
+                    // it. Delete it even if this managed ledger doesn't own the ledgers it lists.
+                    asyncDeleteLedgerWithRetry(new CompletableFuture<>(), lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
                 }
                 return true;
             }
