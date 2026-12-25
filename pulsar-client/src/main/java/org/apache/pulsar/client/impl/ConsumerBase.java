@@ -700,7 +700,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
         if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive subscription"));
+                    "Cumulative retries require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use reconsumeLater() for individual messages."));
         }
         return doReconsumeLater(message, AckType.Cumulative, customProperties, delayTime, unit);
     }
@@ -747,7 +748,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
         if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive/non-failover subscription"));
+                    "Cumulative acknowledgments require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use acknowledge() for individual messages."));
         }
 
         TransactionImpl txnImpl = null;

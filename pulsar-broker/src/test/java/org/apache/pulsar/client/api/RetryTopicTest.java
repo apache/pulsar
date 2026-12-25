@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -293,10 +294,12 @@ public class RetryTopicTest extends SharedPulsarBaseTest {
         assertEquals(retried.getProperty("custom_key"), "custom_value");
 
         // The retry topic uses a Shared subscription even when the original topic is Exclusive.
-        assertThrows(PulsarClientException.InvalidConfigurationException.class,
-                () -> consumer.acknowledgeCumulative(retried));
-        assertThrows(PulsarClientException.InvalidConfigurationException.class,
-                () -> consumer.reconsumeLaterCumulative(retried, 1, TimeUnit.SECONDS));
+        assertThatThrownBy(() -> consumer.acknowledgeCumulative(retried))
+                .isInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .hasMessageContaining("Retry letter topics use Shared").hasMessageContaining("acknowledge()");
+        assertThatThrownBy(() -> consumer.reconsumeLaterCumulative(retried, 1, TimeUnit.SECONDS))
+                .isInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .hasMessageContaining("Retry letter topics use Shared").hasMessageContaining("reconsumeLater()");
         assertEquals(admin.topics().getStats(retried.getTopicName()).getMsgInCounter(), 1L);
     }
 
