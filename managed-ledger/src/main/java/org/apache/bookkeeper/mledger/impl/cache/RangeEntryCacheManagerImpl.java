@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -36,17 +37,26 @@ import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryMBeanImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.ReadOnlyManagedLedgerImpl;
 import org.apache.commons.lang3.tuple.Pair;
 
 @CustomLog
 @SuppressWarnings("checkstyle:javadoctype")
 public class RangeEntryCacheManagerImpl implements EntryCacheManager {
 
+    @Getter
+    @Setter
+    private volatile boolean markSharedPublishEntries;
+
+    public void clearSharedPublishEntries() {
+        caches.values().forEach(RangeEntryCacheImpl::clearSharedPublishEntries);
+    }
+
     private volatile long maxSize;
     private volatile long evictionTriggerThreshold;
     private volatile double cacheEvictionWatermark;
     private final AtomicLong currentSize = new AtomicLong(0);
-    private final ConcurrentMap<String, EntryCache> caches = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, RangeEntryCacheImpl> caches = new ConcurrentHashMap<>();
     private final RangeCacheRemovalQueue rangeCacheRemovalQueue;
     private final RangeEntryCacheManagerEvictionHandler evictionHandler;
 
@@ -87,6 +97,13 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
         if (maxSize == 0) {
             // Cache is disabled
             return new EntryCacheDisabled((ManagedLedgerImpl) ml, inflightReadsLimiter);
+        }
+
+        if (ml instanceof ReadOnlyManagedLedgerImpl readOnlyLedger) {
+            // The factory tracks the lifetime of writable ledgers by name. Independent readers can close
+            // while another ledger with the same name is still open, so they keep their own read state.
+            return RangeEntryCacheImpl.forReadOnlyLedger(this, readOnlyLedger, rangeCacheRemovalQueue,
+                    entryLengthFunction);
         }
 
         RangeEntryCacheImpl newEntryCache =
@@ -167,16 +184,23 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     }
 
     private void triggerEvictionToMakeSpace(CompletableFuture<Void> evictionCompletionFuture) {
-        mlFactory.getCacheEvictionExecutor().execute(() -> {
-            try {
-                // Trigger a new cache eviction cycle to bring the used memory below the cacheEvictionWatermark
-                // percentage limit
-                doEvictToWatermarkWhenOverThreshold();
-            } finally {
-                evictionCompletionFuture.complete(null);
-                evictionInProgress.set(null);
-            }
-        });
+        try {
+            mlFactory.getCacheEvictionExecutor().execute(() -> {
+                try {
+                    // Trigger a new cache eviction cycle to bring the used memory below the cacheEvictionWatermark
+                    // percentage limit
+                    doEvictToWatermarkWhenOverThreshold();
+                } finally {
+                    evictionCompletionFuture.complete(null);
+                    evictionInProgress.set(null);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // The factory is shutting down and clears the cache. The insert that asked for the eviction must not
+            // fail: it runs in the completion of an add, which would lose its callback
+            evictionCompletionFuture.complete(null);
+            evictionInProgress.set(null);
+        }
     }
 
     private void doEvictToWatermarkWhenOverThreshold() {

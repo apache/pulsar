@@ -29,10 +29,12 @@ import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.OpenClientHandles;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.schema.SchemaStorage;
 import org.awaitility.Awaitility;
 import org.testng.ITestResult;
@@ -128,14 +130,32 @@ public abstract class SharedPulsarBaseTest {
      * Looks up a topic by name, optionally creating it if it doesn't exist.
      */
     protected CompletableFuture<Optional<Topic>> getTopic(String topic, boolean createIfMissing) {
-        return pulsar.getBrokerService().getTopic(topic, createIfMissing);
+        return acquireBundleOwnership(topic)
+                .thenCompose(__ -> pulsar.getBrokerService().getTopic(topic, createIfMissing));
     }
 
     /**
      * Returns the topic if it exists in the broker, loading it from storage if necessary.
      */
     protected CompletableFuture<Optional<Topic>> getTopicIfExists(String topic) {
-        return pulsar.getBrokerService().getTopicIfExists(topic);
+        return acquireBundleOwnership(topic)
+                .thenCompose(__ -> pulsar.getBrokerService().getTopicIfExists(topic));
+    }
+
+    /**
+     * Makes the broker own the topic's bundle, as the lookup of a client does before it loads a topic: the broker
+     * rejects the load of a topic whose bundle it does not own. A failed lookup is ignored, so the load reports the
+     * error.
+     */
+    private CompletableFuture<Void> acquireBundleOwnership(String topic) {
+        CompletableFuture<?> lookup;
+        try {
+            lookup = pulsar.getNamespaceService().getBrokerServiceUrlAsync(TopicName.get(topic),
+                    LookupOptions.builder().build());
+        } catch (RuntimeException e) {
+            lookup = CompletableFuture.completedFuture(null);
+        }
+        return lookup.handle((__, ___) -> null);
     }
 
     /**

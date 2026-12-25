@@ -55,6 +55,12 @@ configurations.matching { it.name.startsWith("test") }.configureEach {
     )
 }
 
+// Hadoop depends on the unmaintained com.jcraft:jsch; replace it everywhere with its maintained fork
+// com.github.mwiede:jsch (declared below), which keeps the com.jcraft.jsch package.
+configurations.configureEach {
+    exclude(group = "com.jcraft", module = "jsch")
+}
+
 dependencies {
     implementation(libs.slog)
     compileOnly(project(":managed-ledger"))
@@ -67,6 +73,8 @@ dependencies {
         exclude(group = "org.bouncycastle", module = "bcprov-jdk15on")
         exclude(group = "io.netty")
     }
+    // Hadoop's SFTP filesystem uses the com.jcraft.jsch API
+    implementation(libs.jsch)
     implementation(libs.bcprov.jdk18on)
     implementation(libs.hadoop.hdfs.client) {
         exclude(group = "org.apache.avro", module = "avro")

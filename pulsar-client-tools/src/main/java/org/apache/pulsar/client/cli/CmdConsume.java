@@ -280,87 +280,75 @@ public class CmdConsume extends AbstractCmdConsume {
         consumeClient.setMaxTextMessageSize(64 * 1024);
         ClientUpgradeRequest consumeRequest = new ClientUpgradeRequest(consumerUri);
         try {
-            if (authentication != null) {
-                authentication.start();
-                AuthenticationDataProvider authData = authentication.getAuthData(consumerUri.getHost());
-                if (authData.hasDataForHttp()) {
-                    for (Map.Entry<String, String> kv : authData.getHttpHeaders()) {
-                        consumeRequest.setHeader(kv.getKey(), kv.getValue());
+            try {
+                if (authentication != null) {
+                    authentication.start();
+                    AuthenticationDataProvider authData = authentication.getAuthData(consumerUri.getHost());
+                    if (authData.hasDataForHttp()) {
+                        for (Map.Entry<String, String> kv : authData.getHttpHeaders()) {
+                            consumeRequest.setHeader(kv.getKey(), kv.getValue());
+                        }
                     }
                 }
-            }
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                LOG.error("Authentication plugin error: " + e.getMessage());
-            }
-            return -1;
-        }
-        CompletableFuture<Void> connected = new CompletableFuture<>();
-        ConsumerSocket consumerSocket = new ConsumerSocket(connected);
-        try {
-            consumeClient.start();
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                LOG.error("Failed to start websocket-client", e);
-            }
-            return -1;
-        }
-
-        try {
-            LOG.info("Trying to create websocket session..{}", consumerUri);
-            consumeClient.connect(consumerSocket, consumeRequest);
-            connected.get();
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                LOG.error("Failed to create web-socket session", e);
-            }
-            return -1;
-        }
-
-        try {
-            RateLimiter limiter = (this.consumeRate > 0) ? RateLimiter.create(this.consumeRate) : null;
-            while (this.numMessagesToConsume == 0 || numMessagesConsumed < this.numMessagesToConsume) {
-                if (limiter != null) {
-                    limiter.acquire();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Authentication plugin error: " + e.getMessage());
                 }
-                String msg = consumerSocket.receive(5, TimeUnit.SECONDS);
-                if (msg == null) {
-                    LOG.debug("No message to consume after waiting for 5 seconds.");
-                } else {
-                    try {
-                        String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
-                        System.out.println(output); // print decode
-                    } catch (Exception e) {
-                        System.out.println(msg);
+                return -1;
+            }
+            CompletableFuture<Void> connected = new CompletableFuture<>();
+            ConsumerSocket consumerSocket = new ConsumerSocket(connected);
+            try {
+                consumeClient.start();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Failed to start websocket-client", e);
+                }
+                return -1;
+            }
+
+            try {
+                LOG.info("Trying to create websocket session..{}", consumerUri);
+                consumeClient.connect(consumerSocket, consumeRequest);
+                connected.get();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Failed to create web-socket session", e);
+                }
+                return -1;
+            }
+
+            try {
+                RateLimiter limiter = (this.consumeRate > 0) ? RateLimiter.create(this.consumeRate) : null;
+                while (this.numMessagesToConsume == 0 || numMessagesConsumed < this.numMessagesToConsume) {
+                    if (limiter != null) {
+                        limiter.acquire();
                     }
-                    numMessagesConsumed += 1;
+                    String msg = consumerSocket.receive(5, TimeUnit.SECONDS);
+                    if (msg == null) {
+                        LOG.debug("No message to consume after waiting for 5 seconds.");
+                    } else {
+                        try {
+                            String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
+                            System.out.println(output); // print decode
+                        } catch (Exception e) {
+                            System.out.println(msg);
+                        }
+                        numMessagesConsumed += 1;
+                    }
                 }
+                consumerSocket.awaitClose(2, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Error while consuming messages");
+                    LOG.error(e.getMessage(), e);
+                }
+                returnCode = -1;
+            } finally {
+                LOG.info("{} messages successfully consumed", numMessagesConsumed);
             }
-            consumerSocket.awaitClose(2, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                LOG.error("Error while consuming messages");
-                LOG.error(e.getMessage(), e);
-            }
-            returnCode = -1;
         } finally {
-            LOG.info("{} messages successfully consumed", numMessagesConsumed);
-        }
-
-
-        try {
-            consumeClient.stop();
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                LOG.error("Failed to stop websocket-client", e);
-            }
-        }
-        try {
-            httpClient.stop();
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                LOG.error("Failed to stop http-client", e);
-            }
+            stopWebSocketClients(consumeClient, httpClient, (msg, e) -> LOG.error(msg, e));
         }
         return returnCode;
     }

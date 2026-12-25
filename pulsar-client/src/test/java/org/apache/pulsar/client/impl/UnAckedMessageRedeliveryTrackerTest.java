@@ -337,6 +337,35 @@ public class UnAckedMessageRedeliveryTrackerTest {
         }
     }
 
+    /**
+     * The tracker holds a message id from {@code add} until {@code remove}, also while the timed out message waits
+     * out its backoff.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testContainsMessageUntilItIsRemoved() throws Exception {
+        ManualTimer timer = new ManualTimer();
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.timer()).thenReturn(timer.timer);
+        when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
+        ConsumerBase<byte[]> consumer = mock(ConsumerBase.class);
+        ConsumerConfigurationData<byte[]> conf = configuration();
+        conf.setAckTimeoutRedeliveryBackoff(redeliveryCount -> TimeUnit.MINUTES.toMillis(10));
+
+        try (UnAckedMessageRedeliveryTracker tracker = new UnAckedMessageRedeliveryTracker(client, consumer, conf)) {
+            MessageId messageId = new MessageIdImpl(1, 1, -1);
+            assertThat(tracker.contains(messageId)).as("before the message is tracked").isFalse();
+            tracker.add(messageId);
+            assertThat(tracker.contains(messageId)).as("while the ack timeout of the message runs").isTrue();
+            // ceil(1000 / 1000) + 1 time partitions: the message times out at the 2nd tick after it is tracked
+            timer.runTick();
+            timer.runTick();
+            assertThat(tracker.contains(messageId)).as("while the message waits out its backoff").isTrue();
+            tracker.remove(messageId);
+            assertThat(tracker.contains(messageId)).as("after the message is removed").isFalse();
+        }
+    }
+
     private static ConsumerConfigurationData<byte[]> configuration() {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("test-subscription");

@@ -26,12 +26,14 @@ import io.netty.buffer.AdaptiveByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufAllocatorMetric;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocatorMetric;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.util.ResourceLeakDetector;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -155,6 +157,36 @@ public class PulsarByteBufAllocatorTest {
     }
 
     @Test
+    public void requestPoolCountsLiveAllocationsIncludingRetainedViewsAndHugeBuffers() {
+        var pool = PulsarByteBufAllocator.createRequestPool();
+        var backend = pool.backend();
+        var metric = backend.metric();
+        assertThat(metric.smallCacheSize()).isEqualTo(PooledByteBufAllocator.defaultSmallCacheSize() / 2);
+        assertThat(metric.normalCacheSize()).isEqualTo(PooledByteBufAllocator.defaultNormalCacheSize() / 2);
+        assertThat(metric.chunkSize()).isEqualTo(PooledByteBufAllocator.DEFAULT.metric().chunkSize());
+        assertThat(metric.numDirectArenas()).isEqualTo(PooledByteBufAllocator.defaultNumDirectArena());
+        ByteBuf root = pool.allocator().ioBuffer(1 << 20);
+        ByteBuf small = root.retainedSlice(0, 8192);
+        root.release();
+        long baseline = backend.pinnedDirectMemory();
+        try {
+            assertThat(baseline).isGreaterThanOrEqualTo(1L << 20);
+            int hugeSize = metric.chunkSize() + 1;
+            ByteBuf huge = pool.allocator().directBuffer(hugeSize);
+            try {
+                assertThat(backend.pinnedDirectMemory()).isGreaterThanOrEqualTo(baseline + hugeSize);
+                assertThat(metric.usedDirectMemory()).isGreaterThanOrEqualTo(backend.pinnedDirectMemory());
+            } finally {
+                huge.release();
+            }
+            assertThat(backend.pinnedDirectMemory()).isEqualTo(baseline);
+        } finally {
+            small.release();
+        }
+        assertThat(backend.pinnedDirectMemory()).isZero();
+    }
+
+    @Test
     public void testConcurrentRegistration() throws Exception {
         AllocatorRegistry registry = new AllocatorRegistry(key -> null);
         var executor = Executors.newFixedThreadPool(8);
@@ -215,6 +247,84 @@ public class PulsarByteBufAllocatorTest {
             assertThatThrownBy(() -> defaultAllocator.directBuffer(128)).isSameAs(failure);
             shutdown.verify(ShutdownUtil::triggerImmediateForcefulShutdown);
             assertThat(mocked.constructed()).hasSize(2);
+        }
+    }
+
+    @Test
+    public void testNotifyOutOfMemoryCallsRegisteredListeners() {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        OutOfMemoryError failure = new OutOfMemoryError("test buffer growth failure");
+
+        PulsarByteBufAllocator.notifyOutOfMemory(failure);
+
+        assertThat(notified).as("errors that the OOM listener received").containsExactly(failure);
+    }
+
+    @Test
+    public void testNotifyOutOfMemorySkipsErrorThatAnAllocatorReported() {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        Properties properties = new Properties();
+        properties.setProperty("pulsar.allocator.type", "adaptive");
+        OutOfMemoryError allocationFailure = new OutOfMemoryError("test allocation failure");
+        OutOfMemoryError growthFailure = new OutOfMemoryError("test buffer growth failure");
+        try (MockedConstruction<AdaptiveByteBufAllocator> mocked = Mockito.mockConstruction(
+                AdaptiveByteBufAllocator.class, (allocator, context) -> Mockito.when(
+                        allocator.directBuffer(Mockito.anyInt(), Mockito.anyInt())).thenThrow(allocationFailure))) {
+            AllocatorRegistry registry = new AllocatorRegistry(properties::getProperty);
+            ByteBufAllocator allocator = registry.getOrCreate(DEFAULT_ALLOCATOR_NAME);
+            assertThatThrownBy(() -> allocator.directBuffer(128)).isSameAs(allocationFailure);
+
+            registry.notifyOutOfMemory(allocationFailure);
+
+            assertThat(notified).as("errors that the OOM listener received for the failed allocation")
+                    .containsExactly(allocationFailure);
+
+            registry.notifyOutOfMemory(growthFailure);
+
+            assertThat(notified).as("errors that the OOM listener received after the failed buffer growth")
+                    .containsExactly(allocationFailure, growthFailure);
+        }
+    }
+
+    @DataProvider
+    public Object[][] exitOnOutOfMemorySettings() {
+        return new Object[][]{
+                {null, null, false},
+                {"true", null, true},
+                {"true", "false", false},
+                {"false", "true", true}
+        };
+    }
+
+    @Test(dataProvider = "exitOnOutOfMemorySettings")
+    public void testNotifyOutOfMemoryExitsLikeDefaultAllocator(String globalExit, String defaultExit,
+                                                                boolean expectedExit) {
+        Properties properties = new Properties();
+        if (globalExit != null) {
+            properties.setProperty("pulsar.allocator.exit_on_oom", globalExit);
+        }
+        if (defaultExit != null) {
+            properties.setProperty("pulsar.allocator.default.exit_on_oom", defaultExit);
+        }
+        String ignoredCacheExit = String.valueOf(!expectedExit);
+        properties.setProperty("pulsar.allocator.ml-cache.exit_on_oom", ignoredCacheExit);
+        // Like the listener of the broker with skipBrokerShutdownOnOOM=true, this listener does not end the process
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        OutOfMemoryError failure = new OutOfMemoryError("test buffer growth failure");
+        try (MockedStatic<ShutdownUtil> shutdown = Mockito.mockStatic(ShutdownUtil.class)) {
+            AllocatorRegistry registry = new AllocatorRegistry(properties::getProperty);
+
+            registry.notifyOutOfMemory(failure);
+
+            assertThat(notified).as("errors that the OOM listener received").containsExactly(failure);
+            if (expectedExit) {
+                shutdown.verify(ShutdownUtil::triggerImmediateForcefulShutdown);
+            } else {
+                shutdown.verifyNoInteractions();
+            }
         }
     }
 

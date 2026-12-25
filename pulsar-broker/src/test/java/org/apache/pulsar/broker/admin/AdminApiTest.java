@@ -289,6 +289,10 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         if (!nothingElseChanged) {
             return false;
         }
+        // The deletions block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService namespaceDeletionExecutor = Executors.newCachedThreadPool();
         FutureUtil.waitForAll(namespaces.get().stream()
                 .map(namespace -> CompletableFuture.runAsync(() -> {
                     try {
@@ -296,7 +300,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
                     } catch (Exception e) {
                         throw new CompletionException(e);
                     }
-                }))
+                }, namespaceDeletionExecutor))
                 .toList())
                 .get();
         admin.namespaces().createNamespace("prop-xyz/ns1", Set.of("test"));

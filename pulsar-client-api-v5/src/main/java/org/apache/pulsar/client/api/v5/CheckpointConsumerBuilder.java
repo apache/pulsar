@@ -65,6 +65,10 @@ public interface CheckpointConsumerBuilder<T> {
      * <p>Use {@link Checkpoint#earliest()}, {@link Checkpoint#latest()}, or
      * {@link Checkpoint#fromByteArray} to create the appropriate starting position.
      *
+     * <p>{@link Checkpoint#latest()} is the end of each segment that exists when the consumer is
+     * created. A segment that a split or merge creates after that is read from its first message,
+     * like a segment absent from a restored checkpoint.
+     *
      * <p>Defaults to {@link Checkpoint#latest()} if not specified.
      *
      * @param checkpoint the checkpoint representing the desired start position
@@ -104,6 +108,10 @@ public interface CheckpointConsumerBuilder<T> {
      * run) it provides at create time. The group only affects how segments are
      * distributed across the live consumer set; once every member of the group goes
      * away, no broker-side state remains for it.
+     *
+     * <p>With a {@link Checkpoint#latest()} start, a segment that existed when the consumer was
+     * created and is moved to it by a rebalance starts from its latest message when it is attached,
+     * which can skip messages published meanwhile. A stored checkpoint resumes without that gap.
      *
      * @param group the consumer group name
      * @return this builder instance for chaining

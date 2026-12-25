@@ -50,6 +50,16 @@ public class KeyValueSchemaCompatibilityCheck implements SchemaCompatibilityChec
         );
     }
 
+    private static KeyValue<SchemaData, SchemaData> decodeOrThrowIncompatible(SchemaData schemaData)
+            throws IncompatibleSchemaException {
+        try {
+            return decodeKeyValueSchemaData(schemaData);
+        } catch (RuntimeException e) {
+            // e.g. an unknown sub-schema type, or sub-schema properties that are not a JSON object
+            throw new IncompatibleSchemaException(e);
+        }
+    }
+
     @Override
     public SchemaType getSchemaType() {
         return SchemaType.KEY_VALUE;
@@ -74,7 +84,7 @@ public class KeyValueSchemaCompatibilityCheck implements SchemaCompatibilityChec
         LinkedList<SchemaData> fromValueList = new LinkedList<>();
         Map<SchemaData, SchemaData> enclosingSchemas = new IdentityHashMap<>();
         KeyValue<SchemaData, SchemaData> fromKeyValue;
-        KeyValue<SchemaData, SchemaData> toKeyValue = decodeKeyValueSchemaData(to);
+        KeyValue<SchemaData, SchemaData> toKeyValue = decodeOrThrowIncompatible(to);
         SchemaType toKeyType = toKeyValue.getKey().getType();
         SchemaType toValueType = toKeyValue.getValue().getType();
 
@@ -82,7 +92,7 @@ public class KeyValueSchemaCompatibilityCheck implements SchemaCompatibilityChec
             if (schemaData.getType() != SchemaType.KEY_VALUE) {
                 throw new IncompatibleSchemaException("From schema is not a KEY_VALUE schema.");
             }
-            fromKeyValue = decodeKeyValueSchemaData(schemaData);
+            fromKeyValue = decodeOrThrowIncompatible(schemaData);
             if (fromKeyValue.getKey().getType() != toKeyType || fromKeyValue.getValue().getType() != toValueType) {
                 throw new IncompatibleSchemaException(
                         String.format("Key schemas or Value schemas are different schema type, "

@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import lombok.Data;
+import lombok.SneakyThrows;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
 import org.apache.pulsar.common.policies.data.DrainingHash;
 import org.apache.pulsar.common.util.DateFormatter;
@@ -31,7 +32,7 @@ import org.apache.pulsar.common.util.DateFormatter;
  */
 @Data
 @SuppressWarnings("deprecation") // Implements deprecated ConsumerStats fields for backward compatibility
-public class ConsumerStatsImpl implements ConsumerStats {
+public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
     /** the app id. */
     public String appId;
 
@@ -130,6 +131,13 @@ public class ConsumerStatsImpl implements ConsumerStats {
     /** Metadata (key/value strings) associated with this consumer. */
     public Map<String, String> metadata;
 
+    /** Return a shallow copy of the stats. Collection fields are shared until replaced. */
+    @Override
+    @SneakyThrows(CloneNotSupportedException.class)
+    public ConsumerStatsImpl clone() {
+        return (ConsumerStatsImpl) super.clone();
+    }
+
     public ConsumerStatsImpl add(ConsumerStatsImpl stats) {
         Objects.requireNonNull(stats);
         this.msgRateOut += stats.msgRateOut;
@@ -140,7 +148,10 @@ public class ConsumerStatsImpl implements ConsumerStats {
         this.msgRateRedeliver += stats.msgRateRedeliver;
         this.availablePermits += stats.availablePermits;
         this.unackedMessages += stats.unackedMessages;
-        this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs;
+        // Subscription stats can combine different consumers at the same list position.
+        boolean sameConsumer = this.consumerName != null && this.consumerName.equals(stats.consumerName);
+        this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs
+                || (sameConsumer && this.blockedConsumerOnUnackedMsgs);
         this.drainingHashesCount = stats.drainingHashesCount;
         this.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
         this.drainingHashesUnackedMessages = stats.drainingHashesUnackedMessages;

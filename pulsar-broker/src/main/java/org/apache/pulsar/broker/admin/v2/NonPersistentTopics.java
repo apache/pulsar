@@ -113,7 +113,7 @@ public class NonPersistentTopics extends PersistentTopics {
         validateTopicOwnershipAsync(topicName, authoritative).whenComplete((__, ex) -> {
             if (ex != null) {
                 Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                if (isNot307And404Exception(actEx)) {
+                if (isNot307And4xxException(actEx)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -164,7 +164,7 @@ public class NonPersistentTopics extends PersistentTopics {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -229,10 +229,12 @@ public class NonPersistentTopics extends PersistentTopics {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly, properties);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to create partitioned topic");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to create partitioned topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -285,18 +287,10 @@ public class NonPersistentTopics extends PersistentTopics {
                 throw new RestException(Response.Status.PRECONDITION_FAILED,
                         "Partitioned Topic Name should not contain '-partition-'");
             }
-            try {
-                validateGlobalNamespaceOwnership(namespaceName);
-            } catch (Exception e) {
-                log.error()
-                        .attr("topic", topicName)
-                        .exception(e)
-                        .log("Failed to get partitioned stats");
-                resumeAsyncResponseExceptionally(asyncResponse, e);
-                return;
-            }
-            getPartitionedTopicMetadataAsync(topicName,
-                    authoritative, false).thenAccept(partitionMetadata -> {
+            validateTopicOperationAsync(topicName, TopicOperation.GET_STATS)
+                    .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(namespaceName))
+                    .thenCompose(__ -> getPartitionedTopicMetadataAsync(topicName, authoritative, false))
+                    .thenAccept(partitionMetadata -> {
                 if (partitionMetadata.partitions == 0) {
                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                             String.format("Partitioned topic not found %s", topicName.toString())));
@@ -362,10 +356,12 @@ public class NonPersistentTopics extends PersistentTopics {
                     return null;
                 });
             }).exceptionally(ex -> {
-                log.error()
-                        .attr("topic", topicName)
-                        .exception(ex)
-                        .log("Failed to get partitioned stats");
+                if (isNot307And4xxException(ex)) {
+                    log.error()
+                            .attr("topic", topicName)
+                            .exception(ex)
+                            .log("Failed to get partitioned stats");
+                }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
                 return null;
             });
@@ -551,7 +547,7 @@ public class NonPersistentTopics extends PersistentTopics {
                                 () -> CompletableFuture.completedFuture(getNonPersistentTopicsOfBundle(nsBundle))))
                         .thenAccept(asyncResponse::resume)
                         .exceptionally(ex -> {
-                            if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                            if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                                 log.error()
                                         .attr("namespace", namespaceName)
                                         .attr("bundleRange", bundleRange)
@@ -563,7 +559,7 @@ public class NonPersistentTopics extends PersistentTopics {
                         });
             }
         }).exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("namespace", namespaceName)
                         .attr("bundleRange", bundleRange)

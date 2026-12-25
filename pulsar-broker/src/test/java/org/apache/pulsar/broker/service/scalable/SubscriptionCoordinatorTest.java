@@ -42,6 +42,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -538,6 +539,24 @@ public class SubscriptionCoordinatorTest {
             assertEquals(active.size(), 1);
             assertEquals(active.iterator().next().getConsumerName(), "consumer-2");
         });
+    }
+
+    @Test
+    public void testQueuedExpiryDoesNotEvictAReconnectedConsumerOnItsNextDisconnect() throws Exception {
+        CompletableFuture<Supplier<CompletableFuture<Void>>> queued = new CompletableFuture<>();
+        coordinator.setEvictionScheduler(queued::complete);
+        TransportCnx first = mock(TransportCnx.class);
+        coordinator.registerConsumer("a", 1L, first).get();
+        coordinator.onConsumerDisconnect("a", first);
+        var expiry = queued.get(5, TimeUnit.SECONDS);
+
+        TransportCnx second = mock(TransportCnx.class);
+        coordinator.registerConsumer("a", 2L, second).get();
+        coordinator.onConsumerDisconnect("a", second);
+        expiry.get().get(5, TimeUnit.SECONDS);
+
+        assertThat(coordinator.getConsumers()).extracting(ConsumerSession::getConsumerId).containsExactly(2L);
+        verify(resources, never()).unregisterConsumerAsync(any(), anyString(), anyString());
     }
 
     @Test

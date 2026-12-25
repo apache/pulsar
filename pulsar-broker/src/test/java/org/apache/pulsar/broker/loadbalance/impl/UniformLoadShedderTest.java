@@ -22,11 +22,15 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Multimap;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadData;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 import org.apache.pulsar.policies.data.loadbalancer.LocalBrokerData;
+import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
+import org.apache.pulsar.policies.data.loadbalancer.SystemResourceUsage;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageMessageData;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -278,6 +282,158 @@ public class UniformLoadShedderTest {
 
         bundlesToUnload = uniformLoadShedder.findBundlesForUnloading(loadData, conf);
         assertEquals(bundlesToUnload.size(), 2);
+    }
+
+    @Test
+    public void testSkipsBundleWhenLatestOwnerReportExceedsRemainingBudget() {
+        // The unload budget is computed from the owner's latest broker-level totals, but each
+        // candidate bundle is costed with its short-term average. When the short-term average
+        // lags the owner's latest report, a bundle can pass the budget check even though its
+        // latest owner-reported traffic is far above the budget. Such a bundle must be skipped.
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setLoadBalancerMsgRateDifferenceShedderThreshold(0);
+        conf.setLoadBalancerMsgThroughputMultiplierDifferenceShedderThreshold(2);
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setMinUnloadMessageThroughput(0);
+        conf.setMaxUnloadBundleNumPerShedding(-1);
+
+        double mib = 1024 * 1024;
+        LoadData loadData = new LoadData();
+
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+
+        // bundle-X: the short-term average lags the owner's latest report (26 MiB/s vs 80 MiB/s).
+        BundleData bundleX = new BundleData();
+        TimeAverageMessageData xShortTerm = new TimeAverageMessageData();
+        xShortTerm.setMsgThroughputIn(26 * mib);
+        bundleX.setShortTermData(xShortTerm);
+        loadData.getBundleData().put("bundle-X", bundleX);
+
+        // bundle-Y: the short-term average and the latest report agree (2 MiB/s).
+        BundleData bundleY = new BundleData();
+        TimeAverageMessageData yShortTerm = new TimeAverageMessageData();
+        yShortTerm.setMsgThroughputIn(2 * mib);
+        bundleY.setShortTermData(yShortTerm);
+        loadData.getBundleData().put("bundle-Y", bundleY);
+
+        // The owner's latest per-bundle report. Broker-1's totals are recomputed from it,
+        // giving a broker throughput of 82 MiB/s against broker-2's 0.
+        Map<String, NamespaceBundleStats> lastStats = new HashMap<>();
+        NamespaceBundleStats xLatest = new NamespaceBundleStats();
+        xLatest.msgThroughputIn = 80 * mib;
+        lastStats.put("bundle-X", xLatest);
+        NamespaceBundleStats yLatest = new NamespaceBundleStats();
+        yLatest.msgThroughputIn = 2 * mib;
+        lastStats.put("bundle-Y", yLatest);
+        broker1.update(new SystemResourceUsage(), lastStats);
+
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        Multimap<String, String> bundlesToUnload = uniformLoadShedder.findBundlesForUnloading(loadData, conf);
+
+        // The throughput budget is (82 MiB/s - 1) * 0.5 ~= 41 MiB/s. bundle-X carries 80 MiB/s
+        // on the owner's own report, more than the whole budget, so it must be skipped.
+        // bundle-Y (2 MiB/s) is within budget and must still be unloaded.
+        assertFalse(bundlesToUnload.containsEntry("broker-1", "bundle-X"),
+                "bundle-X carries 80 MiB/s on the owner's latest report, above the ~41 MiB/s budget");
+        assertTrue(bundlesToUnload.containsEntry("broker-1", "bundle-Y"));
+    }
+
+    @Test
+    public void testSkipsBundleWhenLatestOwnerMsgRateExceedsRemainingBudget() {
+        // Same as above for the msg-rate branch: bundle-X's short-term average (2600 msg/s) lags the owner's
+        // latest report (8000 msg/s), and the msg-rate budget is (8200 - 1) * 0.5 ~= 4100 msg/s.
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setLoadBalancerMsgRateDifferenceShedderThreshold(50);
+        conf.setLoadBalancerMsgThroughputMultiplierDifferenceShedderThreshold(0);
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setMinUnloadMessage(0);
+        conf.setMaxUnloadBundleNumPerShedding(-1);
+
+        LoadData loadData = new LoadData();
+
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+
+        BundleData bundleX = new BundleData();
+        TimeAverageMessageData xShortTerm = new TimeAverageMessageData();
+        xShortTerm.setMsgRateIn(2600);
+        bundleX.setShortTermData(xShortTerm);
+        loadData.getBundleData().put("bundle-X", bundleX);
+
+        BundleData bundleY = new BundleData();
+        TimeAverageMessageData yShortTerm = new TimeAverageMessageData();
+        yShortTerm.setMsgRateIn(200);
+        bundleY.setShortTermData(yShortTerm);
+        loadData.getBundleData().put("bundle-Y", bundleY);
+
+        Map<String, NamespaceBundleStats> lastStats = new HashMap<>();
+        NamespaceBundleStats xLatest = new NamespaceBundleStats();
+        xLatest.msgRateIn = 8000;
+        lastStats.put("bundle-X", xLatest);
+        NamespaceBundleStats yLatest = new NamespaceBundleStats();
+        yLatest.msgRateIn = 200;
+        lastStats.put("bundle-Y", yLatest);
+        broker1.update(new SystemResourceUsage(), lastStats);
+
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        Multimap<String, String> bundlesToUnload = uniformLoadShedder.findBundlesForUnloading(loadData, conf);
+
+        assertFalse(bundlesToUnload.containsEntry("broker-1", "bundle-X"),
+                "bundle-X carries 8000 msg/s on the owner's latest report, above the ~4100 msg/s budget");
+        assertTrue(bundlesToUnload.containsEntry("broker-1", "bundle-Y"));
+    }
+
+    @Test
+    public void testKeepsShortTermAverageWhenLatestOwnerReportIsLower() {
+        // The cost of a bundle is the larger of its short-term average and the owner's latest report. When the
+        // traffic is falling, the average is the larger one and must still be used.
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setLoadBalancerMsgRateDifferenceShedderThreshold(0);
+        conf.setLoadBalancerMsgThroughputMultiplierDifferenceShedderThreshold(2);
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setMinUnloadMessageThroughput(0);
+        conf.setMaxUnloadBundleNumPerShedding(-1);
+
+        double mib = 1024 * 1024;
+        LoadData loadData = new LoadData();
+
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+
+        // bundle-X: short-term average 30 MiB/s, latest report 5 MiB/s (traffic is falling).
+        BundleData bundleX = new BundleData();
+        TimeAverageMessageData xShortTerm = new TimeAverageMessageData();
+        xShortTerm.setMsgThroughputIn(30 * mib);
+        bundleX.setShortTermData(xShortTerm);
+        loadData.getBundleData().put("bundle-X", bundleX);
+
+        // bundle-Y: 40 MiB/s on both the average and the latest report, above the budget.
+        BundleData bundleY = new BundleData();
+        TimeAverageMessageData yShortTerm = new TimeAverageMessageData();
+        yShortTerm.setMsgThroughputIn(40 * mib);
+        bundleY.setShortTermData(yShortTerm);
+        loadData.getBundleData().put("bundle-Y", bundleY);
+
+        Map<String, NamespaceBundleStats> lastStats = new HashMap<>();
+        NamespaceBundleStats xLatest = new NamespaceBundleStats();
+        xLatest.msgThroughputIn = 5 * mib;
+        lastStats.put("bundle-X", xLatest);
+        NamespaceBundleStats yLatest = new NamespaceBundleStats();
+        yLatest.msgThroughputIn = 40 * mib;
+        lastStats.put("bundle-Y", yLatest);
+        broker1.update(new SystemResourceUsage(), lastStats);
+
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        // The budget is (45 MiB/s - 1) * 0.5 ~= 22.5 MiB/s. bundle-X is costed at its 30 MiB/s average, above
+        // the budget, so it is skipped; costing it at the latest 5 MiB/s would unload it.
+        assertTrue(uniformLoadShedder.findBundlesForUnloading(loadData, conf).isEmpty());
     }
 
 }

@@ -66,6 +66,7 @@ dependencies {
     }
     implementation(libs.bookkeeper.tools.framework)
     implementation(libs.dropwizardmetrics.core)
+    implementation(libs.re2j)
     implementation(libs.snappy.java)
     implementation(libs.jetty.server)
     implementation(libs.jetty.alpn.conscrypt.server)
@@ -132,7 +133,6 @@ dependencies {
     testImplementation(project(":pulsar-functions:pulsar-functions-api-examples"))
     testImplementation(project(":pulsar-io:pulsar-io-batch-discovery-triggerers"))
     testImplementation(libs.zt.zip)
-    testImplementation(libs.re2j)
     testImplementation(libs.asynchttpclient)
     testImplementation(libs.bcprov.jdk18on)
     testImplementation(libs.commons.math3)

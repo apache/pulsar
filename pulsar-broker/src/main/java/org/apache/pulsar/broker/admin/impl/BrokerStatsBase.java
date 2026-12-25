@@ -275,7 +275,9 @@ public class BrokerStatsBase extends AdminResource {
                 throw new RestException(Status.CONFLICT, lm.getClass().getName() + " does not support this operation");
             }
         } catch (Exception e) {
-            log.error().exception(e).log("Unable to get Resource Availability");
+            if (isNot307And4xxException(e)) {
+                log.error().exception(e).log("Unable to get Resource Availability");
+            }
             throw new RestException(e);
         }
     }

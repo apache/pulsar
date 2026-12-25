@@ -71,6 +71,7 @@ import org.glassfish.jersey.internal.MapPropertiesDelegate;
 import org.glassfish.jersey.internal.PropertiesDelegate;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AsyncHttpConnectorTest {
@@ -267,6 +268,75 @@ public class AsyncHttpConnectorTest {
                 .cause()
                 .isInstanceOf(TimeoutException.class)
                 .hasMessage("Request timeout");
+    }
+
+    @DataProvider
+    public static Object[][] pathsWithDotSegments() {
+        return new Object[][]{
+                {"/."}, {"/.."}, {"/admin/v2/./clusters"}, {"/admin/v2/../clusters"}, {"/admin/v2/clusters/."},
+                {"/admin/v2/clusters/.."}, {"/admin/v2/clusters/./"}, {"/admin/v2/clusters/../"},
+                {"/admin/v2/a//../b"},
+        };
+    }
+
+    @Test(dataProvider = "pathsWithDotSegments")
+    public void testRequestPathWithDotSegmentIsRejected(String path) {
+        assertThatThrownBy(() -> AsyncHttpConnector.validateRequestPath(URI.create("http://localhost:8080" + path)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(path);
+    }
+
+    @DataProvider
+    public static Object[][] pathsWithoutDotSegments() {
+        return new Object[][]{
+                {""}, {"/"}, {"/admin/v2/clusters"}, {"/admin/v2/clusters/"}, {"/admin/v2/a.b/c"}, {"/admin/v2/.a/b."},
+                {"/admin/v2/.../b"}, {"/admin/v2/..a/a.."}, {"/admin/v2/%2e/%2E%2E"}, {"/admin/v2//clusters"},
+                {"/admin/v2/clusters?path=../a"}, {"/admin/v2/clusters?."},
+        };
+    }
+
+    @Test(dataProvider = "pathsWithoutDotSegments")
+    public void testRequestPathWithoutDotSegmentIsAccepted(String path) {
+        AsyncHttpConnector.validateRequestPath(URI.create("http://localhost:8080" + path));
+    }
+
+    @Test
+    public void testRequestWithDotSegmentIsNotSent() throws IOException {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("http://localhost:" + server.port());
+
+        AtomicInteger attempts = new AtomicInteger();
+        @Cleanup
+        AsyncHttpConnector connector = new AsyncHttpConnector(5000, 5000, 5000, 0, conf, false, null) {
+            @Override
+            protected CompletableFuture<Response> oneShot(InetSocketAddress host, ClientRequest request) {
+                attempts.incrementAndGet();
+                return super.oneShot(host, request);
+            }
+        };
+
+        @Cleanup
+        JerseyClient jerseyClient = JerseyClientBuilder.createClient();
+        URI requestUri = URI.create("http://localhost:" + server.port() + "/admin/v2/clusters/a/../b");
+        ClientRequest request = new TestClientRequest(requestUri, jerseyClient.getConfiguration(),
+                new MapPropertiesDelegate());
+        request.setMethod("GET");
+        CompletableFuture<ClientResponse> future = new CompletableFuture<>();
+        connector.apply(request, new AsyncConnectorCallback() {
+            @Override
+            public void response(ClientResponse response) {
+                future.complete(response);
+            }
+
+            @Override
+            public void failure(Throwable failure) {
+                future.completeExceptionally(failure);
+            }
+        });
+        assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(attempts.get()).as("attempts sent for the request").isZero();
     }
 
     @Test

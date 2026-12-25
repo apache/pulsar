@@ -19,9 +19,14 @@
 package org.apache.pulsar.broker.resourcegroup;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import lombok.CustomLog;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
@@ -32,6 +37,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -259,6 +265,38 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         Assert.assertThrows(PulsarAdminException.class, () -> rgs.getPublishRateLimiters(rgName));
 
         Assert.assertEquals(rgs.getNumResourceGroups(), 0);
+    }
+
+    @Test
+    public void testRemoteUsageLogKeepsPreviousReport() throws Exception {
+        String name = "rg-usage-log";
+        rgs.resourceGroupCreate(name, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        ResourceGroup group = rgs.getResourceGroupInternal(name);
+        var logger = LogManager.getLogger(ResourceGroup.class);
+        Level previous = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroup.class)) {
+            ResourceUsage report = new ResourceUsage();
+            report.setPublish().setBytesPerPeriod(100).setMessagesPerPeriod(2);
+            group.rgResourceUsageListener("broker-1", report);
+            report.getPublish().setBytesPerPeriod(350).setMessagesPerPeriod(7);
+            group.rgResourceUsageListener("broker-1", report);
+
+            var updates = appender.getEvents().stream()
+                    .map(event -> event.getContextData())
+                    .filter(data -> name.equals(data.getValue("resourceGroup")) && data.containsKey("oldBytes"))
+                    .toList();
+            Assert.assertEquals(updates.size(), 2);
+            Assert.assertEquals(updates.get(0).getValue("oldBytes").toString(), "-1");
+            Assert.assertEquals(updates.get(0).getValue("oldMessages").toString(), "-1");
+            Assert.assertEquals(updates.get(1).getValue("oldBytes").toString(), "100");
+            Assert.assertEquals(updates.get(1).getValue("oldMessages").toString(), "2");
+            Assert.assertEquals(updates.get(1).getValue("newBytes").toString(), "350");
+            Assert.assertEquals(updates.get(1).getValue("newMessages").toString(), "7");
+        } finally {
+            Configurator.setLevel(logger.getName(), previous);
+            rgs.resourceGroupDelete(name);
+        }
     }
 
     /**
@@ -559,5 +597,39 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+
+    /**
+     * resourceGroupDelete() clears the publish limiter of the group before it removes the group from the map. The
+     * periodic quota calculation must not fail with a NullPointerException when it visits the group in that window.
+     */
+    @Test
+    public void testQuotaCalculationSkipsResourceGroupBeingDeleted() throws Exception {
+        final String deletingRgName = "rg-being-deleted";
+        final String holderRgName = "rg-holder";
+        final String holderTenantName = "holder-tenant";
+
+        // The periodic calculation only runs while some tenant or namespace uses a resource group.
+        rgs.resourceGroupCreate(holderRgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        rgs.registerTenant(holderRgName, holderTenantName);
+        rgs.resourceGroupCreate(deletingRgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroupService.class)) {
+            // The state of a group between the two first statements of resourceGroupDelete().
+            rgs.getResourceGroupInternal(deletingRgName).resourceGroupPublishLimiter = null;
+
+            rgs.calculateQuotaForAllResourceGroups();
+
+            final List<String> errors = appender.getEvents().stream()
+                    .filter(e -> ResourceGroupService.class.getName().equals(e.getLoggerName()))
+                    .filter(e -> e.getLevel().isMoreSpecificThan(Level.ERROR))
+                    .map(e -> e.getMessage().getFormattedMessage() + "; exception="
+                            + e.getContextData().getValue("exception"))
+                    .collect(Collectors.toList());
+            Assert.assertTrue(errors.isEmpty(), "The quota calculation failed: " + errors);
+        } finally {
+            rgs.resourceGroupDelete(deletingRgName);
+            rgs.unRegisterTenant(holderRgName, holderTenantName);
+            rgs.resourceGroupDelete(holderRgName);
+        }
+    }
 
 }

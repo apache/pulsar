@@ -32,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.bookkeeper.bookie.BookieException;
 import org.apache.bookkeeper.bookie.BookieImpl;
 import org.apache.bookkeeper.client.BKException;
@@ -152,6 +153,7 @@ public class AuditorReplicasCheckTest extends BookKeeperClusterTestCase {
             throws MetadataException, CompatibilityException, KeeperException, InterruptedException,
             UnavailableException, UnknownHostException {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
         TestStatsProvider statsProvider = new TestStatsProvider();
         TestStatsLogger statsLogger = statsProvider.getStatsLogger(AUDITOR_SCOPE);

@@ -321,6 +321,7 @@ public abstract class PulsarContainer<SelfT extends PulsarContainer<SelfT>> exte
             createContainerCmd.withName(getContainerName());
             createContainerCmd.withEntrypoint(serviceEntryPoint);
         });
+        applyCpuLimit(this);
 
         if (isCodeCoverageEnabled()) {
             configureCodeCoverage();
@@ -341,6 +342,19 @@ public abstract class PulsarContainer<SelfT extends PulsarContainer<SelfT>> exte
                 .attr("service", serviceName)
                 .attr("containerId", getContainerId())
                 .log("Start pulsar service");
+    }
+
+    /**
+     * Limits the container to the number of CPUs in the {@code testCpuCount} system property, like
+     * {@code docker run --cpus}, which the build sets from {@code -PtestCpuCount} or {@code TEST_CPU_COUNT}. The JVM
+     * in the container then sees that many CPUs. Without the property, the container has no limit.
+     */
+    public static void applyCpuLimit(GenericContainer<?> container) {
+        String cpuCount = System.getProperty("testCpuCount");
+        if (isNotBlank(cpuCount)) {
+            long nanoCpus = Long.parseLong(cpuCount.trim()) * 1_000_000_000L;
+            container.withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withNanoCPUs(nanoCpus));
+        }
     }
 
     protected boolean isPassNettyLeakDetectionSystemProperties() {

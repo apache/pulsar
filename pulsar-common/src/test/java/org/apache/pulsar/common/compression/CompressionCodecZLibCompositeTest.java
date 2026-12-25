@@ -97,8 +97,9 @@ public class CompressionCodecZLibCompositeTest {
         CompressionCodecZLib recoveringCodec = new CompressionCodecZLib(allocator);
         byte[] data = payload(4096, false);
         byte[] valid = legacyEncode(data);
-        // A valid two-byte ZLIB header followed by an invalid DEFLATE block type, in the next component.
-        ByteBuf corrupt = segmented(new byte[] {0x78, (byte) 0x9c, 0x07});
+        // A valid two-byte ZLIB header followed by an invalid DEFLATE block type, in the next component. The input
+        // is long enough to be able to decompress to data.length bytes, so the inflater reads it.
+        ByteBuf corrupt = segmented(new byte[] {0x78, (byte) 0x9c, 0x07, 0x00});
         ByteBuf truncated = segmented(Arrays.copyOf(valid, valid.length / 2));
         try {
             BufferState corruptBefore = BufferState.capture(corrupt);
@@ -111,7 +112,7 @@ public class CompressionCodecZLibCompositeTest {
 
             BufferState truncatedBefore = BufferState.capture(truncated);
             assertThatThrownBy(() -> decodeAndRelease(recoveringCodec, withoutCoalescing(truncated), data.length))
-                    .isInstanceOf(IllegalArgumentException.class);
+                    .isInstanceOf(IOException.class).hasMessageContaining("decompressed to");
             truncatedBefore.assertUnchanged(truncated);
             assertThat(allocated).hasSize(3);
             assertThat(allocated.get(2).refCnt()).as("output after an incomplete compressed payload").isZero();
@@ -176,19 +177,17 @@ public class CompressionCodecZLibCompositeTest {
     }
 
     @Test(dataProvider = "shortOutputLengths")
-    public void testSmallerAdvertisedOutputPreservesExistingBehavior(int length, boolean finished) throws Exception {
+    public void testSmallerAdvertisedOutputIsRejected(int length, boolean finished) throws Exception {
         byte[] data = payload(4096, false);
         byte[] encoded = finished ? finishedEncode(data) : legacyEncode(data);
         ByteBuf input = segmented(encoded);
-        ByteBuf decoded = null;
         try {
             BufferState before = BufferState.capture(input);
-            decoded = codec.decode(withoutCoalescing(input), length);
-            assertThat(ByteBufUtil.getBytes(decoded)).isEqualTo(legacyDecode(encoded, length));
-            assertThat(ByteBufUtil.getBytes(decoded)).isEqualTo(Arrays.copyOf(data, length));
+            assertThatThrownBy(() -> decodeAndRelease(codec, withoutCoalescing(input), length))
+                    .isInstanceOf(IOException.class).hasMessageContaining("decompressed to");
             before.assertUnchanged(input);
         } finally {
-            release(decoded, input);
+            input.release();
         }
     }
 

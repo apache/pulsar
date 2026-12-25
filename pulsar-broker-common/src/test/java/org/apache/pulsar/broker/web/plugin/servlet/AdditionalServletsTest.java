@@ -66,6 +66,37 @@ public class AdditionalServletsTest {
         }
     }
 
+    @Test
+    public void testDuplicateServletNamesAreLoadedOnce() throws IOException {
+        Properties p = new Properties();
+        p.put("narExtractionDirectory", "");
+        p.put("additionalServlets", "AS1,AS1");
+        p.put("additionalServletDirectory", "/additionalServletDirectory");
+
+        PulsarConfiguration config = mock(PulsarConfiguration.class);
+        Mockito.when(config.getProperties()).thenReturn(p);
+
+        AdditionalServletMetadata asm1 = additionalServletMetadata(1);
+        AdditionalServletDefinitions definitions = new AdditionalServletDefinitions();
+        definitions.servlets().put("AS1", asm1);
+
+        AdditionalServletWithClassLoader as1 = mock(AdditionalServletWithClassLoader.class);
+
+        try (MockedStatic<AdditionalServletUtils> utils = mockStatic(AdditionalServletUtils.class)) {
+            String tmpDirectory = System.getProperty("java.io.tmpdir");
+            utils.when(() -> AdditionalServletUtils.searchForServlets(
+                    "/additionalServletDirectory", tmpDirectory)).thenReturn(definitions);
+            utils.when(() -> AdditionalServletUtils.load(asm1, tmpDirectory)).thenReturn(as1);
+
+            AdditionalServlets servlets = AdditionalServlets.load(config);
+
+            Assert.assertNotNull(servlets);
+            Assert.assertEquals(servlets.getServlets().size(), 1);
+            Assert.assertEquals(servlets.getServlets().get("AS1"), as1);
+            utils.verify(() -> AdditionalServletUtils.load(asm1, tmpDirectory), Mockito.times(1));
+        }
+    }
+
     private AdditionalServletMetadata additionalServletMetadata(int index) {
         AdditionalServletMetadata as = new AdditionalServletMetadata();
         as.setArchivePath(Paths.get("/additionalServletDirectory/" + index));

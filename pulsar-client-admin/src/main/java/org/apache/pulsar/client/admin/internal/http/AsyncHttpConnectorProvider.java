@@ -110,7 +110,7 @@ public class AsyncHttpConnectorProvider implements ConnectorProvider {
         try {
             sharedTlsFactory = TlsFactoryOwnership.owning(
                     ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor, executor,
-                            conf.getOpenTelemetry()),
+                            conf.authAndTlsTelemetry()),
                     executor);
         } catch (Exception e) {
             executor.shutdownNow();

@@ -32,8 +32,8 @@ PYTHON_BIN=${PYTHON_BIN:-python3}
 # "all" extra brings in apache-bookkeeper-client, fastavro, prometheus_client and ratelimit, which
 # the instance imports.
 PULSAR_CLIENT_PYTHON_VERSION=${PULSAR_CLIENT_PYTHON_VERSION:-3.13.0}
-PYTHON_GRPCIO_VERSION=${PYTHON_GRPCIO_VERSION:-1.78.0}
-PYTHON_PROTOBUF_VERSION=${PYTHON_PROTOBUF_VERSION:-6.33.6}
+PYTHON_GRPCIO_VERSION=${PYTHON_GRPCIO_VERSION:-1.86.1}
+PYTHON_PROTOBUF_VERSION=${PYTHON_PROTOBUF_VERSION:-7.37.0}
 
 # Set SKIP_PYTHON_DEPS=true to run against an environment you have prepared yourself. Otherwise the
 # dependencies are installed into whatever ${PYTHON_BIN} resolves to, so run this inside a

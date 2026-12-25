@@ -57,7 +57,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-@Test(groups = "flaky")
+@Test(groups = "broker-compaction")
 public class StrategicCompactionTest extends MockedPulsarServiceBaseTest {
 
     protected ScheduledExecutorService compactionScheduler;

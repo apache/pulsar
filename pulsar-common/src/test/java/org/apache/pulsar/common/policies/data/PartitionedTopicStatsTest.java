@@ -19,13 +19,75 @@
 package org.apache.pulsar.common.policies.data;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PublisherStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.testng.annotations.Test;
 
 public class PartitionedTopicStatsTest {
+
+    @Test
+    public void testConsumerBlockedIfAnyPartitionIsBlocked() {
+        TopicStatsImpl blocked = partitionWithConsumer("c", 10, true);
+        TopicStatsImpl unblocked = partitionWithConsumer("c", 1, false);
+        assertConsumerBlocked(unblocked, blocked);
+        assertConsumerBlocked(blocked, unblocked);
+    }
+
+    @Test
+    public void testBlockedFlagDoesNotTransferToAnotherConsumer() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partitionWithConsumer("blocked", 10, true));
+        aggregate.add(partitionWithConsumer("other", 1, false));
+
+        ConsumerStatsImpl other = aggregate.subscriptions.get("sub").consumers.stream()
+                .filter(consumer -> "other".equals(consumer.consumerName))
+                .findFirst().orElseThrow();
+        assertFalse(other.blockedConsumerOnUnackedMsgs);
+    }
+
+    private static TopicStatsImpl partitionWithConsumer(String name, int unackedMessages, boolean blocked) {
+        ConsumerStatsImpl consumer = new ConsumerStatsImpl();
+        consumer.consumerName = name;
+        consumer.unackedMessages = unackedMessages;
+        consumer.blockedConsumerOnUnackedMsgs = blocked;
+        SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+        subscription.consumers.add(consumer);
+        TopicStatsImpl partition = new TopicStatsImpl();
+        partition.subscriptions.put("sub", subscription);
+        return partition;
+    }
+
+    private static void assertConsumerBlocked(TopicStatsImpl first, TopicStatsImpl second) {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        aggregate.add(second);
+        SubscriptionStatsImpl subscription = aggregate.subscriptions.get("sub");
+        assertEquals(subscription.consumers.size(), 1);
+        ConsumerStatsImpl consumer = subscription.consumers.get(0);
+        assertEquals(consumer.unackedMessages, 11);
+        assertTrue(consumer.blockedConsumerOnUnackedMsgs, "Consumer c is blocked on one partition");
+    }
+
+    @Test
+    public void testMsgChunkPublishedAcrossPartitions() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(new TopicStatsImpl());
+        assertFalse(aggregate.isMsgChunkPublished());
+
+        TopicStatsImpl partition = new TopicStatsImpl();
+        partition.msgChunkPublished = true;
+        aggregate.add(partition);
+        assertTrue(aggregate.isMsgChunkPublished());
+
+        aggregate.add(new TopicStatsImpl());
+        assertTrue(aggregate.isMsgChunkPublished());
+    }
 
     @Test
     public void testPartitionedTopicStats() {
@@ -35,6 +97,7 @@ public class PartitionedTopicStatsTest {
         partitionedTopicStats.msgRateOut = 1;
         partitionedTopicStats.msgThroughputOut = 1;
         partitionedTopicStats.averageMsgSize = 1;
+        partitionedTopicStats.msgChunkPublished = true;
         partitionedTopicStats.storageSize = 1;
         partitionedTopicStats.addPublisher((new PublisherStatsImpl()));
         partitionedTopicStats.subscriptions.put("test_ns", new SubscriptionStatsImpl());
@@ -47,6 +110,7 @@ public class PartitionedTopicStatsTest {
         assertEquals(partitionedTopicStats.msgRateOut, 0.0);
         assertEquals(partitionedTopicStats.msgThroughputOut, 0.0);
         assertEquals(partitionedTopicStats.averageMsgSize, 0.0);
+        assertFalse(partitionedTopicStats.isMsgChunkPublished());
         assertEquals(partitionedTopicStats.storageSize, 0);
         assertEquals(partitionedTopicStats.getPublishers().size(), 0);
         assertEquals(partitionedTopicStats.subscriptions.size(), 0);

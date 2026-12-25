@@ -23,8 +23,10 @@ import static org.testng.Assert.assertThrows;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+import picocli.CommandLine.TypeConversionException;
 
 public class TimeConversionTest {
 
@@ -64,10 +66,47 @@ public class TimeConversionTest {
     }
 
     @Test(dataProvider = "successfulRelativeTimeUtilTestCases")
+    public void testSuccessfulTimeUnitToSecondsIntegerConverter(String input, long expected) throws Exception {
+        TimeUnitToSecondsIntegerConverter converter = new TimeUnitToSecondsIntegerConverter();
+        assertEquals(converter.convert(input), Integer.valueOf(Math.toIntExact(expected)));
+    }
+
+    @Test
+    public void testTimeUnitToSecondsIntegerConverterBounds() throws Exception {
+        TimeUnitToSecondsIntegerConverter converter = new TimeUnitToSecondsIntegerConverter();
+        assertEquals(converter.convert("2147483647s"), Integer.valueOf(Integer.MAX_VALUE));
+        assertEquals(converter.convert("-2147483648s"), Integer.valueOf(Integer.MIN_VALUE));
+        // These do not fit in an int: (int) 2147483648L is Integer.MIN_VALUE and (int) 4294967296L is 0.
+        assertThrows(TypeConversionException.class, () -> converter.convert("2147483648s"));
+        assertThrows(TypeConversionException.class, () -> converter.convert("4294967296s"));
+        assertThrows(TypeConversionException.class, () -> converter.convert("-2147483649s"));
+        // 4000000000 minutes is far beyond the int range in seconds.
+        assertThrows(TypeConversionException.class, () -> converter.convert("4000000000m"));
+    }
+
+    @Test(dataProvider = "successfulRelativeTimeUtilTestCases")
     public void testSuccessfulTimeUnitToMillisConverter(String input, long expected) throws Exception {
         TimeUnitToMillisConverter millisConverter = new TimeUnitToMillisConverter();
         // We multiply the expected by 1000 to convert the seconds into milliseconds
         assertEquals(millisConverter.convert(input), Long.valueOf(expected * 1000));
+    }
+
+    @DataProvider
+    public static Object[][] millisConversionBounds() {
+        long maxSeconds = Long.MAX_VALUE / 1_000;
+        long minSeconds = Long.MIN_VALUE / 1_000;
+        return new Object[][] {
+                {maxSeconds, maxSeconds + 1},
+                {minSeconds, minSeconds - 1}
+        };
+    }
+
+    @Test(dataProvider = "millisConversionBounds")
+    public void testTimeUnitToMillisConverterBounds(long limit, long beyondLimit) throws Exception {
+        TimeUnitToMillisConverter converter = new TimeUnitToMillisConverter();
+        assertEquals(converter.convert(limit + "s"), Long.valueOf(limit * 1_000));
+        assertEquals(new TimeUnitToSecondsConverter().convert(beyondLimit + "s"), Long.valueOf(beyondLimit));
+        assertThrows(TypeConversionException.class, () -> converter.convert(beyondLimit + "s"));
     }
 
     @Test

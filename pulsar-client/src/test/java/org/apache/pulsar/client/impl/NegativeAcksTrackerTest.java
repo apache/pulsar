@@ -33,6 +33,7 @@ import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.opentelemetry.api.trace.Span;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -44,8 +45,10 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.RedeliveryBackoff;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
+import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class NegativeAcksTrackerTest {
@@ -142,6 +145,73 @@ public class NegativeAcksTrackerTest {
 
         verify(consumer, never()).redeliverUnacknowledgedMessages(any(Set.class));
         assertThat(tracker.getNackedMessagesCount()).isEqualTo(2);
+    }
+
+    @DataProvider
+    public Object[][] chunkedNegativeAckCases() {
+        return new Object[][]{
+                {false, false, false}, {false, false, true},
+                {false, true, false}, {false, true, true},
+                {true, false, false}, {true, false, true},
+                {true, true, false}, {true, true, true}
+        };
+    }
+
+    @Test(dataProvider = "chunkedNegativeAckCases")
+    @SuppressWarnings("unchecked")
+    public void testChunkedNegativeAckRedeliversAllChunks(boolean topicWrapped, boolean tracing,
+                                                       boolean nackMessage) throws Exception {
+        Timer timer = mock(Timer.class);
+        Timeout timeout = mock(Timeout.class);
+        when(timer.newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(timeout);
+        ConsumerBase<byte[]> consumer = mockConsumer(timer);
+        MessageIdImpl firstChunk = new MessageIdImpl(1L, 7L, 0);
+        MessageIdImpl secondChunk = new MessageIdImpl(1L, 10L, 0);
+        MessageIdImpl lastChunk = new MessageIdImpl(2L, 3L, 0);
+        ChunkMessageIdImpl chunkId = new ChunkMessageIdImpl(firstChunk, lastChunk);
+        if (tracing) {
+            chunkId.setTracingSpan(Span.getInvalid());
+        }
+        consumer.unAckedChunkedMessageIdSequenceMap.put(chunkId,
+                new MessageIdImpl[]{firstChunk, secondChunk, lastChunk});
+        MessageIdImpl unrelatedFirst = new MessageIdImpl(1L, 8L, 0);
+        MessageIdImpl unrelatedLast = new MessageIdImpl(1L, 9L, 0);
+        ChunkMessageIdImpl unrelatedId = new ChunkMessageIdImpl(unrelatedFirst, unrelatedLast);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(unrelatedId,
+                new MessageIdImpl[]{unrelatedFirst, unrelatedLast});
+        MessageId messageId = topicWrapped
+                ? new TopicMessageIdImpl("persistent://public/default/topic-partition-0", chunkId) : chunkId;
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setNegativeAckRedeliveryBackoff(redeliveryCount -> 0);
+        @Cleanup
+        NegativeAcksTracker tracker = new NegativeAcksTracker(consumer, conf);
+        if (nackMessage) {
+            tracker.add(mockMessage(messageId, 0));
+        } else {
+            tracker.add(messageId);
+        }
+
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        verify(timer).newTimeout(task.capture(), eq(0L), eq(TimeUnit.MILLISECONDS));
+        task.getValue().run(timeout);
+
+        ArgumentCaptor<Set<MessageId>> redelivery = ArgumentCaptor.forClass(Set.class);
+        verify(consumer).redeliverUnacknowledgedMessages(redelivery.capture());
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(redelivery.getValue())
+                    .as("all chunks must be requested, topicWrapped=%s, tracing=%s, nackMessage=%s",
+                            topicWrapped, tracing, nackMessage)
+                    .contains(firstChunk, secondChunk, lastChunk)
+                    .doesNotContain(unrelatedFirst, unrelatedLast);
+            softly.assertThat(consumer.unAckedChunkedMessageIdSequenceMap)
+                    .as("redelivery must remove only the requested chunk sequence")
+                    .containsOnlyKeys(unrelatedId);
+            if (topicWrapped && tracing) {
+                softly.assertThat(redelivery.getValue().stream().anyMatch(id -> id == messageId))
+                        .as("the tracing interceptor must retain the original ID with its owner topic")
+                        .isTrue();
+            }
+        });
     }
 
     private static ConsumerConfigurationData<?> newConf() {

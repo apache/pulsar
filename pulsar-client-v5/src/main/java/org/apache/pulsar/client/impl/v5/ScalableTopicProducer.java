@@ -309,7 +309,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         this.producerConf = producerConf;
         this.sendTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(producerConf.getSendTimeoutMs());
         this.dagWatch = dagWatch;
-        this.router = new SegmentRouter();
+        // ProducerBuilderV5 sets Murmur3_32Hash unless the application opted in to JavaStringHash,
+        // which is the default of a plain ProducerConfigurationData
+        this.router = new SegmentRouter(producerConf.getHashingScheme());
         this.topicName = dagWatch.topicName().toString();
         this.log = LOG.with().attr("topic", topicName).build();
         this.memoryLimit = client.v4Client().getMemoryLimitController();
@@ -1553,6 +1555,21 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         var dispatched = warmStart && creation.isDone()
                 ? creation.thenAccept(drain) : creation.thenAcceptAsync(drain, dispatchExecutor);
         dispatched.exceptionally(failure -> {
+            if (creation.isCompletedExceptionally()) {
+                // The creation failed: evict it before the failure reaches any send, so that a send
+                // issued from a failure callback creates the segment producer anew instead of
+                // finding the failed one cached. The eviction in getOrCreateSegmentProducerAsync
+                // may still be pending, since dependents of a future run most recent first.
+                segmentProducers.remove(segmentId, creation);
+                // Let the next send start a new chain instead of keeping this chain failed.
+                // The failed head stays tracked until it completes, as for a dropped chain.
+                synchronized (dispatchLock) {
+                    if (dispatchChains.remove(segmentId, pending.head)) {
+                        droppedChainTails.add(pending.head);
+                        pending.head.whenComplete((__, ___) -> droppedChainTails.remove(pending.head));
+                    }
+                }
+            }
             pending.head.completeExceptionally(failure);
             return null;
         });
@@ -1851,7 +1868,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      */
     private CompletableFuture<org.apache.pulsar.client.api.Producer<T>> getOrCreateSegmentProducerAsync(
             long segmentId) {
+        boolean[] creating = new boolean[1];
         SegmentProducerFuture<T> future = segmentProducers.computeIfAbsent(segmentId, id -> {
+            creating[0] = true;
             SegmentProducerFuture<T> created = new SegmentProducerFuture<>();
             // Find the segment and the URI to attach the per-segment v4 producer to.
             // Regular segments use the computed segment:// URI; legacy segments (synthetic
@@ -1909,6 +1928,16 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             });
             return created;
         });
+        if (creating[0]) {
+            // Do not cache a failed creation: evict it, so that the next attempt creates the segment
+            // producer anew. This cannot run inside the mapping function above, where the creation
+            // may already have failed, before the entry is inserted.
+            future.whenComplete((__, failure) -> {
+                if (failure != null) {
+                    segmentProducers.remove(segmentId, future);
+                }
+            });
+        }
         // Creation may complete inside computeIfAbsent, before map insertion. Either close sees
         // the inserted owner, or this post-insertion check closes it if close already took its snapshot.
         if (isShuttingDown()) {

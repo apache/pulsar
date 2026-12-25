@@ -80,7 +80,7 @@ public class PulsarCompactionServiceFactory implements CompactionServiceFactory 
                     } catch (Throwable e) {
                         throw new CompletionException(e);
                     }
-                });
+                }, pulsarService.getConfiguration().getMaxMessageUncompressedSize());
         return CompletableFuture.completedFuture(pulsarTopicCompactionService);
     }
 

@@ -456,6 +456,7 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
         final Map<Consumer, List<Entry>> entriesByConsumerForDispatching =
                 filterAndGroupEntriesForDispatching(entries, readType, triggerLookAhead, replayAdditions);
 
+        boolean filteringFailed = false;
         for (Map.Entry<Consumer, List<Entry>> current : entriesByConsumerForDispatching.entrySet()) {
             Consumer consumer = current.getKey();
             List<Entry> entriesForConsumer = current.getValue();
@@ -467,15 +468,36 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
             // remove positions first from replay list first : sendMessages recycles entries
             if (readType == ReadType.Replay) {
                 for (Entry entry : entriesForConsumer) {
-                    redeliveryMessages.remove(entry.getLedgerId(), entry.getEntryId());
+                    removeFromReplayQueue(entry.getLedgerId(), entry.getEntryId());
                 }
             }
 
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entriesForConsumer.size());
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entriesForConsumer.size());
-            totalEntries += filterEntriesForConsumer(entriesForConsumer, batchSizes, sendMessageInfo,
-                    batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            try {
+                totalEntries += filterEntriesForConsumer(entriesForConsumer, batchSizes, sendMessageInfo,
+                        batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            } catch (Throwable t) {
+                log.error()
+                        .attr("subscription", subscription.getName())
+                        .attr("consumerName", consumer.consumerName())
+                        .exception(t)
+                        .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
+                // The read completion only logs this failure: without handling it here, the entries of this
+                // consumer would never be dispatched and no new read would be scheduled. The entries the filter
+                // loop already settled (they are null in the list) were acknowledged or scheduled for redelivery
+                // by the filter handling itself; replay the entries that still hold memory. The other consumers
+                // are still served by this read: their groups hold disjoint sticky-key hashes, so dispatching
+                // them does not change the order within a key, and a message that keeps failing the filter must
+                // not hold their keys back. The consumer handoff that recycles the pooled batch metadata never
+                // happened, so return both objects to their recyclers here.
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                replayUndispatchedEntries(entriesForConsumer);
+                filteringFailed = true;
+                continue;
+            }
             totalEntriesProcessed += entriesForConsumer.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
             int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
@@ -499,6 +521,14 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
         // acquire message-dispatch permits for already delivered messages
         acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+
+        // The failed entries were put back to the replay queue: read again so that they are replayed. The read is
+        // immediate when other consumers were served in this round; a round that processes no entry goes through
+        // the growing read backoff. Every retry needs a replay read, so a filter that keeps failing does not turn
+        // into a hot loop.
+        if (filteringFailed) {
+            return true;
+        }
 
         // trigger read more messages if necessary
         if (triggerLookAhead.booleanValue() && cursor.hasMoreEntries()) {
@@ -877,7 +907,9 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
     @Override
     public void markDeletePositionMoveForward() {
-        super.markDeletePositionMoveForward();
+        // Expiry or a backlog skip can advance mark-delete while deliveries are still in flight.
+        // Keep their pending acks so ack or disconnect can release each draining reference exactly once.
+        super.markDeletePositionMoveForward(!drainingHashesRequired);
         // reschedule a read with a backoff after moving the mark-delete position forward since there might have
         // been consumers that were blocked by hash and couldn't make progress
         reScheduleReadWithKeySharedUnblockingInterval();

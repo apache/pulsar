@@ -21,11 +21,14 @@ package org.apache.pulsar.common.util.netty;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.testng.annotations.Test;
 
 /**
@@ -89,6 +92,62 @@ public class PulsarFlowControlHandlerTest {
         assertTrue(flowControlHandler.isQueueEmpty());
 
         assertFalse(channel.finish());
+    }
+
+    @Test
+    public void shouldDrainOnlyEligibleFramesWithoutReadingTheSocket() {
+        AtomicBoolean allowed = new AtomicBoolean();
+        AtomicInteger received = new AtomicInteger();
+        var flow = new PulsarFlowControlHandler(allowed::get);
+        var channel = new EmbeddedChannel(flow, new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                if (received.incrementAndGet() == 2) {
+                    allowed.set(false);
+                }
+            }
+        });
+        try {
+            channel.config().setAutoRead(false);
+            for (int i = 0; i < 512; i++) {
+                channel.pipeline().fireChannelRead(i);
+            }
+            assertEquals(received.get(), 0);
+            allowed.set(true);
+            flow.requestDrain();
+            flow.requestDrain();
+            assertEquals(received.get(), 0);
+            channel.runPendingTasks();
+            assertEquals(received.get(), 2);
+            allowed.set(true);
+            flow.requestDrain();
+            channel.runPendingTasks();
+            assertEquals(received.get(), 512);
+            assertTrue(flow.isQueueEmpty());
+            assertFalse(channel.config().isAutoRead());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void removalDiscardsPendingDrainAndReleasesQueuedFrames() {
+        var allowed = new AtomicBoolean();
+        var flow = new PulsarFlowControlHandler(allowed::get);
+        var channel = new EmbeddedChannel(flow);
+        try {
+            channel.config().setAutoRead(false);
+            var frame = Unpooled.buffer(1).writeByte(1);
+            channel.pipeline().fireChannelRead(frame);
+            allowed.set(true);
+            flow.requestDrain();
+            channel.pipeline().remove(flow);
+            channel.runPendingTasks();
+            assertEquals(frame.refCnt(), 0);
+            assertTrue(channel.inboundMessages().isEmpty());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
     }
 
     @Test

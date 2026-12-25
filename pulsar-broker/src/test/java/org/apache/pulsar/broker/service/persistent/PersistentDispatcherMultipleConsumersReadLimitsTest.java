@@ -119,7 +119,7 @@ public class PersistentDispatcherMultipleConsumersReadLimitsTest extends Produce
             admin.brokers().updateDynamicConfiguration("dispatcherMaxReadBatchSize", "500");
             Awaitility.await().untilAsserted(() ->
                     assertThat(conf.getDispatcherMaxReadBatchSize()).isEqualTo(initialBatchSize));
-            // The broker snapshots precise flow control when the connection is created.
+            // The dispatcher reads the precise flow control setting from the broker configuration on every read.
             @Cleanup
             PulsarClient client = newPulsarClient(pulsar.getBrokerServiceUrl(), 0);
             @Cleanup

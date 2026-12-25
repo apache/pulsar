@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import lombok.Getter;
 import org.apache.pulsar.PulsarVersion;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.common.stats.BrokerMetrics.WithBrokerMetrics;
 import org.apache.pulsar.opentelemetry.Constants;
 import org.apache.pulsar.opentelemetry.OpenTelemetryService;
 
@@ -40,6 +41,12 @@ public class PulsarBrokerOpenTelemetry implements Closeable {
     @Getter
     private final Meter meter;
 
+    @Getter
+    private final BrokerPrometheusMetrics prometheusMetrics;
+
+    @Getter
+    private final OpenTelemetry telemetryWithBrokerMetrics;
+
     public PulsarBrokerOpenTelemetry(ServiceConfiguration config,
                                  @VisibleForTesting Consumer<AutoConfiguredOpenTelemetrySdkBuilder> builderCustomizer) {
         openTelemetryService = OpenTelemetryService.builder()
@@ -48,6 +55,8 @@ public class PulsarBrokerOpenTelemetry implements Closeable {
                 .serviceVersion(PulsarVersion.getVersion())
                 .builderCustomizer(builderCustomizer)
                 .build();
+        prometheusMetrics = new BrokerPrometheusMetrics(config.getClusterName());
+        telemetryWithBrokerMetrics = new WithBrokerMetrics(openTelemetryService.getOpenTelemetry(), prometheusMetrics);
         meter = openTelemetryService.getOpenTelemetry().getMeter(Constants.BROKER_INSTRUMENTATION_SCOPE_NAME);
     }
 

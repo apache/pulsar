@@ -32,8 +32,9 @@ import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.MediaType;
-import java.util.List;
 import org.apache.pulsar.broker.admin.impl.ResourceGroupsBase;
 import org.apache.pulsar.common.policies.data.ResourceGroup;
 
@@ -51,8 +52,8 @@ public class ResourceGroups extends ResourceGroupsBase {
                     content = @Content(array = @ArraySchema(uniqueItems = true,
                             schema = @Schema(implementation = String.class)))),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission")})
-    public List<String> getResourceGroups() {
-        return internalGetResourceGroups();
+    public void getResourceGroups(@Suspended AsyncResponse response) {
+        internalGetResourceGroups(response);
     }
 
     @GET
@@ -63,8 +64,8 @@ public class ResourceGroups extends ResourceGroupsBase {
                     content = @Content(schema = @Schema(implementation = ResourceGroup.class))),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "ResourceGroup doesn't exist")})
-    public ResourceGroup getResourceGroup(@PathParam("resourcegroup") String resourcegroup) {
-        return internalGetResourceGroup(resourcegroup);
+    public void getResourceGroup(@Suspended AsyncResponse response, @PathParam("resourcegroup") String resourcegroup) {
+        internalGetResourceGroup(response, resourcegroup);
     }
 
     @PUT

@@ -169,7 +169,8 @@ public class MessageParser {
         }
 
         try {
-            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize,
+                    Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE);
             return uncompressedPayload;
         } catch (IOException e) {
             log.error()

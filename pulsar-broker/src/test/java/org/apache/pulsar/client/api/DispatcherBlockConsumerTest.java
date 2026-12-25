@@ -61,7 +61,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
-@Test(groups = "flaky")
+@Test(groups = "broker-api")
 @CustomLog
 public class DispatcherBlockConsumerTest extends ProducerConsumerBase {
 

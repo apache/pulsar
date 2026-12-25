@@ -27,8 +27,34 @@ public class TopicStatsImplTest {
     public void testReset() {
         TopicStatsImpl stats = new TopicStatsImpl();
         stats.earliestMsgPublishTimeInBacklogs = 1L;
+        stats.ongoingTxnCount = 1L;
+        stats.abortedTxnCount = 2L;
+        stats.committedTxnCount = 3L;
         stats.reset();
         assertEquals(stats.earliestMsgPublishTimeInBacklogs, 0L);
+        assertEquals(stats.ongoingTxnCount, 0L);
+        assertEquals(stats.abortedTxnCount, 0L);
+        assertEquals(stats.committedTxnCount, 0L);
+    }
+
+    @Test
+    public void testAddAccumulatesTransactionCountsAcrossPartitions() {
+        TopicStatsImpl first = new TopicStatsImpl();
+        first.ongoingTxnCount = 1L;
+        first.abortedTxnCount = 2L;
+        first.committedTxnCount = 3L;
+        TopicStatsImpl second = new TopicStatsImpl();
+        second.ongoingTxnCount = 4L;
+        second.abortedTxnCount = 5L;
+        second.committedTxnCount = 6L;
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        aggregate.add(second);
+
+        assertEquals(aggregate.ongoingTxnCount, 5L);
+        assertEquals(aggregate.abortedTxnCount, 7L);
+        assertEquals(aggregate.committedTxnCount, 9L);
     }
 
     @Test

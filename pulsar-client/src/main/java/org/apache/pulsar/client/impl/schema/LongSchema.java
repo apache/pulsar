@@ -95,10 +95,11 @@ public class LongSchema extends AbstractSchema<Long> {
             return null;
         }
         validate(byteBuf);
+        int readerIndex = byteBuf.readerIndex();
         long value = 0L;
         for (int i = 0; i < 8; i++) {
             value <<= 8;
-            value |= byteBuf.getByte(i) & 0xFF;
+            value |= byteBuf.getByte(readerIndex + i) & 0xFF;
         }
 
         return value;

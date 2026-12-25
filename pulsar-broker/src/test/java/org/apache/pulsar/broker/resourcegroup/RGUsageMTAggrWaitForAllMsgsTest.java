@@ -56,7 +56,7 @@ import org.testng.annotations.Test;
 // After sending/receiving all the messages, traffic usage statistics, and Prometheus-metrics
 // are verified on the RGs.
 @CustomLog
-@Test(groups = "flaky")
+@Test(groups = "broker")
 public class RGUsageMTAggrWaitForAllMsgsTest extends SharedPulsarBaseTest {
     @org.testng.annotations.BeforeClass(alwaysRun = true)
     public void setupRG() throws Exception {
@@ -890,6 +890,14 @@ public class RGUsageMTAggrWaitForAllMsgsTest extends SharedPulsarBaseTest {
         for (String rgname : rgNames) {
             this.rgservice.resourceGroupDelete(rgname);
         }
+        // Deleting a resource group removes its metric series, so the next round counts from zero again.
+        residualTenantRegs = 0;
+        residualNamespaceRegs = 0;
+        residualSentNumBytes = 0;
+        residualSentNumMessages = 0;
+        residualRecvdNumBytes = 0;
+        residualRecvdNumMessages = 0;
+        numLocalUsageReports = 0;
     }
 
     // Initial set up for transport manager and cluster creation.

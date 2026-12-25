@@ -495,6 +495,32 @@ public interface ClientBuilder extends Serializable, Cloneable {
     ClientBuilder memoryLimit(long memoryLimit, SizeUnit unit);
 
     /**
+     * Configure the max uncompressed size of a received message payload.
+     * <p>
+     * A compressed message whose uncompressed size is larger is not delivered to the application: the consumer
+     * logs an error and skips it without acknowledging it, the same way as a message that cannot be decompressed.
+     * The message stays in the subscription and is delivered again when the consumer reconnects or its
+     * unacknowledged messages are redelivered, so it can be received by a consumer with a higher limit, or skipped
+     * with the admin API. For a batch, the
+     * limit applies to the uncompressed payload of the whole batch. A chunked message may be up to this size for
+     * each of its chunks.
+     * <p>
+     * The limit is never lower than the broker's maxMessageSize, which the client receives when it connects: a lower
+     * value is raised to it, so a message the broker accepts is not rejected because of this setting.
+     * <p>
+     * When this is not set, the limit is 256 MB or 50% of the JVM's max direct memory, whichever is lower.
+     * <p>
+     * Setting this to 0 or a negative value will disable the limit.
+     *
+     * @param maxMessageUncompressedSize
+     *            the limit
+     * @param unit
+     *            the size unit of the limit
+     * @return the client builder instance
+     */
+    ClientBuilder maxMessageUncompressedSize(long maxMessageUncompressedSize, SizeUnit unit);
+
+    /**
      * Set the interval between each stat info <i>(default: 60 seconds)</i> Stats will be activated with positive
      * statsInterval It should be set to at least 1 second.
      *

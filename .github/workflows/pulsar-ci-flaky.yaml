@@ -25,7 +25,8 @@ on:
       - branch-*
       - pulsar-*
   schedule:
-    # scheduled job with JDK 25
+    # scheduled job with JDK 25 and 1 CPU
+    # if cron expression is changed, make sure to update the expression in test_cpu_count step in preconditions job
     - cron: '0 12 * * *'
     # scheduled job with JDK 21
     # if cron expression is changed, make sure to update the expression in jdk_major_version step in preconditions job
@@ -46,6 +47,11 @@ on:
           - '21'
           - '26'
         default: '25'
+      test_cpu_count:
+        description: 'Number of CPUs that test JVMs see (-XX:ActiveProcessorCount=n) and that the Pulsar containers of integration tests are limited to (docker --cpus=n). Leave empty for no limit.'
+        required: false
+        type: string
+        default: ''
       trace_test_resource_cleanup:
         description: 'Collect thread & heap information before exiting a test JVM. When set to "on", thread dump and heap histogram will be collected. When set to "full", a heap dump will also be collected.'
         required: true
@@ -71,7 +77,7 @@ on:
         default: 'report'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && github.event.inputs.jdk_major_version || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && github.event.inputs.jdk_major_version || '' }}${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_cpu_count && format('-cpus{0}', github.event.inputs.test_cpu_count) || '' }}
   cancel-in-progress: true
 
 env:
@@ -100,6 +106,7 @@ jobs:
       need_owasp: ${{ steps.changes.outputs.need_owasp }}
       collect_coverage: ${{ steps.check_coverage.outputs.collect_coverage }}
       jdk_major_version: ${{ steps.jdk_major_version.outputs.jdk_major_version }}
+      test_cpu_count: ${{ steps.test_cpu_count.outputs.test_cpu_count }}
       java_non_tests: ${{ steps.changes.outputs.java_non_tests }}
       netty_leak_detection: ${{ steps.netty_leak_detection.outputs.netty_leak_detection }}
     steps:
@@ -121,6 +128,25 @@ jobs:
           fi
           # use JDK 25 for build unless overridden with workflow_dispatch input
           echo "jdk_major_version=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.jdk_major_version || '25'}}" >> $GITHUB_OUTPUT
+
+      - name: Select the number of CPUs for tests
+        id: test_cpu_count
+        env:
+          INPUT_TEST_CPU_COUNT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_cpu_count || '' }}
+        run: |
+          # use 1 CPU for the scheduled build with cron expression '0 12 * * *' (JDK 25) to catch code that stalls
+          # or deadlocks when there are few CPUs
+          if [[ "${{ github.event_name == 'schedule' && github.event.schedule == '0 12 * * *' && 'true' || 'false' }}" == "true" ]]; then
+            echo "test_cpu_count=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # no limit unless set with workflow_dispatch input
+          test_cpu_count="$(echo "$INPUT_TEST_CPU_COUNT" | xargs)"
+          if [[ -n "$test_cpu_count" && ! "$test_cpu_count" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::test_cpu_count must be a positive integer or empty, was '$test_cpu_count'"
+            exit 1
+          fi
+          echo "test_cpu_count=$test_cpu_count" >> "$GITHUB_OUTPUT"
 
       - name: checkout
         if: ${{ github.event_name == 'pull_request' }}
@@ -177,6 +203,7 @@ jobs:
       THREAD_LEAK_DETECTOR_DIR: ${{ github.workspace }}/build/thread-leak-dumps
       NETTY_LEAK_DETECTION: "${{ needs.preconditions.outputs.netty_leak_detection }}"
       NETTY_LEAK_DUMP_DIR: ${{ github.workspace }}/build/netty-leak-dumps
+      TEST_CPU_COUNT: ${{ needs.preconditions.outputs.test_cpu_count }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     if: ${{ needs.preconditions.outputs.docs_only != 'true' }}

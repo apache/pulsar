@@ -18,8 +18,10 @@
  */
 package org.apache.pulsar.broker.delayed;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -27,6 +29,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -304,12 +308,15 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
             // The delivery time has passed, but bucket recovery is still pending.
             Assert.assertNull(consumer.receive(1, TimeUnit.SECONDS));
             Assert.assertEquals(dispatcher0.getNumberOfDelayedMessages(), 1);
-            // The recovery doesn't hold the dispatcher lock
+            // The recovery doesn't hold the dispatcher lock. Taking the lock can block, so it doesn't run on the
+            // common pool.
+            @Cleanup("shutdownNow")
+            ExecutorService lockExecutor = Executors.newSingleThreadExecutor();
             CompletableFuture.runAsync(() -> {
                 synchronized (dispatcher0) {
                     dispatcher0.getNumberOfMessagesInReplay();
                 }
-            }).get(10, TimeUnit.SECONDS);
+            }, lockExecutor).get(10, TimeUnit.SECONDS);
 
             // Finish bucket recovery; dispatcher should replay the elapsed delayed message.
             metadataFuture.complete(new SnapshotMetadata());
@@ -621,5 +628,80 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
         } finally {
             consumer.close();
         }
+    }
+
+    @Test
+    public void testCleanResidualSnapshotsKeepsReplacementPublishedDuringDelete() throws Exception {
+        // A save that publishes a replacement ledger under the same bucket key while the residual
+        // cleanup's delete is still in flight must not lose its only durable reference: the
+        // removal is conditional on the value the cleanup observed.
+        BucketDelayedDeliveryTrackerFactory factory = new BucketDelayedDeliveryTrackerFactory();
+        CompletableFuture<Void> gatedDelete = new CompletableFuture<>();
+        factory.bucketSnapshotStorage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+                return gatedDelete;
+            }
+        };
+        String bucketKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + ".test";
+        MockManagedCursor cursor = new MockManagedCursor("residual-cleanup-cursor");
+        cursor.putCursorProperty(bucketKey, "10").get(5, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> cleanup = factory.cleanResidualSnapshots(cursor);
+        assertThat(cleanup).isNotDone();
+
+        // The replacement is published while the delete is in flight.
+        cursor.putCursorProperty(bucketKey, "11").get(5, TimeUnit.SECONDS);
+
+        gatedDelete.complete(null);
+        assertThat(cleanup).succeedsWithin(5, TimeUnit.SECONDS);
+
+        assertThat(cursor.getCursorProperties()).containsEntry(bucketKey, "11");
+    }
+
+    @Test
+    public void testCleanResidualSnapshotsAccountsMalformedBucketIdInFuture() {
+        BucketDelayedDeliveryTrackerFactory factory = new BucketDelayedDeliveryTrackerFactory();
+        BucketSnapshotStorage storage = Mockito.mock(BucketSnapshotStorage.class);
+        Mockito.doReturn(CompletableFuture.completedFuture(null)).when(storage).deleteBucketSnapshot(Mockito.anyLong());
+        factory.bucketSnapshotStorage = storage;
+
+        String validKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_6_10";
+        String malformedKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_5";
+        // Deterministic order: the valid entry is cleaned before the malformed entry fails the
+        // aggregate future.
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put(validKey, "123");
+        properties.put(malformedKey, "not-a-number");
+
+        // MockManagedCursor inherits the interface default of updateCursorProperties, so the
+        // removal goes through the closure and lands in the observable put/remove below.
+        ManagedCursor cursor = new MockManagedCursor("malformed-cleanup-cursor") {
+            @Override
+            public Map<String, String> getCursorProperties() {
+                return new LinkedHashMap<>(properties);
+            }
+
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                properties.put(key, value);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> removeCursorProperty(String key) {
+                properties.remove(key);
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+
+        // The parse must stay inside the sequenced supplier: a malformed id fails the cleanup
+        // future instead of throwing synchronously.
+        CompletableFuture<Void> cleanup = factory.cleanResidualSnapshots(cursor);
+        assertThat(cleanup)
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(NumberFormatException.class);
+        assertThat(properties).containsKey(malformedKey).doesNotContainKey(validKey);
     }
 }

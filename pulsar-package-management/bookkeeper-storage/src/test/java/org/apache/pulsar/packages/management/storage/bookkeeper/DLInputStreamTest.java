@@ -72,7 +72,7 @@ public class DLInputStreamTest {
         OutputStream outputStream = new ByteArrayOutputStream();
         try {
             DLInputStream.openReaderAsync(dlm)
-                .thenCompose(d -> d.readAsync(outputStream))
+                .thenCompose(d -> d.readAsync(outputStream, Runnable::run))
                 .thenCompose(DLInputStream::closeAsync).get();
         } catch (Exception e) {
             if (!(e.getCause() instanceof EndOfStreamException)) {
@@ -108,7 +108,7 @@ public class DLInputStreamTest {
         OutputStream outputStream = new ByteArrayOutputStream();
         try {
             DLInputStream.openReaderAsync(dlm)
-                .thenCompose(d -> d.readAsync(outputStream))
+                .thenCompose(d -> d.readAsync(outputStream, Runnable::run))
                 .thenCompose(DLInputStream::closeAsync).get();
         } catch (Exception e) {
             if (e.getCause() instanceof EndOfStreamException) {

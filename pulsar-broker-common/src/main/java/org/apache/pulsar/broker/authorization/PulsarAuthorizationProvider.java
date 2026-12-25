@@ -734,7 +734,6 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
                             case GET_METADATA:
                                 return canLookupAsync(topicName, role, authData);
                             case PRODUCE:
-                            case MIGRATE_TO_SCALABLE:
                                 return canProduceAsync(topicName, role, authData);
                             case GET_SUBSCRIPTIONS:
                             case CONSUME:
@@ -749,6 +748,7 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
                             case GET_REPLICATED_SUBSCRIPTION_STATUS:
                                 return canConsumeAsync(topicName, role, authData, authData.getSubscription());
                             case TERMINATE:
+                            case MIGRATE_TO_SCALABLE:
                             case COMPACT:
                             case OFFLOAD:
                             case UNLOAD:

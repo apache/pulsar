@@ -27,7 +27,10 @@ public class TimeUnitToMillisConverter implements ITypeConverter<Long> {
     @Override
     public Long convert(String value) throws Exception {
         try {
-            return TimeUnit.SECONDS.toMillis(RelativeTimeUtil.parseRelativeTimeInSeconds(value));
+            long seconds = RelativeTimeUtil.parseRelativeTimeInSeconds(value);
+            return Math.multiplyExact(seconds, TimeUnit.SECONDS.toMillis(1));
+        } catch (ArithmeticException e) {
+            throw new TypeConversionException("time '" + value + "' overflows the millisecond range");
         } catch (Exception e) {
             throw new TypeConversionException(e.getMessage());
         }

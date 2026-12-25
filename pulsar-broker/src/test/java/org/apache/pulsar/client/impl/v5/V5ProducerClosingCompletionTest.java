@@ -25,7 +25,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -77,14 +80,17 @@ public class V5ProducerClosingCompletionTest extends V5ClientBaseTest {
         CountDownLatch gate = new CountDownLatch(1);
         v4Client.externalExecutorProvider().getExecutor().execute(() -> awaitQuietly(gate));
         try {
-            // Close on another thread: close() returns only once the client's executors are gone.
+            // Close on another thread: close() returns only once the client's executors are gone. The close blocks,
+            // so it doesn't run on the common pool.
+            @Cleanup("shutdownNow")
+            ExecutorService closer = Executors.newSingleThreadExecutor();
             CompletableFuture<Void> closing = CompletableFuture.runAsync(() -> {
                 try {
                     client.close();
                 } catch (Exception e) {
                     throw new CompletionException(e);
                 }
-            });
+            }, closer);
             Awaitility.await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(1))
                     .until(v4Client::isClosed);
 

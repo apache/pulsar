@@ -27,10 +27,18 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import org.testng.annotations.AfterClass;
 import org.testng.annotations.Test;
 
 public class MeasurementControlTest {
     private final HttpClient client = HttpClient.newHttpClient();
+
+    @AfterClass(alwaysRun = true)
+    public void closeClient() throws InterruptedException {
+        // Don't wait indefinitely for an exchange left behind by a failed test, as close() would
+        client.shutdownNow();
+        client.awaitTermination(Duration.ofSeconds(10));
+    }
 
     @Test(timeOut = 30_000)
     public void answersReadyOnceTheProducerIsReadyAndReleasesTheStart() throws Exception {

@@ -21,16 +21,25 @@ package org.apache.pulsar.broker.admin;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import jakarta.servlet.ServletContext;
+import jakarta.ws.rs.container.AsyncResponse;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.broker.admin.v2.ResourceGroups;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.ClusterData;
@@ -110,16 +119,12 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         testResourceGroupOneUpdate.setPublishRateInBytes(1000L);
         resourcegroups.createOrUpdateResourceGroup("test-resourcegroup-one", testResourceGroupOneUpdate);
 
-        // get a non existent resourcegroup
-        try {
-            resourcegroups.getResourceGroup("test-resourcegroup-invalid");
-            fail("should have failed");
-        } catch (RestException e) {
-            //Ok
-        }
+        assertEquals(admin.resourcegroups().getResourceGroup("test-resourcegroup-one"), testResourceGroupOneUpdate);
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.resourcegroups().getResourceGroup("test-resourcegroup-invalid"));
 
         // get list of all resourcegroups
-        List<String> gotRgNames = resourcegroups.getResourceGroups();
+        List<String> gotRgNames = admin.resourcegroups().getResourceGroups();
         assertEquals(gotRgNames.size(), expectedRgNames.size());
         Collections.sort(gotRgNames);
         Collections.sort(expectedRgNames);
@@ -170,6 +175,65 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().removeNamespaceResourceGroup(testNameSpace);
         resourcegroups.deleteResourceGroup("test-resourcegroup-three");
 
+    }
+
+    @Test(timeOut = 10000)
+    public void testResourceGroupReadsDoNotBlock() {
+        ResourceGroupResources resources = mock(ResourceGroupResources.class);
+        CompletableFuture<List<String>> names = new CompletableFuture<>();
+        CompletableFuture<Optional<ResourceGroup>> group = new CompletableFuture<>();
+        when(resources.listResourceGroupsAsync()).thenReturn(names);
+        when(resources.getResourceGroupAsync("rg")).thenReturn(group);
+        when(resources.getOperationTimeoutSec()).thenReturn(30);
+
+        ResourceGroups endpoint = spy(resourceGroupsUsing(resources));
+        CompletableFuture<Void> authorization = new CompletableFuture<>();
+        doReturn(authorization).when(endpoint).validateSuperUserAccessAsync();
+        AsyncResponse listResponse = mock(AsyncResponse.class);
+        AsyncResponse groupResponse = mock(AsyncResponse.class);
+        endpoint.getResourceGroups(listResponse);
+        endpoint.getResourceGroup(groupResponse, "rg");
+        verifyNoInteractions(resources, listResponse, groupResponse);
+
+        authorization.complete(null);
+        verify(resources).listResourceGroupsAsync();
+        verify(resources).getResourceGroupAsync("rg");
+        verifyNoInteractions(listResponse, groupResponse);
+
+        ResourceGroup value = new ResourceGroup();
+        names.complete(List.of("rg"));
+        group.complete(Optional.of(value));
+        verify(listResponse).resume(List.of("rg"));
+        verify(groupResponse).resume(value);
+    }
+
+    @Test(timeOut = 10000)
+    public void testReadTimeoutDoesNotFailSharedMetadataFuture() {
+        ResourceGroupResources resources = mock(ResourceGroupResources.class);
+        CompletableFuture<List<String>> names = new CompletableFuture<>();
+        when(resources.listResourceGroupsAsync()).thenReturn(names);
+        when(resources.getOperationTimeoutSec()).thenReturn(0, 30);
+        ResourceGroups endpoint = resourceGroupsUsing(resources);
+
+        RestException error = expectThrows(RestException.class, () -> asyncRequests(endpoint::getResourceGroups));
+        assertEquals(error.getResponse().getStatus(), 500);
+        assertFalse(names.isDone());
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        endpoint.getResourceGroups(response);
+        names.complete(List.of("rg"));
+        verify(response).resume(List.of("rg"));
+    }
+
+    private ResourceGroups resourceGroupsUsing(ResourceGroupResources resources) {
+        ResourceGroups endpoint = new ResourceGroups() {
+            @Override
+            protected ResourceGroupResources resourceGroupResources() {
+                return resources;
+            }
+        };
+        endpoint.setPulsar(pulsar);
+        return endpoint;
     }
 
     private void prepareData() throws PulsarAdminException {

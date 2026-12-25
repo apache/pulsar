@@ -30,6 +30,7 @@ import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 import java.util.ArrayDeque;
 import java.util.Queue;
+import java.util.function.BooleanSupplier;
 
 /**
  * The {@link PulsarFlowControlHandler} ensures that only one message per {@code read()} is sent downstream.
@@ -64,13 +65,26 @@ public class PulsarFlowControlHandler extends ChannelDuplexHandler {
     private ChannelConfig config;
 
     private boolean shouldConsume;
+    private final BooleanSupplier deliveryAllowed;
+    private ChannelHandlerContext context;
+    private boolean drainPending;
 
     public PulsarFlowControlHandler() {
         this(true);
     }
 
     public PulsarFlowControlHandler(boolean releaseMessages) {
+        this(releaseMessages, null);
+    }
+
+    /** Separate permission for delivering complete frames while automatic socket reads are paused. */
+    public PulsarFlowControlHandler(BooleanSupplier deliveryAllowed) {
+        this(true, deliveryAllowed);
+    }
+
+    private PulsarFlowControlHandler(boolean releaseMessages, BooleanSupplier deliveryAllowed) {
         this.releaseMessages = releaseMessages;
+        this.deliveryAllowed = deliveryAllowed;
     }
 
     /**
@@ -105,13 +119,15 @@ public class PulsarFlowControlHandler extends ChannelDuplexHandler {
 
     @Override
     public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
+        context = ctx;
         config = ctx.channel().config();
     }
 
     @Override
     public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
         super.handlerRemoved(ctx);
-        if (!isQueueEmpty()) {
+        context = null;
+        if (deliveryAllowed == null && !isQueueEmpty()) {
             dequeue(ctx, queue.size());
         }
         destroy();
@@ -119,12 +135,20 @@ public class PulsarFlowControlHandler extends ChannelDuplexHandler {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        context = null;
         destroy();
         ctx.fireChannelInactive();
     }
 
     @Override
     public void read(ChannelHandlerContext ctx) throws Exception {
+        if (deliveryAllowed != null) {
+            requestDrain();
+            if (config.isAutoRead() && deliveryAllowed.getAsBoolean()) {
+                ctx.read();
+            }
+            return;
+        }
         if (dequeue(ctx, 1) == 0) {
             // It seems no messages were consumed. We need to read() some
             // messages from upstream and once one arrives it need to be
@@ -143,6 +167,14 @@ public class PulsarFlowControlHandler extends ChannelDuplexHandler {
         }
 
         queue.offer(msg);
+        if (deliveryAllowed != null) {
+            if (config.isAutoRead() && !drainPending) {
+                dequeue(ctx, 0);
+            } else {
+                requestDrain();
+            }
+            return;
+        }
 
         // We just received one message. Do we need to relay it regardless
         // of the auto reading configuration? The answer is yes if this
@@ -151,6 +183,24 @@ public class PulsarFlowControlHandler extends ChannelDuplexHandler {
         shouldConsume = false;
 
         dequeue(ctx, minConsume);
+    }
+
+    /** Called on the event loop after a change in delivery permission. Never issues a socket read. */
+    public void requestDrain() {
+        var ctx = context;
+        if (deliveryAllowed != null && ctx != null && !drainPending && !isQueueEmpty()
+                && deliveryAllowed.getAsBoolean()) {
+            drainPending = true;
+            ctx.executor().execute(() -> {
+                try {
+                    if (ctx == context && ctx.channel().isActive()) {
+                        dequeue(ctx, 0);
+                    }
+                } finally {
+                    drainPending = false;
+                }
+            });
+        }
     }
 
     @Override
@@ -181,7 +231,8 @@ public class PulsarFlowControlHandler extends ChannelDuplexHandler {
 
         // fireChannelRead(...) may call ctx.read() and so this method may reentrance. Because of this we need to
         // check if queue was set to null in the meantime and if so break the loop.
-        while (queue != null && (consumed < minConsume || config.isAutoRead())) {
+        while (queue != null && (deliveryAllowed != null ? deliveryAllowed.getAsBoolean()
+                : consumed < minConsume || config.isAutoRead())) {
             Object msg = queue.poll();
             if (msg == null) {
                 break;

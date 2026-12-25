@@ -59,6 +59,9 @@ public interface MessagePayloadProcessor {
                                 Consumer<Message<T>> messageConsumer) {
             if (context.isBatch()) {
                 final int numMessages = context.getNumMessages();
+                if (numMessages <= 0) {
+                    throw new IllegalStateException("Invalid numMessagesInBatch: " + numMessages);
+                }
                 for (int i = 0; i < numMessages; i++) {
                     messageConsumer.accept(context.getMessageAt(i, numMessages, payload, true, schema));
                 }

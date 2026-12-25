@@ -85,12 +85,26 @@ public class SystemTopicTxnBufferSnapshotService<T> {
             return future;
         }
 
-        private synchronized boolean retain() {
-            return this.referenceCount.incrementAndGet() > 0;
+        private boolean retain() {
+            long currentCount;
+            do {
+                currentCount = referenceCount.get();
+                if (currentCount <= 0) {
+                    return false;
+                }
+            } while (!referenceCount.compareAndSet(currentCount, currentCount + 1));
+            return true;
         }
 
-        public synchronized void release() {
-            if (this.referenceCount.decrementAndGet() == 0) {
+        public void release() {
+            long currentCount;
+            do {
+                currentCount = referenceCount.get();
+                if (currentCount <= 0) {
+                    return;
+                }
+            } while (!referenceCount.compareAndSet(currentCount, currentCount - 1));
+            if (currentCount == 1) {
                 snapshotService.refCountedWriterMap.remove(namespaceName, this);
                 future.thenAccept(writer -> {
                     final String topicName = writer.getSystemTopicClient().getTopicName().toString();

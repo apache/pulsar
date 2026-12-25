@@ -31,7 +31,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ClearBacklogCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -81,6 +83,74 @@ public class ManagedCursorPropertiesTest extends MockedBookKeeperTestCase {
 
         assertEquals(c1.getMarkDeletedPosition(), p3);
         assertEquals(c1.getProperties(), properties2);
+    }
+
+    @Test(timeOut = 20000)
+    public void testClearBacklogKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("testClearBacklogKeepsCursorProperties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        ledger.addEntry("entry-1".getBytes());
+        Position p2 = ledger.addEntry("entry-2".getBytes());
+        ledger.addEntry("entry-3".getBytes());
+        ledger.addEntry("entry-4".getBytes());
+        ledger.addEntry("entry-5".getBytes());
+
+        Map<String, Long> properties = new TreeMap<>();
+        properties.put("a", 1L);
+        properties.put("rs", 1L);
+        c1.markDelete(p2, properties);
+        assertEquals(c1.getProperties(), properties);
+
+        CountDownLatch counter = new CountDownLatch(1);
+        c1.asyncClearBacklog(new ClearBacklogCallback() {
+            @Override
+            public void clearBacklogComplete(Object ctx) {
+                counter.countDown();
+            }
+
+            @Override
+            public void clearBacklogFailed(ManagedLedgerException exception, Object ctx) {
+                counter.countDown();
+            }
+        }, null);
+        assertTrue(counter.await(10, TimeUnit.SECONDS));
+
+        assertEquals(c1.getProperties(), properties);
+
+        ledger.close();
+        ledger = factory.open("testClearBacklogKeepsCursorProperties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+
+        assertEquals(c1.getProperties(), properties);
+    }
+
+    @Test(timeOut = 20000)
+    public void testSkipEntriesKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("testSkipEntriesKeepsCursorProperties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+
+        ledger.addEntry("entry-1".getBytes());
+        Position p2 = ledger.addEntry("entry-2".getBytes());
+        ledger.addEntry("entry-3".getBytes());
+        ledger.addEntry("entry-4".getBytes());
+        ledger.addEntry("entry-5".getBytes());
+
+        Map<String, Long> properties = new TreeMap<>();
+        properties.put("a", 1L);
+        properties.put("rs", 1L);
+        c1.markDelete(p2, properties);
+        assertEquals(c1.getProperties(), properties);
+
+        c1.skipEntries(1, ManagedCursor.IndividualDeletedEntries.Include);
+
+        assertEquals(c1.getProperties(), properties);
+
+        ledger.close();
+        ledger = factory.open("testSkipEntriesKeepsCursorProperties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+
+        assertEquals(c1.getProperties(), properties);
     }
 
     @Test(timeOut = 20000)

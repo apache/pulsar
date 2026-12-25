@@ -36,6 +36,7 @@ import org.apache.pulsar.cli.converters.picocli.ByteUnitToIntegerConverter;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.apache.pulsar.client.admin.ListNamespaceTopicsOptions;
 import org.apache.pulsar.client.admin.Mode;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -431,13 +432,13 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = {"--messageTTL", "-ttl"},
                 description = "Message TTL in seconds (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w). "
                         + "When the value is set to `0`, TTL is disabled.", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long messageTTLInSecond;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer messageTTLInSecond;
 
         @Override
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
-            getAdmin().namespaces().setNamespaceMessageTTL(namespace, messageTTLInSecond.intValue());
+            getAdmin().namespaces().setNamespaceMessageTTL(namespace, messageTTLInSecond);
         }
     }
 
@@ -777,7 +778,7 @@ public class CmdNamespaces extends CmdBase {
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             final int retentionTimeInMin = retentionTimeInSec !=  -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
@@ -1282,8 +1283,8 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = { "-lt", "--limitTime" },
                 description = "Time limit in second (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "non-positive number for disabling time limit.",
-                converter = TimeUnitToSecondsConverter.class)
-        private Long limitTimeInSec;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer limitTimeInSec;
 
         @Option(names = { "-p", "--policy" }, description = "Retention policy to enforce when the limit is reached. "
                 + "Valid options are: [producer_request_hold, producer_exception, consumer_backlog_eviction]",
@@ -1330,7 +1331,7 @@ public class CmdNamespaces extends CmdBase {
                 if (limitTimeInSec == null) {
                     throw new ParameterException("Quota type of 'message_age' needs a time limit");
                 }
-                builder.limitTime(limitTimeInSec.intValue());
+                builder.limitTime(limitTimeInSec);
             }
             getAdmin().namespaces().setBacklogQuota(namespace, builder.build(), backlogQuotaType);
         }
@@ -1580,8 +1581,8 @@ public class CmdNamespaces extends CmdBase {
         @Option(names = {"--max-inactive-duration", "-t"}, description = "Max duration of topic inactivity in "
                 + "seconds, topics that are inactive for longer than this value will be deleted "
                 + "(eg: 1s, 10s, 1m, 5h, 3d)", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long maxInactiveDurationInSeconds;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer maxInactiveDurationInSeconds;
 
         @Option(names = { "--delete-mode", "-m" }, description = "Mode of delete inactive topic, Valid options are: "
                 + "[delete_when_no_subscriptions, delete_when_subscriptions_caught_up]", required = true)
@@ -1602,7 +1603,7 @@ public class CmdNamespaces extends CmdBase {
                         + "delete_when_subscriptions_caught_up");
             }
             getAdmin().namespaces().setInactiveTopicPolicies(namespace, new InactiveTopicPolicies(deleteMode,
-                    maxInactiveDurationInSeconds.intValue(), enableDeleteWhileInactive));
+                    maxInactiveDurationInSeconds, enableDeleteWhileInactive));
         }
     }
 
@@ -2279,18 +2280,19 @@ public class CmdNamespaces extends CmdBase {
 
         @Option(
                 names = {"--maxBlockSize", "-mbs"},
-                description = "Max block size (eg: 32M, 64M), default is 64MB"
-                  + "s3 and google-cloud-storage requires this parameter",
+                description = "Max block size (eg: 32M, 64M), "
+                        + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+        private Integer maxBlockSizeInBytes;
 
         @Option(
                 names = {"--readBufferSize", "-rbs"},
-                description = "Read buffer size (eg: 1M, 5M), default is 1MB",
+                description = "Read buffer size (eg: 1M, 5M), "
+                        + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+        private Integer readBufferSizeInBytes;
 
         @Option(
                 names = {"--offloadAfterElapsed", "-oae"},
@@ -2672,6 +2674,91 @@ public class CmdNamespaces extends CmdBase {
         }
     }
 
+    @Command(description = "Get broker-side subscription pattern evaluation setting for a namespace")
+    private class GetBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getBrokerSideSubscriptionPatternEvaluation(namespace));
+        }
+    }
+
+    @Command(description = "Enable or disable broker-side subscription pattern evaluation for a namespace")
+    private class SetBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = { "--enable", "-e" }, description = "Enable broker-side subscription pattern evaluation")
+        private boolean enable = false;
+
+        @Option(names = { "--disable", "-d" }, description = "Disable broker-side subscription pattern evaluation")
+        private boolean disable = false;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            if (enable == disable) {
+                throw new ParameterException("Need to specify either --enable or --disable");
+            }
+            getAdmin().namespaces().setBrokerSideSubscriptionPatternEvaluation(namespace, enable);
+        }
+    }
+
+    @Command(description = "Remove broker-side subscription pattern evaluation override for a namespace")
+    private class RemoveBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeBrokerSideSubscriptionPatternEvaluation(namespace);
+        }
+    }
+
+    @Command(description = "Get max subscription pattern length for a namespace")
+    private class GetSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getSubscriptionPatternMaxLength(namespace));
+        }
+    }
+
+    @Command(description = "Set max subscription pattern length for a namespace")
+    private class SetSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = { "--max-length", "-l" },
+                description = "Max length of subscription pattern", required = true)
+        private int maxLength;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().setSubscriptionPatternMaxLength(namespace, maxLength);
+        }
+    }
+
+    @Command(description = "Remove max subscription pattern length override for a namespace")
+    private class RemoveSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeSubscriptionPatternMaxLength(namespace);
+        }
+    }
+
     @Command(description = "Set allowed clusters for a namespace")
     private class SetAllowedClusters extends CliCommand {
         @Parameters(description = "tenant/namespace", arity = "1")
@@ -2900,5 +2987,19 @@ public class CmdNamespaces extends CmdBase {
                 new GetDispatcherPauseOnAckStatePersistent());
         addCommand("remove-dispatcher-pause-on-ack-state-persistent",
                 new RemoveDispatcherPauseOnAckStatePersistent());
+
+        addCommand("get-broker-side-subscription-pattern-evaluation",
+                new GetBrokerSideSubscriptionPatternEvaluation());
+        addCommand("set-broker-side-subscription-pattern-evaluation",
+                new SetBrokerSideSubscriptionPatternEvaluation());
+        addCommand("remove-broker-side-subscription-pattern-evaluation",
+                new RemoveBrokerSideSubscriptionPatternEvaluation());
+
+        addCommand("get-subscription-pattern-max-length",
+                new GetSubscriptionPatternMaxLength());
+        addCommand("set-subscription-pattern-max-length",
+                new SetSubscriptionPatternMaxLength());
+        addCommand("remove-subscription-pattern-max-length",
+                new RemoveSubscriptionPatternMaxLength());
     }
 }

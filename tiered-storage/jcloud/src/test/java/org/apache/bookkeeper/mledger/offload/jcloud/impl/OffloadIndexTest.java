@@ -185,7 +185,7 @@ public class OffloadIndexTest {
         assertEquals(dataObjectLength, 1);
         assertEquals(dataHeaderLength, 23455);
 
-        wrapper.readBytes(segmentMetadataLength);
+        wrapper.skipBytes(segmentMetadataLength);
         log.debug().attr("magic", magic).attr("blockLength", indexBlockLength)
                 .attr("metadataLength", segmentMetadataLength)
                 .attr("indexCount", indexEntryCount)

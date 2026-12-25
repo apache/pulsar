@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -163,7 +164,9 @@ public class TransactionMetadataStoreService {
                                     completableFuture.complete(null);
                                     tcLoadSemaphore.release();
                                 })).exceptionally(e -> {
-                            internalPinnedExecutor.execute(() -> {
+                            // also reached when the stage above could not submit its task because close() has
+                            // shut the executor down, so this must not depend on the executor being alive
+                            executeOrRunInline(() -> {
                                 Throwable realCause = FutureUtil.unwrapCompletionException(e);
                                 completableFuture.completeExceptionally(realCause);
                                 // release before handle request queue,
@@ -209,6 +212,16 @@ public class TransactionMetadataStoreService {
             }
         });
         return completableFuture;
+    }
+
+    private void executeOrRunInline(Runnable task) {
+        try {
+            internalPinnedExecutor.execute(task);
+        } catch (RejectedExecutionException e) {
+            // close() has shut the executor down: run the task on the calling thread, otherwise the futures,
+            // the TC load semaphore and the pending connect requests it completes would never be released
+            task.run();
+        }
     }
 
     public CompletableFuture<TransactionMetadataStore>

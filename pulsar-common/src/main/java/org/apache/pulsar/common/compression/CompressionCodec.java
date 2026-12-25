@@ -50,4 +50,25 @@ public interface CompressionCodec {
      */
     ByteBuf decode(ByteBuf encoded, int uncompressedSize) throws IOException;
 
+    /**
+     * Decompress a buffer, rejecting an uncompressed size above a limit before any output buffer is allocated.
+     *
+     * @param encoded
+     *            the compressed content
+     * @param uncompressedSize
+     *            the size of the original content
+     * @param maxUncompressedSize
+     *            the largest accepted uncompressed size; a value less than or equal to 0 disables the limit
+     * @return a ByteBuf with the uncompressed content. The buffer needs to be released by the receiver
+     * @throws IOException
+     *             if the uncompressed size is above the limit or the decompression fails
+     */
+    default ByteBuf decode(ByteBuf encoded, int uncompressedSize, long maxUncompressedSize) throws IOException {
+        if (maxUncompressedSize > 0 && uncompressedSize > maxUncompressedSize) {
+            throw new IOException("Uncompressed size " + uncompressedSize + " exceeds the limit of "
+                    + maxUncompressedSize + " bytes");
+        }
+        return decode(encoded, uncompressedSize);
+    }
+
 }

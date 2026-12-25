@@ -19,10 +19,12 @@
 package org.apache.pulsar.common.naming;
 
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.google.common.collect.Range;
 import java.beans.Introspector;
 import java.beans.PropertyDescriptor;
 import java.io.ByteArrayInputStream;
@@ -39,12 +41,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.topics.TopicsPattern;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-naming")
@@ -436,6 +440,28 @@ public class ServiceConfigurationTest {
         conf = loadConfString("topicsPatternRegexImplementation=RE2J");
         assertEquals(conf.getTopicsPatternRegexImplementation(),
                 TopicsPattern.RegexImplementation.RE2J);
+    }
+
+    @Test
+    public void testScalableTopicDrainPollIntervalSeconds() throws IOException {
+        assertEquals(loadConfString("").resolveScalableTopicDrainPollIntervalSeconds(), Range.closed(2, 900));
+        assertEquals(loadConfString("scalableTopicDrainPollIntervalSeconds= 1, 1")
+                .resolveScalableTopicDrainPollIntervalSeconds(), Range.closed(1, 1));
+        assertEquals(loadConfString("scalableTopicDrainPollIntervalSeconds=7,2147483647")
+                .resolveScalableTopicDrainPollIntervalSeconds(), Range.closed(7, Integer.MAX_VALUE));
+    }
+
+    @DataProvider
+    public Object[][] invalidDrainPollIntervals() {
+        return new Object[][]{{""}, {"1"}, {"1,2,3"}, {"1,2,"}, {",2"}, {"1,"}, {"0,2"}, {"1,-2"},
+                {"3,2"}, {"1.5,2"}, {"1,two"}, {"1,2147483648"}};
+    }
+
+    @Test(dataProvider = "invalidDrainPollIntervals")
+    public void testBrokerRejectsInvalidDrainPollInterval(String value) throws IOException {
+        var config = loadConfString("clusterName=test\nscalableTopicDrainPollIntervalSeconds=" + value);
+        assertThatThrownBy(() -> new PulsarService(config)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("scalableTopicDrainPollIntervalSeconds");
     }
 
     private static ServiceConfiguration loadConfString(String confString) throws IOException {

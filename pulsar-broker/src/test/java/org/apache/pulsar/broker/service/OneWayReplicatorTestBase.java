@@ -409,7 +409,7 @@ public abstract class OneWayReplicatorTestBase extends TestRetrySupport {
 
     protected void waitReplicatorStarted(String topicName, PulsarService remoteCluster) {
         Awaitility.await().untilAsserted(() -> {
-            Optional<Topic> topicOptional2 = remoteCluster.getBrokerService().getTopic(topicName, false).get();
+            Optional<Topic> topicOptional2 = remoteCluster.getBrokerService().getTopicReference(topicName);
             assertTrue(topicOptional2.isPresent());
             if (TopicName.get(topicName).getDomain().equals(TopicDomain.persistent)) {
                 PersistentTopic persistentTopic2 = (PersistentTopic) topicOptional2.get();

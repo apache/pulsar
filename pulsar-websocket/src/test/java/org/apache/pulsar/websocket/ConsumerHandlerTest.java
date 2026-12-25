@@ -54,7 +54,9 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicOperation;
+import org.apache.pulsar.websocket.data.WebSocketError;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
+import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.websocket.api.Session;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -302,6 +304,36 @@ public class ConsumerHandlerTest {
                 + Base64.getEncoder().encodeToString(new MessageIdImpl(0, 0, -1).toByteArray()) + "\"}";
         handler.onWebSocketText(nack);
         verify(fixture.consumer, times(3)).receiveAsync();
+    }
+
+    @DataProvider
+    public Object[][] malformedMessageIds() {
+        return new Object[][] {
+                // Invalid base64: Base64 decoding raises IllegalArgumentException
+                {"{\"type\":\"ack\",\"messageId\":\"!!!\"}"},
+                {"{\"type\":\"negativeAcknowledge\",\"messageId\":\"!!!\"}"},
+                // Missing messageId: decoding raises NullPointerException
+                {"{\"type\":\"ack\"}"},
+                {"{\"type\":\"negativeAcknowledge\"}"}
+        };
+    }
+
+    @Test(dataProvider = "malformedMessageIds")
+    public void testMalformedAckMessageIdClosesSession(String command) throws Exception {
+        Fixture fixture = new Fixture(false);
+        // A receive that never completes: only the ack/nack command matters for this test
+        when(fixture.consumer.receiveAsync()).thenReturn(new CompletableFuture<>());
+        ConsumerHandler handler = fixture.create(new HashMap<>(), false);
+        Session session = mock(Session.class);
+        handler.onWebSocketOpen(session);
+
+        handler.onWebSocketText(command);
+
+        // The session must be closed with the same error the IOException path uses
+        verify(session).close(eq(WebSocketError.FailedToDeserializeFromJSON.getCode()),
+                eq(WebSocketError.FailedToDeserializeFromJSON.getDescription()), any(Callback.class));
+        verify(fixture.consumer, never()).acknowledgeAsync(any(MessageId.class));
+        verify(fixture.consumer, never()).negativeAcknowledge(any(MessageId.class));
     }
 
     private static String messageId(long entryId) {

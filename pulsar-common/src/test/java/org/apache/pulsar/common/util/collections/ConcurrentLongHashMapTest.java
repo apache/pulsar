@@ -147,6 +147,21 @@ public class ConcurrentLongHashMapTest {
     }
 
     @Test
+    public void testExpandSingleBucketWithFractionalFactor() {
+        ConcurrentLongHashMap<String> map = ConcurrentLongHashMap.<String>newBuilder()
+                .expectedItems(1)
+                .concurrencyLevel(1)
+                .expandFactor(1.5f)
+                .build();
+
+        map.put(1, "one");
+
+        assertEquals(map.capacity(), 2);
+        assertEquals(map.get(1), "one");
+        assertNull(map.get(2));
+    }
+
+    @Test
     public void testExpandAndShrink() {
         ConcurrentLongHashMap<String> map = ConcurrentLongHashMap.<String>newBuilder()
                 .expectedItems(2)

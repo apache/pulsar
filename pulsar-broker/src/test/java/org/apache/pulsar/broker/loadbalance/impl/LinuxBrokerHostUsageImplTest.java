@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.impl;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -104,7 +105,14 @@ public class LinuxBrokerHostUsageImplTest {
 
         Assert.assertTrue(usage > 0);
         Assert.assertTrue(limit > 0);
-        Assert.assertTrue(limit >= usage);
+        // Without a cgroup CPU quota, the limit comes from the JVM's CPU count, while the usage covers all the CPUs
+        // that the cgroup's processes use. With the CPU count set lower than that (-PtestCpuCount), the usage can
+        // exceed the limit.
+        boolean cpuCountOverridden = ManagementFactory.getRuntimeMXBean().getInputArguments().stream()
+                .anyMatch(arg -> arg.startsWith("-XX:ActiveProcessorCount="));
+        if (!cpuCountOverridden) {
+            Assert.assertTrue(limit >= usage);
+        }
         Assert.assertTrue(percentUsage > 0);
 
         log.info().attr("usage", usage).attr("limit", limit)

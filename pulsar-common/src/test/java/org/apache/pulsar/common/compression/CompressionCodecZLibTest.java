@@ -235,7 +235,7 @@ public class CompressionCodecZLibTest {
             int readerIndex = valid.readerIndex();
             int writerIndex = valid.writerIndex();
             assertThatThrownBy(() -> recoveringCodec.decode(valid, data.length + 1))
-                    .isInstanceOf(IllegalArgumentException.class);
+                    .isInstanceOf(IOException.class).hasMessageContaining("decompressed to");
             assertUnchanged(valid, readerIndex, writerIndex);
             assertThat(allocated).hasSize(3);
             assertThat(allocated.get(2).refCnt()).as("output after incorrect decoded length").isZero();

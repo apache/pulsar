@@ -519,11 +519,15 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
 
         IndexScan(ScanConsumer consumer) {
             this.consumer = consumer;
-            // Handled off the timer thread, which the JDK shares among all the orTimeout calls
+            // Handled off the timer thread, which the JDK shares among all the orTimeout calls, on the store's
+            // callback executor rather than the common pool, which can have a single worker. When the store is
+            // closing and the executor rejects the task, fail the scan on the timer thread.
             deadline.orTimeout(requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                    .exceptionallyAsync(__ -> {
-                        fail(new TimeoutException("The index scan did not end within the request timeout of "
-                                + requestTimeout.toMillis() + " ms"));
+                    .exceptionally(__ -> {
+                        Runnable failScan = () -> fail(new TimeoutException(
+                                "The index scan did not end within the request timeout of "
+                                        + requestTimeout.toMillis() + " ms"));
+                        safeExecuteCallback(failScan, rejection -> failScan.run());
                         return null;
                     });
         }

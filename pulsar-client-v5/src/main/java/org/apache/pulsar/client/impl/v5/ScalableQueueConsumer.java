@@ -98,7 +98,7 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
     private final DeadLetterPolicy dlqPolicy;
     /** Resolved DLQ topic name (defaulted if the policy didn't provide one). */
     private final String dlqTopic;
-    /** Lazily created on first send-to-DLQ; shared by all segments. */
+    /** Lazily created on first send-to-DLQ, and again after a failed creation; shared by all segments. */
     private volatile CompletableFuture<Producer<byte[]>> dlqProducerFuture;
     private final Object dlqProducerLock = new Object();
 
@@ -301,7 +301,13 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                     .thenCompose(consumer -> consumer != null ? consumer.closeAsync()
                             : CompletableFuture.completedFuture(null)));
         }
-        var dlqFuture = dlqProducerFuture;
+        // Read under dlqProducerLock: a forward that is creating the DLQ producer holds the lock
+        // until it has assigned the field, and any later forward sees closed == true and does
+        // not create one, so no DLQ producer can appear after this read.
+        CompletableFuture<Producer<byte[]>> dlqFuture;
+        synchronized (dlqProducerLock) {
+            dlqFuture = dlqProducerFuture;
+        }
         if (dlqFuture != null) {
             futures.add(dlqFuture
                     .handle((p, ex) -> p)
@@ -428,8 +434,7 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         // finish (successfully or with error).
         List<CompletableFuture<?>> futures = new ArrayList<>();
         for (var seg : wantedSegments) {
-            futures.add(segmentConsumers.computeIfAbsent(seg.segmentId(),
-                    id -> createSegmentConsumerAsync(seg)));
+            futures.add(subscribeSegment(seg));
         }
 
         log.info().attr("epoch", layout.epoch())
@@ -437,6 +442,22 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                 .attr("sealed", layout.sealedSegments().size())
                 .log("Queue consumer layout applied");
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+    }
+
+    /**
+     * Register the segment's consumer future in {@link #segmentConsumers} (creating the consumer if
+     * absent). {@link #closeAsync()} sets {@code closed} before it iterates the map, so a future put
+     * after that iteration is not closed by it; re-checking {@code closed} after the put closes such
+     * a consumer here instead. A put that races with the iteration may be seen by both, and closing
+     * twice is harmless.
+     */
+    private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> subscribeSegment(ActiveSegment segment) {
+        var future = segmentConsumers.computeIfAbsent(segment.segmentId(),
+                id -> createSegmentConsumerAsync(segment));
+        if (closed) {
+            future.thenAccept(consumer -> consumer.closeAsync());
+        }
+        return future;
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(
@@ -577,11 +598,17 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
 
     private CompletableFuture<Producer<byte[]>> getOrCreateDlqProducer() {
         var existing = dlqProducerFuture;
-        if (existing != null) {
+        if (existing != null && !existing.isCompletedExceptionally()) {
             return existing;
         }
         synchronized (dlqProducerLock) {
-            if (dlqProducerFuture == null) {
+            if (dlqProducerFuture == null || dlqProducerFuture.isCompletedExceptionally()) {
+                if (closed) {
+                    // closeAsync() has already read the field; a producer created now would never be closed.
+                    return CompletableFuture.failedFuture(new AlreadyClosedException("Consumer is closed"));
+                }
+                // A failed creation is not cached: the next forward (the redelivery of the message
+                // whose forward failed) creates the producer again.
                 dlqProducerFuture = client.newProducer(Schema.bytes())
                         .topic(dlqTopic)
                         // Forwarding runs on the client's own threads, which must not block on the

@@ -38,8 +38,24 @@ public class NamedEntity {
         }
     }
 
+    /**
+     * Checks whether the name contains only allowed characters and isn't empty, "." or "..".
+     */
     public static boolean isAllowed(String name) {
+        if (isEmptyOrDotName(name, 0, name.length())) {
+            return false;
+        }
         Matcher m = NAMED_ENTITY_PATTERN.matcher(name);
         return m.matches();
+    }
+
+    /**
+     * Checks whether the characters of {@code name} from {@code start} (inclusive) to {@code end} (exclusive)
+     * are empty, "." or "..".
+     */
+    static boolean isEmptyOrDotName(String name, int start, int end) {
+        int length = end - start;
+        return length == 0
+                || (length <= 2 && name.charAt(start) == '.' && name.charAt(end - 1) == '.');
     }
 }

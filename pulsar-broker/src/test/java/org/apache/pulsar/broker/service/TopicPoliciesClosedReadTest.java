@@ -32,6 +32,7 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -247,7 +248,7 @@ public class TopicPoliciesClosedReadTest {
 
         @Override
         public <R> CompletableFuture<R> thenComposeAsync(
-                Function<? super Boolean, ? extends CompletionStage<R>> action) {
+                Function<? super Boolean, ? extends CompletionStage<R>> action, Executor executor) {
             return super.thenComposeAsync(action, continuations::add);
         }
     }

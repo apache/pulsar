@@ -189,33 +189,41 @@ public class BlobStoreBackedReadHandleImplTest {
                 createReadHandle(1, entryCount, hasDirtyData);
         BlobStoreBackedReadHandleImpl ledger = ledgerDataPair.getLeft();
         ByteBuf data = ledgerDataPair.getRight();
-        data.readerIndex(streamStartAt);
-        // Teat read each entry.
-        for (int i = 0; i < 5; i++) {
-            LedgerEntries entries = ledger.read(i, i);
-            assertEquals(new String(entries.iterator().next().getEntryBytes()), getExpectedEntryContent(i));
+        try {
+            data.readerIndex(streamStartAt);
+            // Teat read each entry.
+            for (int i = 0; i < 5; i++) {
+                try (LedgerEntries entries = ledger.read(i, i)) {
+                    assertEquals(new String(entries.iterator().next().getEntryBytes()), getExpectedEntryContent(i));
+                }
+            }
+            // Test read all entries.
+            try (LedgerEntries entries1 = ledger.read(0, entryCount - 1)) {
+                Iterator<LedgerEntry> iterator1 = entries1.iterator();
+                for (int i = 0; i < entryCount; i++) {
+                    assertEquals(new String(iterator1.next().getEntryBytes()), getExpectedEntryContent(i));
+                }
+            }
+            // Test a special case.
+            // 1. Read from 0 to "lac - 1".
+            // 2. Any reading.
+            try (LedgerEntries entries2 = ledger.read(0, entryCount - 2)) {
+                Iterator<LedgerEntry> iterator2 = entries2.iterator();
+                for (int i = 0; i < entryCount - 1; i++) {
+                    assertEquals(new String(iterator2.next().getEntryBytes()), getExpectedEntryContent(i));
+                }
+            }
+            try (LedgerEntries entries3 = ledger.read(0, entryCount - 1)) {
+                Iterator<LedgerEntry> iterator3 = entries3.iterator();
+                for (int i = 0; i < entryCount; i++) {
+                    assertEquals(new String(iterator3.next().getEntryBytes()), getExpectedEntryContent(i));
+                }
+            }
+        } finally {
+            // cleanup.
+            ledger.close();
+            data.release();
         }
-        // Test read all entries.
-        LedgerEntries entries1 = ledger.read(0, entryCount - 1);
-        Iterator<LedgerEntry> iterator1 = entries1.iterator();
-        for (int i = 0; i < entryCount; i++) {
-            assertEquals(new String(iterator1.next().getEntryBytes()), getExpectedEntryContent(i));
-        }
-        // Test a special case.
-        // 1. Read from 0 to "lac - 1".
-        // 2. Any reading.
-        LedgerEntries entries2 = ledger.read(0, entryCount - 2);
-        Iterator<LedgerEntry> iterator2 = entries2.iterator();
-        for (int i = 0; i < entryCount - 1; i++) {
-            assertEquals(new String(iterator2.next().getEntryBytes()), getExpectedEntryContent(i));
-        }
-        LedgerEntries entries3 = ledger.read(0, entryCount - 1);
-        Iterator<LedgerEntry> iterator3 = entries3.iterator();
-        for (int i = 0; i < entryCount; i++) {
-            assertEquals(new String(iterator3.next().getEntryBytes()), getExpectedEntryContent(i));
-        }
-        // cleanup.
-        ledger.close();
     }
 
     @Test

@@ -21,16 +21,20 @@ package org.apache.pulsar.client.api.v5;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -95,6 +99,33 @@ public class V5TransactionScalableTest extends V5ClientBaseTest {
 
     private void awaitActiveSegmentCount(String topic, int expected) {
         Awaitility.await().untilAsserted(() -> assertEquals(activeSegments(topic).size(), expected));
+    }
+
+    @Test
+    public void traceSegmentTransactionReceipt() throws Exception {
+        var client = newTxnClient();
+        String topic = newScalableTopic(1);
+        String segment = topic.replace("topic://", "segment://") + "/0000-ffff-" + firstActiveSegment(topic);
+        try (var logs = TestLogAppender.create(Optional.empty());
+             var producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            producer.newMessage().value("load").send();
+            var result = admin.topics().startPublishTraceAsync(new PublishTraceRequest(segment, 1, 0, 60)).get();
+            assertEquals(result.results().get(0).status(), "started");
+            var txn = client.newTransaction();
+            producer.newMessage().transaction(txn).value("traced").send();
+            Awaitility.await().untilAsserted(() -> {
+                var traces = logs.getEvents().stream().map(e -> e.getMessage().getFormattedMessage())
+                        .filter(s -> s.startsWith("{") && s.contains(segment) && s.contains("topic_v5_txn")).toList();
+                assertEquals(traces.size(), 1);
+                String trace = traces.get(0);
+                for (String field : List.of("transaction_buffer_write_op_record",
+                        "transaction_buffer_handoff_lock_wait", "bookkeeper_add_to_callback",
+                        "transaction_buffer_track_position", "receipt_send")) {
+                    assertTrue(trace.contains(field), field);
+                }
+            });
+            txn.abort();
+        }
     }
 
     @Test

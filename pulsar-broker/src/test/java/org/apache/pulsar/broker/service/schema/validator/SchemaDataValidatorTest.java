@@ -23,13 +23,21 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchema;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchemaGenerator;
+import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.avro.NameValidator;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.broker.service.schema.proto.DataRecordOuterClass;
 import org.apache.pulsar.broker.service.schema.validator.StructSchemaDataValidator.CompatibleNameValidator;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.schema.KeyValueSchemaInfo;
 import org.apache.pulsar.client.impl.schema.ProtobufSchema;
+import org.apache.pulsar.client.impl.schema.SchemaInfoImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
+import org.apache.pulsar.common.schema.KeyValueEncodingType;
+import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
@@ -107,6 +115,113 @@ public class SchemaDataValidatorTest {
             .type(type)
             .data(new byte[0])
             .build();
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @DataProvider(name = "malformedKeyValueSchemaData")
+    public static Object[][] malformedKeyValueSchemaData() {
+        return new Object[][] {
+            // empty
+            { new byte[0] },
+            // shorter than the 4-byte key length
+            { new byte[] { 0, 0 } },
+            // key length larger than the remaining data
+            { ByteBuffer.allocate(4).putInt(100).array() },
+            // negative key length other than -1
+            { ByteBuffer.allocate(4).putInt(-2).array() },
+            // key without the value length
+            { ByteBuffer.allocate(4).putInt(0).array() },
+        };
+    }
+
+    @Test
+    public void testKeyValueValidatorSuccess() throws Exception {
+        SchemaInfo kvSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            Schema.STRING, Schema.INT32, KeyValueEncodingType.SEPARATED);
+        SchemaDataValidator.validateSchemaData(SchemaData.fromSchemaInfo(kvSchemaInfo));
+    }
+
+    @Test(dataProvider = "malformedKeyValueSchemaData", expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalid(byte[] schemaData) throws Exception {
+        SchemaData data = SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(schemaData)
+            .build();
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @DataProvider(name = "malformedKeyValueSubSchemas")
+    public static Object[][] malformedKeyValueSubSchemas() {
+        SchemaInfo kvSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            Schema.STRING, Schema.INT32, KeyValueEncodingType.SEPARATED);
+        Map<String, String> unknownKeyType = new HashMap<>(kvSchemaInfo.getProperties());
+        unknownKeyType.put("key.schema.type", "NOT_A_TYPE");
+        return new Object[][] {
+            // well-formed data, but the key schema type property is not a schema type
+            { kvSchemaInfo.getSchema(), unknownKeyType },
+            // null (-1 length) key data for a KEY_VALUE key schema
+            { ByteBuffer.allocate(8).putInt(-1).putInt(0).array(),
+                Collections.singletonMap("key.schema.type", SchemaType.KEY_VALUE.name()) },
+        };
+    }
+
+    @Test
+    public void testKeyValueValidatorNullKeyAndValue() throws Exception {
+        // -1 lengths encode null key and value data, which is valid for BYTES sub-schemas
+        SchemaData data = SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(ByteBuffer.allocate(8).putInt(-1).putInt(-1).array())
+            .build();
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test(dataProvider = "malformedKeyValueSubSchemas", expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalidSubSchema(byte[] schemaData, Map<String, String> props)
+            throws Exception {
+        SchemaData data = SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(schemaData)
+            .props(props)
+            .build();
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test(expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalidNestedKeyValue() throws Exception {
+        SchemaInfo emptyKeyValueSchemaInfo = SchemaInfoImpl.builder()
+            .name("KeyValue")
+            .type(SchemaType.KEY_VALUE)
+            .schema(new byte[0])
+            .build();
+        SchemaInfo kvSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            "KeyValue", emptyKeyValueSchemaInfo, Schema.STRING.getSchemaInfo(), KeyValueEncodingType.SEPARATED);
+        SchemaDataValidator.validateSchemaData(SchemaData.fromSchemaInfo(kvSchemaInfo));
+    }
+
+    @Test(expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueSchemaWithInvalidEncodingTypeRejected() throws Exception {
+        // A KEY_VALUE schema carrying an unknown kv.encoding.type value must be rejected when it is
+        // registered, because KeyValueSchemaInfo.decodeKeyValueEncodingType() fails on it later
+        // (issue #28073: the validator never reads the parent schema's kv.encoding.type property).
+        SchemaInfo valid = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("KeyValue",
+            Schema.STRING.getSchemaInfo(), Schema.BYTES.getSchemaInfo(), KeyValueEncodingType.INLINE);
+        Map<String, String> properties = new HashMap<>(valid.getProperties());
+        properties.put("kv.encoding.type", "FOO");
+        SchemaData data = SchemaData.fromSchemaInfo(SchemaInfoImpl.builder()
+            .name(valid.getName())
+            .type(valid.getType())
+            .schema(valid.getSchema())
+            .properties(properties)
+            .build());
+
+        // Sanity: the same stored schema makes the downstream decode throw, as the issue describes.
+        try {
+            KeyValueSchemaInfo.decodeKeyValueEncodingType(data.toSchemaInfo());
+            Assert.fail("Expected IllegalArgumentException when decoding kv.encoding.type=FOO");
+        } catch (IllegalArgumentException expected) {
+            // the downstream decode fails on the invalid value
+        }
+
         SchemaDataValidator.validateSchemaData(data);
     }
 

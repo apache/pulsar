@@ -18,11 +18,15 @@
  */
 package org.apache.pulsar.broker.stats;
 
+import static org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.PULSAR_PARTITIONED_METADATA_ERROR;
 import static org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.PULSAR_PRODUCER_CREATE_ERROR;
+import com.google.common.annotations.VisibleForTesting;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.metrics.DoubleHistogram;
+import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.ObservableLongCounter;
-import io.prometheus.client.Counter;
+import io.prometheus.metrics.core.metrics.Counter;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
@@ -35,8 +39,10 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.stats.prometheus.metrics.Summary;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.stats.Metrics;
+import org.apache.pulsar.common.stats.MetricsUtil;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.ConnectionCreateStatus;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.ConnectionStatus;
+import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.PartitionedMetadataResponse;
 import org.apache.pulsar.opentelemetry.annotations.PulsarDeprecatedMetric;
 
 /**
@@ -69,21 +75,22 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
         }
     }
 
-    private static final Counter TOPIC_LOAD_FAILED = Counter.build("topic_load_failed", "-")
-            .labelNames("reason").create().register();
+    // Nothing exports exemplars, so the counters skip the sampling that 1.x counters do by default.
+    private static final Counter TOPIC_LOAD_FAILED = Counter.builder().name("topic_load_failed").help("-")
+            .labelNames("reason").withoutExemplars().register();
 
     static {
         for (TopicLoadFailureReason reason : TopicLoadFailureReason.values()) {
-            TOPIC_LOAD_FAILED.labels(reason.label());
+            TOPIC_LOAD_FAILED.initLabelValues(reason.label());
         }
     }
 
-    private static final Counter NON_RECOVERABLE_LEDGERS_SKIPPED = Counter.build(
-            "pulsar_broker_non_recoverable_ledgers_skipped_total",
-            "Count of non-recoverable ledgers skipped").register();
-    private static final Counter NON_RECOVERABLE_ENTRIES_SKIPPED = Counter.build(
-            "pulsar_broker_non_recoverable_entries_skipped_total",
-            "Count of non-recoverable entries skipped").register();
+    private static final Counter NON_RECOVERABLE_LEDGERS_SKIPPED = Counter.builder()
+            .name("pulsar_broker_non_recoverable_ledgers_skipped")
+            .help("Count of non-recoverable ledgers skipped").withoutExemplars().register();
+    private static final Counter NON_RECOVERABLE_ENTRIES_SKIPPED = Counter.builder()
+            .name("pulsar_broker_non_recoverable_entries_skipped")
+            .help("Count of non-recoverable entries skipped").withoutExemplars().register();
     private final List<Metrics> metricsList;
     private final String localCluster;
     private final DimensionStats topicLoadStats;
@@ -110,6 +117,18 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
             "pulsar.broker.producer.create.failure.count";
     private final ObservableLongCounter producerCreateFailureCounter;
 
+    public static final String PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME =
+            "pulsar.broker.request.topic.partitioned_metadata.duration";
+    /** The SDK's default buckets are for milliseconds, so a histogram in seconds sets its own. */
+    private static final List<Double> PARTITIONED_METADATA_REQUEST_DURATION_BUCKETS =
+            List.of(0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 5.0, 30.0);
+    private final DoubleHistogram partitionedMetadataRequestDuration;
+
+    public static final String PARTITIONED_METADATA_REQUEST_FAILURE_COUNTER_METRIC_NAME =
+            "pulsar.broker.request.topic.partitioned_metadata.failure.count";
+    private final LongCounter partitionedMetadataRequestFailureCounter;
+    private final Map<ServerError, Attributes> partitionedMetadataFailureAttributes = new EnumMap<>(ServerError.class);
+
     public static final String NON_RECOVERABLE_LEDGERS_SKIPPED_COUNTER_METRIC_NAME =
             "pulsar.broker.non.recoverable.ledgers.skipped.count";
     private final ObservableLongCounter nonRecoverableLedgersSkippedCounter;
@@ -132,9 +151,15 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
             .register();
 
     public BrokerOperabilityMetrics(PulsarService pulsar) {
+        this(pulsar, PrometheusRegistry.defaultRegistry);
+    }
+
+    /** The registry receives this broker's topic load summary; tests pass their own to stay clear of the JVM one. */
+    @VisibleForTesting
+    public BrokerOperabilityMetrics(PulsarService pulsar, PrometheusRegistry registry) {
         this.metricsList = new ArrayList<>();
         this.localCluster = pulsar.getConfiguration().getClusterName();
-        this.topicLoadStats = new DimensionStats("pulsar_topic_load_times", 60);
+        this.topicLoadStats = new DimensionStats("pulsar_topic_load_times", 60, registry);
         this.brokerName = pulsar.getAdvertisedAddress();
         this.connectionTotalCreatedCount = new LongAdder();
         this.connectionTotalClosedCount = new LongAdder();
@@ -144,6 +169,8 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
         this.connectionCreateFailCount = new LongAdder();
         for (ServerError error : ServerError.values()) {
             producerCreateFailureCounts.put(error, new LongAdder());
+            partitionedMetadataFailureAttributes.put(error,
+                    Attributes.of(PULSAR_PARTITIONED_METADATA_ERROR, error.name()));
         }
         this.nonRecoverableLedgersSkippedCount = new LongAdder();
         this.nonRecoverableEntriesSkippedCount = new LongAdder();
@@ -177,6 +204,21 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
                 .buildWithCallback(measurement -> producerCreateFailureCounts.forEach((error, count) ->
                         measurement.record(count.sum(), Attributes.of(PULSAR_PRODUCER_CREATE_ERROR, error.name()))));
 
+        partitionedMetadataRequestDuration = pulsar.getOpenTelemetry().getMeter()
+                .histogramBuilder(PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME)
+                .setDescription("The duration of partitioned topic metadata requests (binary protocol only).")
+                .setUnit("s")
+                .setExplicitBucketBoundariesAdvice(PARTITIONED_METADATA_REQUEST_DURATION_BUCKETS)
+                .build();
+
+        partitionedMetadataRequestFailureCounter = pulsar.getOpenTelemetry().getMeter()
+                .counterBuilder(PARTITIONED_METADATA_REQUEST_FAILURE_COUNTER_METRIC_NAME)
+                .setDescription("The number of failed partitioned topic metadata requests (binary protocol only), "
+                        + "by the error returned to the client. Requests that a broker interceptor rejects are "
+                        + "counted here but not in the duration metric, because they have no duration.")
+                .setUnit("{operation}")
+                .build();
+
         nonRecoverableLedgersSkippedCounter = pulsar.getOpenTelemetry().getMeter()
                 .counterBuilder(NON_RECOVERABLE_LEDGERS_SKIPPED_COUNTER_METRIC_NAME)
                 .setDescription("The number of non-recoverable ledgers skipped.")
@@ -202,13 +244,15 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
                 .build();
     }
 
+    /** Releases only what this instance created; the static counters are shared by every broker in the JVM. */
     @Override
-    public void close() throws Exception {
+    public void close() {
         connectionCounter.close();
         connectionCreateCounter.close();
         producerCreateFailureCounter.close();
         nonRecoverableLedgersSkippedCounter.close();
         nonRecoverableEntriesSkippedCounter.close();
+        topicLoadStats.close();
     }
 
     public List<Metrics> getMetrics() {
@@ -275,7 +319,7 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
     Metrics getTopicLoadMetrics() {
         Metrics metrics = getDimensionMetrics("pulsar_topic_load_times", "topic_load", topicLoadStats);
         metrics.put("brk_topic_load_failed_count", Arrays.stream(TopicLoadFailureReason.values())
-                .mapToDouble(reason -> TOPIC_LOAD_FAILED.labels(reason.label()).get())
+                .mapToDouble(reason -> TOPIC_LOAD_FAILED.labelValues(reason.label()).get())
                 .sum());
         return metrics;
     }
@@ -305,8 +349,13 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
         topicLoadStats.recordDimensionTimeValue(topicLoadLatencyMs, TimeUnit.MILLISECONDS);
     }
 
+    @VisibleForTesting
+    DimensionStats getTopicLoadStats() {
+        return topicLoadStats;
+    }
+
     public void recordTopicLoadFailed(TopicLoadFailureReason reason) {
-        TOPIC_LOAD_FAILED.labels(reason.label()).inc();
+        TOPIC_LOAD_FAILED.labelValues(reason.label()).inc();
     }
 
     public void recordConnectionCreate() {
@@ -329,6 +378,26 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
 
     public void recordProducerCreateFailure(ServerError error) {
         producerCreateFailureCounts.get(error).increment();
+    }
+
+    /** Records the duration of a partitioned topic metadata request that was answered with the topic partitions. */
+    public void recordPartitionedMetadataRequestDuration(long durationNanos) {
+        partitionedMetadataRequestDuration.record(MetricsUtil.convertToSeconds(durationNanos, TimeUnit.NANOSECONDS),
+                PartitionedMetadataResponse.SUCCESS.attributes);
+    }
+
+    /** Records the duration of a partitioned topic metadata request that failed and the error returned to the
+     * client. */
+    public void recordPartitionedMetadataRequestFailure(long durationNanos, ServerError error) {
+        partitionedMetadataRequestDuration.record(MetricsUtil.convertToSeconds(durationNanos, TimeUnit.NANOSECONDS),
+                PartitionedMetadataResponse.FAILURE.attributes);
+        partitionedMetadataRequestFailureCounter.add(1, partitionedMetadataFailureAttributes.get(error));
+    }
+
+    /** Counts a partitioned topic metadata request that a broker interceptor rejected before the request was
+     * processed, so that it has no duration. */
+    public void recordPartitionedMetadataRequestRejection(ServerError error) {
+        partitionedMetadataRequestFailureCounter.add(1, partitionedMetadataFailureAttributes.get(error));
     }
 
     public void recordHealthCheckStatusSuccess() {

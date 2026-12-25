@@ -22,13 +22,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isEmpty;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
-import static org.apache.pulsar.common.stats.JvmMetrics.getJvmDirectMemoryUsed;
 import com.google.common.annotations.VisibleForTesting;
-import io.prometheus.client.Collector;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Gauge;
-import io.prometheus.client.Gauge.Child;
 import io.prometheus.metrics.instrumentation.jvm.JvmMetrics;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import jakarta.servlet.Servlet;
 import java.io.IOException;
 import java.text.DateFormat;
@@ -46,6 +42,7 @@ import org.apache.logging.log4j.core.util.datetime.FixedDateFormat;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
+import org.apache.pulsar.broker.stats.prometheus.NettyDirectMemoryGauges;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsServlet;
 import org.apache.pulsar.broker.web.plugin.servlet.AdditionalServletUtils;
 import org.apache.pulsar.broker.web.plugin.servlet.AdditionalServletWithClassLoader;
@@ -56,7 +53,6 @@ import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.configuration.VipStatus;
 import org.apache.pulsar.common.policies.data.ClusterData;
-import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ShutdownUtil;
 import org.apache.pulsar.docs.tools.CmdGenerateDocs;
 import org.apache.pulsar.proxy.stats.ProxyStats;
@@ -291,40 +287,9 @@ public class ProxyServiceStarter {
         if (!metricsInitialized) {
             // Setup metrics
             JvmMetrics.builder().register();
-            CollectorRegistry registry = CollectorRegistry.defaultRegistry;
 
             // Report direct memory from Netty counters
-            Collector jvmMemoryDirectBytesUsed =
-                    Gauge.build("jvm_memory_direct_bytes_used", "-").create().setChild(new Child() {
-                        @Override
-                        public double get() {
-                            return getJvmDirectMemoryUsed();
-                        }
-                    });
-            try {
-                registry.register(jvmMemoryDirectBytesUsed);
-            } catch (IllegalArgumentException e) {
-                // workaround issue in tests where the metric is already registered
-                log.debug()
-                        .exceptionMessage(e)
-                        .log("Failed to register jvm_memory_direct_bytes_used");
-            }
-
-            Collector jvmMemoryDirectBytesMax =
-                    Gauge.build("jvm_memory_direct_bytes_max", "-").create().setChild(new Child() {
-                        @Override
-                        public double get() {
-                            return DirectMemoryUtils.jvmMaxDirectMemory();
-                        }
-                    });
-            try {
-                registry.register(jvmMemoryDirectBytesMax);
-            } catch (IllegalArgumentException e) {
-                // workaround issue in tests where the metric is already registered
-                log.debug()
-                        .exceptionMessage(e)
-                        .log("Failed to register jvm_memory_direct_bytes_max");
-            }
+            NettyDirectMemoryGauges.register(PrometheusRegistry.defaultRegistry);
 
             metricsInitialized = true;
         }

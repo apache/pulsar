@@ -42,6 +42,7 @@ import lombok.Getter;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.TimedCompletableFuture;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -80,6 +81,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     // Guarded by pendingAcksLock: cleanup invalidates restoration of ACKs taken by earlier flushes.
     private long ackGeneration;
 
+    // Guarded by pendingAcksLock. The array identifies one delivery, even if a later delivery has the same ID.
+    private final Set<MessageIdImpl[]> redeliveringChunks;
+
     /**
      * This is a set of all the individual acks that the application has issued and that were not already sent to
      * broker.
@@ -100,6 +104,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     public PersistentAcknowledgmentsGroupingTracker(ConsumerImpl<?> consumer, ConsumerConfigurationData<?> conf,
                                                     EventLoopGroup eventLoopGroup) {
         this.consumer = consumer;
+        this.redeliveringChunks = conf.getDeadLetterPolicy() == null ? Collections.emptySet() : new HashSet<>();
         this.pendingIndividualAcks = new ConcurrentSkipListSet<>();
         this.pendingIndividualBatchIndexAcks = new ConcurrentSkipListMap<>();
         this.acknowledgementGroupTimeMicros = conf.getAcknowledgementsGroupTimeMicros();
@@ -210,19 +215,59 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
+    CompletableFuture<Void> acknowledgeDeferredBatchEntry(MessageIdAdv entryId, int batchSize) {
+        return completeIndividualEntryAck(entryId, batchSize, Collections.emptyMap(), false);
+    }
+
+    private CompletableFuture<Void> completeIndividualEntryAck(MessageIdAdv msgId, int ackedCount,
+                                                               Map<String, Long> properties,
+                                                               boolean groupedByCaller) {
+        consumer.getStats().incrementNumAcksSent(ackedCount);
+        consumer.getUnAckedMessageTracker().remove(msgId);
+        if (consumer.getPossibleSendToDeadLetterTopicMessages() != null) {
+            consumer.getPossibleSendToDeadLetterTopicMessages().remove(msgId);
+        }
+        // List acknowledgments already hold the grouping lock and flush after processing the list.
+        return groupedByCaller ? doIndividualAckAsync(msgId) : doIndividualAck(msgId, properties);
+    }
+
+    private boolean acknowledgeBatch(MessageIdAdv batchMessageId, boolean individual) {
+        if (batchIndexAckEnabled) {
+            return MessageIdAdvUtils.acknowledge(batchMessageId, individual);
+        }
+        final BitSet ackSet = batchMessageId.getAckSet();
+        if (ackSet == null) {
+            return false;
+        }
+        final DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(batchMessageId);
+        final int batchIndex = batchMessageId.getBatchIndex();
+        synchronized (ackSet) {
+            if (individual) {
+                ackSet.clear(batchIndex);
+            } else {
+                ackSet.clear(0, batchIndex + 1);
+            }
+            if (ackSet.isEmpty()) {
+                if (discardedIndexes != null) {
+                    discardedIndexes.markEntryAcknowledged();
+                }
+                return true;
+            }
+            if (discardedIndexes != null) {
+                discardedIndexes.markDeferredOrdinaryAck();
+            }
+            return false;
+        }
+    }
+
     private CompletableFuture<Void> addIndividualAcknowledgment(
             MessageIdAdv msgId,
             @Nullable MessageIdAdv batchMessageId,
             Map<String, Long> properties,
             boolean groupedByCaller) {
-        if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, true)) {
-            consumer.getStats().incrementNumAcksSent((batchMessageId != null) ? batchMessageId.getBatchSize() : 1);
-            consumer.getUnAckedMessageTracker().remove(msgId);
-            if (consumer.getPossibleSendToDeadLetterTopicMessages() != null) {
-                consumer.getPossibleSendToDeadLetterTopicMessages().remove(msgId);
-            }
-            // List acknowledgments already hold the grouping lock and flush after processing the list.
-            return groupedByCaller ? doIndividualAckAsync(msgId) : doIndividualAck(msgId, properties);
+        if (batchMessageId == null || acknowledgeBatch(batchMessageId, true)) {
+            return completeIndividualEntryAck(msgId, (batchMessageId != null) ? batchMessageId.getBatchSize() : 1,
+                    properties, groupedByCaller);
         } else if (batchIndexAckEnabled) {
             return groupedByCaller ? doIndividualBatchAckAsync(batchMessageId)
                     : doIndividualBatchAck(batchMessageId, properties);
@@ -251,7 +296,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 } else {
                     consumer.onAcknowledgeCumulative(msgId, null);
                 }
-                if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, false)) {
+                if (batchMessageId == null || acknowledgeBatch(batchMessageId, false)) {
                     return doCumulativeAck(msgId, properties, null);
                 } else if (batchIndexAckEnabled) {
                     return doCumulativeBatchIndexAck(batchMessageId, properties);
@@ -306,6 +351,39 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         pendingIndividualBatchIndexAcks.remove(messageId);
         markAcksPending();
         return CompletableFuture.completedFuture(null);
+    }
+
+    boolean shouldDeferChunkExpansion(MessageIdAdv id, MessageIdImpl[] chunks) {
+        synchronized (pendingAcksLock) {
+            return consumer.getPossibleSendToDeadLetterTopicMessages().containsKey(id)
+                    || pendingIndividualAcks.contains(id) || redeliveringChunks.contains(chunks);
+        }
+    }
+
+    // Only one timeout or negative acknowledgment may start a DLQ send for this delivery.
+    boolean beginChunkRedelivery(MessageIdAdv id, MessageIdImpl[] chunks) {
+        synchronized (pendingAcksLock) {
+            return chunks != null && consumer.unAckedChunkedMessageIdSequenceMap.get(id) == chunks
+                    && !pendingIndividualAcks.contains(id) && redeliveringChunks.add(chunks);
+        }
+    }
+
+    void endChunkRedelivery(MessageIdAdv id, MessageIdImpl[] chunks, boolean remove) {
+        synchronized (pendingAcksLock) {
+            redeliveringChunks.remove(chunks);
+            if (remove && !pendingIndividualAcks.contains(id)) {
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+            }
+        }
+    }
+
+    void removeChunkSequenceIfNotPending(MessageIdAdv id, MessageIdImpl[] chunks) {
+        // A flush dequeues the ACK before looking up its chunks. Keep the sequence through both steps.
+        synchronized (pendingAcksLock) {
+            if (chunks != null && !redeliveringChunks.contains(chunks) && !pendingIndividualAcks.contains(id)) {
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+            }
+        }
     }
 
     @VisibleForTesting

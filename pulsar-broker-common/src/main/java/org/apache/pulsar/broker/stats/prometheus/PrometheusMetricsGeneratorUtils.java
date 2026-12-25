@@ -96,6 +96,11 @@ public class PrometheusMetricsGeneratorUtils {
                 }
             }
         }
+        writeMetrics(stream, cluster, snapshots);
+    }
+
+    /** Write a component's private registry with the same formatting and cluster label as the system metrics. */
+    public static void writeMetrics(SimpleTextOutputStream stream, String cluster, MetricSnapshots snapshots) {
         try {
             TEXT_WRITER.write(new PulsarPrometheusTextOutput(stream, cluster), snapshots,
                     EscapingScheme.UNDERSCORE_ESCAPING);

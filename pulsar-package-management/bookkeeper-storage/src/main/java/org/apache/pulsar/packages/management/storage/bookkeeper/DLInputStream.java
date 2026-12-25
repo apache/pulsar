@@ -21,6 +21,8 @@ package org.apache.pulsar.packages.management.storage.bookkeeper;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.distributedlog.DLSN;
 import org.apache.distributedlog.api.AsyncLogReader;
 import org.apache.distributedlog.api.DistributedLogManager;
@@ -48,11 +50,12 @@ class DLInputStream {
      * Read data to output stream.
      *
      * @param outputStream the data write to
+     * @param writeExecutor the executor that writes to the output stream, which can block
      * @return
      */
-    CompletableFuture<DLInputStream> readAsync(OutputStream outputStream) {
+    CompletableFuture<DLInputStream> readAsync(OutputStream outputStream, Executor writeExecutor) {
         CompletableFuture<Void> outputFuture = new CompletableFuture<>();
-        read(outputStream, outputFuture, 10);
+        read(outputStream, outputFuture, 10, writeExecutor);
         return outputFuture.thenApply(ignore -> this);
     }
 
@@ -63,8 +66,10 @@ class DLInputStream {
      * @param outputStream the data write to
      * @param readFuture a future that wait to read complete
      * @param num how many entries read in one time
+     * @param writeExecutor the executor that writes to the output stream
      */
-    private void read(OutputStream outputStream, CompletableFuture<Void> readFuture, int num) {
+    private void read(OutputStream outputStream, CompletableFuture<Void> readFuture, int num,
+                      Executor writeExecutor) {
         reader.readBulk(num)
             .whenComplete((logRecordWithDLSNS, throwable) -> {
                 if (null != throwable) {
@@ -75,13 +80,17 @@ class DLInputStream {
                     }
                     return;
                 }
-                CompletableFuture.runAsync(() -> logRecordWithDLSNS.forEach(logRecord -> {
-                    try {
-                        outputStream.write(logRecord.getPayload());
-                    } catch (IOException e) {
-                        readFuture.completeExceptionally(e);
-                    }
-                })).thenRun(() -> read(outputStream, readFuture, num));
+                try {
+                    CompletableFuture.runAsync(() -> logRecordWithDLSNS.forEach(logRecord -> {
+                        try {
+                            outputStream.write(logRecord.getPayload());
+                        } catch (IOException e) {
+                            readFuture.completeExceptionally(e);
+                        }
+                    }), writeExecutor).thenRun(() -> read(outputStream, readFuture, num, writeExecutor));
+                } catch (RejectedExecutionException e) {
+                    readFuture.completeExceptionally(e);
+                }
             });
     }
 

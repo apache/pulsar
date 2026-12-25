@@ -804,20 +804,21 @@ public class MLPendingAckStore implements PendingAckStore {
     public static String getTransactionPendingAckStoreSuffix(String originTopicName, String subName) {
         TopicName origin = TopicName.get(originTopicName);
         // URL-encode the subscription name so that any '/' characters it contains do not create
-        // extra path segments when the resulting string is parsed as a topic name.  TopicName
-        // always decodes the local-name component on parse (via Codec.decode) and re-encodes it
-        // on output (via getEncodedLocalName / getPersistenceNamingEncoding), so encoding here
-        // produces a valid round-trip with no double-encoding.
+        // extra path segments when the resulting string is parsed as a topic name. TopicName.get
+        // doesn't decode the local name: the encoded text stays in it literally, and the managed
+        // ledger name encodes it once more (getPersistenceNamingEncoding).
         String encodedSubName = Codec.encode(subName);
         // Segment topics ("segment://tenant/ns/topic/<hexStart>-<hexEnd>-<segmentId>") cannot
         // host a derived pending-ack topic in the segment domain — the descriptor parser would
         // reject any name with extra dashes appended. Map to a flat persistent topic in the same
-        // namespace, encoding the segment descriptor into the local name.
+        // namespace, encoding the segment descriptor into the local name. The parent's local name
+        // is URL-encoded so that a '/' in it does not create extra path segments. URL encoding
+        // escapes ':', so the ':' separators keep the name unique for every parent, descriptor and
+        // subscription.
         if (origin.isSegment()) {
-            return String.format("persistent://%s/%s/%s-%s-%s%s",
-                    origin.getTenant(), origin.getNamespacePortion(),
-                    origin.getLocalName(), origin.getSegmentDescriptor(),
-                    encodedSubName, SystemTopicNames.PENDING_ACK_STORE_SUFFIX);
+            return String.format("persistent://%s/%s/%s:%s:%s:%s",
+                    origin.getTenant(), origin.getNamespacePortion(), origin.getEncodedLocalName(),
+                    origin.getSegmentDescriptor(), encodedSubName, SystemTopicNames.PENDING_ACK_STORE_SUFFIX);
         }
         return origin + "-" + encodedSubName + SystemTopicNames.PENDING_ACK_STORE_SUFFIX;
     }

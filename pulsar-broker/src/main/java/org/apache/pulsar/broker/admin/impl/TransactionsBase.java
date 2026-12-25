@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.impl;
 
+import static jakarta.ws.rs.core.Response.Status.BAD_REQUEST;
 import static jakarta.ws.rs.core.Response.Status.INTERNAL_SERVER_ERROR;
 import static jakarta.ws.rs.core.Response.Status.METHOD_NOT_ALLOWED;
 import static jakarta.ws.rs.core.Response.Status.NOT_FOUND;
@@ -582,7 +583,8 @@ public abstract class TransactionsBase extends AdminResource {
                                                                long leastSigBits) {
 
         if (mostSigBits < 0 || mostSigBits > Integer.MAX_VALUE) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("mostSigBits out of bounds"));
+            return CompletableFuture.failedFuture(
+                    new RestException(BAD_REQUEST, "mostSigBits out of bounds: " + mostSigBits));
         }
 
         int partitionIdx = (int) mostSigBits;

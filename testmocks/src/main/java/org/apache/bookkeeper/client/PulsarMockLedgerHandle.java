@@ -169,7 +169,7 @@ public class PulsarMockLedgerHandle extends LedgerHandle {
                         }
                     };
                 return FutureUtils.value(readEntries);
-            }).whenCompleteAsync((res, exception) -> {
+            }, bk.executor).whenCompleteAsync((res, exception) -> {
                     if (exception != null) {
                         cb.readComplete(PulsarMockBookKeeper.getExceptionCode(exception), lh, null, ctx);
                     } else {

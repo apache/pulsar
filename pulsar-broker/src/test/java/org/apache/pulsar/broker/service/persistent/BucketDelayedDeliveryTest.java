@@ -23,16 +23,21 @@ import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.fail;
 import com.google.common.collect.Multimap;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
@@ -45,6 +50,7 @@ import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
@@ -127,6 +133,467 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
         Awaitility.await().untilAsserted(() -> Assert.assertEquals(dispatcher2.getNumberOfDelayedMessages(), 1000));
         Assert.assertEquals(bucketKeys, bucketKeys2);
     }
+
+    @Test
+    public void testResetCursorClearsDelayedMessages() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetClearsDelayed");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg")
+                    .deliverAfter(1, TimeUnit.HOURS)
+                    .send();
+        }
+
+        Dispatcher dispatcher = pulsar.getBrokerService().getTopicReference(topic)
+                .get().getSubscription("sub").getDispatcher();
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(dispatcher.getNumberOfDelayedMessages(), 100));
+        List<String> bucketKeys =
+                ((AbstractPersistentDispatcherMultipleConsumers) dispatcher).getCursor().getCursorProperties()
+                        .keySet().stream().filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertFalse(bucketKeys.isEmpty());
+
+        consumer.close();
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        assertEquals(dispatcher.getNumberOfDelayedMessages(), 0,
+                "The delayed delivery tracker should be cleared by the cursor reset");
+        List<String> bucketKeysAfterReset =
+                ((AbstractPersistentDispatcherMultipleConsumers) dispatcher).getCursor().getCursorProperties()
+                        .keySet().stream().filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertTrue(bucketKeysAfterReset.isEmpty(),
+                "The bucket cursor properties should be removed by the cursor reset");
+    }
+
+    @Test
+    public void testResetCursorWithoutDispatcherCleansResidualBucketSnapshots() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetNoDispatcher");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg")
+                    .deliverAfter(1, TimeUnit.HOURS)
+                    .send();
+        }
+
+        PersistentSubscription subscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        Dispatcher dispatcher = subscription.getDispatcher();
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(dispatcher.getNumberOfDelayedMessages(), 100));
+        List<String> bucketKeys = subscription.getCursor().getCursorProperties().keySet().stream()
+                .filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertFalse(bucketKeys.isEmpty());
+
+        consumer.close();
+        admin.topics().unload(topic);
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        PersistentSubscription reloadedSubscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        assertNull(reloadedSubscription.getDispatcher(),
+                "No consumer has connected since the topic was reloaded");
+        List<String> bucketKeysAfterReset = reloadedSubscription.getCursor().getCursorProperties()
+                .keySet().stream().filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertTrue(bucketKeysAfterReset.isEmpty(),
+                "A reset without a dispatcher should still remove the residual bucket cursor properties");
+    }
+
+    @Test
+    public void testResetCursorSucceedsWhenSnapshotLedgerAlreadyDeleted() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetLedgerGone");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg")
+                    .deliverAfter(1, TimeUnit.HOURS)
+                    .send();
+        }
+
+        PersistentSubscription subscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 100));
+        List<String> bucketKeys = subscription.getCursor().getCursorProperties().keySet().stream()
+                .filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertFalse(bucketKeys.isEmpty());
+
+        consumer.close();
+        admin.topics().unload(topic);
+        // Reload the topic before injecting failures, so the managed-ledger open cannot consume
+        // one of the programmed failure slots.
+        admin.topics().getStats(topic);
+
+        // A snapshot ledger can outlive the cursor property that references it: the ledger delete
+        // succeeded and the property removal did not, or the broker crashed in between. The
+        // metadata-store BK driver then reports NoSuchLedgerExistsOnMetadataServerException (-25)
+        // for the delete, which must be treated like NoSuchLedgerExistsException (-7): already
+        // deleted, so the cleanup and the reset succeed instead of failing on every retry. The
+        // first failure slot is consumed by the close of the cached snapshot ledger handle.
+        for (int i = 0; i <= bucketKeys.size(); i++) {
+            pulsarTestContext.getMockBookKeeper().failAfter(i,
+                    BKException.Code.NoSuchLedgerExistsOnMetadataServerException);
+        }
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        PersistentSubscription reloadedSubscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        assertNull(reloadedSubscription.getDispatcher(),
+                "No consumer has connected since the topic was reloaded");
+        List<String> bucketKeysAfterReset = reloadedSubscription.getCursor().getCursorProperties()
+                .keySet().stream().filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertTrue(bucketKeysAfterReset.isEmpty(),
+                "A snapshot ledger that is already deleted should not block the reset cleanup");
+    }
+
+    @Test
+    public void testResetCursorSucceedsWhenSnapshotCleanupFails() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetCleanupFails");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg")
+                    .deliverAfter(1, TimeUnit.HOURS)
+                    .send();
+        }
+
+        PersistentSubscription subscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 100));
+        List<String> bucketKeys = subscription.getCursor().getCursorProperties().keySet().stream()
+                .filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertFalse(bucketKeys.isEmpty());
+
+        consumer.close();
+        admin.topics().unload(topic);
+        // Reload the topic before injecting failures, so the managed-ledger open cannot consume
+        // one of the programmed failure slots.
+        admin.topics().getStats(topic);
+
+        // The delayed state is a derived cache: a cleanup failure must not make the reset itself
+        // fail. The two failure slots cover the close of the cached snapshot ledger handle and the
+        // first snapshot delete; a failed delete aborts the sequenced cleanup, so the first reset
+        // settles with the cleanup failed and the WARN-and-continue path engaged.
+        pulsarTestContext.getMockBookKeeper().failAfter(0, BKException.Code.LedgerFencedException);
+        pulsarTestContext.getMockBookKeeper().failAfter(1, BKException.Code.LedgerFencedException);
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        // The subscription is not fenced after the failed cleanup: a retry succeeds, and a new
+        // consumer can subscribe again.
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        @Cleanup
+        Consumer<String> reconnectedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+    }
+
+    @Test(timeOut = 60_000)
+    public void testResetCursorRedeliversDelayedMessagesAfterReset() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetRedelivers");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg-" + i)
+                    .deliverAfter(10, TimeUnit.SECONDS)
+                    .send();
+        }
+
+        Dispatcher dispatcher = pulsar.getBrokerService().getTopicReference(topic)
+                .get().getSubscription("sub").getDispatcher();
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(dispatcher.getNumberOfDelayedMessages(), 100));
+
+        consumer.close();
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        // After the reset to the earliest position, a reconnecting consumer must receive every
+        // delayed message again, exactly once: the tracker is re-derived from the replayed
+        // metadata, not from the pre-reset bucket snapshots.
+        @Cleanup
+        Consumer<String> reconnectedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        Set<String> receivedMessages = new HashSet<>();
+        for (int i = 0; i < 100; i++) {
+            Message<String> message = reconnectedConsumer.receive(30, TimeUnit.SECONDS);
+            assertNotNull(message, "Timed out after receiving " + receivedMessages.size() + " messages");
+            receivedMessages.add(message.getValue());
+        }
+        assertEquals(receivedMessages.size(), 100,
+                "Every delayed message should be redelivered exactly once after the reset");
+    }
+
+    @Test(timeOut = 60_000)
+    public void testForwardResetSkipsDelayedMessagesAfterReset() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetForwardSkip");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg-" + i)
+                    .deliverAfter(3, TimeUnit.SECONDS)
+                    .send();
+        }
+
+        PersistentSubscription subscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 100));
+        assertFalse(subscription.getCursor().getCursorProperties().keySet().stream()
+                .filter(key -> key.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList().isEmpty());
+
+        consumer.close();
+
+        admin.topics().resetCursor(topic, "sub", MessageId.latest);
+
+        @Cleanup
+        Consumer<String> reconnectedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        // The delayed messages were already due by the time the reconnected consumer attached. A
+        // stale tracker or pre-reset bucket snapshot would deliver them; a clean reset must not.
+        Message<String> skipped = reconnectedConsumer.receive(8, TimeUnit.SECONDS);
+        assertNull(skipped, "Forward reset must not deliver messages it skipped");
+
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 0));
+        assertTrue(subscription.getCursor().getCursorProperties().keySet().stream()
+                .filter(key -> key.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList().isEmpty(),
+                "Forward reset should remove the pre-reset bucket cursor properties");
+    }
+
+    @Test
+    public void testResetCleansResidualSnapshotsAfterSubscriptionTypeSwitch() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResetTypeSwitch");
+
+        @Cleanup
+        Consumer<String> sharedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        for (int i = 0; i < 100; i++) {
+            producer.newMessage()
+                    .value("msg")
+                    .deliverAfter(1, TimeUnit.HOURS)
+                    .send();
+        }
+
+        PersistentSubscription subscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 100));
+        assertFalse(subscription.getCursor().getCursorProperties().keySet().stream()
+                .filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList().isEmpty());
+
+        // Switch the subscription to Exclusive once the Shared consumers are gone. The replacement
+        // single-active dispatcher has no bucket tracker, so its delayed-state clear is a no-op.
+        sharedConsumer.close();
+        @Cleanup
+        Consumer<String> exclusiveConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Exclusive)
+                .subscribe();
+        exclusiveConsumer.close();
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        PersistentSubscription resetSubscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        List<String> bucketKeysAfterReset = resetSubscription.getCursor().getCursorProperties()
+                .keySet().stream().filter(x -> x.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX)).toList();
+        assertTrue(bucketKeysAfterReset.isEmpty(),
+                "A reset on a subscription whose dispatcher does not own the bucket snapshots"
+                        + " should still remove the residual bucket cursor properties");
+    }
+
+    @Test(timeOut = 120_000)
+    public void testReplayDeletesSupersededSnapshotLedgerOnReseal() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testResealSupersede");
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .create();
+
+        // 60 messages with a 50-entry ledger rollover seal exactly one immutable bucket.
+        for (int i = 0; i < 60; i++) {
+            producer.newMessage()
+                    .value("msg")
+                    .deliverAfter(1, TimeUnit.HOURS)
+                    .send();
+        }
+
+        PersistentSubscription subscription = (PersistentSubscription) pulsar.getBrokerService()
+                .getTopicReference(topic).get().getSubscription("sub");
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 60));
+        // The snapshot length update caches the snapshot's ledger handle; wait for it so the
+        // failure-slot accounting below is deterministic.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            PrometheusMetricsTestUtil.generate(pulsar, true, true, true, output);
+            Multimap<String, Metric> metricsMap = parseMetrics(output.toString(StandardCharsets.UTF_8));
+            boolean snapshotSizeRecorded =
+                    metricsMap.get("pulsar_delayed_message_index_bucket_snapshot_size_bytes").stream()
+                            .anyMatch(metric -> topic.equals(metric.tags.get("topic"))
+                                    && metric.tags.containsKey("subscription") && metric.value > 0);
+            assertTrue(snapshotSizeRecorded, "The snapshot length update should have completed");
+        });
+        Map<String, String> bucketPropertiesBefore = new HashMap<>(subscription.getCursor().getCursorProperties());
+        bucketPropertiesBefore.keySet().removeIf(key -> !key.startsWith(CURSOR_INTERNAL_PROPERTY_PREFIX));
+        assertEquals(bucketPropertiesBefore.size(), 1, "Exactly one bucket snapshot should be sealed");
+        String bucketKey = bucketPropertiesBefore.keySet().iterator().next();
+        long supersededLedgerId = Long.parseLong(bucketPropertiesBefore.get(bucketKey));
+
+        consumer.close();
+
+        // Fail every snapshot delete attempt (the tracker's four delete attempts and the
+        // residual-cleanup delete) so the reset continues with a WARN and the bucket cursor
+        // property survives as the only reference to the undeleted ledger.
+        for (int i = 0; i < 6; i++) {
+            pulsarTestContext.getMockBookKeeper().failAfter(i, BKException.Code.LedgerFencedException);
+        }
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+
+        Map<String, String> propertiesAfterFailedClear = subscription.getCursor().getCursorProperties();
+        assertEquals(propertiesAfterFailedClear.get(bucketKey), bucketPropertiesBefore.get(bucketKey),
+                "The bucket cursor property should survive the failed snapshot delete");
+
+        // Replaying from the reset position re-seals the same ledger range. Overwriting the bucket
+        // cursor property must delete the superseded snapshot ledger instead of orphaning it.
+        @Cleanup
+        Consumer<String> reconnectedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            Map<String, String> properties = subscription.getCursor().getCursorProperties();
+            String replacedId = properties.get(bucketKey);
+            assertNotNull(replacedId, "The replay should seal a replacement snapshot for the same range");
+            assertNotEquals(Long.parseLong(replacedId), supersededLedgerId,
+                    "The bucket cursor property should reference the replacement snapshot");
+        });
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertEquals(subscription.getDispatcher().getNumberOfDelayedMessages(), 60));
+
+        assertLedgerDeleted(supersededLedgerId);
+    }
+
+    private void assertLedgerDeleted(long ledgerId) throws Exception {
+        try {
+            pulsarTestContext.getMockBookKeeper().deleteLedger(ledgerId);
+            fail("Ledger " + ledgerId + " should have been deleted");
+        } catch (BKException e) {
+            assertEquals(e.getCode(), BKException.Code.NoSuchLedgerExistsException,
+                    "Ledger " + ledgerId + " should be gone, got " + e.getCode());
+        }
+    }
+
 
     @Test
     public void testIncrementPartitionsDoesNotCopyBucketDelayedDeliveryState() throws Exception {
@@ -306,8 +773,12 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
         }).count();
         assertEquals(2, count);
         Optional<Metric> loadedIndexTopicMetrics =
-                bucketsMetrics.stream().filter(metric -> !metric.tags.containsKey("subscription")).findFirst();
+                loadedIndexMetrics.stream().filter(metric -> !metric.tags.containsKey("subscription"))
+                        .findFirst();
         assertTrue(loadedIndexTopicMetrics.isPresent());
+        // With lazy segment loading a sealed bucket holds nothing resident until its earliest
+        // timestamp is due, so each subscription only carries its mutable tail
+        // (101 messages = 2 sealed buckets x 50 + 1 remaining).
         assertEquals(loadedIndexSum.intValue(), loadedIndexTopicMetrics.get().value);
 
         List<Metric> snapshotSizeBytesMetrics =

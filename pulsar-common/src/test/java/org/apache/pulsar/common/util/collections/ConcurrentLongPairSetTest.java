@@ -142,6 +142,21 @@ public class ConcurrentLongPairSetTest {
     }
 
     @Test
+    public void testExpandSingleBucketWithFractionalFactor() {
+        ConcurrentLongPairSet set = ConcurrentLongPairSet.newBuilder()
+                .expectedItems(1)
+                .concurrencyLevel(1)
+                .expandFactor(1.5f)
+                .build();
+
+        set.add(1, 2);
+
+        assertEquals(set.capacity(), 2);
+        assertTrue(set.contains(1, 2));
+        assertFalse(set.contains(1, 3));
+    }
+
+    @Test
     public void testExpandAndShrink() {
         ConcurrentLongPairSet map = ConcurrentLongPairSet.newBuilder()
                 .expectedItems(2)

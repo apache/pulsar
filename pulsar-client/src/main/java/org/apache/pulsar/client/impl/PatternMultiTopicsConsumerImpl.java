@@ -99,9 +99,16 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             subscribeFuture.whenComplete((__, exception) -> {
                 if (!closed && exception == null) {
                     long watcherId = client.newTopicListWatcherId();
-                    topicListWatcher = new TopicListWatcher(updateTaskQueue, client, topicsPattern, watcherId,
-                            namespaceName, this::getLocalStateTopicsHash, watcherFuture,
+                    TopicListWatcher newWatcher = new TopicListWatcher(updateTaskQueue, client, topicsPattern,
+                            watcherId, namespaceName, this::getLocalStateTopicsHash, watcherFuture,
                             this::getNextRecheckPatternEpoch);
+                    topicListWatcher = newWatcher;
+                    if (closed) {
+                        // closeAsync() may have read the field before the assignment above and missed this
+                        // watcher; it sets closed before reading the field, so one of the two sees the other.
+                        // Closing a watcher twice is harmless.
+                        newWatcher.closeAsync();
+                    }
                     watcherFuture.whenComplete((watcher, ex) -> {
                         if (closed) {
                             log.warn().exception(ex)
@@ -483,6 +490,38 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
         }
     }
 
+    /**
+     * Stops the discovery of topics: cancels the recheck timer, closes the {@link TopicListWatcher} and cancels the
+     * update queue, waiting for the task that is running. It does not close the child consumers.
+     */
+    private CompletableFuture<Void> stopTopicDiscovery() {
+        synchronized (this) {
+            closed = true;
+            Timeout timeout = recheckPatternTimeout;
+            if (timeout != null) {
+                timeout.cancel();
+                recheckPatternTimeout = null;
+            }
+        }
+        CompletableFuture<Void> topicListWatcherCloseFuture =
+                Optional.ofNullable(topicListWatcher).map(TopicListWatcher::closeAsync)
+                        .orElse(CompletableFuture.completedFuture(null)).exceptionally(t -> null);
+        CompletableFuture<Void> runningTaskCancelFuture = updateTaskQueue.cancelAllAndWaitForTheRunningTask();
+        return FutureUtil.waitForAll(Lists.newArrayList(topicListWatcherCloseFuture, runningTaskCancelFuture))
+                .exceptionally(t -> null);
+    }
+
+    @Override
+    public CompletableFuture<Void> unsubscribeAsync(boolean force) {
+        State state = getState();
+        if (state == State.Closing || state == State.Closed) {
+            return super.unsubscribeAsync(force);
+        }
+        // Like closeAsync(), stop the discovery of topics first: otherwise the recheck timer, the watcher and the
+        // update queue keep running after the unsubscribe and may subscribe new topics to an unsubscribed consumer.
+        return stopTopicDiscovery().thenCompose(__ -> super.unsubscribeAsync(force));
+    }
+
     @Override
     @SuppressFBWarnings
     public CompletableFuture<Void> closeAsync() {
@@ -493,31 +532,18 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             }
             closeFuture = new CompletableFuture<>();
             result = closeFuture;
-            closed = true;
-            Timeout timeout = recheckPatternTimeout;
-            if (timeout != null) {
-                timeout.cancel();
-                recheckPatternTimeout = null;
-            }
         }
-        FutureUtil.supplySafely(() -> {
-            CompletableFuture<Void> topicListWatcherCloseFuture =
-                    Optional.ofNullable(topicListWatcher).map(TopicListWatcher::closeAsync)
-                            .orElse(CompletableFuture.completedFuture(null)).exceptionally(t -> null);
-            CompletableFuture<Void> runningTaskCancelFuture = updateTaskQueue.cancelAllAndWaitForTheRunningTask();
-            return FutureUtil.waitForAll(Lists.newArrayList(topicListWatcherCloseFuture, runningTaskCancelFuture))
-                    .exceptionally(t -> null).thenCompose(__ -> {
-                        // Failed children leave the template open for retries. It still needs closing
-                        // when no remaining child will release it as part of normal shutdown.
-                        boolean closeTemplate = schema != null
-                                && consumers.values().stream().noneMatch(child -> child.schema == schema);
-                        CompletableFuture<Void> childrenClosed = super.closeAsync();
-                        return closeTemplate
-                                ? FutureUtil.waitForAll(List.of(childrenClosed,
-                                        FutureUtil.supplySafely(schema::closeAsync)))
-                                : childrenClosed;
-                    });
-        }).whenComplete((ignored, error) -> {
+        FutureUtil.supplySafely(() -> stopTopicDiscovery().thenCompose(__ -> {
+            // Failed children leave the template open for retries. It still needs closing
+            // when no remaining child will release it as part of normal shutdown.
+            boolean closeTemplate = schema != null
+                    && consumers.values().stream().noneMatch(child -> child.schema == schema);
+            CompletableFuture<Void> childrenClosed = super.closeAsync();
+            return closeTemplate
+                    ? FutureUtil.waitForAll(List.of(childrenClosed,
+                            FutureUtil.supplySafely(schema::closeAsync)))
+                    : childrenClosed;
+        })).whenComplete((ignored, error) -> {
             if (error == null) {
                 result.complete(null);
             } else {

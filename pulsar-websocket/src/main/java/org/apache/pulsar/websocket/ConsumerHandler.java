@@ -370,9 +370,20 @@ public class ConsumerHandler extends AbstractWebSocketHandler {
         }
     }
 
+    private static byte[] decodeMessageId(String messageId) throws IOException {
+        if (messageId == null) {
+            throw new IOException("Missing required messageId field");
+        }
+        try {
+            return Base64.getDecoder().decode(messageId);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Invalid base64 messageId", e);
+        }
+    }
+
     private void handleAck(ConsumerCommand command) throws IOException {
         // We should have received an ack
-        MessageId msgId = MessageId.fromByteArray(Base64.getDecoder().decode(command.messageId));
+        MessageId msgId = MessageId.fromByteArray(decodeMessageId(command.messageId));
         log.debug()
                 .attr("topic", consumer.getTopic())
                 .attr("subscription", subscription)
@@ -391,7 +402,7 @@ public class ConsumerHandler extends AbstractWebSocketHandler {
     }
 
     private void handleNack(ConsumerCommand command) throws IOException {
-        MessageId msgId = MessageId.fromByteArrayWithTopic(Base64.getDecoder().decode(command.messageId),
+        MessageId msgId = MessageId.fromByteArrayWithTopic(decodeMessageId(command.messageId),
             topic.toString());
         log.debug()
                 .attr("topic", consumer.getTopic())

@@ -108,6 +108,44 @@ Pulsar relies heavily on `CompletableFuture`; prefer it over `ListenableFuture` 
   the delay or the captured state small, and when the retention matters, capture a reference that the
   stop can clear instead of the object itself.
 
+### Exception wrapping and unwrapping
+
+- **Unwrap before type checks.** Use `FutureUtil.unwrapCompletionException(error)` to remove
+  async wrappers while keeping the business exception and its cause. Do not assume `getCause()`
+  returns the business exception.
+
+- **Log the original error.** When logging an async failure, pass the original `error` to the logger
+  to preserve the stack trace of any async wrapper along with the underlying failure. With slog,
+  use `.exception(error)`.
+
+- **Forward the original error.** When forwarding a failure to another future, pass the original
+  `error` to `completeExceptionally(error)` or `CompletableFuture.failedFuture(error)`, even if
+  you unwrapped it to check its type. Both accept an existing `CompletionException` without
+  wrapping it again.
+
+  ```java
+  // Avoid: extra wrapping can break callers' exception type checks
+  future.completeExceptionally(new RuntimeException(error));
+  // Prefer
+  future.completeExceptionally(error);
+  ```
+
+- **Wrap only when needed.** When a callback must rethrow a `Throwable` or a checked exception,
+  use `throw FutureUtil.wrapToCompletionException(error)` so an existing `CompletionException`
+  is not wrapped again.
+
+For example, ignore a missing node when deleting metadata, and propagate other failures:
+
+```java
+return store.delete(path, Optional.empty()).exceptionally(error -> {
+    Throwable cause = FutureUtil.unwrapCompletionException(error);
+    if (cause instanceof MetadataStoreException.NotFoundException) {
+        return null;
+    }
+    throw FutureUtil.wrapToCompletionException(error);
+});
+```
+
 ## Testing conventions
 
 Most Pulsar **"unit tests"** (`src/test`, run with `./gradlew :<module>:test`) are actually

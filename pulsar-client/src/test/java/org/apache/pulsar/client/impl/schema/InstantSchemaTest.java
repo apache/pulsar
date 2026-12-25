@@ -41,12 +41,33 @@ public class InstantSchemaTest {
     @Test
     public void testSchemaEncodeDecodeFidelity() {
         InstantSchema schema = InstantSchema.of();
-        Instant instant = Instant.now();
-        ByteBuf byteBuf = ByteBufAllocator.DEFAULT.buffer(Long.BYTES + Integer.BYTES);
+        Instant instant = Instant.ofEpochSecond(42, 123_456_789);
         byte[] bytes = schema.encode(instant);
-        byteBuf.writeBytes(bytes);
-        Assert.assertEquals(instant, schema.decode(bytes));
-        Assert.assertEquals(instant, schema.decode(byteBuf));
+        Assert.assertEquals(schema.decode(bytes), instant);
+
+        ByteBuf byteBuf = ByteBufAllocator.DEFAULT.buffer(1 + bytes.length);
+        try {
+            byteBuf.writeByte(0).writeBytes(bytes).skipBytes(1);
+            Assert.assertEquals(schema.decode(byteBuf), instant);
+            Assert.assertEquals(byteBuf.readerIndex(), 1);
+            Assert.assertEquals(byteBuf.writerIndex(), 1 + bytes.length);
+            Assert.assertEquals(schema.decode(byteBuf), instant);
+        } finally {
+            byteBuf.release();
+        }
+    }
+
+    @Test
+    public void testDecodeTruncatedInstantPreservesIndexes() {
+        ByteBuf byteBuf = ByteBufAllocator.DEFAULT.buffer(Long.BYTES + Integer.BYTES);
+        try {
+            byteBuf.writeLong(42);
+            Assert.assertThrows(IndexOutOfBoundsException.class, () -> InstantSchema.of().decode(byteBuf));
+            Assert.assertEquals(byteBuf.readerIndex(), 0);
+            Assert.assertEquals(byteBuf.writerIndex(), Long.BYTES);
+        } finally {
+            byteBuf.release();
+        }
     }
 
     @Test
@@ -60,14 +81,18 @@ public class InstantSchemaTest {
         long nano = instant.getNano();
 
         InstantSchema schema = InstantSchema.of();
-        ByteBuf byteBuf = ByteBufAllocator.DEFAULT.buffer(Long.BYTES + Integer.BYTES);
-        byteBuf.writeBytes(byteData);
         Instant decode = schema.decode(byteData);
         Assert.assertEquals(epochSecond, decode.getEpochSecond());
         Assert.assertEquals(nano, decode.getNano());
-        decode = schema.decode(byteBuf);
-        Assert.assertEquals(epochSecond, decode.getEpochSecond());
-        Assert.assertEquals(nano, decode.getNano());
+        ByteBuf byteBuf = ByteBufAllocator.DEFAULT.buffer(Long.BYTES + Integer.BYTES);
+        try {
+            byteBuf.writeBytes(byteData);
+            decode = schema.decode(byteBuf);
+            Assert.assertEquals(epochSecond, decode.getEpochSecond());
+            Assert.assertEquals(nano, decode.getNano());
+        } finally {
+            byteBuf.release();
+        }
     }
 
     @Test

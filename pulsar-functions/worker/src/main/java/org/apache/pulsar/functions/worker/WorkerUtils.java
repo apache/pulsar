@@ -119,7 +119,9 @@ public final class WorkerUtils {
     public static void downloadFromBookkeeper(Namespace namespace,
                                               File outputFile,
                                               String packagePath) throws IOException {
-        downloadFromBookkeeper(namespace, new FileOutputStream(outputFile), packagePath);
+        try (FileOutputStream outputStream = new FileOutputStream(outputFile)) {
+            downloadFromBookkeeper(namespace, outputStream, packagePath);
+        }
     }
 
     public static void downloadFromBookkeeper(Namespace namespace,

@@ -495,7 +495,8 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
       boolean retainNullKey)
       throws IOException {
       log.debug().attr("message", msg.getMessageId()).attr("topic", topic).log("Rebatching message for topic");
-        return RawBatchConverter.rebatchMessage(msg, metadata, filter, retainNullKey);
+        return RawBatchConverter.rebatchMessage(msg, metadata, filter, retainNullKey,
+                conf.getMaxMessageUncompressedSize());
   }
 
   protected static class PhaseOneResult<T> {

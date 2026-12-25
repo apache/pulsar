@@ -37,7 +37,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -1546,9 +1545,21 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
         assertEquals(offloader.offloadedLedgers(), Set.of(lastLedgerId));
     }
 
-    @Test
-    public void manualOffloadWaitsForTerminationMetadataUpdate() throws Exception {
-        MockLedgerOffloader offloader = new MockLedgerOffloader();
+    @DataProvider(name = "terminationOffloadThresholds")
+    public Object[][] terminationOffloadThresholds() {
+        return new Object[][] {{-1L}, {0L}};
+    }
+
+    @Test(dataProvider = "terminationOffloadThresholds")
+    public void manualOffloadWaitsForTerminationMetadataUpdate(long automaticOffloadThreshold) throws Exception {
+        CompletableFuture<Void> allowOffload = new CompletableFuture<>();
+        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            @Override
+            public CompletableFuture<Void> offload(ReadHandle ledger, UUID uuid, Map<String, String> extraMetadata) {
+                return allowOffload.thenCompose(__ -> super.offload(ledger, uuid, extraMetadata));
+            }
+        };
+        offloader.getOffloadPolicies().setManagedLedgerOffloadThresholdInBytes(automaticOffloadThreshold);
         ManagedLedgerConfig config = new ManagedLedgerConfig();
         config.setMaxEntriesPerLedger(10);
         config.setRetentionTime(10, TimeUnit.MINUTES);
@@ -1600,17 +1611,21 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
         assertTrue(terminationMetadataPutStarted.await(5, TimeUnit.SECONDS));
 
         OffloadCallbackPromise offloadResult = new OffloadCallbackPromise();
-        // The blocked metadata put holds the managed ledger lock, so start the offload from another thread
-        CompletableFuture.runAsync(() -> ledger.asyncOffloadPrefix(lastPosition, offloadResult, null));
         try {
-            assertThrows(TimeoutException.class, () -> offloadResult.get(1, TimeUnit.SECONDS));
+            ledger.asyncOffloadPrefix(lastPosition, offloadResult, null);
+            assertFalse(offloadResult.isDone());
             assertEquals(metadataPutCount.get(), 1);
         } finally {
             allowConcurrentMetadataPuts.set(true);
             allowTerminationMetadataPut.countDown();
         }
 
-        assertEquals(terminationResult.get(5, TimeUnit.SECONDS), lastPosition);
+        try {
+            assertEquals(terminationResult.get(5, TimeUnit.SECONDS), lastPosition);
+        } finally {
+            // Keep the first copy in flight until the pending manual request has resumed on the ledger executor.
+            ledger.getExecutor().execute(() -> allowOffload.complete(null));
+        }
         assertEquals(offloadResult.get(5, TimeUnit.SECONDS), lastPosition.getNext());
         assertEquals(offloader.offloadedLedgers(), Set.of(lastLedgerId));
         assertFalse(ledger.getState().isFenced());
@@ -1844,6 +1859,57 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
         final OffloadContext offloadContext = ledgerInfo.getOffloadContext();
         //should not set complete when
         assertEquals(offloadContext.isComplete(), false);
+    }
+
+    @Test
+    public void testOffloadCompletionIsRetriedAfterMetadataStoreFailure() throws Exception {
+        MockLedgerOffloader offloader = new MockLedgerOffloader();
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+
+        int i = 0;
+        for (; i < 25; i++) {
+            String content = "entry-" + i;
+            ledger.addEntry(content.getBytes());
+        }
+        assertEquals(ledger.getLedgersInfoAsList().size(), 3);
+
+        // Fail the first metadata update of the completion phase exactly once. The fault is armed
+        // when offload() is called, which happens after prepareLedgerInfoForOffloaded() has already
+        // written the offload UUID, so the next PUT to the ledger metadata is the completion update
+        // of the first ledger. Later updates succeed.
+        AtomicBoolean injected = new AtomicBoolean(false);
+        offloader.inject = () -> {
+            if (injected.compareAndSet(false, true)) {
+                metadataStore.failConditional(new MetadataStoreException("failed"),
+                        (op, path) -> path.equals("/managed-ledgers/my_test_ledger")
+                                && op == FaultInjectionMetadataStore.OperationType.PUT);
+            }
+        };
+
+        // The first offload attempt fails; a working retry would complete the offload afterwards.
+        try {
+            ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+        } catch (ManagedLedgerException e) {
+            log.warn().exception(e).log("First offload attempt failed");
+        }
+
+        // Expected: the metadata store failure while completing the offload is retried and the
+        // offload eventually succeeds, so every ledger that was offloaded ends up marked complete.
+        Set<Long> offloadedLedgerIds = offloader.offloadedLedgers();
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            Set<Long> completeLedgerIds = ledger.getLedgersInfoAsList().stream()
+                    .filter(e -> e.getOffloadContext().isComplete())
+                    .map(e -> e.getLedgerId())
+                    .collect(Collectors.toSet());
+            assertEquals(completeLedgerIds, offloadedLedgerIds,
+                    "All offloaded ledgers should be marked as offloaded after the completion was retried");
+        });
     }
 
     static class ErroringMockLedgerOffloader extends MockLedgerOffloader {

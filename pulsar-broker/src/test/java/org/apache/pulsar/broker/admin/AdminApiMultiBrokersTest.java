@@ -137,7 +137,7 @@ public class AdminApiMultiBrokersTest extends MultiBrokerBaseTest {
     }
 
     @SuppressWarnings("deprecation")
-    @Test(groups = "flaky")
+    @Test(groups = "broker-admin")
     public void testForceDeletePartitionedTopicWithSub() throws Exception {
         final int numPartitions = 10;
         TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test"));

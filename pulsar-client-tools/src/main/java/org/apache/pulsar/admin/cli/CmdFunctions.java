@@ -247,7 +247,7 @@ public class CmdFunctions extends CmdBase {
 
         @Option(names = {"-st", "--schema-type"}, description = "The builtin schema type or "
                 + "custom schema class name to be used for messages output by the function #Java")
-        protected String schemaType = "";
+        protected String schemaType;
 
         // for backwards compatibility purposes
         @Option(names = "--customSerdeInputs",
@@ -315,7 +315,7 @@ public class CmdFunctions extends CmdBase {
         protected String batchBuilder;
         @Option(names = "--forward-source-message-property", description = "Forwarding input message's properties "
                 + "to output topic when processing (use false to disable it) #Java", arity = "1")
-        protected Boolean forwardSourceMessageProperty = true;
+        protected Boolean forwardSourceMessageProperty;
         @Option(names = "--subs-name", description = "Pulsar source subscription name if user wants a specific "
                 + "subscription-name for input-topic consumer #Java, Python, Go")
         protected String subsName;

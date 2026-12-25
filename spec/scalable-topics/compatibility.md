@@ -19,8 +19,12 @@ MAY address an existing classic topic through the scalable-topic surface. The br
 - A client targets the wrapped `persistent://` name directly for that segment (producing, subscribing,
   reading).
 - For a **partitioned** classic topic, the synthetic layout presents the partitions as legacy segments;
-  a keyed message routes by `signSafeMod(Murmur3_32(key), N)` over the `N` partitions — **identical to
-  v4 partitioned-topic routing** — so a topic keeps its existing key→partition mapping while migrated.
+  a keyed message routes by `signSafeMod(hash(key), N)` over the `N` partitions
+  ([Wire Protocol](wire-protocol.md) §5) — **identical to v4 partitioned-topic routing** with the same
+  hashing scheme — so a topic keeps its existing key→partition mapping while migrated when its
+  producers use the hashing scheme of its v4 producers. The hash is `Murmur3_32` by default; a
+  producer can be configured to use `JavaStringHash`, the default hashing scheme of a Java v4
+  producer, instead.
 
 This bridge exists only for migration. New applications use canonical `topic://` names
 ([Data Model](data-model.md) §1).

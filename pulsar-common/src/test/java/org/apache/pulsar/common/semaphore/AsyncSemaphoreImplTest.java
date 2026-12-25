@@ -32,10 +32,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import lombok.Cleanup;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore.AsyncSemaphorePermit;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore.PermitAcquireAlreadyClosedException;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore.PermitAcquireCancelledException;
@@ -348,7 +350,10 @@ public class AsyncSemaphoreImplTest {
         List<CompletableFuture<Void>> futures = new ArrayList<>();
 
         // Start multiple threads acquiring and releasing permits
-        for (int i = 0; i < 20; i++) {
+        int threads = 20;
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        for (int i = 0; i < threads; i++) {
             CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
                 try {
                     for (int j = 0; j < 10; j++) {
@@ -361,7 +366,7 @@ public class AsyncSemaphoreImplTest {
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
-            });
+            }, executor);
             futures.add(future);
         }
 
