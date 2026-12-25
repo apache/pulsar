@@ -39,6 +39,7 @@ package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.common.policies.data.OffloadPoliciesImpl.EXTRA_CONFIG_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
@@ -74,6 +75,7 @@ import org.apache.pulsar.broker.stats.OpenTelemetryTopicStats;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdminException.ConflictException;
+import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -125,6 +127,16 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
     @Override
     public void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test
+    public void testScanOffloadedLedgersForMissingNamespace() {
+        String url = pulsar.getWebServiceAddress() + "/admin/v2/namespaces/" + testTenant
+                + "/missing/scanOffloadedLedgers";
+        try (Client client = ClientBuilder.newClient();
+             Response response = client.target(url).request().get()) {
+            assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+        }
     }
 
     @Test
@@ -381,6 +393,24 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
 
         admin.namespaces().setOffloadPolicies(myNamespace, policies);
         assertEquals(admin.namespaces().getOffloadPolicies(myNamespace), policies);
+    }
+
+    @Test
+    public void testSetOffloadPoliciesOfMissingNamespace() {
+        OffloadPoliciesImpl policies = new OffloadPoliciesImpl();
+        policies.setManagedLedgerOffloadDriver("s3");
+        policies.setManagedLedgerOffloadBucket("buck");
+
+        assertThatThrownBy(() -> admin.namespaces().setOffloadPolicies(testTenant + "/missing-ns", policies))
+                .isInstanceOf(NotFoundException.class)
+                .hasMessage("Namespace does not exist");
+    }
+
+    @Test
+    public void testRemoveOffloadPoliciesOfMissingNamespace() {
+        assertThatThrownBy(() -> admin.namespaces().removeOffloadPolicies(testTenant + "/missing-ns"))
+                .isInstanceOf(NotFoundException.class)
+                .hasMessage("Namespace does not exist");
     }
 
     @Test
