@@ -3657,7 +3657,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             Consumer consumer = consumerFuture.getNow(null);
 
             Topic topic = consumer.getSubscription().getTopic();
-            topic.checkIfTransactionBufferRecoverCompletely()
+            CompletableFuture<Void> transactionBufferRecoverFuture = topic.checkIfTransactionBufferRecoverCompletely();
+            transactionBufferRecoverFuture
                  .thenCompose(__ -> topic.getLastDispatchablePosition())
                  .thenApply(lastPosition -> {
                      int partitionIndex = TopicName.getPartitionIndex(topic.getName());
@@ -3678,8 +3679,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                              consumer.readCompacted());
                     return null;
                  }).exceptionally(e -> {
-                     writeAndFlush(Commands.newError(requestId,
-                             ServerError.UnknownError, "Failed to recover Transaction Buffer."));
+                     log.warn()
+                             .attr("topic", topic.getName())
+                             .attr("subscription", consumer.getSubscription().getName())
+                             .exception(e)
+                             .log("Failed to get last message id");
+                     String errorMessage = transactionBufferRecoverFuture.isCompletedExceptionally()
+                             ? "Failed to recover Transaction Buffer."
+                             : "Failed to get last message id: "
+                                     + FutureUtil.unwrapCompletionException(e).getMessage();
+                     writeAndFlush(Commands.newError(requestId, ServerError.UnknownError, errorMessage));
                      return null;
                  });
         } else {
