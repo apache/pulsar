@@ -447,9 +447,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean delayedDeliveryEnabled = true;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
-            Class name of the factory that implements the delayed deliver tracker.
-            If value is "org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory", \
-            will create bucket based delayed message index tracker.
+            Class name of the delayed delivery tracker factory.
+            The org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory uses buckets
+            only for durable subscriptions. Non-durable subscriptions keep the entire delayed message
+            index in memory, so a large backlog can increase broker heap usage.
             """)
     private String delayedDeliveryTrackerFactoryClassName = "org.apache.pulsar.broker.delayed"
             + ".InMemoryDelayedDeliveryTrackerFactory";
@@ -971,7 +972,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Enable subscription message redelivery tracker to send redelivery "
                     + "count to consumer (default is enabled)"
         )
-    private boolean subscriptionRedeliveryTrackerEnabled = true;
+    private volatile boolean subscriptionRedeliveryTrackerEnabled = true;
     @FieldContext(
         category = CATEGORY_POLICIES,
         doc = "How frequently to proactively check and purge expired subscription"
@@ -1374,7 +1375,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_POLICIES,
             doc = "Apply dispatch rate limiting on batch message instead individual "
                     + "messages with in batch message. (Default is disabled)")
-        private boolean dispatchThrottlingOnBatchMessageEnabled = false;
+        private volatile boolean dispatchThrottlingOnBatchMessageEnabled = false;
 
     @FieldContext(
         dynamic = true,
@@ -1722,7 +1723,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "Max size in bytes of entries to read from bookkeeper. By default it is 5MB."
     )
-    private int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
+    private volatile int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
 
     @FieldContext(
         dynamic = true,
@@ -1738,21 +1739,21 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "The read failure backoff initial time in milliseconds. By default it is 15s."
     )
-    private int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
+    private volatile int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff max time in milliseconds. By default it is 60s."
     )
-    private int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
+    private volatile int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff mandatory stop time in milliseconds. By default it is 0s."
     )
-    private int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
+    private volatile int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
 
     @FieldContext(
             category = CATEGORY_POLICIES,
@@ -1787,7 +1788,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
          category = CATEGORY_SERVER,
          doc = "Precise dispatcher flow control according to history message number of each entry"
     )
-    private boolean preciseDispatcherFlowControl = false;
+    private volatile boolean preciseDispatcherFlowControl = false;
 
     @FieldContext(
          dynamic = true,
@@ -1810,7 +1811,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             dynamic = true,
             doc = "Whether allow topic level entry filters policies overrides broker configuration."
     )
-    private boolean allowOverrideEntryFilters = false;
+    private volatile boolean allowOverrideEntryFilters = false;
 
     @FieldContext(
         dynamic = true,
@@ -3108,7 +3109,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_ML,
-        doc = "Skip managed ledger failure to forcefully recover managed ledger."
+        doc = "Skip managed ledger failure to forcefully recover managed ledger.\n\n"
+            + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
+            + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
+            + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
+            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
@@ -3540,6 +3545,22 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "Interval to flush dynamic resource quota to ZooKeeper"
     )
     private int loadBalancerResourceQuotaUpdateIntervalMinutes = 15;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        minValue = 0,
+        doc = "Maximum number of bundle and broker time-average metadata writes per batch on the "
+                + "ModularLoadManagerImpl leader. Zero (default) submits the whole round at once. Set a positive "
+                + "value, for example 32, to pace large clusters and avoid a burst of metadata store writes."
+    )
+    private int loadBalancerLoadDataWriteBatchSize = 0;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        minValue = 0,
+        doc = "Delay in milliseconds between completion of one load data write batch and the next batch "
+                + "on the ModularLoadManagerImpl leader. Applies only when loadBalancerLoadDataWriteBatchSize "
+                + "is positive. Zero disables the delay."
+    )
+    private long loadBalancerLoadDataWriteBatchDelayMillis = 100;
     @Deprecated
     @FieldContext(
         category = CATEGORY_LOAD_BALANCER,

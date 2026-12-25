@@ -1836,13 +1836,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             throws PulsarServerException {
         try {
             if (StringUtils.isNotBlank(offloadPolicies.getManagedLedgerOffloadDriver())) {
-                checkNotNull(offloadPolicies.getOffloadersDirectory(),
+                // Policies that do not set the offloaders directory use the broker's one.
+                String offloadersDirectory = offloadPolicies.getOffloadersDirectory();
+                if (offloadersDirectory == null) {
+                    offloadersDirectory = config.getOffloadersDirectory();
+                }
+                checkNotNull(offloadersDirectory,
                     "Offloader driver is configured to be '%s' but no offloaders directory is configured.",
                         offloadPolicies.getManagedLedgerOffloadDriver());
 
                 synchronized (this) {
                     Offloaders offloaders = offloadersCache.getOrLoadOffloaders(
-                            offloadPolicies.getOffloadersDirectory(), config.getNarExtractionDirectory());
+                            offloadersDirectory, config.getNarExtractionDirectory());
 
                     LedgerOffloaderFactory<?> offloaderFactory = offloaders.getOffloaderFactory(
                             offloadPolicies.getManagedLedgerOffloadDriver());
@@ -1933,8 +1938,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     protected synchronized OrderedScheduler getOffloaderReadScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderReadExecutor == null) {
+            Integer readThreads = offloadPolicies.getManagedLedgerOffloadReadThreads();
             this.offloaderReadExecutor = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadReadThreads())
+                    .numThreads(readThreads != null ? readThreads
+                            : OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS)
                     .name("offloader-read").build();
         }
         return this.offloaderReadExecutor;
@@ -2360,6 +2367,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                                     AuthorizationService authorizationService)
             throws Exception {
         if (functionWorkerService.isPresent()) {
+            // Sync worker ports and derived workerId from the actual bound ports so dynamic
+            // ports (port 0) and bindAddresses-only configs are reflected before worker startup.
+            updateWorkerConfigPortsAndId(config, workerConfig, advertisedAddress);
+
             // Like the broker's own clients, honor brokerClientTlsEnabled so that a broker with both plaintext
             // and TLS listeners doesn't make the worker and its instances connect over plaintext.
             boolean useTls = workerConfig.isUseTls() || config.isBrokerClientTlsEnabled();
@@ -2504,12 +2515,37 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 brokerConfig.getFunctionsWorkerServiceNarPackage());
         }
 
-        workerConfig.setWorkerId(
-                "c-" + brokerConfig.getClusterName()
-                        + "-fw-" + hostname
-                        + "-" + (workerConfig.getTlsEnabled()
-                        ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort()));
+        workerConfig.setWorkerId(defaultWorkerId(
+                brokerConfig.getClusterName(),
+                hostname,
+                workerConfig.getTlsEnabled() ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort()));
         return workerConfig;
+    }
+
+    @VisibleForTesting
+    static void updateWorkerConfigPortsAndId(ServiceConfiguration config,
+                                             WorkerConfig workerConfig,
+                                             String advertisedAddress) {
+        Integer previousPort = workerConfig.getTlsEnabled()
+                ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort();
+        config.getWebServicePort().ifPresent(workerConfig::setWorkerPort);
+        config.getWebServicePortTls().ifPresent(workerConfig::setWorkerPortTls);
+        Integer actualPort = workerConfig.getTlsEnabled()
+                ? workerConfig.getWorkerPortTls() : workerConfig.getWorkerPort();
+        if (actualPort != null && !Objects.equals(previousPort, actualPort)
+                && isNotBlank(workerConfig.getPulsarFunctionsCluster())) {
+            // Check pulsarFunctionsCluster first to avoid triggering WorkerConfig.getWorkerId()'s
+            // lazy localhost resolution on an uninitialized WorkerConfig (e.g., mocked tests).
+            String expectedPreviousWorkerId =
+                    defaultWorkerId(config.getClusterName(), advertisedAddress, previousPort);
+            if (expectedPreviousWorkerId.equals(workerConfig.getWorkerId())) {
+                workerConfig.setWorkerId(defaultWorkerId(config.getClusterName(), advertisedAddress, actualPort));
+            }
+        }
+    }
+
+    private static String defaultWorkerId(String clusterName, String hostname, Integer port) {
+        return "c-" + clusterName + "-fw-" + hostname + "-" + port;
     }
 
     /**

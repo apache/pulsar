@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.common.util.collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -29,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -38,6 +41,31 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.testng.annotations.Test;
 
 public class GrowableArrayBlockingQueueTest {
+
+    @Test
+    public void rejectsNullElementsWithoutGrowingOrChangingTheQueue() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(2);
+        queue.addAll(List.of(1, 2));
+
+        assertThatThrownBy(() -> queue.put(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> queue.add(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> queue.offer(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> queue.offer(null, 1, TimeUnit.SECONDS)).isInstanceOf(NullPointerException.class);
+
+        assertThat(queue.capacity()).isEqualTo(2);
+        assertThat(queue.toList()).containsExactly(1, 2);
+    }
+
+    @Test
+    public void rejectsNullElementsBeforeCallingTerminationHandler() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>();
+        List<Integer> lateItems = new ArrayList<>();
+        queue.terminate(lateItems::add);
+
+        assertThatThrownBy(() -> queue.put(null)).isInstanceOf(NullPointerException.class);
+        queue.put(1);
+        assertThat(lateItems).containsExactly(1);
+    }
 
     @Test
     public void arraySnapshotsPreserveOrderAcrossWrapAndGrowth() {
@@ -54,6 +82,35 @@ public class GrowableArrayBlockingQueueTest {
         assertEquals(target, new Integer[]{3, 4, 5, 6, 7, null, 99});
         queue.clear();
         assertEquals(wrapped, new Object[]{3, 4, 5, 6});
+    }
+
+    @Test
+    public void drainToRejectsNullTargetEvenWhenEmpty() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>();
+
+        assertThatThrownBy(() -> queue.drainTo(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    public void drainToRejectsItselfWithoutReorderingElements() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.addAll(List.of(1, 2));
+
+        assertThatThrownBy(() -> queue.drainTo(queue, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(queue.toList()).containsExactly(1, 2);
+    }
+
+    @Test
+    public void drainToKeepsRemainingItemsWhenTargetIsFull() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.addAll(List.of(1, 2, 3));
+        ArrayBlockingQueue<Integer> target = new ArrayBlockingQueue<>(1);
+
+        assertThatThrownBy(() -> queue.drainTo(target)).isInstanceOf(IllegalStateException.class);
+
+        assertThat(target).as("transferred items").containsExactly(1);
+        assertThat(queue.size()).as("remaining size").isEqualTo(2);
+        assertThat(queue.toList()).as("remaining items in FIFO order").containsExactly(2, 3);
     }
 
     @Test

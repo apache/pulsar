@@ -44,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -215,10 +216,10 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
 
     /**
      * A subscription update from the remote cluster moves the local mark-delete position without any ack from the
-     * local consumer, so the update must also release the local consumer's pending acks up to that position.
+     * local consumer. Only Shared can release pending acks based on that position alone.
      */
     @Test(dataProvider = "individualAckSubscriptionTypes", timeOut = 60_000)
-    public void testSubscriptionUpdateReleasesLocalPendingAcks(SubscriptionType subscriptionType) throws Exception {
+    public void testSubscriptionUpdateLocalPendingAcks(SubscriptionType subscriptionType) throws Exception {
         String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscriptionpendingacks");
         String topicName = "persistent://" + namespace + "/mytopic";
         String subscriptionName = "cluster-subscription";
@@ -244,7 +245,7 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
                 .replicateSubscriptionState(true)
                 .messageListener((consumer, message) -> consumer.acknowledgeAsync(message))
                 .subscribe();
-        // r2 has the messages dispatched to its receiver queue and never acknowledges them
+        // r2 has the messages dispatched to its receiver queue before any local acknowledgement
         @Cleanup
         Consumer<byte[]> nonAckingConsumer = client2.newConsumer()
                 .topic(topicName)
@@ -277,10 +278,18 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
             producer.send("message".getBytes(StandardCharsets.UTF_8));
             Position markDeletePosition = subscription2.getCursor().getMarkDeletedPosition();
             assertThat(markDeletePosition).isGreaterThanOrEqualTo(firstPendingPosition);
-            assertThat(pendingPositions(serviceConsumer2))
-                    .as("pending acks of r2's consumer at or before mark-delete position %s", markDeletePosition)
-                    .noneMatch(position -> position.compareTo(markDeletePosition) <= 0);
+            if (subscriptionType == SubscriptionType.Key_Shared) {
+                assertThat(pendingPositions(serviceConsumer2)).contains(firstPendingPosition);
+            } else {
+                assertThat(pendingPositions(serviceConsumer2))
+                        .noneMatch(position -> position.compareTo(markDeletePosition) <= 0);
+            }
         });
+        if (subscriptionType == SubscriptionType.Key_Shared) {
+            nonAckingConsumer.acknowledge(nonAckingConsumer.receive(5, TimeUnit.SECONDS));
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pendingPositions(serviceConsumer2)).doesNotContain(firstPendingPosition));
+        }
         // the stored messages are non-batched, so each pending ack holds exactly one unacked message
         Awaitility.await().untilAsserted(() -> assertThat(serviceConsumer2.getUnackedMessages())
                 .isEqualTo(serviceConsumer2.getPendingAcks().size()));
@@ -924,8 +933,13 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
                 .statsInterval(0, TimeUnit.SECONDS).build();
 
         Consumer<byte[]> consumer4 = client4.newConsumer().topic(topicName).subscriptionName(subName).subscribe();
-        Assert.expectThrows(PulsarAdminException.class, () ->
-                admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, true));
+        for (String name : List.of(topicName, topicName + "-partition-0")) {
+            PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class, () ->
+                    admin4.topics().setReplicatedSubscriptionStatus(name, subName, true));
+            assertThat(e.getStatusCode()).as("status code of: %s", e.getHttpError()).isEqualTo(405);
+            assertThat(e.getHttpError()).as("reason").contains("enableReplicatedSubscriptions");
+        }
+        admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, false);
         consumer4.close();
     }
 
@@ -1509,6 +1523,37 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
             }
         }
         return count;
+    }
+
+    @Test(timeOut = 60000)
+    public void testReplicatedSubscriptionsControllerIsClosedWhenTopicIsDeleted() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscription");
+        String topicName = "persistent://" + namespace + "/testControllerClosedOnDelete";
+        admin1.namespaces().createNamespace(namespace);
+        admin1.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("r1", "r2"), false);
+
+        @Cleanup
+        PulsarClient client1 = PulsarClient.builder()
+                .serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS)
+                .build();
+        createReplicatedSubscription(client1, topicName, "sub", true);
+
+        PersistentTopic t1 = (PersistentTopic) pulsar1.getBrokerService()
+                .getTopic(topicName, false).get().get();
+        ReplicatedSubscriptionsController controller = t1.getReplicatedSubscriptionController().get();
+        Field timerField = ReplicatedSubscriptionsController.class.getDeclaredField("timer");
+        timerField.setAccessible(true);
+        ScheduledFuture<?> timer = (ScheduledFuture<?>) timerField.get(controller);
+        assertFalse(timer.isCancelled());
+
+        // A replicated topic can only be deleted forcefully.
+        admin1.topics().delete(topicName, true);
+
+        // The snapshot timer of the deleted topic must be cancelled, otherwise it retains the topic forever.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertTrue(timer.isCancelled(),
+                        "ReplicatedSubscriptionsController of the deleted topic was not closed"));
     }
 
     void createReplicatedSubscription(PulsarClient pulsarClient, String topicName, String subscriptionName,

@@ -57,6 +57,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatus;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.asynchttpclient.AsyncCompletionHandlerBase;
 import org.asynchttpclient.HttpResponseBodyPart;
+import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.request.body.multipart.ByteArrayPart;
 import org.asynchttpclient.request.body.multipart.FilePart;
@@ -533,37 +534,52 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             String url = requestUrl(target);
-            File file = new File(destinationPath);
-            if (!file.exists()) {
-                if (file.getParentFile() != null && !file.getParentFile().exists()) {
-                    file.getParentFile().mkdirs();
-                }
-                file.createNewFile();
-            }
-            FileChannel os = new FileOutputStream(new File(destinationPath)).getChannel();
+            // add the auth headers before opening the file: adding them can fail
+            addAuthHeaders(functions, get(url))
+                    .thenCompose(builder -> {
+                        Request request = builder.build();
+                        FileChannel os;
+                        try {
+                            File file = new File(destinationPath);
+                            if (!file.exists()) {
+                                if (file.getParentFile() != null && !file.getParentFile().exists()) {
+                                    file.getParentFile().mkdirs();
+                                }
+                                file.createNewFile();
+                            }
+                            os = new FileOutputStream(file).getChannel();
+                        } catch (IOException e) {
+                            return CompletableFuture.failedFuture(e);
+                        }
 
-            RequestBuilder builder = get(url);
-
-            CompletableFuture<org.asynchttpclient.Response> responseFuture =
-                    addAuthHeaders(functions, builder).thenCompose(
-                            request -> asyncHttpRequestExecutor.executeRequest(request.build(),
+                        CompletableFuture<org.asynchttpclient.Response> responseFuture;
+                        try {
+                            responseFuture = asyncHttpRequestExecutor.executeRequest(request,
                                     () -> new AsyncCompletionHandlerBase() {
 
-                                    @Override
-                                    public State onBodyPartReceived(HttpResponseBodyPart bodyPart)
-                                            throws Exception {
-                                        os.write(bodyPart.getBodyByteBuffer());
-                                        return State.CONTINUE;
-                                    }
-                                }));
-
-            responseFuture
-                    .whenComplete((response, throwable) -> {
-                        try {
-                            os.close();
-                        } catch (IOException e) {
-                            future.completeExceptionally(getApiException(e));
+                                        @Override
+                                        public State onBodyPartReceived(HttpResponseBodyPart bodyPart)
+                                                throws Exception {
+                                            os.write(bodyPart.getBodyByteBuffer());
+                                            return State.CONTINUE;
+                                        }
+                                    });
+                        } catch (Exception e) {
+                            // the response future, which closes the file, does not exist: close it here
+                            try {
+                                os.close();
+                            } catch (IOException closeException) {
+                                e.addSuppressed(closeException);
+                            }
+                            return CompletableFuture.failedFuture(e);
                         }
+                        return responseFuture.whenComplete((response, throwable) -> {
+                            try {
+                                os.close();
+                            } catch (IOException e) {
+                                future.completeExceptionally(getApiException(e));
+                            }
+                        });
                     })
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {

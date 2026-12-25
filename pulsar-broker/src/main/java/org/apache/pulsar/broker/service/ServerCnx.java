@@ -71,6 +71,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
@@ -290,8 +291,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private RequestFrameMemoryController requestMemory;
     private PulsarFlowControlHandler requestFlowControl;
 
-    private boolean preciseDispatcherFlowControl;
-
     private boolean encryptionRequireOnProducer;
 
     @Getter
@@ -302,9 +301,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     private static final KeySharedMeta emptyKeySharedMeta = new KeySharedMeta()
             .setKeySharedMode(KeySharedMode.AUTO_SPLIT);
-
-    private final long maxPendingBytesPerThread;
-    private final long resumeThresholdPendingBytesPerThread;
 
     private final long connectionLivenessCheckTimeoutMillis;
     private final boolean pauseReceivingRequestsIfUnwritable;
@@ -421,12 +417,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxMessageSize = conf.getMaxMessageSize();
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
-        this.preciseDispatcherFlowControl = conf.isPreciseDispatcherFlowControl();
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
-        // Assign a portion of max-pending bytes to each IO thread
-        this.maxPendingBytesPerThread = conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L
-                / conf.getNumIOThreads();
-        this.resumeThresholdPendingBytesPerThread = this.maxPendingBytesPerThread / 2;
         this.connectionController = new ConnectionController.DefaultConnectionController(
                 conf.getBrokerMaxConnections(),
                 conf.getBrokerMaxConnectionsPerIp());
@@ -1502,6 +1493,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 .log(msg);
                         getCommandSender().sendScalableTopicSubscribeError(requestId,
                                 ServerError.AuthorizationError, msg);
+                        return;
+                    }
+                    // Lookup accepts aliases, but controller registration requires the resolved parent.
+                    if (topicName.getDomain() != TopicDomain.topic) {
+                        getCommandSender().sendScalableTopicSubscribeError(requestId,
+                                ServerError.InvalidTopicName,
+                                "ScalableTopicSubscribe requires the resolved topic:// name from ScalableTopicLookup");
                         return;
                     }
                     // Record the registration BEFORE starting it, carrying its future: an
@@ -2791,7 +2789,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
-            closeProducer(producer);
+            // closeProducer(producer) waits for the create response, and this producer gets none
+            closeProducer(producer, Optional.empty());
         } else {
             if (clusterURL.isPresent()) {
                 log.info()
@@ -3162,6 +3161,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
         topic.addProducer(producer, producerQueuedFuture).thenAcceptAsync(newTopicEpoch -> {
             if (isActive()) {
+                producer.refreshPublishTraceRule();
                 if (producerFuture.complete(producer)) {
                     log.info()
                             .attr("producer", producer)
@@ -3687,7 +3687,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             Consumer consumer = consumerFuture.getNow(null);
 
             Topic topic = consumer.getSubscription().getTopic();
-            topic.checkIfTransactionBufferRecoverCompletely()
+            CompletableFuture<Void> transactionBufferRecoverFuture = topic.checkIfTransactionBufferRecoverCompletely();
+            transactionBufferRecoverFuture
                  .thenCompose(__ -> topic.getLastDispatchablePosition())
                  .thenApply(lastPosition -> {
                      int partitionIndex = TopicName.getPartitionIndex(topic.getName());
@@ -3708,8 +3709,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                              consumer.readCompacted());
                     return null;
                  }).exceptionally(e -> {
-                     writeAndFlush(Commands.newError(requestId,
-                             ServerError.UnknownError, "Failed to recover Transaction Buffer."));
+                     log.warn()
+                             .attr("topic", topic.getName())
+                             .attr("subscription", consumer.getSubscription().getName())
+                             .exception(e)
+                             .log("Failed to get last message id");
+                     String errorMessage = transactionBufferRecoverFuture.isCompletedExceptionally()
+                             ? "Failed to recover Transaction Buffer."
+                             : "Failed to get last message id: "
+                                     + FutureUtil.unwrapCompletionException(e).getMessage();
+                     writeAndFlush(Commands.newError(requestId, ServerError.UnknownError, errorMessage));
                      return null;
                  });
         } else {
@@ -3973,6 +3982,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .map(p -> p.subscriptionPatternMaxLength)
                     .orElseGet(conf::getSubscriptionPatternMaxLength);
 
+            // Validate the pattern before the topic list is read, so that an invalid pattern is answered with the
+            // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+            // The compiled pattern is not kept: a request that waits for memory permits must not retain it, it is
+            // fetched from the cache again when the topics are filtered.
+            final boolean filterByPattern = effectiveEvaluation && topicsPattern.isPresent()
+                    && topicsPattern.get().length() <= effectiveMaxLength;
+            if (filterByPattern) {
+                try {
+                    service.getTopicsPatternCache().get(topicsPattern.get(),
+                            conf.getTopicsPatternRegexImplementation());
+                } catch (Exception e) {
+                    log.warn()
+                            .attr("namespace", namespace)
+                            .attr("requestId", requestId)
+                            .attr("topicsPattern", topicsPattern.get())
+                            .exception(e)
+                            .log("Error GetTopicsOfNamespace: invalid pattern");
+                    commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
+            }
+
             BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
             TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
                     .getTopicListSize(namespaceName.toString(), mode, properties);
@@ -3991,7 +4024,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                     List<String> filteredTopics = topics;
 
                                                     if (effectiveEvaluation && topicsPattern.isPresent()) {
-                                                        if (topicsPattern.get().length() <= effectiveMaxLength) {
+                                                        if (filterByPattern) {
                                                             filterTopics = true;
                                                             TopicsPattern.RegexImplementation regexImpl =
                                                                     conf.getTopicsPatternRegexImplementation();
@@ -4043,11 +4076,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                     }).whenComplete((__, ___) -> {
                                         lookupSemaphore.release();
                                     }).exceptionally(ex -> {
+                                        listSizeHolder.resetIfInitializing();
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PatternSyntaxException
+                                                || cause instanceof com.google.re2j.PatternSyntaxException) {
+                                            commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                                                    "Invalid topics pattern: " + cause.getMessage());
+                                            return null;
+                                        }
                                         log.warn()
                                                 .attr("namespace", namespace)
                                                 .attr("requestId", requestId)
                                                 .log("Error GetTopicsOfNamespace for namespace [// by");
-                                        listSizeHolder.resetIfInitializing();
                                         commandSender.sendErrorResponse(requestId,
                                                 BrokerServiceException.getClientErrorCode(
                                                         new ServerMetadataException(ex)),
@@ -5049,6 +5089,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void closeProducer(Producer producer) {
+        CompletableFuture<Producer> producerFuture = producers.get(producer.getProducerId());
+        if (producerFuture != null && !producerFuture.isDone()) {
+            // The create request has no answer yet. A client that receives the close command first ignores that
+            // answer, and reconnects without the topic epoch of the answer.
+            producerFuture.whenCompleteAsync((created, ex) -> {
+                if (created == producer) {
+                    closeProducer(producer);
+                }
+            }, ctx.executor());
+            return;
+        }
         // removes producer-connection from map and send close command to producer
         safelyRemoveProducer(producer);
         closeProducer(producer.getProducerId(), producer.getEpoch(), Optional.empty());
@@ -5321,7 +5372,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         if (++pendingSendRequest == maxPendingSendRequests) {
             throttleTracker.markThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
         }
-        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread());
+    }
+
+    // maxMessagePublishBufferSizeInMB is a dynamic config, so the limit is read when it is used instead of being
+    // cached when the connection is created. A portion of the max-pending bytes is assigned to each IO thread.
+    private long maxPendingBytesPerThread() {
+        return conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L / conf.getNumIOThreads();
+    }
+
+    private long resumeThresholdPendingBytesPerThread() {
+        long maxPendingBytesPerThread = maxPendingBytesPerThread();
+        // A limit that was disabled (<= 0) while the IO thread was throttled must resume the connections.
+        return maxPendingBytesPerThread > 0 ? maxPendingBytesPerThread / 2 : Long.MAX_VALUE;
     }
 
 
@@ -5341,7 +5404,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void completedSendOperation(boolean isNonPersistentTopic, int msgSize) {
-        PendingBytesPerThreadTracker.getInstance().decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance()
+                .decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread());
 
         if (--pendingSendRequest == resumeReadsThreshold) {
             throttleTracker.unmarkThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
@@ -5565,7 +5629,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return conf.isPreciseDispatcherFlowControl();
     }
 
     public AuthenticationState getAuthState() {

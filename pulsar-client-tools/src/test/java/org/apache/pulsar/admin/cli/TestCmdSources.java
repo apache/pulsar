@@ -684,6 +684,22 @@ public class TestCmdSources {
     }
 
     @Test
+    public void testUpdateSendsOnlyTheGivenResources() throws Exception {
+        updateSource.name = "my-source";
+        updateSource.disk = DISK;
+
+        updateSource.processArguments();
+        updateSource.runCmd();
+
+        verify(source).updateSource(eq(SourceConfig.builder()
+                .tenant(PUBLIC_TENANT)
+                .namespace(DEFAULT_NAMESPACE)
+                .name(updateSource.name)
+                .resources(new Resources(null, null, DISK))
+                .build()), eq(null), eq(new UpdateOptionsImpl()));
+    }
+
+    @Test
     public void testParseConfigs() throws Exception {
         SourceConfig testSourceConfig = getSourceConfig();
         Map<String, Object> config = testSourceConfig.getConfigs();

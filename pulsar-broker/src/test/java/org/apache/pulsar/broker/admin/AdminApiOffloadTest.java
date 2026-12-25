@@ -39,6 +39,7 @@ package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.common.policies.data.OffloadPoliciesImpl.EXTRA_CONFIG_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
@@ -60,6 +61,7 @@ import jakarta.ws.rs.core.Response;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -73,6 +75,7 @@ import org.apache.pulsar.broker.stats.OpenTelemetryTopicStats;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdminException.ConflictException;
+import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -124,6 +127,16 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
     @Override
     public void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test
+    public void testScanOffloadedLedgersForMissingNamespace() {
+        String url = pulsar.getWebServiceAddress() + "/admin/v2/namespaces/" + testTenant
+                + "/missing/scanOffloadedLedgers";
+        try (Client client = ClientBuilder.newClient();
+             Response response = client.target(url).request().get()) {
+            assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+        }
     }
 
     @Test
@@ -332,8 +345,10 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().setOffloadPolicies(myNamespace, namespacePolicies);
         Awaitility.await().untilAsserted(() ->
                 assertEquals(admin.namespaces().getOffloadPolicies(myNamespace), namespacePolicies));
+        // The applied policies carry the default read threads when no level sets them.
+        OffloadPoliciesImpl appliedNamespacePolicies = applied(namespacePolicies);
         assertEquals(
-                admin.topics().getOffloadPolicies(topicName, true), namespacePolicies);
+                admin.topics().getOffloadPolicies(topicName, true), appliedNamespacePolicies);
 
         OffloadPoliciesImpl topicPolicies = new OffloadPoliciesImpl();
         topicPolicies.setManagedLedgerOffloadThresholdInBytes(200L);
@@ -343,18 +358,23 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         topicPolicies.setManagedLedgerOffloadBucket("buck2");
 
         admin.topics().setOffloadPolicies(topicName, topicPolicies);
+        OffloadPoliciesImpl appliedTopicPolicies = applied(topicPolicies);
         Awaitility.await().untilAsserted(()
-                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), topicPolicies));
+                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), appliedTopicPolicies));
 
         admin.topics().removeOffloadPolicies(topicName);
         Awaitility.await().untilAsserted(()
-                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), namespacePolicies));
+                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), appliedNamespacePolicies));
 
         admin.namespaces().removeOffloadPolicies(myNamespace);
         Awaitility.await().untilAsserted(()
                 -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), brokerPolicies));
     }
 
+
+    private static OffloadPoliciesImpl applied(OffloadPoliciesImpl policies) {
+        return OffloadPoliciesImpl.mergeConfiguration(policies, null, new Properties());
+    }
 
     @Test
     public void testSetNamespaceOffloadPolicies() throws Exception {
@@ -373,6 +393,24 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
 
         admin.namespaces().setOffloadPolicies(myNamespace, policies);
         assertEquals(admin.namespaces().getOffloadPolicies(myNamespace), policies);
+    }
+
+    @Test
+    public void testSetOffloadPoliciesOfMissingNamespace() {
+        OffloadPoliciesImpl policies = new OffloadPoliciesImpl();
+        policies.setManagedLedgerOffloadDriver("s3");
+        policies.setManagedLedgerOffloadBucket("buck");
+
+        assertThatThrownBy(() -> admin.namespaces().setOffloadPolicies(testTenant + "/missing-ns", policies))
+                .isInstanceOf(NotFoundException.class)
+                .hasMessage("Namespace does not exist");
+    }
+
+    @Test
+    public void testRemoveOffloadPoliciesOfMissingNamespace() {
+        assertThatThrownBy(() -> admin.namespaces().removeOffloadPolicies(testTenant + "/missing-ns"))
+                .isInstanceOf(NotFoundException.class)
+                .hasMessage("Namespace does not exist");
     }
 
     @Test

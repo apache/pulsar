@@ -160,15 +160,22 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    try {
-                        executor.executeOrdered(ledgerName,
-                                () -> callback.operationFailed(getException(ex)));
-                    } catch (RejectedExecutionException e) {
-                        //executor maybe shutdown, use common pool to run callback.
-                        CompletableFuture.runAsync(() -> callback.operationFailed(getException(ex)));
-                    }
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
+    }
+
+    /**
+     * Run the task on the ordered executor thread of the ledger. If the executor was already shut down and rejects
+     * the task, run it on the common pool instead, so that the callback it carries is never dropped.
+     */
+    private void executeOrderedOrAsync(String ledgerName, Runnable task) {
+        try {
+            executor.executeOrdered(ledgerName, task);
+        } catch (RejectedExecutionException e) {
+            // The executor may have been shut down, use the common pool to run the callback.
+            CompletableFuture.runAsync(task);
+        }
     }
 
     public CompletableFuture<Map<String, String>> getManagedLedgerPropertiesAsync(String name) {
@@ -211,8 +218,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(newVersion -> callback.operationComplete(null, newVersion),
                         executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -226,8 +232,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(cursors -> callback.operationComplete(cursors, null), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -252,8 +257,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -297,8 +301,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -309,12 +312,13 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Remove cursor");
 
         store.delete(path, Optional.empty())
+                .exceptionallyCompose(ex -> checkCursorRemoved(path, ex))
                 .thenAcceptAsync(v -> {
                     log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Cursor delete done");
                     callback.operationComplete(null, null);
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName, () -> {
+                    executeOrderedOrAsync(ledgerName, () -> {
                         Throwable actEx = FutureUtil.unwrapCompletionException(ex);
                         if (actEx instanceof MetadataStoreException.NotFoundException){
                             log.info().attr("ledgerName", ledgerName)
@@ -329,6 +333,27 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 });
     }
 
+    /**
+     * A failed response does not prove that the store did not remove the cursor, so read it back. The sync is needed
+     * because a client that lost its connection may read from a ZooKeeper server that lags behind.
+     *
+     * @return a future that completes if the cursor is gone, and fails with {@code removalFailure} if it still exists
+     *         or cannot be read
+     */
+    private CompletableFuture<Void> checkCursorRemoved(String path, Throwable removalFailure) {
+        if (FutureUtil.unwrapCompletionException(removalFailure) instanceof MetadataStoreException.NotFoundException) {
+            return CompletableFuture.failedFuture(removalFailure);
+        }
+        return store.sync(path).thenCompose(__ -> store.get(path)).handle((cursor, readFailure) -> {
+            if (readFailure != null || cursor.isPresent()) {
+                throw FutureUtil.wrapToCompletionException(removalFailure);
+            }
+            log.info().attr("path", path).exceptionMessage(removalFailure)
+                    .log("Cursor is gone although its removal reported a failure");
+            return null;
+        });
+    }
+
     @Override
     public void removeManagedLedger(String ledgerName, MetaStoreCallback<Void> callback) {
         log.info().attr("ledgerName", ledgerName).log("Remove ManagedLedger");
@@ -340,8 +365,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     callback.operationComplete(null, null);
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }

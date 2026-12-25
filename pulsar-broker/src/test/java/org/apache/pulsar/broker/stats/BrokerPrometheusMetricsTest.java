@@ -24,6 +24,7 @@ import static org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest.CA_CERT_
 import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertMetricLongSumValue;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import java.io.IOException;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -32,6 +33,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.OpenTelemetryManagedCursorStats;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.EntryStorage;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindResult;
@@ -51,6 +53,27 @@ public class BrokerPrometheusMetricsTest {
     @DataProvider
     public Object[][] telemetryModes() {
         return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "telemetryModes")
+    public void testRequestFrameMemoryTracking(boolean enableOpenTelemetry) throws Exception {
+        try (var context = PulsarTestContext.builder().enableOpenTelemetry(enableOpenTelemetry)
+                .configCustomizer(config -> config.setInProgressRequestFrameMemoryLimitEnabled(
+                        RequestFrameMemoryMode.TRACKING)).build()) {
+            var pulsar = context.getPulsarService();
+            var endpoint = new PrometheusMetricsClient("localhost", pulsar.getListenPortHTTP().orElseThrow());
+            String prefix = "pulsar_broker_publish_in_progress_buffer_memory_";
+            String cluster = pulsar.getConfiguration().getClusterName();
+            await().untilAsserted(() -> {
+                var metrics = endpoint.getMetrics();
+                var usage = metrics.findSingleMetricByNameAndLabels(prefix + "usage_bytes");
+                assertThat(usage.tags).containsOnlyKeys("cluster", "pulsar_cluster")
+                        .containsEntry("cluster", cluster).containsEntry("pulsar_cluster", cluster);
+                assertThat(usage.value).isNotNegative();
+                assertThat(metrics.findSingleMetricByNameAndLabels(prefix + "reserved_bytes").value).isNotNegative();
+                assertThat(metrics.findSingleMetricByNameAndLabels(prefix + "throttled").value).isZero();
+            });
+        }
     }
 
     @Test(dataProvider = "telemetryModes")

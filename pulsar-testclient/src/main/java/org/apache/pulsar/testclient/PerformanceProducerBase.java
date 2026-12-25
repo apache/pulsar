@@ -770,7 +770,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         if (arguments.isEnableTransaction) {
             totalTxnSuccess = totalEndTxnOpSuccessNum.sum();
             totalTxnFail = totalEndTxnOpFailNum.sum();
-            rateOpenTxn = elapsed / (totalTxnFail + totalTxnSuccess);
+            rateOpenTxn = (totalTxnSuccess + totalTxnFail) / elapsed;
             numTransactionOpenFailed = totalNumTxnOpenTxnFail.sum();
             numTransactionOpenSuccess = totalNumTxnOpenTxnSuccess.sum();
             log.infof("--- Transaction: %d transaction end successfully"

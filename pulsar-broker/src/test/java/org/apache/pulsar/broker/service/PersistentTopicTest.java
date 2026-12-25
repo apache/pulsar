@@ -431,7 +431,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
         doReturn(CompletableFuture.completedFuture(PositionFactory.create(1, 2)))
-                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any());
+                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any(), any());
         TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
         doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
         doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();
@@ -2205,6 +2205,50 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         sub.acknowledgeMessageAsync(Collections.singletonList(position), AckType.Cumulative,
                 Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, ledgerId)).join();
         verify(compactedTopic, Mockito.times(1)).newCompactedLedger(position, ledgerId);
+    }
+
+    private static CompactedTopicContext mockCompactedTopicContext(long ledgerId) {
+        LedgerHandle ledgerHandle = mock(LedgerHandle.class);
+        when(ledgerHandle.getId()).thenReturn(ledgerId);
+        CompactedTopicContext context = mock(CompactedTopicContext.class);
+        when(context.getLedger()).thenReturn(ledgerHandle);
+        return context;
+    }
+
+    @Test
+    public void testCompactorSubscriptionKeepsLedgerStoredByOverlappingAck() {
+        List<MarkDeleteCallback> markDeletes = new ArrayList<>();
+        doAnswer(invocation -> markDeletes.add(invocation.getArgument(2)))
+                .when(cursorMock).asyncMarkDelete(any(), any(), any(MarkDeleteCallback.class), any());
+        // Each acknowledgment replaces the ledger of the one before it. Ledger 1 is the one stored at first.
+        CompactedTopic compactedTopic = mock(CompactedTopic.class);
+        for (long ledgerId = 2; ledgerId <= 4; ledgerId++) {
+            CompactedTopicContext previousContext = mockCompactedTopicContext(ledgerId - 1);
+            when(compactedTopic.newCompactedLedger(any(Position.class), eq(ledgerId)))
+                    .thenReturn(CompletableFuture.completedFuture(previousContext));
+        }
+        PersistentSubscription sub = new PulsarCompactorSubscription(
+                new PersistentTopic(successTopicName, ledgerMock, brokerService), compactedTopic,
+                Compactor.COMPACTION_SUBSCRIPTION, cursorMock);
+
+        // The mark-delete of ledger 3 fails while the one of ledger 2 is still being persisted
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 2)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 2L));
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 3)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 3L));
+        markDeletes.get(1).markDeleteFailed(new ManagedLedgerException("injected"), null);
+        doReturn(PositionFactory.create(1, 2)).when(cursorMock).getPersistentMarkDeletedPosition();
+        markDeletes.get(0).markDeleteComplete(null);
+        verify(compactedTopic).deleteCompactedLedger(1);
+        verify(compactedTopic, never()).deleteCompactedLedger(2);
+
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 4)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 4L));
+        doReturn(PositionFactory.create(1, 4)).when(cursorMock).getPersistentMarkDeletedPosition();
+        markDeletes.get(2).markDeleteComplete(null);
+        verify(compactedTopic).deleteCompactedLedger(2);
+        verify(compactedTopic).deleteCompactedLedger(3);
+        verify(compactedTopic, never()).deleteCompactedLedger(4);
     }
 
     @Test

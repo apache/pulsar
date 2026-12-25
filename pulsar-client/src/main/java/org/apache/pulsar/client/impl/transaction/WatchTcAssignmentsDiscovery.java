@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.transaction;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
@@ -55,18 +56,28 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     private final long watchId = WATCH_ID_GENERATOR.incrementAndGet();
     private final Backoff reconnectBackoff;
 
-    private final Map<Long, TransactionMetaStoreHandler> handlers = new ConcurrentHashMap<>();
+    private final Map<Long, TransactionMetaStoreHandler> handlers;
     private final AtomicLong epoch = new AtomicLong(0);
     private volatile int parallelism;
 
     private final CompletableFuture<Void> initialSnapshotFuture = new CompletableFuture<>();
+    // Makes close() and the publish-and-register sequence of attach() mutually exclusive, so a close()
+    // that runs while attach() is in flight cannot miss the watcher that attach() registers.
+    private final Object attachCloseLock = new Object();
     private volatile ClientCnx cnx;
     private volatile boolean closed;
     private volatile long initialOpenDeadline;
     private volatile boolean useProxy;
 
     WatchTcAssignmentsDiscovery(PulsarClientImpl pulsarClient) {
+        this(pulsarClient, new ConcurrentHashMap<>());
+    }
+
+    @VisibleForTesting
+    WatchTcAssignmentsDiscovery(PulsarClientImpl pulsarClient,
+                                Map<Long, TransactionMetaStoreHandler> handlers) {
         this.pulsarClient = pulsarClient;
+        this.handlers = handlers;
         this.reconnectBackoff = Backoff.builder()
                 .initialDelay(Duration.ofMillis(100))
                 .maxBackoff(Duration.ofSeconds(30))
@@ -101,28 +112,32 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     }
 
     private void attach(ClientCnx newCnx) {
-        if (closed) {
-            return;
+        // close() takes the same lock: either it runs first and attach() sees `closed` and leaves the
+        // connection alone, or it runs after attach() has registered the watcher and removes it.
+        synchronized (attachCloseLock) {
+            if (closed) {
+                return;
+            }
+            // No capability check here: getTcAssignmentsWatchConnection() fails with
+            // NotSupportedException instead of returning a connection without TC discovery, and
+            // onAttachFailure fails the initial open on that, or retries a later one.
+            this.cnx = newCnx;
+            // Behind a proxy the leader's advertised broker address isn't directly reachable; handlers
+            // must dial it through the proxy. The watch connection tells us which mode we're in.
+            // The snapshot carries each leader's internal-listener URL, which a client that selects an
+            // advertised listener may not reach either, so that client's handlers also go through the
+            // service URL, until the snapshot can carry per-listener URLs.
+            this.useProxy = newCnx.isProxied()
+                    || StringUtils.isNotBlank(pulsarClient.getConfiguration().getListenerName());
+            newCnx.registerTcAssignmentsWatcher(watchId, this);
+            newCnx.ctx().writeAndFlush(Commands.newWatchTcAssignments(watchId))
+                    .addListener(writeFuture -> {
+                        if (!writeFuture.isSuccess()) {
+                            newCnx.removeTcAssignmentsWatcher(watchId);
+                            onAttachFailure(writeFuture.cause());
+                        }
+                    });
         }
-        // No capability check here: getTcAssignmentsWatchConnection() fails with
-        // NotSupportedException instead of returning a connection without TC discovery, and
-        // onAttachFailure fails the initial open on that, or retries a later one.
-        this.cnx = newCnx;
-        // Behind a proxy the leader's advertised broker address isn't directly reachable; handlers
-        // must dial it through the proxy. The watch connection tells us which mode we're in.
-        // The snapshot carries each leader's internal-listener URL, which a client that selects an
-        // advertised listener may not reach either, so that client's handlers also go through the
-        // service URL, until the snapshot can carry per-listener URLs.
-        this.useProxy = newCnx.isProxied()
-                || StringUtils.isNotBlank(pulsarClient.getConfiguration().getListenerName());
-        newCnx.registerTcAssignmentsWatcher(watchId, this);
-        newCnx.ctx().writeAndFlush(Commands.newWatchTcAssignments(watchId))
-                .addListener(writeFuture -> {
-                    if (!writeFuture.isSuccess()) {
-                        newCnx.removeTcAssignmentsWatcher(watchId);
-                        onAttachFailure(writeFuture.cause());
-                    }
-                });
     }
 
     private void onAttachFailure(Throwable ex) {
@@ -180,6 +195,12 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
                 log.warn().attr("tcId", tcId).exception(ex)
                         .log("Skipping TC assignment with unusable leader URL");
             }
+        }
+        if (closed) {
+            // close() may have swept the handlers before this snapshot inserted its own, which nobody
+            // else would close. close() sets closed before it sweeps, and a sweep closes every handler
+            // it removes, so either close() sees a handler inserted above or this check sees closed.
+            closeHandlers();
         }
         if (!initialSnapshotFuture.isDone()) {
             initialSnapshotFuture.complete(null);
@@ -267,19 +288,30 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
 
     @Override
     public void close() {
-        closed = true;
-        ClientCnx c = cnx;
-        if (c != null) {
-            c.removeTcAssignmentsWatcher(watchId);
-            c.ctx().writeAndFlush(Commands.newWatchTcAssignmentsClose(watchId));
+        synchronized (attachCloseLock) {
+            closed = true;
+            ClientCnx c = cnx;
+            if (c != null) {
+                c.removeTcAssignmentsWatcher(watchId);
+                c.ctx().writeAndFlush(Commands.newWatchTcAssignmentsClose(watchId));
+            }
         }
-        handlers.values().forEach(handler -> {
+        closeHandlers();
+    }
+
+    private void closeHandlers() {
+        // Whoever removes a handler from the map closes it. A handler inserted by a concurrent
+        // snapshot is therefore never dropped unclosed, which clear() would do.
+        for (Long tcId : handlers.keySet()) {
+            TransactionMetaStoreHandler handler = handlers.remove(tcId);
+            if (handler == null) {
+                continue;
+            }
             try {
                 handler.close();
             } catch (Exception e) {
                 log.warn().exception(e).log("Close transaction meta store handler error");
             }
-        });
-        handlers.clear();
+        }
     }
 }
