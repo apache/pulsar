@@ -566,7 +566,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         synchronized (cursorPropertiesLock) {
             Stat localStat = this.cursorLedgerStat;
             boolean notOlder;
-            if (localStat == null || localStat == expectedStat) {
+            if (localStat == null || isSameRecord(localStat, expectedStat)) {
                 // No concurrent write or refresh moved the cache while this operation was in flight.
                 // The different creation timestamp may be from a metadata store migration.
                 notOlder = true;
@@ -590,22 +590,27 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    private void updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat) {
-        // The three fields describe one persisted cursor state: the properties are rebuilt from
-        // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
-        // is written last: a lock-free reader that observes the new stat then also observes the
-        // new properties, as the pre-existing volatile ordering guaranteed.
-        Map<String, String> rebuiltProperties = new HashMap<>();
-        for (int i = 0; i < cursorInfo.getCursorPropertiesCount(); i++) {
-            StringProperty property = cursorInfo.getCursorPropertyAt(i);
-            rebuiltProperties.put(property.getName(), property.getValue());
+    /**
+     * A refresh that finds the record unchanged caches it with a new Stat, so compare the values and not the instances.
+     */
+    private static boolean isSameRecord(Stat stat, Stat other) {
+        return other != null && stat.getVersion() == other.getVersion()
+                && stat.getCreationTimestamp() == other.getCreationTimestamp();
+    }
+
+    /**
+     * Updates the cached record unless it is already newer, see {@link #adoptCursorInfoIfNotOlder}, and then deletes
+     * the retained cursor ledgers that the record proves unreferenced.
+     *
+     * @param expectedStat the cached stat when the write or read that returned the record started
+     * @return whether the cached record was updated
+     */
+    private boolean updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
+        boolean adopted = adoptCursorInfoIfNotOlder(cursorInfo, stat, expectedStat);
+        if (adopted) {
+            deleteUnreferencedRetainedCursorLedgers(cursorInfo, stat);
         }
-        synchronized (cursorPropertiesLock) {
-            this.managedCursorInfo = cursorInfo;
-            this.cursorProperties = Collections.unmodifiableMap(rebuiltProperties);
-            this.cursorLedgerStat = stat;
-        }
-        deleteUnreferencedRetainedCursorLedgers(cursorInfo, stat);
+        return adopted;
     }
 
     private void retainCursorLedger(LedgerHandle lh, long expectedVersion) {
@@ -896,7 +901,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<ManagedCursorInfo>() {
             @Override
             public void operationComplete(ManagedCursorInfo info, Stat stat) {
-                updateCursorLedgerStat(info, stat);
+                updateCursorLedgerStat(info, stat, null);
 
                 log.debug().attr("lastActive", lastActive).log("Recover cursor last active");
 
@@ -3996,7 +4001,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 new MetaStoreCallback<Void>() {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
-                        updateCursorLedgerStat(info, stat);
+                        // A property update may have moved the cache past this write before its reply arrived.
+                        updateCursorLedgerStat(info, stat, expectedStat);
                         updateIdlePersisted(lastActiveToPersist);
                         callback.published(stat);
                     }
@@ -4045,11 +4051,6 @@ public class ManagedCursorImpl implements ManagedCursor {
                         ? CompletableFuture.completedFuture(true) : FutureUtil.supplySafely(ledger.mlOwnershipChecker);
                 ownership.whenComplete((owned, error) -> {
                     Runnable completion = () -> {
-                        Stat localStat = cursorLedgerStat;
-                        // Don't go back from a version that a concurrent write or refresh has moved past.
-                        boolean notOlder = localStat == null || localStat == expectedStat
-                                || (localStat.getCreationTimestamp() == stat.getCreationTimestamp()
-                                && localStat.getVersion() <= stat.getVersion());
                         // A closing cursor waits for an in-flight ledger switch to finish, so install
                         // the confirmed ledger while Closing only while that switch is still pending:
                         // the close then writes its final ACK snapshot to the new ledger. When no
@@ -4066,8 +4067,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                         }
                         boolean mayInstallLedger = !state.isClosed()
                                 || (state == State.Closing && switchStillPending && committed);
-                        if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger && notOlder) {
-                            updateCursorLedgerStat(current, stat);
+                        // Don't go back from a version that a concurrent write or refresh has moved past.
+                        if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger
+                                && updateCursorLedgerStat(current, stat, expectedStat)) {
                             if (committed) {
                                 updateIdlePersisted(lastActiveToPersist);
                                 callback.published(stat);
@@ -4157,7 +4159,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 new MetaStoreCallback<Void>() {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
-                        updateCursorLedgerStat(cursorInfo, stat);
+                        // A property update may have moved the cache past this write before its reply arrived.
+                        updateCursorLedgerStat(cursorInfo, stat, lastCursorLedgerStat);
                         updateIdlePersisted(lastActiveToPersist);
                         callback.operationComplete(result, stat);
                     }
@@ -4177,7 +4180,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                                 new MetaStoreCallback<>() {
                                                     @Override
                                                     public void operationComplete(ManagedCursorInfo info, Stat stat) {
-                                                        updateCursorLedgerStat(info, stat);
+                                                        updateCursorLedgerStat(info, stat, lastCursorLedgerStat);
                                                         // fail the top level call so that the caller can retry
                                                         callback.operationFailed(topLevelException);
                                                     }
@@ -4962,8 +4965,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     "Cursor metadata changed since this cursor last wrote it"));
                             return;
                         }
-                        if (cursorLedgerStat == localStat && !state.isClosed()) {
-                            updateCursorLedgerStat(info, stat);
+                        if (!state.isClosed()) {
+                            updateCursorLedgerStat(info, stat, localStat);
                         }
                         publish.run();
                     };
