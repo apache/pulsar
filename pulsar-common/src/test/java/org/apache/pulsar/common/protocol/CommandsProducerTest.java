@@ -26,6 +26,9 @@ import java.util.Map;
 import java.util.Optional;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.CommandSendError;
+import org.apache.pulsar.common.api.proto.ServerError;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class CommandsProducerTest {
@@ -38,6 +41,27 @@ public class CommandsProducerTest {
 
         assertEquals(command.getType(), BaseCommand.Type.PRODUCER);
         assertTrue(command.getProducer().isAutoProduceBytes());
+    }
+
+    @DataProvider
+    public Object[][] sendErrorMessages() {
+        return new Object[][] {
+                {null, ""},
+                {"send failed", "send failed"}
+        };
+    }
+
+    @Test(dataProvider = "sendErrorMessages")
+    public void testSendErrorMessage(String message, String expectedMessage) {
+        BaseCommand command = parseFrame(Commands.newSendError(11L, 22L, ServerError.PersistenceError, message));
+
+        assertEquals(command.getType(), BaseCommand.Type.SEND_ERROR);
+        CommandSendError error = command.getSendError();
+        assertEquals(error.getProducerId(), 11L);
+        assertEquals(error.getSequenceId(), 22L);
+        assertEquals(error.getError(), ServerError.PersistenceError);
+        assertTrue(error.hasMessage());
+        assertEquals(error.getMessage(), expectedMessage);
     }
 
     @Test
