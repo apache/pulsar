@@ -37,10 +37,14 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.io.BatchSourceConfig;
+import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SourceConfig;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
+import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.io.core.BatchSource;
 import org.apache.pulsar.io.core.BatchSourceTriggerer;
+import org.apache.pulsar.io.core.Source;
 import org.apache.pulsar.io.core.SourceContext;
 import org.json.JSONException;
 import org.skyscreamer.jsonassert.JSONAssert;
@@ -74,6 +78,52 @@ public class SourceConfigUtilsTest {
 
         @Override
         public void stop() {
+
+        }
+    }
+
+    static class TestSource implements Source<String> {
+
+        @Override
+        public void open(Map<String, Object> config, SourceContext sourceContext) {
+
+        }
+
+        @Override
+        public Record<String> read() {
+            return null;
+        }
+
+        @Override
+        public void close() {
+
+        }
+    }
+
+    static class TestBatchSource implements BatchSource<String> {
+
+        @Override
+        public void open(Map<String, Object> config, SourceContext context) {
+
+        }
+
+        @Override
+        public void discover(Consumer<byte[]> taskEater) {
+
+        }
+
+        @Override
+        public void prepare(byte[] task) {
+
+        }
+
+        @Override
+        public Record<String> readNext() {
+            return null;
+        }
+
+        @Override
+        public void close() {
 
         }
     }
@@ -293,6 +343,46 @@ public class SourceConfigUtilsTest {
                 new Gson().toJson(sourceConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergeWithoutBatchSourceConfig() throws JSONException {
+        SourceConfig sourceConfig = createSourceConfigWithBatch();
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("parallelism", 101);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getParallelism(), Integer.valueOf(101));
+        assertEquals(mergedConfig.getBatchSourceConfig(), sourceConfig.getBatchSourceConfig());
+
+        mergedConfig.setParallelism(sourceConfig.getParallelism());
+        JSONAssert.assertEquals(
+                new Gson().toJson(sourceConfig),
+                new Gson().toJson(mergedConfig),
+                JSONCompareMode.STRICT
+        );
+    }
+
+    @Test(expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Sources cannot be update between regular sources and batchsource")
+    public void testMergeBatchSourceConfigIntoRegularSource() {
+        SourceConfigUtils.validateUpdate(createSourceConfig(), createSourceConfigWithBatch());
+    }
+
+    @Test
+    public void testMergeRegularSourceClassIntoBatchSource() {
+        SourceConfig sourceConfig = createSourceConfigWithBatch();
+        sourceConfig.setClassName(TestBatchSource.class.getName());
+        sourceConfig.setSerdeClassName(null);
+        LoadedFunctionPackage sourcePackage =
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class);
+        assertEquals(SourceConfigUtils.validateAndExtractDetails(sourceConfig, sourcePackage, false)
+                .getSourceClassName(), TestBatchSource.class.getName());
+
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("className", TestSource.class.getName());
+        newSourceConfig.setSerdeClassName(null);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertThatThrownBy(() -> SourceConfigUtils.validateAndExtractDetails(mergedConfig, sourcePackage, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("batch source config is specified");
     }
 
     @Test

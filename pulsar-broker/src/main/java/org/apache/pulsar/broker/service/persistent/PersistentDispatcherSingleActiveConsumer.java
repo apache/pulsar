@@ -23,6 +23,7 @@ import static org.apache.pulsar.broker.service.persistent.PersistentTopic.MESSAG
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -235,20 +236,6 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             initConsumerAvgMessagesPerEntry(entries, currentConsumer);
         }
 
-        if (isKeyHashRangeFiltered) {
-            Iterator<Entry> iterator = entries.iterator();
-            while (iterator.hasNext()) {
-                Entry entry = iterator.next();
-                Consumer consumer = stickyKeyConsumerSelector.select(
-                        stickyKeyConsumerSelector.makeStickyKeyHashOfKeyHash(peekStickyKeyHash(entry)));
-                // Skip the entry if it's not for current active consumer.
-                if (consumer == null || currentConsumer != consumer) {
-                    entry.release();
-                    iterator.remove();
-                }
-            }
-        }
-
         boolean activeConsumerChanged = readConsumer != currentConsumer
                 || readConsumerGeneration != getActiveConsumerGeneration();
         if (currentConsumer == null || activeConsumerChanged || topic.isTransferring()) {
@@ -273,6 +260,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 compactedOutTail.set(newCompactedOutTail);
                 // The consumer may have acknowledged all the messages before the tail already
                 handleCompactedOutTail();
+            }
+            if (isKeyHashRangeFiltered) {
+                dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
             }
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
@@ -362,6 +352,36 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         // between the two positions.
         return lastPosition.getEntryId() < 0 || lastPosition.compareTo(firstPosition) < 0 ? null
                 : new CompactedOutTail(firstPosition, lastPosition);
+    }
+
+    /**
+     * Release and remove the entries that are outside of the key hash range of the active consumer.
+     * <p>
+     * The consumer never gets these entries, so it can't acknowledge them. The ones after the last message in its
+     * range would stay in the backlog, and the end of a terminated topic would never be reported. So they are
+     * acknowledged here, except for:
+     * <ul>
+     * <li>A durable cursor, because the next consumer of the subscription can have another range.
+     * <li>A consumer that reads compacted data, because the backlog doesn't count the compacted messages of trimmed
+     * ledgers. The end could be reported before the consumer has read them.
+     * </ul>
+     */
+    private void dropEntriesOutsideOfKeyHashRange(List<Entry> entries, Consumer currentConsumer) {
+        List<Position> droppedPositions = new ArrayList<>();
+        Iterator<Entry> iterator = entries.iterator();
+        while (iterator.hasNext()) {
+            Entry entry = iterator.next();
+            Consumer consumer = stickyKeyConsumerSelector.select(
+                    stickyKeyConsumerSelector.makeStickyKeyHashOfKeyHash(peekStickyKeyHash(entry)));
+            if (consumer != currentConsumer) {
+                droppedPositions.add(entry.getPosition());
+                entry.release();
+                iterator.remove();
+            }
+        }
+        if (!droppedPositions.isEmpty() && !cursor.isDurable() && !currentConsumer.readCompacted()) {
+            subscription.acknowledgeMessageAsync(droppedPositions, AckType.Individual, Collections.emptyMap());
+        }
     }
 
     /**
@@ -705,12 +725,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 handleCompactedOutTail();
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
-                || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+                || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
             log.debug()
                     .exceptionMessage(exception)
                     .attr("retryInSeconds", waitTimeMillis / 1000.0)
-                    .log("Error reading transaction entries - Retrying to read");
+                    .log("Error reading entries - Retrying to read");
         } else if (!(exception instanceof TooManyRequestsException)) {
             log.error()
                     .attr("consumer", consumer)
