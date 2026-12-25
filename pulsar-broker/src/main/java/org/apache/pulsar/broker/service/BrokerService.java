@@ -1557,9 +1557,11 @@ public class BrokerService implements Closeable {
         }
         TopicName baseTopicName =
                 topicName.isPartitioned() ? TopicName.get(topicName.getPartitionedTopicName()) : topicName;
-        return fetchPartitionedTopicMetadataAsync(baseTopicName)
+        // A cached partition count can still be valid after the parent was marked for deletion.
+        boolean refresh = topicName.isPartitioned() && !topicName.isPersistent();
+        return fetchPartitionedTopicMetadataAsync(baseTopicName, refresh)
                 .thenCompose(metadata -> {
-                    if (topicName.isPartitioned() && topicName.getPartitionIndex() >= metadata.partitions) {
+                    if (!refresh && topicName.isPartitioned() && topicName.getPartitionIndex() >= metadata.partitions) {
                         // Cached metadata may lag behind a new partition. Refresh once before rejecting it.
                         return fetchPartitionedTopicMetadataAsync(baseTopicName, true);
                     }
@@ -1567,6 +1569,10 @@ public class BrokerService implements Closeable {
                 })
                 .thenCompose(metadata -> {
                     if (topicName.isPartitioned()) {
+                        if (!topicName.isPersistent() && metadata.deleted) {
+                            return FutureUtil.failedFuture(new BrokerServiceException.TopicNotFoundException(
+                                    "Partitioned topic is being deleted: " + baseTopicName));
+                        }
                         if (metadata.partitions == 0) {
                             // Edge case: When a complete partitioned topic name is provided but metadata shows 0
                             // partitions.
@@ -2162,7 +2168,14 @@ public class BrokerService implements Closeable {
                 return null;
             });
         }).exceptionally(e -> {
-            topicFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
+            if (cause instanceof BrokerServiceException.TopicNotFoundException) {
+                // A concurrent delete waiting for this load must see an absent topic, not a failed load.
+                topicFuture.complete(Optional.empty());
+                pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+            } else {
+                topicFuture.completeExceptionally(cause);
+            }
             return null;
         });
 
