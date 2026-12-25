@@ -2152,25 +2152,17 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // A reset must clear regardless of the current delayed-delivery policy: an installed
         // tracker or the residual bucket cursor properties can predate a policy change, and the
         // replay re-derives the tracker from the new baseline only if the old state is gone.
-        return clearDelayedMessagesInternal();
-    }
-
-    @Override
-    public synchronized CompletableFuture<Void> clearDelayedMessages() {
-        if (!topic.isDelayedDeliveryEnabled()) {
-            return CompletableFuture.completedFuture(null);
-        }
-        return clearDelayedMessagesInternal();
+        return clearDelayedMessages();
     }
 
     /**
-     * Clears the delayed state without consulting the current delayed-delivery policy. The
-     * cursor-reset path uses it because it has to drop state derived from the pre-reset backlog
-     * even if the policy has been disabled since that state was created.
+     * Clears the delayed state whatever the current delayed-delivery policy is: disabling the policy
+     * does not remove the state created while it was enabled.
      */
-    private synchronized CompletableFuture<Void> clearDelayedMessagesInternal() {
+    @Override
+    public synchronized CompletableFuture<Void> clearDelayedMessages() {
         if (delayedDeliveryTrackerCreateFuture != null) {
-            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessagesInternal());
+            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessages());
         }
         if (delayedDeliveryTracker.isPresent()) {
             return this.delayedDeliveryTracker.get().clear();
