@@ -123,8 +123,20 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
 
     private CompletableFuture<Void> deleteLock() {
         CompletableFuture<Void> result = new CompletableFuture<>();
+        long expectedVersion = version;
 
-        store.delete(path, Optional.of(version))
+        // Only delete the node if it is still ours. If our session expired, the node we created is already gone, and
+        // the node at the path, if any, belongs to another session. The version can't tell them apart, because
+        // ZooKeeper restarts the versions when a node is created again. That also means that the delete is not safe
+        // against a node that is replaced after this read.
+        store.get(path)
+                .thenCompose(optGetResult -> {
+                    if (optGetResult.isEmpty() || !optGetResult.get().getStat().isCreatedBySelf()) {
+                        log.debug().attr("path", path).log("The lock to release is not held by this session anymore");
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return store.delete(path, Optional.of(expectedVersion));
+                })
                 .thenRun(() -> {
                     synchronized (ResourceLockImpl.this) {
                         state = State.Released;
