@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerDeregistered;
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerRegistered;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMock;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -127,7 +129,7 @@ public class MultiTopicsConsumerPauseTest {
                     // still inside its constructor and consumers.compute has not published it.
                     fixture.parent.pause();
                 }
-                return null;
+                return invocation.callRealMethod();
             }).when(wire.cnx).registerConsumer(anyLong(), any());
             doAnswer(invocation -> CompletableFuture.completedFuture(Pair.of(wire.cnx, false)))
                     .when(fixture.client).getConnection(anyString(), anyInt());
@@ -138,6 +140,7 @@ public class MultiTopicsConsumerPauseTest {
             assertThat(absentBeforePublication.get()).as("registered child is not yet published").isTrue();
             assertThat(pausedBeforePublication.get()).as("unpublished child starts paused").isTrue();
             assertThat(child).isNotNull();
+            assertConsumerRegistered(wire.cnx, child);
             assertThat(child.paused).as("published child follows the latest parent state")
                     .isEqualTo(pauseDuringRegistration);
 
@@ -203,6 +206,7 @@ public class MultiTopicsConsumerPauseTest {
             Wire reconnect = new Wire();
             reconnect.subscribe(child);
             initial.drain();
+            assertConsumerDeregistered(initial.cnx, child);
             assertThat(child.getState()).isEqualTo(HandlerState.State.Ready);
             assertThat(child.paused).as("child pause state after reconnect").isEqualTo(expectedPaused);
             assertThat(reconnect.sentPermits.get()).as("reconnect FLOW permits").isEqualTo(expectedFlow);
@@ -275,7 +279,6 @@ public class MultiTopicsConsumerPauseTest {
             when(client.timer().newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class)))
                     .thenAnswer(invocation -> mock(Timeout.class));
             AtomicLong ids = new AtomicLong();
-            when(client.newConsumerId()).thenAnswer(invocation -> ids.incrementAndGet());
             when(client.newRequestId()).thenAnswer(invocation -> ids.incrementAndGet());
             when(client.getConnection(anyString(), anyInt())).thenAnswer(invocation -> {
                 LookupGate currentGate = lookupGate;
@@ -367,6 +370,7 @@ public class MultiTopicsConsumerPauseTest {
             subscribeReply.complete(null);
             opened.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             drain();
+            assertConsumerRegistered(cnx, child);
         }
 
         private void drain() {

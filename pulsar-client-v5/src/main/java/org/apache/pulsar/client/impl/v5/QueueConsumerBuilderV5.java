@@ -84,9 +84,42 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                     new PulsarClientException.InvalidConfigurationException("Subscription name is required"));
         }
 
+        // An explicit dead-letter topic that cannot be produced to (unparseable name or
+        // non-persistent domain) must fail here: otherwise the DLQ producer creation throws
+        // inside the per-message receive loop, the message is never acked, and the same
+        // message fails again forever with only a warning log.
+        TopicName deadLetterTopic = null;
+        if (dlqPolicy != null && dlqPolicy.deadLetterTopic() != null
+                && !dlqPolicy.deadLetterTopic().isEmpty()) {
+            try {
+                deadLetterTopic = V5Utils.parseScalableTopicInput(dlqPolicy.deadLetterTopic());
+            } catch (IllegalArgumentException | UnsupportedOperationException e) {
+                return CompletableFuture.failedFuture(
+                        new PulsarClientException.InvalidConfigurationException(
+                                "deadLetterPolicy deadLetterTopic is not a usable topic name: "
+                                        + dlqPolicy.deadLetterTopic() + " (" + e.getMessage() + ")"));
+            }
+        }
+
         if (namespaceSet) {
+            // A namespace consumer watches every scalable topic in the namespace, including
+            // the dead-letter topics it writes to: with no explicit deadLetterTopic the DLQ
+            // defaults to <topic>-DLQ in this same namespace, so the consumer would attach
+            // to its own DLQ and redeliver dead-lettered messages to the application (and
+            // forward them on to <topic>-DLQ-DLQ). Fail fast until the multi-topic consumer
+            // can exclude its own dead-letter topics; an explicit DLQ in another namespace
+            // is fine.
+            if (dlqPolicy != null && isDeadLetterTopicInWatchedNamespace(deadLetterTopic)) {
+                return CompletableFuture.failedFuture(
+                        new PulsarClientException.InvalidConfigurationException(
+                                "deadLetterPolicy on a namespace queue consumer requires an explicit "
+                                        + "deadLetterTopic outside the watched namespace "
+                                        + namespaceName
+                                        + "; otherwise the consumer would consume its own "
+                                        + "dead-letter topics"));
+            }
             return MultiTopicQueueConsumer.createAsync(
-                            client, v5Schema, conf, namespaceName, propertyFilters)
+                            client, v5Schema, conf, namespaceName, propertyFilters, dlqPolicy)
                     .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
         }
         TopicName topic = V5Utils.parseScalableTopicInput(topicName);
@@ -95,6 +128,15 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                 .thenCompose(initialLayout -> ScalableQueueConsumer.createAsync(
                         client, v5Schema, conf, dagWatch, initialLayout, dlqPolicy))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+    }
+
+    private boolean isDeadLetterTopicInWatchedNamespace(TopicName deadLetterTopic) {
+        if (deadLetterTopic == null) {
+            // Unset/empty defaults to <topic>-DLQ in the watched namespace. An explicit
+            // name has already been parsed and validated in subscribeAsync().
+            return true;
+        }
+        return deadLetterTopic.getNamespaceObject().equals(namespaceName);
     }
 
     @Override
@@ -156,13 +198,13 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> processingTimeout(ProcessingTimeoutPolicy policy) {
-        conf.setAckTimeoutMillis(policy.timeout().toMillis());
+        conf.setAckTimeoutMillis(V5Utils.toMillisKeepingPositive(policy.timeout()));
         BackoffPolicy backoff = policy.redeliveryBackoff();
         if (backoff != null) {
             conf.setAckTimeoutRedeliveryBackoff(
                     org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff.builder()
-                            .minDelayMs(backoff.initialInterval().toMillis())
-                            .maxDelayMs(backoff.maxInterval().toMillis())
+                            .minDelayMs(V5Utils.toMillisKeepingPositive(backoff.initialInterval()))
+                            .maxDelayMs(V5Utils.toMillisKeepingPositive(backoff.maxInterval()))
                             .multiplier(backoff.multiplier())
                             .build());
         } else {
@@ -187,8 +229,8 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
     public QueueConsumerBuilderV5<T> negativeAckRedeliveryBackoff(BackoffPolicy backoff) {
         conf.setNegativeAckRedeliveryBackoff(
                 org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff.builder()
-                        .minDelayMs(backoff.initialInterval().toMillis())
-                        .maxDelayMs(backoff.maxInterval().toMillis())
+                        .minDelayMs(V5Utils.toMillisKeepingPositive(backoff.initialInterval()))
+                        .maxDelayMs(V5Utils.toMillisKeepingPositive(backoff.maxInterval()))
                         .multiplier(backoff.multiplier())
                         .build());
         return this;
@@ -224,5 +266,10 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
     public QueueConsumerBuilderV5<T> properties(Map<String, String> properties) {
         conf.getProperties().putAll(properties);
         return this;
+    }
+
+    /** @return the underlying v4 configuration data; for tests in this package only. */
+    ConsumerConfigurationData<T> getConfForTesting() {
+        return conf;
     }
 }

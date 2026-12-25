@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service.nonpersistent;
 
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -36,8 +37,10 @@ import io.netty.channel.ChannelHandlerContext;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -45,6 +48,7 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.PulsarCommandSenderImpl;
 import org.apache.pulsar.broker.service.ServerCnx;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.BaseCommand;
@@ -52,9 +56,12 @@ import org.apache.pulsar.common.api.proto.CommandActiveConsumerChange;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -169,6 +176,108 @@ public class NonPersistentDispatcherFailoverConsumerTest {
     private void assertNoActiveConsumerChanges() {
         assertTrue(consumerChanges.isEmpty(),
                 "unexpected ActiveConsumerChange notifications: " + consumerChanges);
+    }
+
+    @DataProvider
+    public Object[][] consistentHashingModes() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "consistentHashingModes", timeOut = 10000)
+    public void testUnpartitionedSameNameSelectionIgnoresInstanceIds(boolean consistentHashing) throws Exception {
+        pulsarTestContext.getPulsarService().getConfiguration().setActiveConsumerFailoverConsistentHashing(
+                consistentHashing);
+        doReturn(new PartitionedTopicMetadata(0)).when(pulsarTestContext.getBrokerService())
+                .fetchPartitionedTopicMetadataIfCachedAndAsyncLoad(any(TopicName.class));
+        long selectedWithoutIds = selectUnpartitionedSameNameConsumer(null, null);
+        assertEquals(selectUnpartitionedSameNameConsumer("c", "a"), selectedWithoutIds);
+        assertEquals(selectUnpartitionedSameNameConsumer("a", "c"), selectedWithoutIds);
+    }
+
+    private long selectUnpartitionedSameNameConsumer(String incumbentId, String joinerId) throws Exception {
+        NonPersistentTopic topic = new NonPersistentTopic(TOPIC_NAME, pulsarTestContext.getBrokerService());
+        NonPersistentSubscription sub = new NonPersistentSubscription(topic, "sub-1", Collections.emptyMap());
+        Consumer incumbent = new Consumer(sub, SubType.Failover, TOPIC_NAME, 1, 0, "worker", true, serverCnx,
+                "role", Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH,
+                null, incumbentId);
+        Consumer joiner = new Consumer(sub, SubType.Failover, TOPIC_NAME, 2, 0, "worker", true, serverCnx,
+                "role", Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH,
+                null, joinerId);
+        sub.addConsumer(incumbent).get();
+        var dispatcher = (NonPersistentDispatcherSingleActiveConsumer) sub.getDispatcher();
+        try {
+            assertSame(dispatcher.getActiveConsumer(), incumbent);
+            sub.addConsumer(joiner).get();
+            return dispatcher.getActiveConsumer().consumerId();
+        } finally {
+            for (Consumer consumer : List.copyOf(dispatcher.getConsumers())) {
+                dispatcher.removeConsumer(consumer);
+            }
+            dispatcher.close().get();
+        }
+    }
+
+    @Test(timeOut = 10000)
+    public void testSameNameConsumersRemainDistinctInHashRingFallback() throws Exception {
+        pulsarTestContext.getPulsarService().getConfiguration().setActiveConsumerFailoverConsistentHashing(true);
+        doReturn(new PartitionedTopicMetadata(0)).when(pulsarTestContext.getBrokerService())
+                .fetchPartitionedTopicMetadataIfCachedAndAsyncLoad(any(TopicName.class));
+        Set<Long> owners = new HashSet<>();
+        for (int partition = 0; partition < 32; partition++) {
+            NonPersistentTopic topic = new NonPersistentTopic(TOPIC_NAME + "-partition-" + partition,
+                    pulsarTestContext.getBrokerService());
+            NonPersistentSubscription sub = new NonPersistentSubscription(topic, "sub-1", Collections.emptyMap());
+            var dispatcher = new NonPersistentDispatcherSingleActiveConsumer(SubType.Failover, partition, topic, sub);
+            Consumer first = new Consumer(sub, SubType.Failover, topic.getName(), 1, 0, "worker", true, serverCnx,
+                    "role", Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH,
+                    null, "000000000000000100000000000000000001");
+            Consumer second = new Consumer(sub, SubType.Failover, topic.getName(), 2, 0, "worker", true, serverCnx,
+                    "role", Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH,
+                    null, "000000000000000200000000000000000002");
+            try {
+                dispatcher.addConsumer(first).get();
+                dispatcher.addConsumer(second).get();
+                owners.add(dispatcher.getActiveConsumer().consumerId());
+            } finally {
+                dispatcher.removeConsumer(first);
+                dispatcher.removeConsumer(second);
+                dispatcher.close().get();
+            }
+        }
+        assertThat(owners).containsExactlyInAnyOrder(1L, 2L);
+    }
+
+    @Test(timeOut = 10000)
+    public void testFailoverSubscriptionMatchesNonPartitionedDispatcherElection() throws Exception {
+        var nonPersistentTopic = new NonPersistentTopic(TOPIC_NAME, pulsarTestContext.getBrokerService());
+        Subscription referenceSubscription =
+                new NonPersistentSubscription(nonPersistentTopic, "reference", Collections.emptyMap());
+        var referenceDispatcher = new NonPersistentDispatcherSingleActiveConsumer(
+                SubType.Failover, -1, nonPersistentTopic, referenceSubscription);
+        Subscription subscription = new NonPersistentSubscription(nonPersistentTopic, "sub-1", Collections.emptyMap());
+        long consumerId = 1;
+        List<String> consumerNames = List.of("Cons1", "Cons2");
+        for (String consumerName : consumerNames) {
+            referenceDispatcher.addConsumer(newFailoverConsumer(referenceSubscription, consumerId++, consumerName))
+                    .get();
+            subscription.addConsumer(newFailoverConsumer(subscription, consumerId++, consumerName)).get();
+        }
+
+        var subscriptionDispatcher = (NonPersistentDispatcherSingleActiveConsumer) subscription.getDispatcher();
+        String expectedActiveConsumerName = referenceDispatcher.getActiveConsumer().consumerName();
+        assertThat(expectedActiveConsumerName)
+                .as("The test inputs must distinguish consistent hashing from the old partition-0 election")
+                .isNotEqualTo(Collections.min(consumerNames));
+        assertThat(subscriptionDispatcher.getActiveConsumer().consumerName())
+                .as("Failover subscription on %s should elect the same consumer as the non-partitioned dispatcher",
+                        TOPIC_NAME)
+                .isEqualTo(expectedActiveConsumerName);
+    }
+
+    private Consumer newFailoverConsumer(Subscription subscription, long consumerId, String consumerName) {
+        return new Consumer(subscription, SubType.Failover, subscription.getTopicName(), consumerId, 0, consumerName,
+                true, serverCnx, "myrole-1", Collections.emptyMap(), false, null, MessageId.latest,
+                DEFAULT_CONSUMER_EPOCH);
     }
 
     @Test(timeOut = 10000)

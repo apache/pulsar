@@ -20,10 +20,13 @@ package org.apache.pulsar.broker.service.persistent;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.SortedMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
@@ -42,7 +45,6 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.MessageExpirer;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
-import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.stats.Rate;
 import org.jspecify.annotations.Nullable;
 /**
@@ -60,6 +62,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
     private final LongAdder totalMsgExpired;
     private final PersistentSubscription subscription;
     private final PersistentMessageFinder finder;
+    private final Clock clock;
 
     private static final int FALSE = 0;
     private static final int TRUE = 1;
@@ -82,7 +85,9 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                 .attr("topic", topicName)
                 .attr("subscription", subscriptionName)
                 .build();
-        PulsarService pulsar = topic.getBrokerService().pulsar();
+        var brokerService = topic.getBrokerService();
+        this.clock = brokerService.getClock();
+        PulsarService pulsar = brokerService.pulsar();
         int managedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis =
                 pulsar.getConfig().getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis();
         this.finder = new PersistentMessageFinder(topicName, cursor,
@@ -97,6 +102,11 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                 && this.cursor.getManagedLedger().getConfig().isAutoSkipNonRecoverableData();
     }
 
+    @VisibleForTesting
+    public boolean isExpirationCheckInProgress() {
+        return expirationCheckInProgress == TRUE;
+    }
+
     @Override
     public CompletableFuture<Boolean> expireMessagesAsync(int messageTTLInSeconds) {
         return CompletableFuture.supplyAsync(() -> expireMessages(messageTTLInSeconds), topic.getOrderedExecutor());
@@ -104,6 +114,9 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
 
     @Override
     public boolean expireMessages(int messageTTLInSeconds) {
+        if (topic.isClosingOrDeleting()) {
+            return false;
+        }
         if (!expirationCheckInProgressUpdater.compareAndSet(this, FALSE, TRUE)) {
             log.debug()
                     .log("Ignore expire-message scheduled task, last check is still running");
@@ -112,18 +125,17 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
         log.info()
                 .attr("messageTTLInSeconds", messageTTLInSeconds)
                 .log("Starting message expiry check");
-        // First filter the entire Ledger reached TTL based on the Ledger closing time to avoid client clock skew
-        checkExpiryByLedgerClosureTime(cursor, messageTTLInSeconds);
-        // Some part of entries in active Ledger may have reached TTL, so we need to continue searching.
-        long expiredMessageTimestamp = System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(messageTTLInSeconds);
-        finder.findMessages(expiredMessageTimestamp, this);
+        long expiredMessageTimestamp = clock.millis() - TimeUnit.SECONDS.toMillis(messageTTLInSeconds);
+        // A closed ledger can expire as a whole even if a client's publish clock was ahead.
+        if (messageTTLInSeconds > 0) {
+            checkExpiryByLedgerClosureTime(cursor, expiredMessageTimestamp);
+        }
+        // The expiry only moves the mark-delete position forward, so the find does not read the entries up to it.
+        finder.findMessages(expiredMessageTimestamp, cursor.getMarkDeletedPosition(), this);
         return true;
     }
 
-    private void checkExpiryByLedgerClosureTime(ManagedCursor cursor, int messageTTLInSeconds) {
-        if (messageTTLInSeconds <= 0) {
-            return;
-        }
+    private void checkExpiryByLedgerClosureTime(ManagedCursor cursor, long expiredMessageTimestamp) {
         ManagedLedger managedLedger = cursor.getManagedLedger();
         Position deletedPosition = cursor.getMarkDeletedPosition();
         SortedMap<Long, ManagedLedgerInfo.LedgerInfo> ledgerInfoSortedMap =
@@ -132,7 +144,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
         ManagedLedgerInfo.LedgerInfo info = null;
         for (ManagedLedgerInfo.LedgerInfo ledgerInfo : ledgerInfoSortedMap.values()) {
             if (!ledgerInfo.hasTimestamp() || ledgerInfo.getTimestamp() == 0L
-                    || !MessageImpl.isEntryExpired(messageTTLInSeconds, ledgerInfo.getTimestamp())) {
+                    || ledgerInfo.getTimestamp() >= expiredMessageTimestamp) {
                 break;
             }
             info = ledgerInfo;
@@ -149,6 +161,9 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
 
     @Override
     public boolean expireMessages(Position messagePosition) {
+        if (topic.isClosingOrDeleting()) {
+            return false;
+        }
         // If it's beyond last position of this topic, do nothing.
         Position topicLastPosition = this.topic.getLastPosition();
         ManagedLedger managedLedger = cursor.getManagedLedger();
@@ -156,9 +171,13 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             // Confirm the position is valid.
             Optional<ManagedLedgerInfo.LedgerInfo> ledgerInfoOptional =
                     ml.getOptionalLedgerInfo(messagePosition.getLedgerId());
-            if (ledgerInfoOptional.isPresent()) {
-                if (messagePosition.getEntryId() >= 0
-                        && ledgerInfoOptional.get().getEntries() - 1 >= messagePosition.getEntryId()) {
+            if (ledgerInfoOptional.isPresent() && messagePosition.getEntryId() >= 0) {
+                // The ledger info of the current ledger only gets its entry count when the ledger closes, so an
+                // entry of the current ledger is checked against the last confirmed entry instead.
+                Position lastConfirmedEntry = ml.getLastConfirmedEntry();
+                if (ledgerInfoOptional.get().getEntries() - 1 >= messagePosition.getEntryId()
+                        || (messagePosition.getLedgerId() == lastConfirmedEntry.getLedgerId()
+                        && messagePosition.getEntryId() <= lastConfirmedEntry.getEntryId())) {
                     findEntryComplete(messagePosition, null);
                     return true;
                 }
@@ -215,12 +234,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             long numMessagesExpired = (long) ctx - cursor.getNumberOfEntriesInBacklog(false);
             msgExpired.recordMultipleEvents(numMessagesExpired, 0 /* no value stats */);
             totalMsgExpired.add(numMessagesExpired);
-            if (subscription != null) {
-                Dispatcher dispatcher = subscription.getDispatcher();
-                if (dispatcher != null) {
-                    dispatcher.markDeletePositionMoveForward();
-                }
-            }
+            notifyMarkDeletePositionMoveForward();
             expirationCheckInProgress = FALSE;
             log.debug()
                     .attr("numMessagesExpired", numMessagesExpired)
@@ -234,6 +248,34 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                     .log("Message expiry failed - mark delete failed");
             expirationCheckInProgress = FALSE;
             updateRates();
+            // The cursor keeps its in-memory mark-delete position when persisting it fails, and a later expiry check
+            // for the same position returns early, so this is the only cleanup until the position moves again.
+            // The cursor can invoke this callback while holding its pending mark-delete lock, and the cleanup takes
+            // the dispatcher's lock, which dispatch holds while acknowledging entries on the cursor. Run the cleanup
+            // on the topic's executor so that the two locks are never taken in the reverse order. It reads the
+            // current mark-delete position when it runs.
+            ExecutorService executor = topic.getOrderedExecutor();
+            if (executor == null) {
+                // only tests that mock the broker service create a topic without an executor
+                notifyMarkDeletePositionMoveForward();
+                return;
+            }
+            try {
+                executor.execute(this::notifyMarkDeletePositionMoveForward);
+            } catch (RejectedExecutionException e) {
+                log.debug()
+                        .exceptionMessage(e)
+                        .log("Skipping pending acks cleanup after failed expiry, the executor was shut down");
+            }
+        }
+
+        private void notifyMarkDeletePositionMoveForward() {
+            if (subscription != null) {
+                Dispatcher dispatcher = subscription.getDispatcher();
+                if (dispatcher != null) {
+                    dispatcher.markDeletePositionMoveForward();
+                }
+            }
         }
     };
 
@@ -243,6 +285,15 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             var markDeletedPosition = cursor.getMarkDeletedPosition();
             if (markDeletedPosition != null && markDeletedPosition.compareTo(position) >= 0) {
                 expirationCheckInProgress = FALSE;
+                return;
+            }
+            beforeCursorMarkDelete(position);
+            if (topic.isClosingOrDeleting()) {
+                log.debug()
+                        .attr("position", position)
+                        .log("Skipping message expiry mark-delete because topic is closing or deleting");
+                expirationCheckInProgress = FALSE;
+                updateRates();
                 return;
             }
             log.info()
@@ -258,6 +309,11 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             expirationCheckInProgress = FALSE;
             updateRates();
         }
+    }
+
+    @VisibleForTesting
+    protected void beforeCursorMarkDelete(Position position) {
+        // No-op.
     }
 
     @Override

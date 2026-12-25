@@ -27,7 +27,6 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.resolver.AddressResolver;
 import io.netty.resolver.NameResolver;
 import io.netty.util.Timer;
-import io.opentelemetry.api.OpenTelemetry;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -416,7 +415,7 @@ public class PulsarClientImpl implements PulsarClient {
                 (ScheduledExecutorService) scheduledExecutorProvider.getExecutor(),
                 blockingAuthExecutor(),
                 clientClock,
-                conf.getOpenTelemetry() != null ? conf.getOpenTelemetry() : OpenTelemetry.noop(),
+                conf.authAndTlsTelemetry(),
                 clientInstanceId);
         this.authServices = services;
         if (authentication instanceof ClientAuthenticationServicesAware aware) {
@@ -490,8 +489,8 @@ public class PulsarClientImpl implements PulsarClient {
      * This is the only client TLS path since the PIP-337 removal. It normally runs only when broker TLS is
      * enabled (a plaintext client leaves {@code conf.getTlsFactory()} null, and its transports never request
      * TLS); {@link #needsClientTlsFactory()} lists the two configurations that also need it on an otherwise
-     * plaintext client. On the v5-builder path a fail-fast probe of {@code CLIENT_DEFAULT} runs, so a
-     * bad configuration fails the client build.
+     * plaintext client. On the v5-builder path with broker TLS enabled, a fail-fast probe of
+     * {@code CLIENT_DEFAULT} runs, so a bad transport TLS configuration fails the client build.
      *
      * @throws PulsarClientException if the TLS factory cannot be built / initialized / probed
      */
@@ -512,7 +511,7 @@ public class PulsarClientImpl implements PulsarClient {
         try {
             ScheduledExecutorService executor = (ScheduledExecutorService) scheduledExecutorProvider.getExecutor();
             var factory = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor, executor,
-                    conf.getOpenTelemetry() != null ? conf.getOpenTelemetry() : OpenTelemetry.noop());
+                    conf.authAndTlsTelemetry());
             conf.setTlsFactory(factory);
             // Only now is the factory in the slot this client's to close. Resolution that throws has already
             // closed whatever it initialized (its own failure handler, covering initialization and the
@@ -613,7 +612,7 @@ public class PulsarClientImpl implements PulsarClient {
                 ScheduledExecutorService executor =
                         (ScheduledExecutorService) scheduledExecutorProvider.getExecutor();
                 rebuilt = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor, executor,
-                        conf.getOpenTelemetry() != null ? conf.getOpenTelemetry() : OpenTelemetry.noop());
+                        conf.authAndTlsTelemetry());
             } catch (Exception e) {
                 // Keep the previous factory so the client stays functional; log loudly.
                 conf.setTlsFactory(previous);
@@ -1089,50 +1088,50 @@ public class PulsarClientImpl implements PulsarClient {
     public <T> CompletableFuture<Consumer<T>> subscribeAsync(ConsumerConfigurationData<T> conf, Schema<T> schema,
                                                              ConsumerInterceptors<T> interceptors) {
         if (state.get() != State.Open) {
-            return FutureUtil.failedFuture(new PulsarClientException.AlreadyClosedException("Client already closed"));
+            return failedSubscribeFuture(interceptors,
+                    new PulsarClientException.AlreadyClosedException("Client already closed"));
         }
 
         if (conf == null) {
-            return FutureUtil.failedFuture(
+            return failedSubscribeFuture(interceptors,
                     new PulsarClientException.InvalidConfigurationException("Consumer configuration undefined"));
         }
 
         for (String topic : conf.getTopicNames()) {
             if (!TopicName.isValid(topic)) {
-                return FutureUtil.failedFuture(
+                return failedSubscribeFuture(interceptors,
                         new PulsarClientException.InvalidTopicNameException("Invalid topic name: '" + topic + "'"));
             }
             if (isScalableDomain(topic)) {
-                return FutureUtil.failedFuture(
-                    new PulsarClientException.InvalidTopicNameException(
+                return failedSubscribeFuture(interceptors, new PulsarClientException.InvalidTopicNameException(
                         "Scalable topics (topic://) require the V5 client SDK."
                         + " Topic: '" + topic + "'"));
             }
         }
 
         if (isBlank(conf.getSubscriptionName())) {
-            return FutureUtil
-                    .failedFuture(new PulsarClientException.InvalidConfigurationException("Empty subscription name"));
+            return failedSubscribeFuture(interceptors,
+                    new PulsarClientException.InvalidConfigurationException("Empty subscription name"));
         }
 
         if (conf.isReadCompacted() && (!conf.getTopicNames().stream()
                 .allMatch(topic -> TopicName.get(topic).getDomain() == TopicDomain.persistent)
                 || (conf.getSubscriptionType() != SubscriptionType.Exclusive
                         && conf.getSubscriptionType() != SubscriptionType.Failover))) {
-            return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
+            return failedSubscribeFuture(interceptors, new PulsarClientException.InvalidConfigurationException(
                     "Read compacted can only be used with exclusive or failover persistent subscriptions"));
         }
 
         if (conf.getConsumerEventListener() != null && conf.getSubscriptionType() != SubscriptionType.Failover) {
-            return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
+            return failedSubscribeFuture(interceptors, new PulsarClientException.InvalidConfigurationException(
                     "Active consumer listener is only supported for failover subscription"));
         }
 
         if (conf.getTopicsPattern() != null) {
             // If use topicsPattern, we should not use topic(), and topics() method.
             if (!conf.getTopicNames().isEmpty()){
-                return FutureUtil
-                    .failedFuture(new IllegalArgumentException("Topic names list must be null when use topicsPattern"));
+                return failedSubscribeFuture(interceptors,
+                        new IllegalArgumentException("Topic names list must be null when use topicsPattern"));
             }
             return patternTopicSubscribeAsync(conf, schema, interceptors);
         } else if (conf.getTopicNames().size() == 1) {
@@ -1146,7 +1145,41 @@ public class PulsarClientImpl implements PulsarClient {
                                                                          Schema<T> schema,
                                                                          ConsumerInterceptors<T> interceptors) {
         return preProcessSchemaBeforeSubscribe(this, schema, conf.getSingleTopic())
+                .whenComplete((schemaClone, ex) -> {
+                    if (ex != null) {
+                        // No consumer is created, so nobody else closes the interceptors.
+                        closeInterceptors(interceptors);
+                    }
+                })
                 .thenCompose(schemaClone -> doSingleTopicSubscribeAsync(conf, schemaClone, interceptors));
+    }
+
+    private static <T> void closeInterceptors(ConsumerInterceptors<T> interceptors) {
+        if (interceptors != null) {
+            interceptors.close();
+        }
+    }
+
+    /**
+     * Fail a subscribe that is rejected before a consumer is created. No consumer takes over the interceptors,
+     * so close them here.
+     */
+    private static <T> CompletableFuture<Consumer<T>> failedSubscribeFuture(ConsumerInterceptors<T> interceptors,
+                                                                            Throwable ex) {
+        closeInterceptors(interceptors);
+        return FutureUtil.failedFuture(ex);
+    }
+
+    /**
+     * Fail the subscribe future after a failure that happened before a consumer took over the interceptors.
+     * If a consumer already completed the future, it also owns and closes the interceptors.
+     */
+    private static <T> void failSubscribeBeforeConsumerCreated(CompletableFuture<Consumer<T>> consumerSubscribedFuture,
+                                                               Throwable ex, ConsumerInterceptors<T> interceptors) {
+        if (!consumerSubscribedFuture.isDone()) {
+            closeInterceptors(interceptors);
+        }
+        consumerSubscribedFuture.completeExceptionally(ex);
     }
 
     private <T> CompletableFuture<Consumer<T>> doSingleTopicSubscribeAsync(ConsumerConfigurationData<T> conf,
@@ -1171,10 +1204,10 @@ public class PulsarClientImpl implements PulsarClient {
                         partitionIndex, false, consumerSubscribedFuture, null, schema, interceptors,
                         true /* createTopicIfDoesNotExist */);
             }
-            consumers.add(consumer);
+            addConsumer(consumer);
         }).exceptionally(ex -> {
             log.warn().attr("topic", topic).exception(ex).log("Failed to get partitioned topic metadata");
-            consumerSubscribedFuture.completeExceptionally(ex);
+            failSubscribeBeforeConsumerCreated(consumerSubscribedFuture, ex, interceptors);
             return null;
         });
 
@@ -1190,7 +1223,7 @@ public class PulsarClientImpl implements PulsarClient {
                 externalExecutorProvider, consumerSubscribedFuture, schema, interceptors,
                 true /* createTopicIfDoesNotExist */);
 
-        consumers.add(consumer);
+        addConsumer(consumer);
 
         return consumerSubscribedFuture;
     }
@@ -1247,11 +1280,11 @@ public class PulsarClientImpl implements PulsarClient {
                         consumerSubscribedFuture,
                         schema, subscriptionMode, interceptors);
 
-                consumers.add(consumer);
+                addConsumer(consumer);
             })
             .exceptionally(ex -> {
                 log.warn().attr("namespaceName", namespaceName).log("Failed to get topics under namespace");
-                consumerSubscribedFuture.completeExceptionally(ex);
+                failSubscribeBeforeConsumerCreated(consumerSubscribedFuture, ex, interceptors);
                 return null;
             });
 
@@ -1302,7 +1335,7 @@ public class PulsarClientImpl implements PulsarClient {
         MultiTopicsReaderImpl<T> reader = new MultiTopicsReaderImpl<>(this,
                 conf, externalExecutorProvider, consumerSubscribedFuture, schema);
         ConsumerBase<T> consumer = reader.getMultiTopicsConsumer();
-        consumers.add(consumer);
+        addConsumer(consumer);
         consumerSubscribedFuture.thenRun(() -> readerFuture.complete(reader))
                 .exceptionally(ex -> {
                     log.warn().exception(ex).log("Failed to create multiTopicReader");
@@ -1341,7 +1374,7 @@ public class PulsarClientImpl implements PulsarClient {
                 consumer = ((ReaderImpl<T>) reader).getConsumer();
             }
 
-            consumers.add(consumer);
+            addConsumer(consumer);
 
             consumerSubscribedFuture.thenRun(() -> readerFuture.complete(reader)).exceptionally(ex -> {
                 log.warn().attr("topic", topic).exception(ex).log("Failed to get create topic reader");
@@ -1464,6 +1497,9 @@ public class PulsarClientImpl implements PulsarClient {
 
     @Override
     public void shutdown() throws PulsarClientException {
+        // Fail the producers, consumers and readers created from now on, as closeAsync() does before it gets here:
+        // they would wait for ever on the resources released below.
+        state.compareAndSet(State.Open, State.Closing);
         try {
             // We will throw the last thrown exception only, though logging all of them.
             Throwable throwable = null;
@@ -1522,18 +1558,19 @@ public class PulsarClientImpl implements PulsarClient {
                 }
             }
 
+            // Close the connections before shutting down the event loop, which runs those closes before it terminates
+            try {
+                closeCnxPool(cnxPool);
+            } catch (PulsarClientException e) {
+                log.warn().exception(e).log("Failed to shutdown cnxPool");
+                throwable = e;
+            }
             try {
                 // Shutting down eventLoopGroup separately because in some cases, cnxPool might be using different
                 // eventLoopGroup.
                 shutdownEventLoopGroup(eventLoopGroup);
             } catch (PulsarClientException e) {
                 log.warn().exception(e).log("Failed to shutdown eventLoopGroup");
-                throwable = e;
-            }
-            try {
-                closeCnxPool(cnxPool);
-            } catch (PulsarClientException e) {
-                log.warn().exception(e).log("Failed to shutdown cnxPool");
                 throwable = e;
             }
             if (timer != null && needStopTimer) {
@@ -1641,6 +1678,8 @@ public class PulsarClientImpl implements PulsarClient {
         } catch (Throwable t) {
             log.warn().exception(t).log("Failed to shutdown Pulsar client");
             throw PulsarClientException.unwrap(t);
+        } finally {
+            state.set(State.Closed);
         }
     }
 
@@ -1657,7 +1696,12 @@ public class PulsarClientImpl implements PulsarClient {
     private void shutdownEventLoopGroup(EventLoopGroup eventLoopGroup) throws PulsarClientException {
         if (createdEventLoopGroup && eventLoopGroup != null && !eventLoopGroup.isShutdown()) {
             try {
-                eventLoopGroup.shutdownGracefully().get(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                // No quiet period: Netty's default of 2 s would hold every close for at least 2 s. The loop runs every
+                // task queued before the shutdown request before it terminates, including the connection closes that
+                // closeCnxPool() queued. Those closes are needed: when the request arrives while the loop is running
+                // tasks, Netty 4.2 ends a loop with no quiet period without closing its channels itself.
+                eventLoopGroup.shutdownGracefully(0, CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                        .get(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } catch (Throwable t) {
                 throw PulsarClientException.unwrap(t);
             }
@@ -1809,6 +1853,55 @@ public class PulsarClientImpl implements PulsarClient {
         }
         InetSocketAddress address = lookup.resolveHost();
         return getConnection(address, address, cnxPool.genRandomKeyToSelectCon());
+    }
+
+    /**
+     * Open a TC assignment watch without confusing an any-broker pairing request with an actual
+     * proxy route. The future completes with a connection that advertises TC discovery, or fails
+     * with {@link PulsarClientException.NotSupportedException}. A direct broker advertises TC
+     * discovery on an ordinary connection. A proxy's lookup connection advertises no broker features
+     * and must first pair to a supporting broker. Both attempts use the same unresolved service
+     * endpoint, including its TLS/SNI hostname and port.
+     */
+    public CompletableFuture<ClientCnx> getTcAssignmentsWatchConnection() {
+        return FutureUtil.supplySafely(() -> {
+            if (!lookup.isBinaryProtoLookupService()) {
+                return FutureUtil.failedFuture(new PulsarClientException.InvalidServiceURL(
+                        "TC assignment watches require a pulsar:// service URL", null));
+            }
+            InetSocketAddress endpoint = lookup.resolveHost();
+            int key = cnxPool.genRandomKeyToSelectCon();
+            return getConnection(endpoint, endpoint, key).thenCompose(probe -> {
+                if (probe.isSupportsTcMetadataDiscovery()) {
+                    return CompletableFuture.completedFuture(probe);
+                }
+                // The watch doesn't use the probe. releaseConnection closes it only when pooling is
+                // disabled; a pooled connection stays open for its other users.
+                cnxPool.releaseConnection(probe);
+                if (probe.isSupportsScalableTopics() || probe.isSupportsTopicWatchers()) {
+                    // A Pulsar proxy's lookup connection advertises neither feature, so the endpoint
+                    // is a broker without TC discovery. Don't pair: behind a load balancer, the pairing
+                    // could reach another broker that supports it, and the watch would then be
+                    // treated as proxied.
+                    return FutureUtil.failedFuture(newTcDiscoveryNotSupportedException());
+                }
+                return getConnection(PulsarChannelInitializer.PROXY_TO_ANY_BROKER, endpoint, key)
+                        .thenCompose(paired -> {
+                            if (paired.isSupportsTcMetadataDiscovery()) {
+                                return CompletableFuture.completedFuture(paired);
+                            }
+                            // Like the probe, a pooled pairing stays open, so a retry gets the same
+                            // pairing, and the same broker, back.
+                            cnxPool.releaseConnection(paired);
+                            return FutureUtil.failedFuture(newTcDiscoveryNotSupportedException());
+                        });
+            });
+        });
+    }
+
+    private static PulsarClientException.NotSupportedException newTcDiscoveryNotSupportedException() {
+        return new PulsarClientException.NotSupportedException(
+                "Broker does not support scalable-topics transactions (metadata-store TC discovery)");
     }
 
     /**
@@ -2005,6 +2098,17 @@ public class PulsarClientImpl implements PulsarClient {
 
     void cleanupConsumer(ConsumerBase<?> consumer) {
         consumers.remove(consumer);
+    }
+
+    private void addConsumer(ConsumerBase<?> consumer) {
+        consumers.add(consumer);
+        // The subscription can fail before the consumer is added, from another thread or inside its constructor (a
+        // connection that fails at once, or a broker's error that arrives before the subscribe callbacks are
+        // attached), in which case the consumer has already failed or closed and removed itself from the client. Do
+        // not keep it then.
+        if (consumer.isTerminalState()) {
+            cleanupConsumer(consumer);
+        }
     }
 
     @VisibleForTesting

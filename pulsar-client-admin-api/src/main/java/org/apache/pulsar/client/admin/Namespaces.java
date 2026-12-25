@@ -1145,6 +1145,7 @@ public interface Namespaces {
      *
      * @param namespace
      *            Namespace name
+     * @return the anti-affinity group name, or {@code null} if none is set
      *
      * @throws NotAuthorizedException
      *             Don't have admin permission
@@ -1166,6 +1167,7 @@ public interface Namespaces {
      *
      * @param namespace
      *            Namespace name
+     * @return the anti-affinity group name, or {@code null} if none is set
      */
     CompletableFuture<String> getNamespaceAntiAffinityGroupAsync(String namespace);
 
@@ -2232,7 +2234,7 @@ public interface Namespaces {
      * Get the replication configuration version for a given namespace.
      *
      * @param namespace
-     * @return Replication configuration version
+     * @return Replication configuration version, or {@code null} if none is set
      * @throws PulsarAdminException
      *             Unexpected error
      */
@@ -2242,7 +2244,7 @@ public interface Namespaces {
      * Get the replication configuration version for a given namespace asynchronously.
      *
      * @param namespace
-     * @return Replication configuration version
+     * @return Replication configuration version, or {@code null} if none is set
      */
     CompletableFuture<String> getReplicationConfigVersionAsync(String namespace);
 
@@ -4676,7 +4678,7 @@ public interface Namespaces {
      *             Namespace does not exist
      * @throws PulsarAdminException
      *             Unexpected error
-     * @return
+     * @return the resource group name, or {@code null} if none is set
      */
     String getNamespaceResourceGroup(String namespace) throws PulsarAdminException;
 
@@ -4691,6 +4693,7 @@ public interface Namespaces {
      *
      * @param namespace
      *            Namespace name
+     * @return the resource group name, or {@code null} if none is set
      */
     CompletableFuture<String> getNamespaceResourceGroupAsync(String namespace);
 
@@ -4931,5 +4934,143 @@ public interface Namespaces {
      *            Pulsar Cluster Ids
      */
     CompletableFuture<Void> setNamespaceAllowedClustersAsync(String namespace, Set<String> clusterIds);
+
+    /**
+     * Get the broker-side subscription pattern evaluation setting for a namespace.
+     *
+     * @param namespace Namespace name
+     * @return {@code Boolean} override if set on the namespace, or {@code null} if inheriting broker configuration
+     * @throws PulsarAdminException Unexpected error
+     */
+    Boolean getBrokerSideSubscriptionPatternEvaluation(String namespace) throws PulsarAdminException;
+
+    /**
+     * Get the broker-side subscription pattern evaluation setting for a namespace asynchronously.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Boolean> getBrokerSideSubscriptionPatternEvaluationAsync(String namespace);
+
+    /**
+     * Set the broker-side subscription pattern evaluation setting for a namespace.
+     * Requires super-user access.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers stay open on their existing connections. Disabling evaluation can still prevent
+     * older clients (such as Java 4.0.0) from re-establishing watchers after a reconnect without falling back to
+     * polling.
+     *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
+     *
+     * @param namespace Namespace name
+     * @param enabled   Whether to enable broker-side subscription pattern evaluation for this namespace
+     * @throws PulsarAdminException Unexpected error
+     */
+    void setBrokerSideSubscriptionPatternEvaluation(String namespace, boolean enabled) throws PulsarAdminException;
+
+    /**
+     * Set the broker-side subscription pattern evaluation setting for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers stay open on their existing connections. Disabling evaluation can still prevent
+     * older clients (such as Java 4.0.0) from re-establishing watchers after a reconnect without falling back to
+     * polling.
+     *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
+     *
+     * @param namespace Namespace name
+     * @param enabled   Whether to enable broker-side subscription pattern evaluation for this namespace
+     */
+    CompletableFuture<Void> setBrokerSideSubscriptionPatternEvaluationAsync(String namespace, boolean enabled);
+
+    /**
+     * Remove the broker-side subscription pattern evaluation override for a namespace so it inherits
+     * the broker configuration. Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @throws PulsarAdminException Unexpected error
+     */
+    void removeBrokerSideSubscriptionPatternEvaluation(String namespace) throws PulsarAdminException;
+
+    /**
+     * Remove the broker-side subscription pattern evaluation override for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Void> removeBrokerSideSubscriptionPatternEvaluationAsync(String namespace);
+
+    /**
+     * Get the maximum subscription pattern length override for a namespace.
+     *
+     * @param namespace Namespace name
+     * @return {@code Integer} override if set on the namespace, or {@code null} if inheriting broker configuration
+     * @throws PulsarAdminException Unexpected error
+     */
+    Integer getSubscriptionPatternMaxLength(String namespace) throws PulsarAdminException;
+
+    /**
+     * Get the maximum subscription pattern length override for a namespace asynchronously.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Integer> getSubscriptionPatternMaxLengthAsync(String namespace);
+
+    /**
+     * Set the maximum subscription pattern length for a namespace.
+     * Requires super-user access.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers keep their registration-time limit while connected. Lowering the cap below an
+     * existing consumer's pattern can still reject watcher re-registration after a reconnect.
+     *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
+     *
+     * @param namespace Namespace name
+     * @param maxLength Maximum pattern length (must be &gt;= 0)
+     * @throws PulsarAdminException Unexpected error
+     */
+    void setSubscriptionPatternMaxLength(String namespace, int maxLength) throws PulsarAdminException;
+
+    /**
+     * Set the maximum subscription pattern length for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers keep their registration-time limit while connected. Lowering the cap below an
+     * existing consumer's pattern can still reject watcher re-registration after a reconnect.
+     *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
+     *
+     * @param namespace Namespace name
+     * @param maxLength Maximum pattern length (must be &gt;= 0)
+     */
+    CompletableFuture<Void> setSubscriptionPatternMaxLengthAsync(String namespace, int maxLength);
+
+    /**
+     * Remove the maximum subscription pattern length override for a namespace so it inherits
+     * the broker configuration. Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @throws PulsarAdminException Unexpected error
+     */
+    void removeSubscriptionPatternMaxLength(String namespace) throws PulsarAdminException;
+
+    /**
+     * Remove the maximum subscription pattern length override for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Void> removeSubscriptionPatternMaxLengthAsync(String namespace);
 
 }

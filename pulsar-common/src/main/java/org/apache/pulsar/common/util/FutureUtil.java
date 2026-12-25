@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -226,13 +227,10 @@ public class FutureUtil {
     }
 
     public static Throwable unwrapCompletionException(Throwable ex) {
-        if (ex instanceof CompletionException) {
-            return unwrapCompletionException(ex.getCause());
-        } else if (ex instanceof ExecutionException) {
-            return unwrapCompletionException(ex.getCause());
-        } else {
-            return ex;
+        while ((ex instanceof CompletionException || ex instanceof ExecutionException) && ex.getCause() != null) {
+            ex = ex.getCause();
         }
+        return ex;
     }
 
     @ThreadSafe
@@ -370,12 +368,23 @@ public class FutureUtil {
         }
     }
 
+    /**
+     * Returns the failure of a future without waiting for it to complete.
+     *
+     * <p>For a cancelled future, the returned {@link Optional} contains a {@link CancellationException}
+     * whose message may be {@code null}. If {@link CompletableFuture#get()} throws an {@link ExecutionException},
+     * this method returns its cause, if present. An {@link InterruptedException} is returned as is.
+     *
+     * @param future the future to inspect, which may be {@code null}
+     * @param <T> the result type of the future
+     * @return the failure, or an empty optional if the future is null, incomplete, or completed normally
+     */
     public static <T> Optional<Throwable> getException(CompletableFuture<T> future) {
         if (future != null && future.isCompletedExceptionally()) {
             try {
                 future.get();
-            } catch (InterruptedException e) {
-                return Optional.ofNullable(e);
+            } catch (CancellationException | InterruptedException e) {
+                return Optional.of(e);
             } catch (ExecutionException e) {
                 return Optional.ofNullable(e.getCause());
             }

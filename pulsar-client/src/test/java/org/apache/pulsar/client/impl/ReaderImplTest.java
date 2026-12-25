@@ -18,15 +18,19 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertTrue;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
@@ -35,6 +39,7 @@ import org.apache.pulsar.client.util.ExecutorProvider;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ReaderImplTest {
@@ -98,5 +103,85 @@ public class ReaderImplTest {
         builder.messageCrypto(new MessageCryptoBc("ctx1", true));
         assertNotNull(builder.create());
         assertNotNull(builder.getConf().getMessageCrypto());
+    }
+
+    @DataProvider
+    public static Object[][] positiveRollbackDurations() {
+        return new Object[][] {
+                {1, TimeUnit.NANOSECONDS, 1L},
+                {500, TimeUnit.MILLISECONDS, 1L},
+                {1500, TimeUnit.MILLISECONDS, 1L},
+                {2, TimeUnit.HOURS, 7200L}
+        };
+    }
+
+    @Test(dataProvider = "positiveRollbackDurations")
+    public void testPositiveRollbackDurationIsUsedAsStartPosition(long duration, TimeUnit unit, long expectedSeconds)
+            throws PulsarClientException {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("testTopicName").startMessageFromRollbackDuration(duration, unit);
+        assertNotNull(builder.create());
+        assertEquals(builder.getConf().getStartMessageFromRollbackDurationInSec(), expectedSeconds);
+    }
+
+    @Test
+    public void testSubSecondRollbackDurationConflictsWithStartMessageId() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("testTopicName").startMessageId(MessageId.latest)
+                .startMessageFromRollbackDuration(500, TimeUnit.MILLISECONDS);
+        assertThatThrownBy(builder::create).hasMessageContaining("cannot be specified at the same time");
+    }
+
+    @Test
+    public void testZeroRollbackDurationIsNotAStartPosition() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("testTopicName").startMessageFromRollbackDuration(0, TimeUnit.MILLISECONDS);
+        assertThatThrownBy(builder::create).hasMessageContaining("must be specified");
+    }
+
+    @Test
+    public void testReaderPropertiesReachConsumerConfiguration() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.setTopicName("topicName");
+        readerConfiguration.getProperties().put("key1", "value1");
+        readerConfiguration.getProperties().put("key2", "value2");
+        ReaderImpl<byte[]> reader = new ReaderImpl<>(
+                client,
+                readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(),
+                new CompletableFuture<>(),
+                Schema.BYTES);
+
+        assertEquals(reader.getConsumer().conf.getProperties(), Map.of("key1", "value1", "key2", "value2"));
+    }
+
+    @Test
+    public void testMultiTopicsReaderPropertiesReachConsumerConfiguration() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.getTopicNames().add("topicName1");
+        readerConfiguration.getTopicNames().add("topicName2");
+        readerConfiguration.getProperties().put("key1", "value1");
+        readerConfiguration.getProperties().put("key2", "value2");
+        MultiTopicsReaderImpl<byte[]> reader = new MultiTopicsReaderImpl<>(
+                client,
+                readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(),
+                new CompletableFuture<>(),
+                Schema.BYTES);
+
+        assertEquals(reader.getMultiTopicsConsumer().conf.getProperties(),
+                Map.of("key1", "value1", "key2", "value2"));
+    }
+
+    @Test
+    public void testReaderConfigurationCloneCopiesProperties() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.getProperties().put("key1", "value1");
+
+        ReaderConfigurationData<byte[]> clone = readerConfiguration.clone();
+        clone.getProperties().put("key2", "value2");
+
+        assertEquals(readerConfiguration.getProperties(), Map.of("key1", "value1"));
+        assertEquals(clone.getProperties(), Map.of("key1", "value1", "key2", "value2"));
     }
 }

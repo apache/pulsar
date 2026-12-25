@@ -19,8 +19,14 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -28,24 +34,49 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.netty.util.concurrent.EventExecutor;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Field;
+import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.BrokerMetadataException;
+import org.apache.pulsar.client.impl.BinaryProtoLookupService.LookupDataResult;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
+import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandError;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandSendReceipt;
@@ -56,6 +87,7 @@ import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarHandler;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 public class ClientCnxTest {
@@ -68,7 +100,7 @@ public class ClientCnxTest {
         conf.setOperationTimeoutMs(10);
         conf.setKeepAliveIntervalSeconds(0);
         ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
         cnx.channelActive(ctx);
 
         try {
@@ -81,6 +113,30 @@ public class ClientCnxTest {
     }
 
     @Test
+    public void testOutOfMemoryErrorInExceptionCaughtNotifiesOomListeners() throws Exception {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testOutOfMemoryErrorInExceptionCaught"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setKeepAliveIntervalSeconds(0);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
+            cnx.channelActive(ctx);
+            // A buffer that fails to grow throws from inside Netty, so the error does not pass the allocator
+            OutOfMemoryError oom = new OutOfMemoryError("failed to allocate 4194304 byte(s) of direct memory");
+
+            cnx.exceptionCaught(ctx, oom);
+
+            assertThat(notified).as("errors that the OOM listener received").containsExactly(oom);
+            verify(ctx).close();
+        } finally {
+            eventLoop.shutdownGracefully();
+        }
+    }
+
+    @Test
     public void testPendingLookupRequestSemaphore() throws Exception {
         EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
                 new DefaultThreadFactory("testClientCnxTimeout"));
@@ -88,7 +144,7 @@ public class ClientCnxTest {
         conf.setOperationTimeoutMs(10_000);
         conf.setKeepAliveIntervalSeconds(0);
         ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
         cnx.channelActive(ctx);
         CountDownLatch countDownLatch = new CountDownLatch(1);
         CompletableFuture<Exception> completableFuture = new CompletableFuture<>();
@@ -121,7 +177,7 @@ public class ClientCnxTest {
         conf.setOperationTimeoutMs(10_000);
         conf.setKeepAliveIntervalSeconds(0);
         ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
         cnx.channelActive(ctx);
         cnx.state = ClientCnx.State.Ready;
         CountDownLatch countDownLatch = new CountDownLatch(1);
@@ -159,7 +215,7 @@ public class ClientCnxTest {
         conf.setOperationTimeoutMs(10_000);
         conf.setKeepAliveIntervalSeconds(0);
         ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
         cnx.channelActive(ctx);
         for (int i = 0; i < 5001; i++) {
             cnx.newLookup(null, i);
@@ -333,6 +389,50 @@ public class ClientCnxTest {
     }
 
     @Test
+    public void testRemoveTransactionMetaStoreHandlerOnlyRemovesTheGivenHandler() {
+        ClientCnx cnx =
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        // A different handler registered under the same id keeps the registration.
+        cnx.removeTransactionMetaStoreHandler(1, mock(TransactionMetaStoreHandler.class));
+        assertFalse(cnx.idleCheck());
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+        assertTrue(cnx.idleCheck());
+    }
+
+    @Test
+    public void testTxnResponseForDeregisteredHandlerDoesNotCloseTheSharedChannel() {
+        ClientCnx cnx = spy(
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class)));
+        Channel channel = mock(Channel.class);
+        doReturn(channel).when(cnx).channel();
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+
+        // A response of the old coordinator leader arrives after the handler moved to another leader.
+        CommandEndTxnResponse response = new CommandEndTxnResponse()
+                .setRequestId(1).setTxnidMostBits(1).setTxnidLeastBits(1);
+        cnx.handleEndTxnResponse(response);
+
+        verify(channel, never()).close();
+        verify(handler, never()).handleEndTxnResponse(any());
+    }
+
+    @Test
+    public void testIdleCheckWithTcAssignmentsWatcher() {
+        ClientCnx cnx =
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
+        // idle check should return true initially
+        assertTrue(cnx.idleCheck());
+        cnx.registerTcAssignmentsWatcher(0, mock(ClientCnx.TcAssignmentsWatcherSession.class));
+        // idle check should now return false since the TC-assignments watch keeps the connection busy;
+        // otherwise a connection used only by the watch is closed as idle and the watch has to reopen.
+        assertFalse(cnx.idleCheck());
+    }
+
+    @Test
     public void testScalableTopicSupportRequiresExplicitFeatureFlag() {
         // Older brokers either omit feature flags entirely or advertise only older flags.
         for (int mode = 0; mode < 4; mode++) {
@@ -435,7 +535,7 @@ public class ClientCnxTest {
             conf.setOperationTimeoutMs(10);
             conf.setKeepAliveIntervalSeconds(0);
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
 
             int initialPermits = cnx.getPendingLookupRequestSemaphore().availablePermits();
@@ -477,7 +577,7 @@ public class ClientCnxTest {
             conf.setConcurrentLookupRequest(1); // Only allow 1 concurrent lookup
             conf.setMaxLookupRequest(10);       // Allow up to 10 total (9 waiting)
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
             cnx.state = ClientCnx.State.Ready;
 
@@ -534,7 +634,7 @@ public class ClientCnxTest {
             conf.setConcurrentLookupRequest(2);  // Allow 2 concurrent lookups
             conf.setMaxLookupRequest(10);        // Allow up to 10 total (8 waiting)
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
             cnx.state = ClientCnx.State.Ready;
 
@@ -578,7 +678,7 @@ public class ClientCnxTest {
             conf.setOperationTimeoutMs(10_000);
             conf.setKeepAliveIntervalSeconds(0);
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
             cnx.state = ClientCnx.State.Ready;
 
@@ -627,7 +727,7 @@ public class ClientCnxTest {
             conf.setOperationTimeoutMs(10_000);
             conf.setKeepAliveIntervalSeconds(0);
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
 
             int initialPermits = cnx.getPendingLookupRequestSemaphore().availablePermits();
@@ -671,7 +771,7 @@ public class ClientCnxTest {
             conf.setConcurrentLookupRequest(1); // Only allow 1 concurrent lookup
             conf.setMaxLookupRequest(10);
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
             cnx.state = ClientCnx.State.Ready;
 
@@ -732,7 +832,7 @@ public class ClientCnxTest {
             conf.setOperationTimeoutMs(10_000);
             conf.setKeepAliveIntervalSeconds(0);
             ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
-            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
             cnx.channelActive(ctx);
 
             // The CONNECT frame has been sent but no CONNECTED response received, so the future is pending
@@ -749,6 +849,338 @@ public class ClientCnxTest {
         } finally {
             eventLoop.shutdownGracefully().sync();
         }
+    }
+
+    /**
+     * The request timeout task runs on the connection's own event loop. When a client shuts down, the other loops
+     * of its group can terminate before this one is done with its connections, so neither scheduling the task nor
+     * cancelling it may depend on them.
+     */
+    @Test
+    public void testRequestTimeoutTaskRunsOnConnectionEventLoop() throws Exception {
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testRequestTimeoutTaskRunsOnConnectionEventLoop"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setOperationTimeoutMs(10);
+            conf.setKeepAliveIntervalSeconds(0);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf,
+                    terminatedEventLoopGroup("testRequestTimeoutTaskRunsOnConnectionEventLoop-other"));
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
+            cnx.channelActive(ctx);
+
+            assertThat(cnx.newLookup(null, 1L)).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.TimeoutException.class);
+
+            cnx.channelInactive(ctx);
+        } finally {
+            eventLoop.shutdownGracefully();
+        }
+    }
+
+    /**
+     * A lookup response sends the next waiting lookup and, for a TooManyRequests error, schedules the reset of the
+     * connection's count of rejected requests. Both run on the connection's own event loop, so that the response
+     * still completes its lookup, and the waiting one still gets sent, while the other loops of the group terminate.
+     */
+    @Test
+    public void testLookupResponseHandOffsUseConnectionEventLoop() throws Exception {
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testLookupResponseHandOffsUseConnectionEventLoop"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setKeepAliveIntervalSeconds(0);
+            conf.setConcurrentLookupRequest(1);
+            conf.setMaxLookupRequest(2);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf,
+                    terminatedEventLoopGroup("testLookupResponseHandOffsUseConnectionEventLoop-other"));
+            EventLoop connectionEventLoop = eventLoop.next();
+            cnx.setCtx(mockChannelHandlerContext(connectionEventLoop));
+            cnx.state = ClientCnx.State.Ready;
+
+            CompletableFuture<BinaryProtoLookupService.LookupDataResult> first = cnx.newLookup(null, 1L);
+            // Waits for the first lookup to complete
+            CompletableFuture<BinaryProtoLookupService.LookupDataResult> second = cnx.newLookup(null, 2L);
+
+            // Responses are handled on the connection's event loop, which runs the tasks they hand off in order
+            connectionEventLoop.submit(() -> cnx.handleLookupResponse(new CommandLookupTopicResponse()
+                    .setRequestId(1L)
+                    .setResponse(CommandLookupTopicResponse.LookupType.Failed)
+                    .setError(ServerError.TooManyRequests))).get(10, TimeUnit.SECONDS);
+            assertThat(first).failsWithin(0, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.TooManyRequestsException.class);
+
+            connectionEventLoop.submit(() -> cnx.handleLookupResponse(new CommandLookupTopicResponse()
+                    .setRequestId(2L)
+                    .setResponse(CommandLookupTopicResponse.LookupType.Connect)
+                    .setBrokerServiceUrl("pulsar://broker:6650"))).get(10, TimeUnit.SECONDS);
+            assertThat(second).isCompletedWithValueMatching(result -> "pulsar://broker:6650".equals(result.brokerUrl));
+        } finally {
+            eventLoop.shutdownGracefully();
+        }
+    }
+
+    @Test
+    public void testLookupAdmissionAndFifoHandoff() {
+        EmbeddedChannel channel = newLookupChannel();
+        ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
+        try {
+            CompletableFuture<LookupDataResult> first = cnx.newLookup(Unpooled.copyInt(1), 1);
+            CompletableFuture<LookupDataResult> second = cnx.newLookup(Unpooled.copyInt(2), 2);
+            CompletableFuture<LookupDataResult> third = cnx.newLookup(Unpooled.copyInt(3), 3);
+            ByteBuf rejected = Unpooled.copyInt(4);
+            assertLookupFailure(cnx.newLookup(rejected, 4), PulsarClientException.TooManyRequestsException.class);
+            assertThat(rejected.refCnt()).as("Rejected request buffer").isZero();
+            assertOnlyLookupWritten(channel, 1);
+
+            completeLookup(cnx, 1);
+            assertThat(first).succeedsWithin(0, TimeUnit.SECONDS);
+            channel.runPendingTasks();
+            assertOnlyLookupWritten(channel, 2);
+            completeLookup(cnx, 2);
+            assertThat(second).succeedsWithin(0, TimeUnit.SECONDS);
+            channel.runPendingTasks();
+            assertOnlyLookupWritten(channel, 3);
+
+            // Submit another lookup from the completion of the last active one.
+            CompletableFuture<LookupDataResult> next = third.thenCompose(
+                    ignored -> cnx.newLookup(Unpooled.copyInt(5), 5));
+            completeLookup(cnx, 3);
+            assertOnlyLookupWritten(channel, 5);
+            completeLookup(cnx, 5);
+            assertThat(next).succeedsWithin(0, TimeUnit.SECONDS);
+            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            assertThat(cnx.idleCheck()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testServiceNotReadyFailsPromotedAndWaitingLookupsInEventLoopOrder() {
+        EmbeddedChannel channel = newLookupChannel();
+        ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
+        try {
+            CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
+            ByteBuf promoted = Unpooled.copyInt(2);
+            CompletableFuture<LookupDataResult> next = cnx.newLookup(promoted, 2);
+            ByteBuf waiting = Unpooled.copyInt(3);
+            CompletableFuture<LookupDataResult> queued = cnx.newLookup(waiting, 3);
+            ByteBuf retry = Unpooled.copyInt(4);
+            CompletableFuture<LookupDataResult> retried = queued.exceptionallyCompose(
+                    error -> cnx.newLookup(retry, 4));
+            assertOnlyLookupWritten(channel, 1);
+
+            channel.eventLoop().execute(() -> cnx.handleLookupResponse(new CommandLookupTopicResponse().setRequestId(1)
+                    .setResponse(CommandLookupTopicResponse.LookupType.Failed).setError(ServerError.ServiceNotReady)));
+            // Drain the embedded loop without reentering it from the close or the promoted write.
+            channel.flushInbound();
+            assertThat(channel.isActive()).isFalse();
+            assertLookupFailure(active, PulsarClientException.ServiceNotReadyException.class);
+            assertLookupFailure(next, ClosedChannelException.class);
+            ByteBuf afterClose = Unpooled.copyInt(5);
+            CompletableFuture<LookupDataResult> late = cnx.newLookup(afterClose, 5);
+            for (CompletableFuture<?> future : List.of(queued, retried, late)) {
+                assertLookupFailure(future, PulsarClientException.ConnectException.class);
+            }
+            assertThat(promoted.refCnt()).as("Promoted buffer after the failed write").isZero();
+            assertThat(waiting.refCnt()).as("Queued buffer on disconnect").isZero();
+            assertThat(retry.refCnt()).as("Buffer submitted during disconnect").isZero();
+            assertThat(afterClose.refCnt()).as("Buffer submitted after disconnect").isZero();
+            assertThat(channel.outboundMessages()).isEmpty();
+            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            assertThat(cnx.idleCheck()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testDisconnectBeforeDeferredLookupWrite() {
+        EmbeddedChannel channel = newLookupChannel();
+        ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
+        EventExecutor executor = mock(EventExecutor.class);
+        ChannelHandlerContext writes = useLookupExecutor(cnx, executor);
+        ByteBuf waiting = Unpooled.copyInt(3);
+        try {
+            CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
+            ByteBuf promoted = Unpooled.copyInt(2);
+            CompletableFuture<LookupDataResult> next = cnx.newLookup(promoted, 2);
+            CompletableFuture<LookupDataResult> queued = cnx.newLookup(waiting, 3);
+            assertOnlyLookupWritten(channel, 1);
+
+            completeLookup(cnx, 1);
+            assertThat(active).succeedsWithin(0, TimeUnit.SECONDS);
+            ArgumentCaptor<Runnable> handoff = ArgumentCaptor.forClass(Runnable.class);
+            verify(executor).execute(handoff.capture());
+            try {
+                channel.close();
+                assertLookupFailure(next, PulsarClientException.ConnectException.class);
+                assertLookupFailure(queued, PulsarClientException.ConnectException.class);
+                assertThat(waiting.refCnt()).as("Disconnect released the buffer still in the waiting queue").isZero();
+                assertThat(promoted.refCnt()).as("Deferred write still owns the unsent buffer").isOne();
+                assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            } finally {
+                handoff.getValue().run();
+            }
+            assertThat(promoted.refCnt()).as("Unsent buffer after the deferred write ran").isZero();
+            verify(writes).writeAndFlush(any());
+            assertThat(cnx.idleCheck()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+            if (waiting.refCnt() > 0) {
+                waiting.release();
+            }
+        }
+    }
+
+    @Test
+    public void testRejectedLookupHandoffsReleaseTheirBuffersAndPermit() {
+        EmbeddedChannel channel = newLookupChannel();
+        ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
+        EventExecutor rejectingExecutor = mock(EventExecutor.class);
+        doThrow(new RejectedExecutionException("Event loop stopped")).when(rejectingExecutor).execute(any());
+        useLookupExecutor(cnx, rejectingExecutor);
+        try {
+            CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
+            ByteBuf second = Unpooled.copyInt(2);
+            CompletableFuture<LookupDataResult> secondFuture = cnx.newLookup(second, 2);
+            ByteBuf third = Unpooled.copyInt(3);
+            CompletableFuture<LookupDataResult> thirdFuture = cnx.newLookup(third, 3);
+            assertOnlyLookupWritten(channel, 1);
+            completeLookup(cnx, 1);
+
+            assertThat(active).succeedsWithin(0, TimeUnit.SECONDS);
+            for (CompletableFuture<?> future : List.of(secondFuture, thirdFuture)) {
+                assertLookupFailure(future, RejectedExecutionException.class);
+            }
+            assertThat(second.refCnt()).isZero();
+            assertThat(third.refCnt()).isZero();
+            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            CompletableFuture<LookupDataResult> fresh = cnx.newLookup(Unpooled.copyInt(4), 4);
+            assertOnlyLookupWritten(channel, 4);
+            completeLookup(cnx, 4);
+            assertThat(fresh).succeedsWithin(0, TimeUnit.SECONDS);
+            assertThat(cnx.idleCheck()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testLookupAdmissionWhileLastPermitIsBeingReturned() throws Exception {
+        ClientCnx cnx = spy(newLookupClientCnx(mock(EventLoopGroup.class)));
+        EmbeddedChannel channel = newLookupChannel(cnx);
+        ByteBuf request = Unpooled.copyInt(2);
+        FutureTask<CompletableFuture<LookupDataResult>> submission = new FutureTask<>(() -> cnx.newLookup(request, 2));
+        Thread submitter = new Thread(submission, "lookup-submitter");
+        long responseThreadId = Thread.currentThread().threadId();
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        try {
+            CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
+            assertOnlyLookupWritten(channel, 1);
+            doAnswer(invocation -> {
+                // The response has found the queue empty and has not yet returned its permit.
+                submitter.start();
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> {
+                    ThreadInfo info = threads.getThreadInfo(submitter.threadId());
+                    // If admission is not serialized with the release, the submitter can finish enqueueing.
+                    return submission.isDone() || (info != null && info.getThreadState() == Thread.State.BLOCKED
+                            && info.getLockOwnerId() == responseThreadId);
+                });
+                return invocation.callRealMethod();
+            }).doCallRealMethod().when(cnx).releaseLookupPermit();
+
+            completeLookup(cnx, 1);
+            assertThat(active).succeedsWithin(0, TimeUnit.SECONDS);
+            CompletableFuture<LookupDataResult> next = submission.get(10, TimeUnit.SECONDS);
+            assertOnlyLookupWritten(channel, 2);
+            assertThat(request.refCnt()).as("Dispatched lookup buffer").isZero();
+            completeLookup(cnx, 2);
+            assertThat(next).succeedsWithin(0, TimeUnit.SECONDS);
+            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            assertThat(cnx.idleCheck()).isTrue();
+        } finally {
+            try {
+                submitter.join(TimeUnit.SECONDS.toMillis(10));
+                assertThat(submitter.isAlive()).as("Lookup submitter terminated").isFalse();
+            } finally {
+                channel.finishAndReleaseAll();
+                if (request.refCnt() > 0) {
+                    request.release();
+                }
+            }
+        }
+    }
+
+    private static ChannelHandlerContext useLookupExecutor(ClientCnx cnx, EventExecutor executor) {
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class, delegatesTo(cnx.ctx()));
+        when(ctx.executor()).thenReturn(executor);
+        cnx.setCtx(ctx);
+        return ctx;
+    }
+
+    private static EmbeddedChannel newLookupChannel() {
+        return newLookupChannel(newLookupClientCnx(mock(EventLoopGroup.class)));
+    }
+
+    private static EmbeddedChannel newLookupChannel(ClientCnx cnx) {
+        EmbeddedChannel channel = new EmbeddedChannel(cnx);
+        ByteBuf connect = channel.readOutbound();
+        connect.release();
+        cnx.handleConnected(new CommandConnected().setServerVersion("test")
+                .setProtocolVersion(Commands.getCurrentProtocolVersion()));
+        return channel;
+    }
+
+    private static ClientCnx newLookupClientCnx(EventLoopGroup eventLoopGroup) {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setKeepAliveIntervalSeconds(0);
+        conf.setConcurrentLookupRequest(1);
+        conf.setMaxLookupRequest(3);
+        return new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup);
+    }
+
+    private static void completeLookup(ClientCnx cnx, long requestId) {
+        cnx.handleLookupResponse(new CommandLookupTopicResponse().setRequestId(requestId)
+                .setResponse(CommandLookupTopicResponse.LookupType.Connect)
+                .setBrokerServiceUrl("pulsar://broker:6650"));
+    }
+
+    private static void assertLookupFailure(CompletableFuture<?> future, Class<? extends Throwable> cause) {
+        assertThat(future).failsWithin(0, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).withCauseInstanceOf(cause);
+    }
+
+    private static void assertOnlyLookupWritten(EmbeddedChannel channel, int expectedId) {
+        ByteBuf frame = channel.readOutbound();
+        assertThat(frame).as("Outbound lookup %s", expectedId).isNotNull();
+        try {
+            assertThat(frame.readInt()).as("Lookup sent to the broker").isEqualTo(expectedId);
+        } finally {
+            frame.release();
+        }
+        assertThat(channel.outboundMessages()).as("Additional writes").isEmpty();
+    }
+
+    /**
+     * Stands in for the other loops of a connection's event loop group, once they have terminated.
+     */
+    private static EventLoopGroup terminatedEventLoopGroup(String name) throws InterruptedException {
+        EventLoopGroup eventLoopGroup = EventLoopUtil.newEventLoopGroup(1, false, new DefaultThreadFactory(name));
+        eventLoopGroup.shutdownGracefully(0, 0, TimeUnit.SECONDS).sync();
+        return eventLoopGroup;
+    }
+
+    /**
+     * A mocked context whose executor stands in for the connection's own event loop.
+     */
+    private static ChannelHandlerContext mockChannelHandlerContext(EventExecutor executor) {
+        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        when(ctx.executor()).thenReturn(executor);
+        return ctx;
     }
 
     private void withConnection(String testName, Consumer<ClientCnx> test) {
@@ -776,6 +1208,67 @@ public class ClientCnxTest {
             fail("Error using reflection on ClientCnx", e);
         } finally {
             eventLoop.shutdownGracefully();
+        }
+    }
+
+    @Test
+    public void testServiceNotReadyLookupLogsWarnNotError() throws Exception {
+        String loggerName = ClientCnx.class.getName();
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(loggerName);
+        List<LogEvent> events = Collections.synchronizedList(new ArrayList<>());
+        AbstractAppender appender = new AbstractAppender(
+                "ClientCnxServiceNotReadyLogCapture", null, PatternLayout.createDefaultLayout(), false, null) {
+            @Override
+            public void append(LogEvent event) {
+                if (loggerName.equals(event.getLoggerName())) {
+                    events.add(event.toImmutable());
+                }
+            }
+        };
+        appender.start();
+        loggerConfig.addAppender(appender, Level.WARN, null);
+        context.updateLoggers();
+
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testServiceNotReadyLookupLogsWarnNotError"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setOperationTimeoutMs(10_000);
+            conf.setKeepAliveIntervalSeconds(0);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
+            cnx.channelActive(ctx);
+            cnx.state = ClientCnx.State.Ready;
+
+            CompletableFuture<BinaryProtoLookupService.LookupDataResult> future = cnx.newLookup(null, 1L);
+            CommandLookupTopicResponse lookupResponse = new CommandLookupTopicResponse();
+            lookupResponse.setRequestId(1L);
+            lookupResponse.setResponse(CommandLookupTopicResponse.LookupType.Failed);
+            lookupResponse.setError(ServerError.ServiceNotReady);
+            lookupResponse.setMessage("Failed due to pulsar service is not ready");
+            cnx.handleLookupResponse(lookupResponse);
+
+            assertThat(future).failsWithin(2, TimeUnit.SECONDS);
+            verify(ctx).close();
+
+            List<LogEvent> captured;
+            synchronized (events) {
+                captured = new ArrayList<>(events);
+            }
+            assertThat(captured)
+                    .noneMatch(e -> e.getLevel() == Level.ERROR
+                            && e.getMessage().getFormattedMessage()
+                                    .contains("Close connection because received internal-server error"));
+            assertThat(captured)
+                    .anyMatch(e -> e.getLevel() == Level.WARN
+                            && e.getMessage().getFormattedMessage()
+                                    .contains("Close connection because received internal-server error"));
+        } finally {
+            loggerConfig.removeAppender(appender.getName());
+            context.updateLoggers();
+            appender.stop();
+            eventLoop.shutdownGracefully().sync();
         }
     }
 

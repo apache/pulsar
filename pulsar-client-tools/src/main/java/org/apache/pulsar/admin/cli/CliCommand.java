@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -54,6 +55,14 @@ public abstract class CliCommand implements Callable<Integer> {
         TopicName topicName = TopicName.get(topic);
         if (topicName.getDomain() != TopicDomain.persistent) {
             throw new IllegalArgumentException("Need to provide a persistent topic name");
+        }
+        return topicName.toString();
+    }
+
+    static String validatePersistentOrScalableTopic(String topic) {
+        TopicName topicName = TopicName.get(topic);
+        if (topicName.getDomain() != TopicDomain.persistent && topicName.getDomain() != TopicDomain.topic) {
+            throw new IllegalArgumentException("Need to provide a persistent or scalable (topic://) topic name");
         }
         return topicName.toString();
     }
@@ -154,6 +163,20 @@ public abstract class CliCommand implements Callable<Integer> {
     }
 
     abstract void run() throws Exception;
+
+    /**
+     * Converts a retention time in seconds to the whole minutes that a retention policy holds,
+     * rejecting a value whose number of minutes does not fit in an int instead of silently truncating it.
+     */
+    protected int retentionSecondsToMinutes(long retentionTimeInSec) {
+        long minutes = TimeUnit.SECONDS.toMinutes(retentionTimeInSec);
+        if (minutes != (int) minutes) {
+            throw new ParameterException(String.format(
+                    "The retention time of %d minutes is out of range, it must fit in %d..%d minutes",
+                    minutes, Integer.MIN_VALUE, Integer.MAX_VALUE));
+        }
+        return (int) minutes;
+    }
 
     protected class ParameterException extends CommandLine.ParameterException {
         private static final long serialVersionUID = 1L;

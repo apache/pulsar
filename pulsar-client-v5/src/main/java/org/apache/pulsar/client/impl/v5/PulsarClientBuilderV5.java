@@ -365,11 +365,11 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
 
     @Override
     public PulsarClientBuilder connectionPolicy(ConnectionPolicy policy) {
-        conf.setConnectionTimeoutMs((int) policy.connectionTimeout().toMillis());
+        conf.setConnectionTimeoutMs((int) V5Utils.toMillisKeepingPositive(policy.connectionTimeout()));
         conf.setConnectionsPerBroker(policy.connectionsPerBroker());
         conf.setUseTcpNoDelay(policy.enableTcpNoDelay());
-        conf.setKeepAliveIntervalSeconds((int) policy.keepAliveInterval().toSeconds());
-        conf.setConnectionMaxIdleSeconds((int) policy.connectionMaxIdleTime().toSeconds());
+        conf.setKeepAliveIntervalSeconds((int) V5Utils.toSecondsKeepingPositive(policy.keepAliveInterval()));
+        conf.setConnectionMaxIdleSeconds((int) V5Utils.toSecondsKeepingPositive(policy.connectionMaxIdleTime()));
         conf.setNumIoThreads(policy.ioThreads());
         conf.setNumListenerThreads(policy.callbackThreads());
         if (policy.proxyServiceUrl() != null) {
@@ -569,6 +569,12 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
     @Override
     public PulsarClientBuilder memoryLimit(MemorySize size) {
         conf.setMemoryLimitBytes(size.bytes());
+        return this;
+    }
+
+    @Override
+    public PulsarClientBuilder maxMessageUncompressedSize(MemorySize size) {
+        conf.setMaxMessageUncompressedSize(size.bytes());
         return this;
     }
 

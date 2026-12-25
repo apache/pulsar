@@ -21,6 +21,7 @@ package org.apache.pulsar.compaction;
 import static org.apache.pulsar.broker.BrokerTestUtil.newUniqueName;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithoutRecordingInvocations;
 import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -39,6 +40,7 @@ import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -54,6 +56,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -62,11 +65,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -86,6 +92,7 @@ import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.ServerCnx;
+import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -103,6 +110,8 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Range;
+import org.apache.pulsar.client.api.RawMessage;
 import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
@@ -110,7 +119,15 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.client.impl.RawMessageImpl;
+import org.apache.pulsar.client.impl.ReaderImpl;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.MessageIdData;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
+import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
@@ -118,8 +135,11 @@ import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.Murmur3_32Hash;
+import org.apache.pulsar.compaction.TopicCompactionService.MessagePosition;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -138,6 +158,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     protected BookKeeper bk;
     private PublishingOrderCompactor compactor;
     private volatile java.util.function.Consumer<org.apache.pulsar.broker.service.Consumer> consumerCreated = __ -> {};
+    private int defaultCursorMaxEntriesPerLedger;
 
     @Override
     protected void doInitConf() throws Exception {
@@ -150,6 +171,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     @Override
     public void setup() throws Exception {
         super.internalSetup();
+        defaultCursorMaxEntriesPerLedger = conf.getManagedLedgerCursorMaxEntriesPerLedger();
         pulsar.getBrokerService().setInterceptor(new MockBrokerInterceptor() {
 
             @Override
@@ -185,6 +207,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     @BeforeMethod(alwaysRun = true)
     public void beforeMethod() throws Exception {
         admin.namespaces().removeRetention("my-tenant/my-ns");
+        conf.setManagedLedgerCursorMaxEntriesPerLedger(defaultCursorMaxEntriesPerLedger);
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {};
         AbstractTwoPhaseCompactor.injectionPhaseTwoSeek = RawReader::seekAsync;
         consumerCreated = __ -> {};
@@ -203,6 +226,36 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
     protected PublishingOrderCompactor getCompactor() {
         return compactor;
+    }
+
+    private static final String MARKER_KEY = "__marker";
+
+    /**
+     * Receives the rest of what the consumer would get, without waiting for a receive timeout: publishes a marker
+     * after everything the test wrote and returns the messages received before it. A consumer gets the messages of
+     * a topic in order, so anything else still to come for it arrives before the marker. The marker stays on the
+     * topic, so only use this when the test doesn't read the topic again with another subscription.
+     */
+    private <T> List<Message<T>> receiveUntilMarker(Consumer<T> consumer, Schema<T> schema, T markerValue)
+            throws PulsarClientException {
+        try (Producer<T> producer = pulsarClient.newProducer(schema).topic(consumer.getTopic())
+                .enableBatching(false).create()) {
+            producer.newMessage().key(MARKER_KEY).value(markerValue).send();
+        }
+        List<Message<T>> received = new ArrayList<>();
+        while (true) {
+            Message<T> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "The marker message did not arrive");
+            if (MARKER_KEY.equals(message.getKey())) {
+                consumer.acknowledge(message);
+                return received;
+            }
+            received.add(message);
+        }
+    }
+
+    private List<Message<byte[]>> receiveUntilMarker(Consumer<byte[]> consumer) throws PulsarClientException {
+        return receiveUntilMarker(consumer, Schema.BYTES, "marker".getBytes());
     }
 
     @Test
@@ -494,8 +547,12 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(m.getData(), "content2".getBytes());
         }
 
+        // The subscribe below retries until the operation timeout, which is 30 s by default
+        @Cleanup
+        PulsarClient shortTimeoutClient = PulsarClient.builder().serviceUrl(lookupUrl.toString())
+                .operationTimeout(2, TimeUnit.SECONDS).build();
         stopBroker();
-        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
+        try (Consumer<byte[]> consumer = shortTimeoutClient.newConsumer().topic(topic).subscriptionName("sub1")
                 .readCompacted(true).subscribe()) {
             consumer.receive();
             fail("Shouldn't have been able to receive anything");
@@ -675,16 +732,10 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         compact(topic);
 
         // Read messages before compaction to get ids
-        List<Message<byte[]>> messages = new ArrayList<>();
+        List<Message<byte[]>> messages;
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
              .subscriptionName("sub1").receiverQueueSize(1).readCompacted(true).subscribe()) {
-            while (true) {
-                Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
-                if (message ==  null) {
-                    break;
-                }
-                messages.add(message);
-            }
+            messages = receiveUntilMarker(consumer);
         }
 
         assertEquals(messages.size(), 3);
@@ -728,16 +779,10 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         compact(topic);
 
-        List<Message<byte[]>> messages = new ArrayList<>();
+        List<Message<byte[]>> messages;
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
              .subscriptionName("sub1").receiverQueueSize(1).readCompacted(true).subscribe()) {
-            while (true) {
-                Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
-                if (message == null) {
-                    break;
-                }
-                messages.add(message);
-            }
+            messages = receiveUntilMarker(consumer);
         }
 
         assertEquals(messages.size(), 2);
@@ -851,15 +896,10 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(message4.getKey(), "key2");
                 assertEquals(new String(message4.getData()), "my-message-6");
 
-                Message<byte[]> m = consumer.receive(2, TimeUnit.SECONDS);
-                assertNull(m);
+                assertEquals(receiveUntilMarker(consumer), List.of());
             } else {
                 List<Pair<String, String>> result = new ArrayList<>();
-                while (true) {
-                    Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
-                    if (message == null) {
-                        break;
-                    }
+                for (Message<byte[]> message : receiveUntilMarker(consumer)) {
                     result.add(Pair.of(message.getKey(),
                             message.getData() == null ? null : new String(message.getData())));
                 }
@@ -1608,8 +1648,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         // consumer with readCompacted enabled only get compacted entries
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
                 .readCompacted(true).subscribe()) {
-            Message<byte[]> m = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(m);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
 
@@ -1642,8 +1681,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         // consumer with readCompacted enabled only get compacted entries
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
                 .readCompacted(true).subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
-            Message<byte[]> m = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(m);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
 
@@ -1697,8 +1735,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(new String(m1.getValue()), "5");
             assertEquals(m2.getKey(), k2);
             assertEquals(new String(m2.getValue()), "3");
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
     @Test(timeOut = 20000)
@@ -1755,8 +1792,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(m2.getKey(), k3);
             assertEquals(new String(m1.getValue()), "5");
             assertEquals(new String(m2.getValue()), "0");
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
 
@@ -1807,8 +1843,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertNotNull(m1);
             assertEquals(m1.getKey(), k1);
             assertEquals(new String(m1.getValue()), "5");
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
 
@@ -1858,8 +1893,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertNotNull(m1);
             assertEquals(m1.getKey(), key);
             assertEquals(new String(m1.getValue()), "19");
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
 
@@ -1911,8 +1945,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(new String(received.getValue()), i + 9 + "");
                 consumer.acknowledge(received);
             }
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            // The marker has an empty value, so it is a tombstone that the compaction below drops
+            assertEquals(receiveUntilMarker(consumer, Schema.BYTES, new byte[0]), List.of());
         }
 
         // 4.Send empty message to delete the key-value in the compacted topic.
@@ -1927,8 +1961,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 .readCompacted(true)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .subscribe()) {
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertEquals(receiveUntilMarker(consumer, Schema.BYTES, new byte[0]), List.of());
         }
 
         for (int i = 0; i < messages; i++) {
@@ -1942,6 +1975,10 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 .readCompacted(true)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .subscribe()) {
+            // sub2's marker is after the compaction horizon, before the new messages
+            Message<byte[]> marker = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(marker, "The marker message did not arrive");
+            assertEquals(marker.getKey(), MARKER_KEY);
             for (int i = 0; i < 10; i++) {
                 Message<byte[]> received = consumer.receive();
                 assertNotNull(received);
@@ -1949,8 +1986,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(new String(received.getValue()), i + 20 + "");
                 consumer.acknowledge(received);
             }
-            Message<byte[]> none = consumer.receive(2, TimeUnit.SECONDS);
-            assertNull(none);
+            assertEquals(receiveUntilMarker(consumer), List.of());
         }
     }
 
@@ -2293,22 +2329,21 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                     .attr("properties", properties)
                     .log("acknowledgeMessage positions: properties");
             compactedLedgerId.set(properties.get(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY));
-            try {
-                return invocationOnMock.callRealMethod();
-            } finally {
-                log.info().attr("positions", positions).log("acknowledgeMessage completed");
-                compactionAckedLatch.countDown();
-                // add delay here to introduce possible races with deletion
-                Thread.sleep(500);
-            }
-        }).when(subscription).acknowledgeMessage(Mockito.any(), Mockito.eq(
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Void> ack = (CompletableFuture<Void>) invocationOnMock.callRealMethod();
+            log.info().attr("positions", positions).log("acknowledgeMessage completed");
+            compactionAckedLatch.countDown();
+            // delay the completion of the ack to introduce possible races with deletion
+            return ack.thenRunAsync(() -> { },
+                    CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS));
+        }).when(subscription).acknowledgeMessageAsync(Mockito.any(), Mockito.eq(
                 CommandAck.AckType.Cumulative), Mockito.any());
 
         // trigger compaction
         admin.topics().triggerCompaction(topicName);
 
         // wait for compaction to acknowledge
-        compactionAckedLatch.await(9, TimeUnit.SECONDS);
+        assertTrue(compactionAckedLatch.await(9, TimeUnit.SECONDS));
 
         // close the producer
         producer.close();
@@ -2386,12 +2421,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 .subscribe();
 
         List<String> result = new ArrayList<>();
-        while (true) {
-            Message<String> receive = consumer.receive(2, TimeUnit.SECONDS);
-            if (receive == null) {
-                break;
-            }
-
+        for (Message<String> receive : receiveUntilMarker(consumer, Schema.STRING, "marker")) {
             result.add(receive.getValue());
         }
 
@@ -2474,14 +2504,14 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         assertEquals(results, expected);
 
-        Message<String> message = consumer.receive(3, TimeUnit.SECONDS);
-        assertNull(message);
-
         // Make consumer reconnect to broker
         admin.topics().unload(topicName);
 
-        producer.newMessage().key("K").value("V").send();
-        Message<String> message2 = consumer.receive(3, TimeUnit.SECONDS);
+        // Nothing else is delivered after the reconnection, before the new message
+        MessageId newMessageId = producer.newMessage().key("K").value("V").send();
+        Message<String> message2 = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message2);
+        assertEquals(message2.getMessageId(), newMessageId);
         assertEquals(message2.getValue(), "V");
         consumer.acknowledge(message2);
 
@@ -2684,12 +2714,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 .subscribe();
 
         List<String> results = new ArrayList<>();
-        while (true) {
-            Message<String> message = consumer.receive(3, TimeUnit.SECONDS);
-            if (message == null) {
-                break;
-            }
-
+        for (Message<String> message : receiveUntilMarker(consumer, Schema.STRING, "marker")) {
             results.add(message.getValue());
             consumer.acknowledge(message);
         }
@@ -2715,20 +2740,25 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         triggerAndWaitCompaction(topic); // update the compaction horizon
 
+        final var topicClosed = new CompletableFuture<Void>();
+        // The close blocks, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        final ExecutorService closeExecutor = Executors.newSingleThreadExecutor();
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {
             // Simulate the case when the topic is closed during compaction phase two
-            CompletableFuture.runAsync(() -> {
+            FutureUtil.completeAfter(topicClosed, CompletableFuture.runAsync(() -> {
                 final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).join()
                         .orElseThrow();
                 persistentTopic.close().join();
-            });
+            }, closeExecutor));
         };
         // Send a new message so that the compaction won't be skipped
         send.accept("key-2", "value-0");
         send.accept("key-2", "value-1");
         admin.topics().triggerCompaction(topic);
-        Awaitility.await().untilAsserted(() -> assertFalse(pulsar.getBrokerService().getTopics()
-                .containsKey(TopicName.get(topic).toString())));
+        // Wait for the close itself: the producer reconnects and loads the topic again about 100 ms later, so polling
+        // the broker's topic map can miss the time the topic isn't there
+        topicClosed.get(10, TimeUnit.SECONDS);
 
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {};
 
@@ -2861,7 +2891,11 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             receivedTombstones.add(message.getKey());
         }
         assertEquals(receivedTombstones, deletedKeys);
-        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        // The marker is after the compaction horizon, so both readers get it after the compacted entries
+        MessageId markerId = producer.newMessage().key(MARKER_KEY).value("marker").send();
+        Message<String> marker = reader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(marker, "The marker message did not arrive");
+        assertEquals(marker.getMessageId(), markerId);
 
         @Cleanup
         Reader<String> freshReader = pulsarClient.newReader(Schema.STRING)
@@ -2873,7 +2907,9 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertNotNull(message);
         assertEquals(message.getKey(), keptKey);
         assertEquals(message.getValue(), "value-keep");
-        assertNull(freshReader.readNext(1, TimeUnit.SECONDS));
+        marker = freshReader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(marker, "The marker message did not arrive");
+        assertEquals(marker.getMessageId(), markerId);
     }
 
     @Test
@@ -2944,6 +2980,48 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         final var emptyLedgerId = persistentTopic.getManagedLedger().getLedgersInfo().lastEntry().getKey();
         assertEquals(persistentTopic.getTopicCompactionService().getLastCompactedPosition().get(),
                 PositionFactory.create(emptyLedgerId, -1L));
+    }
+
+    @Test(timeOut = 60000)
+    public void testNoEarlyEndOfTopicForKeyHashRangeReaderWhenLedgerIsTrimmed() throws Exception {
+        final var topic = "persistent://my-tenant/my-ns/key-hash-range-reader-trimmed-ledger";
+        final var range = Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
+        final var keysByInside = IntStream.range(0, 100).mapToObj(i -> "key-" + i).collect(Collectors.partitioningBy(
+                key -> Murmur3_32Hash.getInstance().makeHash(key.getBytes())
+                        % StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE <= range.getEnd()));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var insideId = (MessageIdAdv) producer.newMessage().key(keysByInside.get(true).get(0)).value("inside")
+                .send();
+        // Put the message outside of the range into a second ledger, and keep only this ledger after the compaction.
+        final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
+                .orElseThrow();
+        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(1);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ml.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+        admin.topics().createSubscription(topic, "keep-second-ledger", MessageId.earliest);
+        final var outsideId = (MessageIdAdv) producer.newMessage().key(keysByInside.get(false).get(0)).value("outside")
+                .send();
+        triggerAndWaitCompaction(topic);
+        persistentTopic.getSubscription("keep-second-ledger").getCursor()
+                .markDelete(PositionFactory.create(insideId.getLedgerId(), insideId.getEntryId()));
+        Awaitility.await().untilAsserted(() -> {
+            final var trimFuture = new CompletableFuture<Void>();
+            ml.trimConsumedLedgersInBackground(trimFuture);
+            trimFuture.get();
+            assertFalse(ml.getLedgersInfo().containsKey(insideId.getLedgerId()));
+        });
+        assertTrue(ml.getLedgersInfo().containsKey(outsideId.getLedgerId()));
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).readCompacted(true).topic(topic)
+                .startMessageId(MessageId.earliest).keyHashRange(range).create();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
+        assertFalse(reader.hasReachedEndOfTopic(), "The message inside of the range is not read yet");
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
     }
 
     private ManagedCursorInfo readCursorInfo(String ledgerName, String cursorName) throws InterruptedException {
@@ -3030,12 +3108,10 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         // compactor subscription's mark-delete position and properties. The infinite retention
         // keeps the consumed data ledgers around so that the recovered position is not clamped
         // to a newer ledger. MissingCompactedLedgerTest also covers real retention trimming.
-        PersistentTopic setupTopic = (PersistentTopic)
-                pulsar.getBrokerService().getTopic(topic, true).get().orElseThrow();
-        setupTopic.getManagedLedger().getConfig()
-                .setRetentionTime(-1, TimeUnit.MINUTES)
-                .setRetentionSizeInMB(-1)
-                .setMetadataMaxEntriesPerLedger(1);
+        // Both go through the broker configuration and the namespace policies: any policy update
+        // reaching the topic replaces its managed-ledger config with one built from them.
+        conf.setManagedLedgerCursorMaxEntriesPerLedger(1);
+        admin.namespaces().setRetention("my-tenant/my-ns", new RetentionPolicies(-1, -1));
 
         try (Producer<byte[]> producer = pulsarClient.newProducer()
                 .topic(topic).enableBatching(false).create()) {
@@ -3153,6 +3229,269 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         // A redelivery rewinds the cursor to the mark-delete position
         consumer.redeliverUnacknowledgedMessages();
-        assertNull(consumer.receive(3, TimeUnit.SECONDS));
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @DataProvider(name = "truncatedBatchValidPrefixCases")
+    public Object[][] truncatedBatchValidPrefixCases() {
+        return new Object[][] {
+                { 2, 1, CompressionType.NONE },
+                { 3, 2, CompressionType.LZ4 }
+        };
+    }
+
+    @Test(dataProvider = "truncatedBatchValidPrefixCases")
+    public void testTruncatedBatchWithValidPrefixAsLastCompactedEntry(int batchSize, int validRecordCount,
+                                                                      CompressionType compressionType)
+            throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/truncated-batch-valid-prefix");
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic persistentTopic =
+                (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+
+        long beforeEarlier = System.currentTimeMillis();
+        Position earlierPos = ml.addEntry(buildNonBatchEntry("k0", "v0".getBytes(StandardCharsets.UTF_8), 0));
+        long truncatedPublishTime = System.currentTimeMillis() + 1000;
+        List<Pair<String, byte[]>> batchRecords = new ArrayList<>();
+        List<Pair<String, String>> expectedMessages = new ArrayList<>();
+        expectedMessages.add(Pair.of("k0", "v0"));
+        for (int i = 0; i < validRecordCount; i++) {
+            String key = "k" + (i + 1);
+            String value = "v" + (i + 1);
+            batchRecords.add(Pair.of(key, value.getBytes(StandardCharsets.UTF_8)));
+            expectedMessages.add(Pair.of(key, value));
+        }
+        Position truncatedPos = ml.addEntry(buildBatchEntry(batchSize, batchRecords, Set.of(), compressionType,
+                truncatedPublishTime, 1));
+
+        long compactedLedgerId = compact(topic);
+        PulsarTopicCompactionService service =
+                (PulsarTopicCompactionService) persistentTopic.getTopicCompactionService();
+        Awaitility.await().untilAsserted(() -> {
+            Optional<CompactedTopicContext> context = service.getCompactedTopic().getCompactedTopicContext();
+            assertThat(context).isPresent();
+            assertThat(context.get().ledger.getId()).isEqualTo(compactedLedgerId);
+        });
+
+        int expectedBatchIndex = validRecordCount - 1;
+        MessagePosition lastMessagePosition = service.getLastMessagePosition().get(5, TimeUnit.SECONDS);
+        assertThat(lastMessagePosition).isEqualTo(new MessagePosition(
+                truncatedPos.getLedgerId(), truncatedPos.getEntryId(), expectedBatchIndex, truncatedPublishTime));
+
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub-last-id")
+                .readCompacted(true)
+                .subscribe()) {
+            MessageIdAdv lastMessageId = (MessageIdAdv) consumer.getLastMessageIds().get(0);
+            assertThat(lastMessageId.getLedgerId()).isEqualTo(truncatedPos.getLedgerId());
+            assertThat(lastMessageId.getEntryId()).isEqualTo(truncatedPos.getEntryId());
+            // ConsumerImpl maps batchIndex <= 0 from GetLastMessageIdResponse to a non-batch MessageIdImpl (-1)
+            assertThat(lastMessageId.getBatchIndex()).isEqualTo(expectedBatchIndex > 0 ? expectedBatchIndex : -1);
+        }
+
+        try (Reader<byte[]> reader = pulsarClient.newReader()
+                .topic(topic)
+                .startMessageId(MessageId.earliest)
+                .readCompacted(true)
+                .create()) {
+            List<Pair<String, String>> received = new ArrayList<>();
+            while (reader.hasMessageAvailable()) {
+                Message<byte[]> msg = reader.readNext(5, TimeUnit.SECONDS);
+                assertThat(msg).isNotNull();
+                received.add(Pair.of(msg.getKey(), new String(msg.getValue(), StandardCharsets.UTF_8)));
+            }
+            assertThat(received).containsExactlyElementsOf(expectedMessages);
+        }
+
+        assertThat(admin.topics().getMessageIdByTimestamp(topic, truncatedPublishTime))
+                .isEqualTo(new MessageIdImpl(truncatedPos.getLedgerId(), truncatedPos.getEntryId(), -1));
+        assertThat(admin.topics().getMessageIdByTimestamp(topic, beforeEarlier))
+                .isEqualTo(new MessageIdImpl(earlierPos.getLedgerId(), earlierPos.getEntryId(), -1));
+    }
+
+    @Test
+    public void testTruncatedBatchWithoutValidRecordAsLastCompactedEntry() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/truncated-batch-no-valid-record");
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic persistentTopic =
+                (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+
+        long publishTime = System.currentTimeMillis();
+        // Truncate inside record 0's payload while keeping >= 12 payload bytes so the broker dispatches the batch
+        Position truncatedPos = ml.addEntry(buildBatchEntry(2,
+                List.of(Pair.of("k1", "0123456789abcdef".getBytes(StandardCharsets.UTF_8))),
+                Set.of(), CompressionType.NONE, publishTime, 0, 16));
+
+        long compactedLedgerId = compact(topic);
+        PulsarTopicCompactionService service =
+                (PulsarTopicCompactionService) persistentTopic.getTopicCompactionService();
+        Awaitility.await().untilAsserted(() -> {
+            Optional<CompactedTopicContext> context = service.getCompactedTopic().getCompactedTopicContext();
+            assertThat(context).isPresent();
+            assertThat(context.get().ledger.getId()).isEqualTo(compactedLedgerId);
+        });
+
+        MessagePosition lastMessagePosition = service.getLastMessagePosition().get(5, TimeUnit.SECONDS);
+        assertThat(lastMessagePosition).isEqualTo(
+                new MessagePosition(truncatedPos.getLedgerId(), truncatedPos.getEntryId(), 1, publishTime));
+
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub-last-id")
+                .readCompacted(true)
+                .subscribe()) {
+            MessageIdAdv lastMessageId = (MessageIdAdv) consumer.getLastMessageIds().get(0);
+            assertThat(lastMessageId.getLedgerId()).isEqualTo(truncatedPos.getLedgerId());
+            assertThat(lastMessageId.getEntryId()).isEqualTo(truncatedPos.getEntryId());
+            assertThat(lastMessageId.getBatchIndex()).isEqualTo(1);
+        }
+
+        try (Reader<byte[]> reader = pulsarClient.newReader()
+                .topic(topic)
+                .startMessageId(MessageId.earliest)
+                .readCompacted(true)
+                .create()) {
+            assertThat(reader.hasMessageAvailable()).isTrue();
+        }
+
+        assertThat(admin.topics().getMessageIdByTimestamp(topic, publishTime))
+                .isEqualTo(new MessageIdImpl(truncatedPos.getLedgerId(), truncatedPos.getEntryId(), -1));
+    }
+
+    @Test
+    public void testGetLastMessagePositionWithCompactedOutRecordsAndTruncation() throws Exception {
+        long publishTime = System.currentTimeMillis();
+        Position entryPos = PositionFactory.create(10L, 1L);
+
+        // Fully decodable batch where every record is compacted out still fails with IllegalStateException
+        byte[] allCompactedOutEntry = buildBatchEntry(2,
+                List.of(Pair.of("k1", new byte[0]), Pair.of("k2", new byte[0])),
+                Set.of(0, 1), CompressionType.NONE, publishTime, 0);
+        try (PulsarTopicCompactionService service = new PulsarTopicCompactionService(
+                newUniqueName("persistent://my-tenant/my-ns/all-compacted-out"), bk, () -> compactor)) {
+            long ledgerId = createCompactedLedgerWithEntry(entryPos, allCompactedOutEntry);
+            service.getCompactedTopic().newCompactedLedger(entryPos, ledgerId).join();
+            assertThatThrownBy(() -> service.getLastMessagePosition().get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
+        }
+
+        // Valid index 0 followed by compacted-out index 1 and missing index 2 returns last valid index 0
+        byte[] validThenCompactedOutThenTruncated = buildBatchEntry(3,
+                List.of(Pair.of("k1", "v1".getBytes(StandardCharsets.UTF_8)), Pair.of("k2", new byte[0])),
+                Set.of(1), CompressionType.NONE, publishTime, 1);
+        try (PulsarTopicCompactionService service = new PulsarTopicCompactionService(
+                newUniqueName("persistent://my-tenant/my-ns/compacted-out-then-truncated-with-valid"),
+                bk, () -> compactor)) {
+            long ledgerId = createCompactedLedgerWithEntry(entryPos, validThenCompactedOutThenTruncated);
+            service.getCompactedTopic().newCompactedLedger(entryPos, ledgerId).join();
+            assertThat(service.getLastMessagePosition().get(5, TimeUnit.SECONDS))
+                    .isEqualTo(new MessagePosition(entryPos.getLedgerId(), entryPos.getEntryId(), 0, publishTime));
+        }
+
+        // Compacted-out index 0 followed by missing index 1 has no valid index and falls back to batchSize - 1
+        byte[] compactedOutThenTruncated = buildBatchEntry(2,
+                List.of(Pair.of("k1", new byte[0])),
+                Set.of(0), CompressionType.NONE, publishTime, 2);
+        try (PulsarTopicCompactionService service = new PulsarTopicCompactionService(
+                newUniqueName("persistent://my-tenant/my-ns/compacted-out-then-truncated"),
+                bk, () -> compactor)) {
+            long ledgerId = createCompactedLedgerWithEntry(entryPos, compactedOutThenTruncated);
+            service.getCompactedTopic().newCompactedLedger(entryPos, ledgerId).join();
+            assertThat(service.getLastMessagePosition().get(5, TimeUnit.SECONDS))
+                    .isEqualTo(new MessagePosition(entryPos.getLedgerId(), entryPos.getEntryId(), 1, publishTime));
+        }
+    }
+
+    private byte[] buildBatchEntry(int batchSize, List<Pair<String, byte[]>> records, Set<Integer> compactedOutIndexes,
+                                   CompressionType compressionType, long publishTime, long sequenceId) {
+        return buildBatchEntry(batchSize, records, compactedOutIndexes, compressionType, publishTime, sequenceId, -1);
+    }
+
+    private byte[] buildBatchEntry(int batchSize, List<Pair<String, byte[]>> records, Set<Integer> compactedOutIndexes,
+                                   CompressionType compressionType, long publishTime, long sequenceId,
+                                   int maxUncompressedBytes) {
+        ByteBuf batchPayload = PulsarByteBufAllocator.DEFAULT.buffer();
+        ByteBuf encodedPayload = null;
+        ByteBuf serialized = null;
+        try {
+            for (int i = 0; i < records.size(); i++) {
+                Pair<String, byte[]> record = records.get(i);
+                SingleMessageMetadata singleMetadata = new SingleMessageMetadata();
+                if (compactedOutIndexes.contains(i)) {
+                    singleMetadata.setCompactedOut(true);
+                } else if (record.getLeft() != null) {
+                    singleMetadata.setPartitionKey(record.getLeft());
+                }
+                byte[] value = record.getRight();
+                ByteBuf recordPayload = value != null ? Unpooled.wrappedBuffer(value) : Unpooled.EMPTY_BUFFER;
+                try {
+                    Commands.serializeSingleMessageInBatchWithPayload(singleMetadata, recordPayload, batchPayload);
+                } finally {
+                    recordPayload.release();
+                }
+            }
+            if (maxUncompressedBytes >= 0 && batchPayload.readableBytes() > maxUncompressedBytes) {
+                batchPayload.writerIndex(batchPayload.readerIndex() + maxUncompressedBytes);
+            }
+
+            MessageMetadata metadata = new MessageMetadata()
+                    .setProducerName("test-truncated-batch")
+                    .setSequenceId(sequenceId)
+                    .setPublishTime(publishTime)
+                    .setNumMessagesInBatch(batchSize);
+            if (compressionType != CompressionType.NONE) {
+                int uncompressedSize = batchPayload.readableBytes();
+                encodedPayload = CompressionCodecProvider.getCompressionCodec(compressionType).encode(batchPayload);
+                metadata.setCompression(CompressionCodecProvider.convertToWireProtocol(compressionType));
+                metadata.setUncompressedSize(uncompressedSize);
+            } else {
+                encodedPayload = batchPayload.retain();
+            }
+
+            serialized = Commands.serializeMetadataAndPayload(
+                    Commands.ChecksumType.Crc32c, metadata, encodedPayload);
+            byte[] bytes = new byte[serialized.readableBytes()];
+            serialized.readBytes(bytes);
+            return bytes;
+        } finally {
+            if (serialized != null) {
+                serialized.release();
+            }
+            if (encodedPayload != null) {
+                encodedPayload.release();
+            }
+            batchPayload.release();
+        }
+    }
+
+    private long createCompactedLedgerWithEntry(Position position, byte[] entryBytes) throws Exception {
+        LedgerHandle lh = bk.createLedger(1, 1,
+                Compactor.COMPACTED_TOPIC_LEDGER_DIGEST_TYPE,
+                Compactor.COMPACTED_TOPIC_LEDGER_PASSWORD);
+        try {
+            MessageIdData id = new MessageIdData()
+                    .setLedgerId(position.getLedgerId())
+                    .setEntryId(position.getEntryId());
+            ByteBuf headersAndPayload = Unpooled.wrappedBuffer(entryBytes);
+            try (RawMessage rawMessage = new RawMessageImpl(id, headersAndPayload)) {
+                ByteBuf serialized = rawMessage.serialize();
+                try {
+                    byte[] ledgerEntry = new byte[serialized.readableBytes()];
+                    serialized.readBytes(ledgerEntry);
+                    lh.addEntry(ledgerEntry);
+                } finally {
+                    serialized.release();
+                }
+            } finally {
+                headersAndPayload.release();
+            }
+        } finally {
+            lh.close();
+        }
+        return lh.getId();
     }
 }
