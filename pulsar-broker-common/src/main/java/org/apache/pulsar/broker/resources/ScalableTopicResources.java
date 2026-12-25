@@ -878,7 +878,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
                         // Already registered — treat as success.
                         return null;
                     }
-                    throw FutureUtil.wrapToCompletionException(cause);
+                    throw FutureUtil.wrapToCompletionException(ex);
                 });
     }
 
@@ -1012,7 +1012,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
             if (cause instanceof MetadataStoreException.NotFoundException) {
                 return null;
             }
-            throw FutureUtil.wrapToCompletionException(cause);
+            throw FutureUtil.wrapToCompletionException(ex);
         };
     }
 }
