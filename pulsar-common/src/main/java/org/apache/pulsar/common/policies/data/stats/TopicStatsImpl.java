@@ -233,12 +233,15 @@ public class TopicStatsImpl implements TopicStats {
         this.msgRateOut = 0;
         this.msgThroughputOut = 0;
         this.averageMsgSize = 0;
+        this.msgChunkPublished = false;
         this.storageSize = 0;
         this.backlogSize = 0;
         this.bytesInCounter = 0;
         this.msgInCounter = 0;
+        this.systemTopicBytesInCounter = 0;
         this.bytesOutCounter = 0;
         this.msgOutCounter = 0;
+        this.bytesOutInternalCounter = 0;
         this.publishers.clear();
         this.publishersMap.clear();
         this.subscriptions.clear();
@@ -255,6 +258,9 @@ public class TopicStatsImpl implements TopicStats {
         this.publishRateLimitedTimes = 0L;
         this.earliestMsgPublishTimeInBacklogs = 0L;
         this.delayedMessageIndexSizeInBytes = 0;
+        this.ongoingTxnCount = 0;
+        this.abortedTxnCount = 0;
+        this.committedTxnCount = 0;
         this.compaction.reset();
         this.ownerBroker = null;
         this.bucketDelayedIndexStats.clear();
@@ -278,11 +284,14 @@ public class TopicStatsImpl implements TopicStats {
         this.msgThroughputOut += stats.msgThroughputOut;
         this.bytesInCounter += stats.bytesInCounter;
         this.msgInCounter += stats.msgInCounter;
+        this.systemTopicBytesInCounter += stats.systemTopicBytesInCounter;
         this.bytesOutCounter += stats.bytesOutCounter;
         this.msgOutCounter += stats.msgOutCounter;
+        this.bytesOutInternalCounter += stats.bytesOutInternalCounter;
         this.waitingPublishers += stats.waitingPublishers;
         double newAverageMsgSize = (this.averageMsgSize * (this.count - 1) + stats.averageMsgSize) / this.count;
         this.averageMsgSize = newAverageMsgSize;
+        this.msgChunkPublished |= stats.msgChunkPublished;
         this.storageSize += stats.storageSize;
         this.backlogSize += stats.backlogSize;
         this.publishRateLimitedTimes += stats.publishRateLimitedTimes;
@@ -290,9 +299,9 @@ public class TopicStatsImpl implements TopicStats {
         this.nonContiguousDeletedMessagesRanges += stats.nonContiguousDeletedMessagesRanges;
         this.nonContiguousDeletedMessagesRangesSerializedSize += stats.nonContiguousDeletedMessagesRangesSerializedSize;
         this.delayedMessageIndexSizeInBytes += stats.delayedMessageIndexSizeInBytes;
-        this.ongoingTxnCount = stats.ongoingTxnCount;
-        this.abortedTxnCount = stats.abortedTxnCount;
-        this.committedTxnCount = stats.committedTxnCount;
+        this.ongoingTxnCount += stats.ongoingTxnCount;
+        this.abortedTxnCount += stats.abortedTxnCount;
+        this.committedTxnCount += stats.committedTxnCount;
         this.backlogQuotaLimitTime = stats.backlogQuotaLimitTime;
         this.backlogQuotaLimitSize = stats.backlogQuotaLimitSize;
         if (stats.oldestBacklogMessageAgeSeconds > this.oldestBacklogMessageAgeSeconds) {
@@ -360,17 +369,8 @@ public class TopicStatsImpl implements TopicStats {
             replStats.add(entry.getValue());
         }
 
-        if (earliestMsgPublishTimeInBacklogs != 0 && ((TopicStatsImpl) ts).earliestMsgPublishTimeInBacklogs != 0) {
-            earliestMsgPublishTimeInBacklogs = Math.min(
-                    earliestMsgPublishTimeInBacklogs,
-                    ((TopicStatsImpl) ts).earliestMsgPublishTimeInBacklogs
-            );
-        } else {
-            earliestMsgPublishTimeInBacklogs = Math.max(
-                    earliestMsgPublishTimeInBacklogs,
-                    ((TopicStatsImpl) ts).earliestMsgPublishTimeInBacklogs
-            );
-        }
+        this.earliestMsgPublishTimeInBacklogs = SubscriptionStatsImpl.mergeEarliestBacklogTime(
+                this.earliestMsgPublishTimeInBacklogs, stats.earliestMsgPublishTimeInBacklogs, count == 1);
         return this;
     }
 

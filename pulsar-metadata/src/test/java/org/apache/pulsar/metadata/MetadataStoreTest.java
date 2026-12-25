@@ -21,7 +21,9 @@ package org.apache.pulsar.metadata;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,6 +42,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -90,6 +93,19 @@ import org.testng.annotations.Test;
 
 @CustomLog
 public class MetadataStoreTest extends BaseMetadataStoreTest {
+
+    @Test
+    public void testDeleteIfExistsPreservesWrappedFailure() throws Exception {
+        MetadataStore store = mock(MetadataStore.class, CALLS_REAL_METHODS);
+        String path = newKey();
+        // Rewrapping the same cause would lose the stack trace from delete().
+        var failure = new CompletionException(new MetadataStoreException("delete failed"));
+        doReturn(CompletableFuture.failedFuture(failure)).when(store).delete(path, Optional.empty(), Set.of());
+
+        Throwable error = store.deleteIfExists(path, Optional.empty())
+                .handle((ignored, ex) -> ex).get(5, TimeUnit.SECONDS);
+        assertThat(error).isSameAs(failure);
+    }
 
     @Test(dataProvider = "impl")
     public void testDeleteIfExistsPreservesVersionConflict(String provider, Supplier<String> urlSupplier)
@@ -254,6 +270,23 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         }
 
         assertEquals(store.getChildren(key).join(), Collections.emptyList());
+    }
+
+    @Test(dataProvider = "impl")
+    public void getChildrenOfPathWithRegexMetacharactersTest(String provider, Supplier<String> urlSupplier)
+            throws Exception {
+        @Cleanup
+        MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().fsyncEnable(false).build());
+
+        String key = newKey();
+        for (String parent : List.of("a+b", "x(1)", "p$q", "s*t", "[r]", "d.e", "u\\v")) {
+            String parentPath = key + "/" + parent;
+            store.put(parentPath + "/c-0", new byte[0], Optional.empty()).join();
+            store.put(parentPath + "/c-1/cc-0", new byte[0], Optional.empty()).join();
+
+            assertEquals(store.getChildren(parentPath).join(), List.of("c-0", "c-1"), parent);
+        }
     }
 
     @Test(dataProvider = "impl")

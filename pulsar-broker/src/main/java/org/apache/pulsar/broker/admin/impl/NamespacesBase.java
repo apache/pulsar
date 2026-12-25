@@ -716,10 +716,12 @@ public abstract class NamespacesBase extends AdminResource {
                                 .log("Failed to set permissions for namespace");
                         throw new RestException(Status.CONFLICT, "Concurrent modification");
                     } else {
-                        log.error()
-                                .attr("namespace", namespaceName)
-                                .exception(ex)
-                                .log("Failed to get permissions for namespace");
+                        if (isNot307And4xxException(ex)) {
+                            log.error()
+                                    .attr("namespace", namespaceName)
+                                    .exception(ex)
+                                    .log("Failed to get permissions for namespace");
+                        }
                         throw new RestException(realCause);
                     }
                 });
@@ -754,10 +756,12 @@ public abstract class NamespacesBase extends AdminResource {
                                 .log("Failed to grant permissions for namespace");
                         throw new RestException(Status.CONFLICT, "Concurrent modification");
                     } else {
-                        log.error()
-                                .attr("namespace", namespaceName)
-                                .exception(ex)
-                                .log("Failed to grant permissions for namespace");
+                        if (isNot307And4xxException(ex)) {
+                            log.error()
+                                    .attr("namespace", namespaceName)
+                                    .exception(ex)
+                                    .log("Failed to grant permissions for namespace");
+                        }
                         throw new RestException(realCause);
                     }
                 });
@@ -793,10 +797,12 @@ public abstract class NamespacesBase extends AdminResource {
                                 .log("Failed to revoke permissions for namespace");
                         throw new RestException(Status.CONFLICT, "Concurrent modification");
                     } else {
-                        log.error()
-                                .attr("namespace", namespaceName)
-                                .exception(ex)
-                                .log("Failed to revoke permissions for namespace");
+                        if (isNot307And4xxException(ex)) {
+                            log.error()
+                                    .attr("namespace", namespaceName)
+                                    .exception(ex)
+                                    .log("Failed to revoke permissions for namespace");
+                        }
                         throw new RestException(realCause);
                     }
                 });
@@ -837,21 +843,27 @@ public abstract class NamespacesBase extends AdminResource {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     //The IllegalArgumentException and the IllegalStateException were historically thrown by the
                     // grantPermissionAsync method, so we catch them here to ensure backwards compatibility.
-                    if (realCause.getCause() instanceof IllegalArgumentException) {
+                    if (realCause instanceof MetadataStoreException.NotFoundException
+                            || realCause instanceof IllegalArgumentException) {
                         log.warn()
                                 .attr("namespace", namespaceName)
+                                .exceptionMessage(realCause)
                                 .log("Failed to set permissions for namespace : does not exist");
                         throw new RestException(Status.NOT_FOUND, "Namespace does not exist");
-                    } else if (realCause.getCause() instanceof IllegalStateException) {
+                    } else if (realCause instanceof MetadataStoreException.BadVersionException
+                            || realCause instanceof IllegalStateException) {
                         log.warn()
                                 .attr("namespace", namespaceName)
+                                .exceptionMessage(realCause)
                                 .log("Failed to set permissions for namespace : concurrent modification");
                         throw new RestException(Status.CONFLICT, "Concurrent modification");
                     } else {
-                        log.error()
-                                .attr("namespace", namespaceName)
-                                .exceptionMessage(realCause)
-                                .log("Failed to get permissions for namespace");
+                        if (isNot307And4xxException(realCause)) {
+                            log.error()
+                                    .attr("namespace", namespaceName)
+                                    .exceptionMessage(realCause)
+                                    .log("Failed to get permissions for namespace");
+                        }
                         throw new RestException(realCause);
                     }
                 });
@@ -1551,6 +1563,8 @@ public abstract class NamespacesBase extends AdminResource {
                 // ensure backward compatibility: strip the possible http:// or https:// prefix
                 destinationBrokerParam.replaceFirst("http[s]?://", "");
         return validateSuperUserAccessAsync()
+                // the range is parsed by getBundle below, which does not map a malformed range to 412
+                .thenAccept(__ -> validateBundleRangeFormat(bundleRange))
                 .thenCompose(__ -> setNamespaceBundleAffinityAsync(bundleRange, destinationBroker))
                 .thenAccept(__ -> {
                     checkNotNull(bundleRange, "BundleRange should not be null");
@@ -2196,6 +2210,8 @@ public abstract class NamespacesBase extends AdminResource {
                     .attr("encryptionRequired", encryptionRequired)
                     .attr("namespace", namespaceName)
                     .log("Successfully set encryption required on namespace");
+        } catch (RestException pfe) {
+            throw pfe;
         } catch (Exception e) {
             log.error()
                     .attr("namespace", namespaceName)
@@ -2853,10 +2869,12 @@ public abstract class NamespacesBase extends AdminResource {
                 })
                 .exceptionally(t -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(t);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(t)
-                            .log("Failed to update offloadThresholdInSeconds configuration for namespace");
+                    if (isNot307And4xxException(t)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(t)
+                                .log("Failed to update offloadThresholdInSeconds configuration for namespace");
+                    }
                     f.completeExceptionally(new RestException(cause));
                     return null;
                 });
@@ -3064,7 +3082,7 @@ public abstract class NamespacesBase extends AdminResource {
         validateOffloadPolicies(offloadPolicies);
 
         try {
-            namespaceResources().setPoliciesAsync(namespaceName, policies -> {
+            updatePoliciesAsync(namespaceName, policies -> {
                 policies.offload_policies = offloadPolicies;
                 mergeOffloadThresholdsForCompatibility(policies);
                 return policies;
@@ -3076,11 +3094,13 @@ public abstract class NamespacesBase extends AdminResource {
                 asyncResponse.resume(Response.noContent().build());
                 return null;
             }).exceptionally(e -> {
-                log.error()
-                        .attr("namespace", namespaceName)
-                        .exception(e)
-                        .log("Failed to update offload configuration for namespace");
-                asyncResponse.resume(new RestException(e));
+                if (isNot307And4xxException(e)) {
+                    log.error()
+                            .attr("namespace", namespaceName)
+                            .exception(e)
+                            .log("Failed to update offload configuration for namespace");
+                }
+                resumeAsyncResponseExceptionally(asyncResponse, e);
                 return null;
             });
         } catch (Exception e) {
@@ -3088,9 +3108,7 @@ public abstract class NamespacesBase extends AdminResource {
                     .attr("namespace", namespaceName)
                     .exception(e)
                     .log("Failed to update offload configuration for namespace");
-            asyncResponse.resume(e.getCause() instanceof NotFoundException
-                    ? new RestException(Status.CONFLICT, "Concurrent modification")
-                    : new RestException(e));
+            resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
 
@@ -3098,7 +3116,7 @@ public abstract class NamespacesBase extends AdminResource {
         validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.WRITE);
         validatePoliciesReadOnlyAccess();
         try {
-            namespaceResources().setPoliciesAsync(namespaceName, (policies) -> {
+            updatePoliciesAsync(namespaceName, (policies) -> {
                 // Remove new offload policies.
                 policies.offload_policies = null;
                 // Remove the old offload policies thresholds.
@@ -3113,13 +3131,13 @@ public abstract class NamespacesBase extends AdminResource {
                 asyncResponse.resume(Response.noContent().build());
                 return null;
             }).exceptionally(e -> {
-                log.error()
-                        .attr("namespace", namespaceName)
-                        .exception(e)
-                        .log("Failed to remove offload configuration for namespace");
-                asyncResponse.resume(e.getCause() instanceof NotFoundException
-                        ? new RestException(Status.CONFLICT, "Concurrent modification")
-                        : new RestException(e));
+                if (isNot307And4xxException(e)) {
+                    log.error()
+                            .attr("namespace", namespaceName)
+                            .exception(e)
+                            .log("Failed to remove offload configuration for namespace");
+                }
+                resumeAsyncResponseExceptionally(asyncResponse, e);
                 return null;
             });
         } catch (Exception e) {
@@ -3162,11 +3180,13 @@ public abstract class NamespacesBase extends AdminResource {
                    asyncResponse.resume(Response.noContent().build());
                }).exceptionally(ex -> {
                    Throwable cause = ex.getCause();
-                   log.error()
-                           .attr("key", key)
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to set property for key on namespace");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("key", key)
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to set property for key on namespace");
+                   }
                    asyncResponse.resume(cause);
                    return null;
                });
@@ -3187,11 +3207,13 @@ public abstract class NamespacesBase extends AdminResource {
                    asyncResponse.resume(Response.noContent().build());
                }).exceptionally(ex -> {
                    Throwable cause = ex.getCause();
-                   log.error()
-                           .attr("set", properties.size())
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to set properties on namespace");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("set", properties.size())
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to set properties on namespace");
+                   }
                    asyncResponse.resume(cause);
                    return null;
                });
@@ -3203,11 +3225,13 @@ public abstract class NamespacesBase extends AdminResource {
                .thenAccept(policies -> asyncResponse.resume(policies.properties.get(key)))
                .exceptionally(ex -> {
                    Throwable cause = ex.getCause();
-                   log.error()
-                           .attr("key", key)
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to get property for key of namespace");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("key", key)
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to get property for key of namespace");
+                   }
                    asyncResponse.resume(cause);
                    return null;
                });
@@ -3219,10 +3243,12 @@ public abstract class NamespacesBase extends AdminResource {
                .thenAccept(policies -> asyncResponse.resume(policies.properties))
                .exceptionally(ex -> {
                    Throwable cause = ex.getCause();
-                   log.error()
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to get properties of namespace");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to get properties of namespace");
+                   }
                    asyncResponse.resume(cause);
                    return null;
                });
@@ -3243,11 +3269,13 @@ public abstract class NamespacesBase extends AdminResource {
                            .log("Successfully remove property for key on namespace");
                }).exceptionally(ex -> {
                    Throwable cause = ex.getCause();
-                   log.error()
-                           .attr("key", key)
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to remove property for key on namespace");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("key", key)
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to remove property for key on namespace");
+                   }
                    asyncResponse.resume(cause);
                    return null;
                });
@@ -3270,11 +3298,13 @@ public abstract class NamespacesBase extends AdminResource {
                            .log("Successfully clear properties on namespace");
                }).exceptionally(ex -> {
                    Throwable cause = ex.getCause();
-                   log.error()
-                           .attr("clear", clearedCount.get())
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to clear properties on namespace");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("clear", clearedCount.get())
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to clear properties on namespace");
+                   }
                    asyncResponse.resume(cause);
                    return null;
                });
@@ -3299,10 +3329,12 @@ public abstract class NamespacesBase extends AdminResource {
                            .log("Failed to update the replication clusters on namespace: concurrent modification");
                    result.completeExceptionally(new RestException(Status.CONFLICT, "Concurrent modification"));
                } else {
-                   log.error()
-                           .attr("namespace", namespaceName)
-                           .exception(cause)
-                           .log("Failed to update namespace policies");
+                   if (isNot307And4xxException(cause)) {
+                       log.error()
+                               .attr("namespace", namespaceName)
+                               .exception(cause)
+                               .log("Failed to update namespace policies");
+                   }
                    result.completeExceptionally(new RestException(cause));
                }
                return null;
@@ -3336,10 +3368,12 @@ public abstract class NamespacesBase extends AdminResource {
                     throw new RestException(Status.PRECONDITION_FAILED, "ResourceGroup does not exist");
                 }
             } catch (Exception e) {
-                log.error()
-                        .attr("resourceGroup", rgName)
-                        .exceptionMessage(e)
-                        .log("Invalid ResourceGroup");
+                if (isNot307And4xxException(e)) {
+                    log.error()
+                            .attr("resourceGroup", rgName)
+                            .exceptionMessage(e)
+                            .log("Invalid ResourceGroup");
+                }
                 throw new RestException(e);
             }
         }
@@ -3347,13 +3381,9 @@ public abstract class NamespacesBase extends AdminResource {
         internalSetPolicies("resource_group_name", rgName);
     }
 
-    @SuppressWarnings("deprecation")
-    protected void internalScanOffloadedLedgers(OffloaderObjectsScannerUtils.ScannerResultSink sink)
+    protected void internalScanOffloadedLedgers(Policies policies, OffloaderObjectsScannerUtils.ScannerResultSink sink)
             throws Exception {
         log.info().attr("namespace", namespaceName).log("internalScanOffloadedLedgers");
-        validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.READ);
-
-        Policies policies = getNamespacePolicies(namespaceName);
         OffloadPoliciesImpl nsLevelOffloadPolicies = (OffloadPoliciesImpl) policies.offload_policies;
         OffloadPoliciesImpl offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null,
                 OffloadPoliciesImpl.oldPoliciesCompatible(nsLevelOffloadPolicies, policies),
@@ -3400,10 +3430,12 @@ public abstract class NamespacesBase extends AdminResource {
                             .log("Successfully updated the replicatorDispatchRate for cluster on namespace");
                 }).exceptionally(ex -> {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to update the replicatorDispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to update the replicatorDispatchRate for cluster on namespace");
+                    }
                     return null;
                 });
     }
@@ -3423,10 +3455,12 @@ public abstract class NamespacesBase extends AdminResource {
                 }).thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get replicator dispatch-rate configured for the namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get replicator dispatch-rate configured for the namespace");
+                    }
                     return null;
                 });
     }
@@ -3447,10 +3481,12 @@ public abstract class NamespacesBase extends AdminResource {
                             .log("Successfully delete the replicatorDispatchRate for cluster on namespace");
                 }).exceptionally(ex -> {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete the replicatorDispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete the replicatorDispatchRate for cluster on namespace");
+                    }
                     return null;
                 });
     }
@@ -3470,10 +3506,12 @@ public abstract class NamespacesBase extends AdminResource {
                 })
                 .exceptionally(ex -> {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get backlog quota map on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get backlog quota map on namespace");
+                    }
                     return null;
                 });
     }
@@ -3495,7 +3533,7 @@ public abstract class NamespacesBase extends AdminResource {
                             .log("Successfully updated backlog quota map");
                 }).exceptionally(ex -> {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
-                    if (isNot307And404And400Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -3525,10 +3563,12 @@ public abstract class NamespacesBase extends AdminResource {
                             .log("Successfully removed backlog quota");
                 }).exceptionally(ex -> {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to update backlog quota map for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to update backlog quota map for namespace");
+                    }
                     return null;
                 });
     }
@@ -3694,8 +3734,8 @@ public abstract class NamespacesBase extends AdminResource {
 
     private CompletableFuture<BundlesData> getDefaultBundleDataAsync() {
         return namespaceResources().getPoliciesAsync(namespaceName).thenApply(
-                optionalPolicies -> optionalPolicies.isPresent() ? optionalPolicies.get().bundles :
-                        getBundles(config().getDefaultNumberOfNamespaceBundles()));
+                policies -> policies.orElseThrow(() ->
+                        new RestException(Status.NOT_FOUND, "Namespace does not exist")).bundles);
     }
 
 }

@@ -20,12 +20,17 @@ package org.apache.pulsar.broker.service.scalable;
 
 import io.opentelemetry.api.OpenTelemetry;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -33,6 +38,7 @@ import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.TopicDomain;
@@ -72,6 +78,7 @@ public class ScalableTopicService {
     private final ScalableTopicResources resources;
     private final CoordinationService coordinationService;
     private final ScalableTopicControllerMetrics metrics;
+    private final Set<TopicName> controllerStatsInFlight = ConcurrentHashMap.newKeySet();
 
     /**
      * Active controllers for topics this broker coordinates. The value is a future so
@@ -180,6 +187,56 @@ public class ScalableTopicService {
     }
 
     // --- Controller management ---
+
+    /** Check once per successful segment load so a producer-only topic can acquire a controller. */
+    public void scheduleControllerOwnerCheck(TopicName segment, PersistentTopic loadedTopic) {
+        // A delayed task must not keep an unloaded topic alive or act on a later load of the same name.
+        var reference = new WeakReference<>(loadedTopic);
+        var pulsar = brokerService.getPulsar();
+        BooleanSupplier stillLoaded = () -> {
+            PersistentTopic topic = reference.get();
+            return topic != null && !topic.isClosingOrDeleting() && pulsar.isRunning()
+                    && brokerService.getTopicReference(segment.toString()).orElse(null) == topic;
+        };
+        TopicName parent = SegmentTopicName.getParentTopicName(segment);
+        try {
+            pulsar.getExecutor().schedule(() -> {
+                if (stillLoaded.getAsBoolean()) {
+                    checkControllerOwner(parent, stillLoaded).exceptionally(error -> {
+                        log.warn().attr("segment", segment).attr("topic", parent).exceptionMessage(error)
+                                .log("Failed to check or start the scalable topic controller");
+                        return null;
+                    });
+                }
+            }, 5, TimeUnit.MINUTES);
+        } catch (RejectedExecutionException e) {
+            log.debug().attr("segment", segment).exceptionMessage(e).log("Controller check was not scheduled");
+        }
+    }
+
+    private CompletableFuture<?> checkControllerOwner(TopicName parent, BooleanSupplier stillLoaded) {
+        return FutureUtil.supplySafely(() -> resources.getStore().get(resources.controllerLockPath(parent)))
+                .thenCompose(owner -> {
+                    if (owner.isPresent() || !stillLoaded.getAsBoolean()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return requestControllerStats(parent);
+                });
+    }
+
+    private CompletableFuture<ScalableTopicStats> requestControllerStats(TopicName parent) {
+        // A single stats request already fans out to every segment of this parent.
+        if (!controllerStatsInFlight.add(parent)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return FutureUtil.supplySafely(() -> {
+            try {
+                return brokerService.getPulsar().getAdminClient().scalableTopics().getStatsAsync(parent.toString());
+            } catch (PulsarServerException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }).whenComplete((__, ___) -> controllerStatsInFlight.remove(parent));
+    }
 
     /**
      * Get or create a controller for a scalable topic. The controller will attempt

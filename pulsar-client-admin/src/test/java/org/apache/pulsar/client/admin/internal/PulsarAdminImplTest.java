@@ -20,9 +20,12 @@ package org.apache.pulsar.client.admin.internal;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.any;
 import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
+import static com.github.tomakehurst.wiremock.client.WireMock.equalToJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.noContent;
 import static com.github.tomakehurst.wiremock.client.WireMock.ok;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
+import static com.github.tomakehurst.wiremock.client.WireMock.put;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -42,11 +45,15 @@ import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Authentication;
+import org.apache.pulsar.client.api.TopicMessageId;
+import org.apache.pulsar.client.impl.ChunkMessageIdImpl;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.functions.FunctionState;
 import org.apache.pulsar.common.io.SinkConfig;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
 
 /**
@@ -92,6 +99,29 @@ public class PulsarAdminImplTest {
     }
 
     @Test
+    public void testBacklogSizeAndOffloadUseLastChunkPosition() throws Exception {
+        @Cleanup("stop")
+        WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
+        server.start();
+        String topic = "persistent://public/default/test-partition-2";
+        String path = "/admin/v2/persistent/public/default/test-partition-2";
+        var lastChunk = new MessageIdImpl(8, 1, 2);
+        var chunked = new ChunkMessageIdImpl(new MessageIdImpl(7, 9, 2), lastChunk);
+        var wrapped = TopicMessageId.create(topic, chunked);
+        var position = equalToJson(ObjectMapperFactory.getMapper().writer().writeValueAsString(lastChunk));
+        server.stubFor(put(path + "/backlogSize").withRequestBody(position).willReturn(okJson("42")));
+        server.stubFor(put(path + "/offload").withRequestBody(position).willReturn(noContent()));
+
+        @Cleanup
+        PulsarAdminImpl admin = new PulsarAdminImpl(server.baseUrl(), new ClientConfigurationData(), null);
+        assertThat(admin.topics().getBacklogSizeByMessageId(topic, chunked)).isEqualTo(42L);
+        assertThat(admin.topics().getBacklogSizeByMessageIdAsync(topic, wrapped).get(10, TimeUnit.SECONDS))
+                .isEqualTo(42L);
+        admin.topics().triggerOffload(topic, chunked);
+        admin.topics().triggerOffloadAsync(topic, wrapped).get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testNamesWithDotSegmentsAreNotSentAsPathSegments() throws Exception {
         @Cleanup("stop")
         WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().port(0));
@@ -109,7 +139,8 @@ public class PulsarAdminImplTest {
         String topic = "topic://public/default/test";
 
         // requests sent through the Jersey client
-        assertRejected(admin.scalableTopics().createSubscriptionAsync(topic, "a/../b",
+        // a whole name of "." or ".." is a dot segment even when encoded as a single path segment
+        assertRejected(admin.scalableTopics().createSubscriptionAsync(topic, ".",
                 ScalableSubscriptionType.STREAM));
         assertRejected(admin.scalableTopics().deleteSubscriptionAsync(topic, ".."));
         assertRejected(admin.transactions().getPendingAckStatsAsync("persistent://public/default/test",

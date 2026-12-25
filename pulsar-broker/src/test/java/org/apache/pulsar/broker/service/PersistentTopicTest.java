@@ -48,6 +48,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
@@ -244,7 +245,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         eventLoopGroup = new MultiThreadIoEventLoopGroup(LocalIoHandler.newFactory());
         doReturn(eventLoopGroup.next()).when(channel).eventLoop();
         doReturn(channel).when(ctx).channel();
-        doReturn(ctx).when(serverCnx).ctx();
+        stubServerCnxEventLoop(serverCnx);
         doReturn(CompletableFuture.completedFuture(Optional.of(true))).when(serverCnx).checkConnectionLiveness();
 
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
@@ -397,11 +398,40 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testMarkerPublishDoesNotDriveNonMarkerCounterNegativeWhenContextIsRecycled() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+
+        // A replicated marker's pooled publish context can be recycled and re-obtained for a non-marker message
+        // once completed() runs, so the decrement must use the marker flag captured at publish time.
+        final AtomicBoolean marker = new AtomicBoolean(true);
+        Topic.PublishContext publishContext = new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                marker.set(false);
+            }
+
+            @Override
+            public boolean isMarkerMessage() {
+                return marker.get();
+            }
+        };
+        ByteBuf payload = Unpooled.wrappedBuffer("content".getBytes());
+        try {
+            topic.publishMessage(payload, publishContext);
+        } finally {
+            payload.release();
+        }
+
+        assertEquals(topic.getPendingWriteOps().get(), 0L);
+        assertEquals(topic.getPendingNonMarkerWriteOps().get(), 0L);
+    }
+
+    @Test
     public void testPublishTxnMessageCompletesPublishContextOnce() throws Exception {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
         doReturn(CompletableFuture.completedFuture(PositionFactory.create(1, 2)))
-                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any());
+                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any(), any());
         TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
         doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
         doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();
@@ -646,6 +676,10 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         topic.getProducers().values().forEach(producer -> Assert.assertEquals(producer.getEpoch(), 3));
     }
 
+    private void stubServerCnxEventLoop(ServerCnx cnx) {
+        doReturn(ctx).when(cnx).ctx();
+    }
+
     private Producer getMockedProducerWithSpecificAddress(Topic topic, long producerId, InetAddress address) {
         final String producerNameBase = "producer";
         final String role = "appid1";
@@ -656,6 +690,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Producer(topic, cnx, producerId, producerNameBase + producerId, role, false, null,
                 SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
@@ -1050,6 +1085,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testConsumerCloseSchedulesCloseNotificationWhenRemoveFails() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
+        Consumer consumer = new Consumer(sub, SubType.Exclusive, topic.getName(), 1 /* consumer id */, 0,
+                "Cons1"/* consumer name */,
+                true, serverCnx, "myrole-1", Collections.emptyMap(), false /* read compacted */, null, MessageId.latest,
+                DEFAULT_CONSUMER_EPOCH);
+        sub.addConsumer(consumer);
+        sub.removeConsumer(consumer);
+
+        // The Exclusive dispatcher no longer has the consumer, so removeConsumer throws inside close()
+        assertThrows(BrokerServiceException.ServerMetadataException.class, consumer::close);
+        verify(serverCnx).scheduleNotifyConsumerClosed(consumer);
+    }
+
+    @Test
     public void testAddRemoveConsumer() throws Exception {
         PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
         PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
@@ -1296,6 +1347,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Consumer(sub, SubType.Shared, topic.getName(), consumerId, 0, consumerNameBase + consumerId, true,
                 cnx, role, Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);
@@ -2155,6 +2207,50 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         verify(compactedTopic, Mockito.times(1)).newCompactedLedger(position, ledgerId);
     }
 
+    private static CompactedTopicContext mockCompactedTopicContext(long ledgerId) {
+        LedgerHandle ledgerHandle = mock(LedgerHandle.class);
+        when(ledgerHandle.getId()).thenReturn(ledgerId);
+        CompactedTopicContext context = mock(CompactedTopicContext.class);
+        when(context.getLedger()).thenReturn(ledgerHandle);
+        return context;
+    }
+
+    @Test
+    public void testCompactorSubscriptionKeepsLedgerStoredByOverlappingAck() {
+        List<MarkDeleteCallback> markDeletes = new ArrayList<>();
+        doAnswer(invocation -> markDeletes.add(invocation.getArgument(2)))
+                .when(cursorMock).asyncMarkDelete(any(), any(), any(MarkDeleteCallback.class), any());
+        // Each acknowledgment replaces the ledger of the one before it. Ledger 1 is the one stored at first.
+        CompactedTopic compactedTopic = mock(CompactedTopic.class);
+        for (long ledgerId = 2; ledgerId <= 4; ledgerId++) {
+            CompactedTopicContext previousContext = mockCompactedTopicContext(ledgerId - 1);
+            when(compactedTopic.newCompactedLedger(any(Position.class), eq(ledgerId)))
+                    .thenReturn(CompletableFuture.completedFuture(previousContext));
+        }
+        PersistentSubscription sub = new PulsarCompactorSubscription(
+                new PersistentTopic(successTopicName, ledgerMock, brokerService), compactedTopic,
+                Compactor.COMPACTION_SUBSCRIPTION, cursorMock);
+
+        // The mark-delete of ledger 3 fails while the one of ledger 2 is still being persisted
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 2)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 2L));
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 3)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 3L));
+        markDeletes.get(1).markDeleteFailed(new ManagedLedgerException("injected"), null);
+        doReturn(PositionFactory.create(1, 2)).when(cursorMock).getPersistentMarkDeletedPosition();
+        markDeletes.get(0).markDeleteComplete(null);
+        verify(compactedTopic).deleteCompactedLedger(1);
+        verify(compactedTopic, never()).deleteCompactedLedger(2);
+
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 4)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 4L));
+        doReturn(PositionFactory.create(1, 4)).when(cursorMock).getPersistentMarkDeletedPosition();
+        markDeletes.get(2).markDeleteComplete(null);
+        verify(compactedTopic).deleteCompactedLedger(2);
+        verify(compactedTopic).deleteCompactedLedger(3);
+        verify(compactedTopic, never()).deleteCompactedLedger(4);
+    }
+
     @Test
     public void testCompactorSubscriptionCannotBeReplicated() {
         PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
@@ -2169,6 +2265,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
         // Disabling still works, so a replicated status that was set before can be removed
         assertTrue(sub.setReplicated(false));
+    }
+
+    @Test
+    public void testNonDurableSubscriptionCannotBeReplicated() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, successSubName, cursorMock, false);
+        doReturn(false).when(cursorMock).isDurable();
+        doReturn(true).when(cursorMock).putProperty(anyString(), anyLong());
+        doReturn(true).when(cursorMock).removeProperty(anyString());
+
+        assertThat(sub.setReplicated(true)).as("result of enabling the replicated status").isFalse();
+        assertThat(sub.isReplicated()).as("replicated status").isFalse();
+        assertThat(sub.getReplicatedControlled()).as("requested replicated status").isFalse();
+        verify(cursorMock, Mockito.never()).putProperty(anyString(), anyLong());
+
+        assertThat(sub.setReplicated(false)).as("result of disabling the replicated status").isTrue();
     }
 
     @Test

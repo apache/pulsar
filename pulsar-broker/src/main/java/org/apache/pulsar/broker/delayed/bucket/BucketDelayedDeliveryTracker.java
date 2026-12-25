@@ -431,6 +431,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 if (range.encloses(originalKey)) {
                     toBeDeletedBucketMap.put(originalKey, bucket);
                     canPut = true;
+                } else if (originalKey.encloses(range)) {
+                    toBeDeletedBucketMap.put(range, immutableBucket);
                 }
             }
         } else {
@@ -1426,6 +1428,12 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         Map<Range<Long>, ImmutableBucket> bucketsToDelete =
                 new HashMap<>(immutableBuckets.asMapOfRanges());
 
+        // Take the buckets kept from earlier failures before the deletes below start: a delete that fails
+        // right away re-adds its bucket to uncleanedBuckets, and it must not be deleted a second time in
+        // this clear().
+        List<ImmutableBucket> retries = new ArrayList<>(uncleanedBuckets);
+        uncleanedBuckets.clear();
+
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         bucketsToDelete.forEach((range, bucket) -> {
             removeBucket(range);
@@ -1435,8 +1443,6 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         // Delete the snapshots of buckets that are no longer tracked. A bucket whose delete fails again is
         // kept for the next clear(), and clear() fails so that the caller does not assume the old delayed
         // state is gone.
-        List<ImmutableBucket> retries = new ArrayList<>(uncleanedBuckets);
-        uncleanedBuckets.clear();
         for (ImmutableBucket bucket : retries) {
             futures.add(trackDelete(bucket, bucket.asyncDeleteBucketSnapshot(stats)));
         }

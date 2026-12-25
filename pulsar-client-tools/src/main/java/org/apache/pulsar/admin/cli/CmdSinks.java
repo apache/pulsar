@@ -510,7 +510,9 @@ public class CmdSinks extends CmdBase {
                 sinkConfig.setInputSpecs(new Gson().fromJson(inputSpecs, type));
             }
 
-            sinkConfig.setMaxMessageRetries(maxMessageRetries);
+            if (null != maxMessageRetries) {
+                sinkConfig.setMaxMessageRetries(maxMessageRetries);
+            }
             if (null != deadLetterTopic) {
                 sinkConfig.setDeadLetterTopic(deadLetterTopic);
             }
@@ -546,24 +548,19 @@ public class CmdSinks extends CmdBase {
             }
 
             Resources resources = sinkConfig.getResources();
+            if (resources == null && (cpu != null || ram != null || disk != null)) {
+                // leave the omitted values null, so that an update keeps the existing ones
+                resources = new Resources(null, null, null);
+            }
             if (cpu != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setCpu(cpu);
             }
 
             if (ram != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setRam(ram);
             }
 
             if (disk != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setDisk(disk);
             }
             if (resources != null) {

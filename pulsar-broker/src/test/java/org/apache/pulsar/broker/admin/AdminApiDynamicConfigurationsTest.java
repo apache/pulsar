@@ -43,7 +43,6 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace.Mode;
 import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.naming.NamespaceName;
-import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.topics.TopicsPattern;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
@@ -389,17 +388,16 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
                     assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation())
                             .isEqualTo(TopicsPattern.RegexImplementation.RE2J));
             ExecutionException getTopicsErr = expectThrows(ExecutionException.class, () ->
-                    existingCnx.newGetTopicsOfNamespace(
-                                    Commands.newGetTopicsOfNamespaceRequest(
-                                            ns.toString(), 99997L, Mode.PERSISTENT, jdkOnlyPattern, null, null),
-                                    99997L)
-                            .get(10, TimeUnit.SECONDS));
-            assertThat(getTopicsErr.getCause()).isInstanceOf(PulsarClientException.class);
+                    binaryClient.newConsumer().topicsPattern("persistent://" + jdkOnlyPattern)
+                            .subscriptionName("invalid-pattern").subscribeAsync().get(10, TimeUnit.SECONDS));
+            assertThat(getTopicsErr.getCause())
+                    .isInstanceOf(PulsarClientException.InvalidTopicNameException.class)
+                    .hasMessageContaining("Invalid topics pattern");
             ExecutionException watchRegexErr = expectThrows(ExecutionException.class, () ->
                     existingCnx.newWatchTopicList(99998L, 98L, ns.toString(), jdkOnlyPattern, null)
                             .get(10, TimeUnit.SECONDS));
             assertThat(watchRegexErr.getCause())
-                    .isInstanceOf(PulsarClientException.class)
+                    .isInstanceOf(PulsarClientException.InvalidTopicNameException.class)
                     .hasMessageContaining("Invalid topics pattern");
 
             // Switch topicsPatternRegexImplementation to JDK -> negative lookahead succeeds on same connection
@@ -444,6 +442,33 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
             admin.brokers().deleteDynamicConfiguration("enableBrokerTopicListWatcher");
             admin.brokers().deleteDynamicConfiguration("subscriptionPatternMaxLength");
             admin.brokers().deleteDynamicConfiguration("topicsPatternRegexImplementation");
+        }
+    }
+
+    @Test
+    public void testSubscriptionTypesEnabledRejectsInvalidValues() throws Exception {
+        try {
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "shared"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "foo"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared,foo"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", " "));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared,,Failover"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", ","));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", ",,"));
+
+            admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared, Key_Shared");
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    admin.brokers().getAllDynamicConfigurations().get("subscriptionTypesEnabled"),
+                    "Shared, Key_Shared"));
+        } finally {
+            admin.brokers().deleteDynamicConfiguration("subscriptionTypesEnabled");
         }
     }
 }

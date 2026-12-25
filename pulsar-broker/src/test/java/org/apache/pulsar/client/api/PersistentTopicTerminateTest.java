@@ -18,14 +18,18 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionInvalidCursorPosition;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
@@ -80,5 +84,77 @@ public class PersistentTopicTerminateTest extends SharedPulsarBaseTest {
 
         // Cleanup.
         admin.topics().delete(topicName, false);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testResetCursorByTimestampOnReloadedEmptyTerminatedTopic() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "seek-subscription";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
+        admin.topics().terminateTopic(topicName);
+        // Without its only ledger, the topic has an empty ledger list after the reload.
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        getPulsar().getBookKeeperClient().deleteLedger(topic.getLastPosition().getLedgerId());
+        admin.topics().unload(topicName);
+
+        topic = (PersistentTopic) getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        assertThat(topic.getManagedLedger().isTerminated()).isTrue();
+        assertThat(topic.getManagedLedger().getLedgersInfo()).isEmpty();
+        PersistentSubscription subscription = topic.getSubscription(subscriptionName);
+        assertThat(subscription).isNotNull();
+
+        long timestamp = System.currentTimeMillis();
+        // The second reset also reaches the search only if the first reset cleared the fence.
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            assertThat(subscription.resetCursor(timestamp)).as("reset attempt %s", attempt)
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(SubscriptionInvalidCursorPosition.class);
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void testReloadKeepsTimestampSearchResultsOfEmptyTerminatedTopic() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "seek-subscription";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
+        admin.topics().terminateTopic(topicName);
+
+        long timestamp = System.currentTimeMillis();
+        MessageId messageId = admin.topics().getMessageIdByTimestamp(topicName, timestamp);
+        admin.topics().resetCursor(topicName, subscriptionName, timestamp);
+        admin.topics().unload(topicName);
+
+        assertThat(admin.topics().getMessageIdByTimestamp(topicName, timestamp)).isEqualTo(messageId);
+        admin.topics().resetCursor(topicName, subscriptionName, timestamp);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testResetCursorByTimestampOnReloadedTerminatedTopicWithEmptyLastLedger() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "seek-subscription";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create()) {
+            for (int i = 0; i < 3; i++) {
+                producer.send("message-" + i);
+            }
+        }
+        // The first reload creates a new ledger, which is still empty when the termination closes it.
+        admin.topics().unload(topicName);
+        admin.topics().terminateTopic(topicName);
+        admin.topics().unload(topicName);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        assertThat(topic.getManagedLedger().getLedgersInfo()).hasSize(2);
+        PersistentSubscription subscription = topic.getSubscription(subscriptionName);
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+
+        // The search skips ledgers that were closed before the reset time by more than the allowed clock skew.
+        long clockSkewMillis = getConfig().getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis();
+        admin.topics().resetCursor(topicName, subscriptionName, System.currentTimeMillis() + 2 * clockSkewMillis);
+
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog after a reset to the end").isZero();
     }
 }

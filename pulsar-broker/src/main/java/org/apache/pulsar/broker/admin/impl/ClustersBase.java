@@ -100,7 +100,9 @@ public class ClustersBase extends AdminResource {
                 .thenApply(HashSet::new)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error().exception(ex).log("Failed to get clusters");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().exception(ex).log("Failed to get clusters");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -128,10 +130,12 @@ public class ClustersBase extends AdminResource {
                     asyncResponse.resume(clusterData
                             .orElseThrow(() -> new RestException(Status.NOT_FOUND, "Cluster does not exist")));
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get cluster");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get cluster");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -193,15 +197,17 @@ public class ClustersBase extends AdminResource {
                     log.info().attr("cluster", cluster).log("Created cluster");
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to create cluster");
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     if (realCause instanceof IllegalArgumentException) {
                         asyncResponse.resume(new RestException(PRECONDITION_FAILED,
                                 "Cluster name is not valid"));
                         return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to create cluster");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -252,14 +258,16 @@ public class ClustersBase extends AdminResource {
                     log.info().attr("cluster", cluster).log("Updated cluster");
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to update cluster");
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     if (realCause instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
                         return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to update cluster");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -293,14 +301,16 @@ public class ClustersBase extends AdminResource {
                             policies.orElseThrow(() -> new RestException(Status.NOT_FOUND, "Cluster does not exist")));
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get cluster migration");
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     if (realCause instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
                         return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get cluster migration");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -346,6 +356,7 @@ public class ClustersBase extends AdminResource {
         }
         validateBothSuperuserAndClusterPolicyOperation(cluster, PolicyName.CLUSTER_MIGRATION, PolicyOperation.WRITE)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
+                .thenCompose(__ -> validateClusterExistAsync(cluster, Status.NOT_FOUND))
                 .thenCompose(__ -> clusterResources().getClusterPoliciesResources().setPoliciesWithCreateAsync(cluster,
                         old -> {
                     ClusterPoliciesImpl data = old.orElse(new ClusterPoliciesImpl());
@@ -357,14 +368,16 @@ public class ClustersBase extends AdminResource {
                     log.info().attr("cluster", cluster).log("Updated cluster");
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to update cluster");
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     if (realCause instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
                         return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to update cluster");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -407,13 +420,15 @@ public class ClustersBase extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 }).exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    log.error()
-                            .attr("peerClusters", peerClusterNames)
-                            .exceptionMessage(ex)
-                            .log("Failed to validate peer-cluster list");
                     if (realCause instanceof NotFoundException) {
                         asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
                         return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("peerClusters", peerClusterNames)
+                                .exceptionMessage(ex)
+                                .log("Failed to validate peer-cluster list");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -470,10 +485,12 @@ public class ClustersBase extends AdminResource {
                             clusterOpt.orElseThrow(() -> new RestException(Status.NOT_FOUND, "Cluster does not exist"));
                     asyncResponse.resume(clusterData.getPeerClusterNames());
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get cluster");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get cluster");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -510,10 +527,12 @@ public class ClustersBase extends AdminResource {
                         asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
                         return null;
                     }
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to delete cluster");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to delete cluster");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -566,10 +585,12 @@ public class ClustersBase extends AdminResource {
                 .thenCompose(__ -> internalGetNamespaceIsolationPolicies(cluster))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get namespace isolation policies");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get namespace isolation policies");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -634,10 +655,12 @@ public class ClustersBase extends AdminResource {
                     }
                     asyncResponse.resume(policies.get(policyName));
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get namespace isolation policies");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get namespace isolation policies");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -673,10 +696,12 @@ public class ClustersBase extends AdminResource {
                                 .collect(Collectors.toList())))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get namespace isolation policies");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get namespace isolation policies");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -737,11 +762,13 @@ public class ClustersBase extends AdminResource {
                 .thenApply(policies -> internalGetBrokerNsIsolationData(broker, policies))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .attr("broker", broker)
-                            .exception(ex)
-                            .log("Failed to get namespace isolation policies");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .attr("broker", broker)
+                                .exception(ex)
+                                .log("Failed to get namespace isolation policies");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -970,11 +997,13 @@ public class ClustersBase extends AdminResource {
                                 "NamespaceIsolationPolicies for cluster " + cluster + " does not exist"));
                         return null;
                     }
-                    log.error()
-                            .attr("cluster", cluster)
-                            .attr("policy", policyName)
-                            .exception(ex)
-                            .log("Failed to delete namespace isolation policy");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .attr("policy", policyName)
+                                .exception(ex)
+                                .log("Failed to delete namespace isolation policy");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1026,11 +1055,13 @@ public class ClustersBase extends AdminResource {
                                 "Domain " + domainName + " for cluster " + cluster + " does not exist"));
                         return null;
                     }
-                    log.error()
-                            .attr("cluster", cluster)
-                            .attr("domain", domainName)
-                            .exception(ex)
-                            .log("Failed to update failure domain");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .attr("domain", domainName)
+                                .exception(ex)
+                                .log("Failed to update failure domain");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1089,10 +1120,12 @@ public class ClustersBase extends AdminResource {
                         })
                 ).thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get failure-domains for cluster");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get failure-domains for cluster");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1128,11 +1161,13 @@ public class ClustersBase extends AdminResource {
                             "Domain " + domainName + " for cluster " + cluster + " does not exist"));
                     asyncResponse.resume(failureDomain);
                 }).exceptionally(ex -> {
-                    log.error()
-                            .attr("domain", domainName)
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to get domain for cluster");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("domain", domainName)
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to get domain for cluster");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1179,11 +1214,13 @@ public class ClustersBase extends AdminResource {
                                 "Domain-name " + domainName + " or cluster " + cluster + " does not exist"));
                         return null;
                     }
-                    log.error()
-                            .attr("domain", domainName)
-                            .attr("cluster", cluster)
-                            .exception(ex)
-                            .log("Failed to delete domain in cluster");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("domain", domainName)
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to delete domain in cluster");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });

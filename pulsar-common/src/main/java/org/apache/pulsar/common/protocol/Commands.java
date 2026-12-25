@@ -139,6 +139,9 @@ public class Commands {
     // so client don't need to think about consumerEpoch feature
     public static final long DEFAULT_CONSUMER_EPOCH = -1L;
 
+    // Bound the optional CommandSubscribe consumer instance identity.
+    public static final int MAX_CONSUMER_INSTANCE_ID_LENGTH = 36;
+
     @SuppressWarnings("checkstyle:ConstantName")
     public static final short magicCrc32c = 0x0e01;
     @SuppressWarnings("checkstyle:ConstantName")
@@ -697,6 +700,19 @@ public class Commands {
                InitialPosition subscriptionInitialPosition, long startMessageRollbackDurationInSec,
                SchemaInfo schemaInfo, boolean createTopicIfDoesNotExist, KeySharedPolicy keySharedPolicy,
                Map<String, String> subscriptionProperties, long consumerEpoch, boolean entryBucketDispatch) {
+        return newSubscribe(topic, subscription, consumerId, requestId, subType, priorityLevel, consumerName,
+                isDurable, startMessageId, metadata, readCompacted, isReplicated, subscriptionInitialPosition,
+                startMessageRollbackDurationInSec, schemaInfo, createTopicIfDoesNotExist, keySharedPolicy,
+                subscriptionProperties, consumerEpoch, entryBucketDispatch, null);
+    }
+
+    public static ByteBuf newSubscribe(String topic, String subscription, long consumerId, long requestId,
+               SubType subType, int priorityLevel, String consumerName, boolean isDurable, MessageIdData startMessageId,
+               Map<String, String> metadata, boolean readCompacted, Boolean isReplicated,
+               InitialPosition subscriptionInitialPosition, long startMessageRollbackDurationInSec,
+               SchemaInfo schemaInfo, boolean createTopicIfDoesNotExist, KeySharedPolicy keySharedPolicy,
+               Map<String, String> subscriptionProperties, long consumerEpoch, boolean entryBucketDispatch,
+               String consumerInstanceId) {
         BaseCommand cmd = localCmd(Type.SUBSCRIBE);
         CommandSubscribe subscribe = cmd.setSubscribe()
                 .setTopic(topic)
@@ -711,6 +727,9 @@ public class Commands {
                 .setInitialPosition(subscriptionInitialPosition)
                 .setForceTopicCreation(createTopicIfDoesNotExist)
                 .setConsumerEpoch(consumerEpoch);
+        if (consumerInstanceId != null) {
+            subscribe.setConsumerInstanceId(consumerInstanceId);
+        }
         if (isReplicated != null) {
             subscribe.setReplicateSubscriptionState(isReplicated);
         }
@@ -2449,10 +2468,29 @@ public class Commands {
     public static ByteBuf deSerializeSingleMessageInBatch(ByteBuf uncompressedPayload,
             SingleMessageMetadata singleMessageMetadata, int index, int batchSize)
             throws IOException {
-        int singleMetaSize = (int) uncompressedPayload.readUnsignedInt();
-        singleMessageMetadata.parseFrom(uncompressedPayload, singleMetaSize);
+        if (uncompressedPayload.readableBytes() < Integer.BYTES) {
+            throw new IOException("Truncated single message metadata size in batch: readableBytes="
+                    + uncompressedPayload.readableBytes() + ", index=" + index + ", batchSize=" + batchSize);
+        }
+        long singleMetaSize = uncompressedPayload.readUnsignedInt();
+        if (singleMetaSize > uncompressedPayload.readableBytes()) {
+            throw new IOException("Truncated single message metadata in batch: metadataSize=" + singleMetaSize
+                    + ", readableBytes=" + uncompressedPayload.readableBytes()
+                    + ", index=" + index + ", batchSize=" + batchSize);
+        }
+        try {
+            singleMessageMetadata.parseFrom(uncompressedPayload, (int) singleMetaSize);
+        } catch (IndexOutOfBoundsException | IllegalArgumentException | IllegalStateException e) {
+            throw new IOException("Failed to parse single message metadata in batch at index "
+                    + index + " of " + batchSize, e);
+        }
 
         int singleMessagePayloadSize = singleMessageMetadata.getPayloadSize();
+        if (singleMessagePayloadSize < 0 || singleMessagePayloadSize > uncompressedPayload.readableBytes()) {
+            throw new IOException("Invalid single message payload size in batch: payloadSize="
+                    + singleMessagePayloadSize + ", readableBytes=" + uncompressedPayload.readableBytes()
+                    + ", index=" + index + ", batchSize=" + batchSize);
+        }
 
         int readerIndex = uncompressedPayload.readerIndex();
         ByteBuf singleMessagePayload = uncompressedPayload.retainedSlice(readerIndex, singleMessagePayloadSize);

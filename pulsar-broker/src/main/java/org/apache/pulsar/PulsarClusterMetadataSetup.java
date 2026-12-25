@@ -507,10 +507,13 @@ public class PulsarClusterMetadataSetup {
         } else {
             PartitionedTopicMetadata existsMeta = getResult.get();
 
-            // Only update metadata if the partitions should be modified
+            // Only update metadata if the partitions should be modified. The check is repeated inside the
+            // modifier, which sees the value that is compare-and-set, so a concurrently raised partition count
+            // is never lowered.
             if (existsMeta.partitions < numPartitions) {
                 partitionedTopicResources.updatePartitionedTopicAsync(topicName,
-                        __ -> new PartitionedTopicMetadata(numPartitions)).get();
+                        m -> m.partitions < numPartitions
+                                ? new PartitionedTopicMetadata(numPartitions, m.properties) : m).get();
             }
         }
     }

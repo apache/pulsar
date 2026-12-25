@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.conf;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -49,6 +50,8 @@ import org.apache.pulsar.client.api.Socks5ProxyScope;
 import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
 import org.apache.pulsar.client.impl.auth.v5.BinaryAuthenticationDriver;
 import org.apache.pulsar.client.util.Secret;
+import org.apache.pulsar.common.stats.BrokerMetrics;
+import org.apache.pulsar.common.stats.BrokerMetrics.WithBrokerMetrics;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsPolicy;
 import org.apache.pulsar.tls.TlsPurpose;
@@ -283,7 +286,7 @@ public class ClientConfigurationData implements Serializable, Cloneable {
     @Schema(
             name = "concurrentLookupRequest",
             description = "The number of concurrent lookup requests that can be sent on each broker connection. "
-                    + "Setting a maximum prevents overloading a broker."
+                    + "Setting a maximum prevents overloading a broker. The value must be greater than 0."
     )
     private int concurrentLookupRequest = 5000;
 
@@ -550,6 +553,16 @@ public class ClientConfigurationData implements Serializable, Cloneable {
 
     private transient OpenTelemetry openTelemetry;
 
+    @JsonIgnore
+    private transient BrokerMetrics brokerMetrics;
+
+    // Only broker-owned auth and TLS components need the additional observer. Leave the general client
+    // instruments on their configured provider, including the Java agent fallback when openTelemetry is null.
+    public OpenTelemetry authAndTlsTelemetry() {
+        OpenTelemetry telemetry = openTelemetry != null ? openTelemetry : OpenTelemetry.noop();
+        return brokerMetrics == null ? telemetry : new WithBrokerMetrics(telemetry, brokerMetrics);
+    }
+
     @Schema(
             name = "tracingEnabled",
             description = "Whether to enable OpenTelemetry distributed tracing. When enabled, "
@@ -568,6 +581,11 @@ public class ClientConfigurationData implements Serializable, Cloneable {
 
     public void setAuthentication(Authentication authentication) {
         this.authentication = authentication;
+    }
+
+    public void setConcurrentLookupRequest(int concurrentLookupRequest) {
+        checkArgument(concurrentLookupRequest > 0, "maxConcurrentLookupRequests needs to be > 0");
+        this.concurrentLookupRequest = concurrentLookupRequest;
     }
 
     public boolean isUseTls() {

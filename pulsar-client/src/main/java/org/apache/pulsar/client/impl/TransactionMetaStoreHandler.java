@@ -245,8 +245,10 @@ public class TransactionMetaStoreHandler extends HandlerState
                                 .log("Transaction coordinator client connect fail! tcId");
                         if (getState() == State.Closing || getState() == State.Closed
                                 || e.getCause() instanceof PulsarClientException.NotAllowedException) {
+                            // Don't close a pooled connection shared with producers and consumers; this only
+                            // closes it when pooling is disabled and the connection belongs to this handler.
+                            client.getCnxPool().releaseConnection(cnx);
                             setState(State.Closed);
-                            cnx.channel().close();
                             connectFuture.completeExceptionally(e.getCause());
                             future.complete(null);
                         } else {
@@ -275,7 +277,7 @@ public class TransactionMetaStoreHandler extends HandlerState
             return true;
         } else {
             State state = getState();
-            cnx.channel().close();
+            client.getCnxPool().releaseConnection(cnx);
             connectFuture.completeExceptionally(
                     new IllegalStateException("Failed to change the state from " + state + " to Ready"));
             return false;
@@ -901,10 +903,12 @@ public class TransactionMetaStoreHandler extends HandlerState
         this.useProxy = newUseProxy;
         ClientCnx current = cnx();
         if (current != null) {
-            // Drop the current connection; connectionClosed re-grabs against the new leader. That
-            // reconnect uses the connection handler's proxy mode, so update it first.
+            // Drop only this handler's registration on the connection, which is pooled and shared with
+            // producers and consumers, and re-grab against the new leader. That reconnect uses the
+            // connection handler's proxy mode, so update it first.
             connectionHandler.setUseProxy(newUseProxy);
-            current.channel().close();
+            current.removeTransactionMetaStoreHandler(transactionCoordinatorId, this);
+            connectionClosed(current);
         } else {
             connectionHandler.grabCnx(newLeaderUri, newUseProxy);
         }
