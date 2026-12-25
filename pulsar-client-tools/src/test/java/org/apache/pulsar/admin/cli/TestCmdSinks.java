@@ -833,6 +833,22 @@ public class TestCmdSinks {
     }
 
     @Test
+    public void testUpdateSendsOnlyTheGivenResources() throws Exception {
+        updateSink.name = "my-sink";
+        updateSink.ram = RAM;
+
+        updateSink.processArguments();
+        updateSink.runCmd();
+
+        verify(sink).updateSink(eq(SinkConfig.builder()
+                .tenant(PUBLIC_TENANT)
+                .namespace(DEFAULT_NAMESPACE)
+                .name(updateSink.name)
+                .resources(new Resources(null, RAM, null))
+                .build()), eq(null), eq(new UpdateOptionsImpl()));
+    }
+
+    @Test
     public void testParseConfigs() throws Exception {
         SinkConfig testSinkConfig = getSinkConfig();
         Map<String, Object> config = testSinkConfig.getConfigs();

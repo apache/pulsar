@@ -615,6 +615,17 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        SinkConfig sinkConfig = createSinkConfig();
+        sinkConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        SinkConfig newSinkConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-sink\","
+                        + "\"resources\":{\"ram\":8192}}", SinkConfig.class);
+        SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(sinkConfig, newSinkConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(1.0, 8192L, 4096L));
+    }
+
+    @Test
     public void testMergeDifferentTimeout() {
         SinkConfig sinkConfig = createSinkConfig();
         SinkConfig newSinkConfig = createUpdatedSinkConfig("timeoutMs", 102L);
