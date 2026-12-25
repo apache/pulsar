@@ -1145,9 +1145,7 @@ public class Namespaces extends NamespacesBase {
                                       @PathParam("tenant") String tenant,
                                       @PathParam("namespace") String namespace) {
         validateNamespaceName(tenant, namespace);
-        validatePoliciesReadOnlyAccessAsync()
-                .thenCompose(__ -> validateNamespaceOperationAsync(NamespaceName.get(tenant, namespace),
-                        NamespaceOperation.GET_BUNDLE))
+        validateNamespaceOperationAsync(NamespaceName.get(tenant, namespace), NamespaceOperation.GET_BUNDLE)
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.bundles))
                 .exceptionally(ex -> {

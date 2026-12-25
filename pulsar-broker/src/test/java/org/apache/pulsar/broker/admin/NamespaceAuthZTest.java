@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -55,6 +56,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -460,6 +462,30 @@ public class NamespaceAuthZTest extends MockedPulsarStandalone {
         }
 
         superUserAdmin.topics().delete(topic, true);
+    }
+
+    @Test
+    public void testGetBundlesWhenPoliciesAreReadOnly() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("public/readonly");
+        @Cleanup PulsarAdmin nobody = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(NOBODY_TOKEN))
+                .build();
+        superUserAdmin.namespaces().createNamespace(namespace, 4);
+        var store = getPulsarService().getConfigurationMetadataStore();
+        store.put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0], Optional.empty()).join();
+        try {
+            BundlesData expected = superUserAdmin.namespaces().getPolicies(namespace).bundles;
+            assertEquals(tenantManagerAdmin.namespaces().getBundles(namespace), expected);
+            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                    () -> nobody.namespaces().getBundles(namespace));
+            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                    () -> superUserAdmin.namespaces().splitNamespaceBundle(namespace,
+                            Policies.BundleType.LARGEST.toString(), false, null));
+        } finally {
+            store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+            deleteNamespaceWithRetry(namespace, true, superUserAdmin);
+        }
     }
 
     @Test
