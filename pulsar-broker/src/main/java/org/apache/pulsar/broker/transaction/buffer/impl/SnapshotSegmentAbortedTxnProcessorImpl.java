@@ -22,8 +22,10 @@ import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -58,8 +60,10 @@ import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TransactionBuffer
 import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TxnIDData;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.JavaStringHash;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.util.MathUtils;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
@@ -286,7 +290,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         if (isClosed()) {
             return;
         }
-        final var managedLedger = openReadOnlyManagedLedger(topicName);
+        // The segments topic is partitioned when topics are auto-created as partitioned.
+        final int partitions = wait(topic.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName),
+                "get partitioned metadata of " + topicName).partitions;
+        final Map<TopicName, ReadOnlyManagedLedger> managedLedgers = new HashMap<>();
         try {
             boolean hasInvalidIndex = false;
             for (var index : indexes.getIndexList()) {
@@ -295,6 +302,12 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 }
                 final var position = PositionFactory.create(index.getSegmentLedgerID(), index.getSegmentEntryID());
                 final var abortedPosition = PositionFactory.create(index.abortedMarkLedgerID, index.abortedMarkEntryID);
+                final var segmentTopicName = getSegmentTopicName(topicName, partitions, index.getSequenceID());
+                var managedLedger = managedLedgers.get(segmentTopicName);
+                if (managedLedger == null) {
+                    managedLedger = openReadOnlyManagedLedger(segmentTopicName);
+                    managedLedgers.put(segmentTopicName, managedLedger);
+                }
                 try {
                     final var entry = readEntry(managedLedger, position);
                     try {
@@ -326,8 +339,20 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                                 () -> persistentWorker.updateSnapshotIndex(indexes.getSnapshot())));
             }
         } finally {
-            closeReadOnlyManagedLedger(topicName, managedLedger);
+            managedLedgers.forEach(this::closeReadOnlyManagedLedger);
         }
+    }
+
+    /**
+     * Get the topic that stores a snapshot segment. The segment index doesn't tell the partition of the segment, but
+     * the producer of a partitioned segments topic selects it by the hash of the segment's key.
+     */
+    private TopicName getSegmentTopicName(TopicName topicName, int partitions, long sequenceId) {
+        if (partitions == 0) {
+            return topicName;
+        }
+        final int hash = JavaStringHash.getInstance().makeHash(buildKey(sequenceId));
+        return topicName.getPartition(MathUtils.signSafeMod(hash, partitions));
     }
 
     private ReadOnlyManagedLedger openReadOnlyManagedLedger(TopicName topicName) throws Exception {
@@ -392,13 +417,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         }
         final var pulsar = topic.getBrokerService().getPulsar();
         final var topicName = TopicName.get(topic.getName());
-        final var topics = wait(pulsar.getPulsarResources().getTopicResources().listPersistentTopicsAsync(
-                NamespaceName.get(topicName.getNamespace())), "list persistent topics");
-        if (isClosed()) {
-            return null;
-        }
-        if (!topics.contains(TopicDomain.persistent + "://" + topicName.getNamespace() + "/"
-                + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT)) {
+        final boolean exists = wait(NamespaceEventsSystemTopicFactory.checkSystemTopicExists(
+                topicName.getNamespaceObject(), EventType.TRANSACTION_BUFFER_SNAPSHOT, pulsar),
+                "check whether the snapshot topic exists");
+        if (isClosed() || !exists) {
             return null;
         }
         final var snapshot = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
