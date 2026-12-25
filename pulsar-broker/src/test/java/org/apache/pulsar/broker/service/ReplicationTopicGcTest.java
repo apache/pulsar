@@ -21,13 +21,17 @@ package org.apache.pulsar.broker.service;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import com.google.common.collect.Sets;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.GeoPersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Message;
@@ -80,8 +84,10 @@ public class ReplicationTopicGcTest extends OneWayReplicatorTestBase {
         // in turn, and a topic is used within milliseconds of its creation.
         config.setBrokerDeleteInactiveTopicsFrequencySeconds(1);
         config.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(2);
-        config.setReplicationPolicyCheckDurationSeconds(1);
         config.setBrokerReplicationInactiveThresholdSeconds(2);
+        // The periodic check also replaces terminated replicators. It must not run during the tests, otherwise they
+        // would pass even if a replicator only came back with the next check, by default up to 10 minutes later.
+        config.setReplicationPolicyCheckDurationSeconds(600);
     }
 
     @Test(dataProvider = "topicTypes")
@@ -198,5 +204,72 @@ public class ReplicationTopicGcTest extends OneWayReplicatorTestBase {
         } else {
             admin2.topics().deletePartitionedTopic(topicName);
         }
+    }
+
+    /**
+     * The GC can't delete a non-persistent topic while the replicator of the remote cluster is connected to it. The
+     * topic must still replicate the messages of a producer that connects later.
+     */
+    @Test
+    public void testNonPersistentTopicReplicatesAfterRefusedGc() throws Exception {
+        final String topicName = newTwoWayReplicatedNonPersistentTopicName();
+        // The clients of the remote cluster keep its topic and its replicator alive.
+        @Cleanup
+        Producer<String> producer2 = client2.newProducer(Schema.STRING).topic(topicName).create();
+        @Cleanup
+        org.apache.pulsar.client.api.Consumer<String> consumer2 =
+                client2.newConsumer(Schema.STRING).topic(topicName).subscriptionName("s1").subscribe();
+        Producer<String> producer1 = client1.newProducer(Schema.STRING).topic(topicName).create();
+        waitTwoWayReplicationStarted(topicName);
+        NonPersistentTopic topic1 = (NonPersistentTopic) broker1.getTopicReference(topicName).get();
+        Replicator replicator1 = topic1.getReplicators().get(cluster2);
+
+        // Without a local client, the GC stops the replicator and tries to delete the topic.
+        producer1.close();
+        Awaitility.await().untilAsserted(() -> assertTrue(replicator1.isTerminated()));
+
+        @Cleanup
+        Producer<String> newProducer1 = client1.newProducer(Schema.STRING).topic(topicName).create();
+        assertSame(broker1.getTopicReference(topicName).get(), topic1, "The topic should not have been deleted");
+        Awaitility.await().untilAsserted(() -> assertTrue(topic1.getReplicators().get(cluster2).isConnected(),
+                "The replicator should be connected again"));
+        newProducer1.send("msg-1");
+        Message<String> msg = consumer2.receive(10, TimeUnit.SECONDS);
+        assertNotNull(msg);
+        assertEquals(msg.getValue(), "msg-1");
+    }
+
+    /**
+     * The replicators of two clusters must not keep each other's topic alive once no client uses it.
+     */
+    @Test
+    public void testNonPersistentTopicGC() throws Exception {
+        final String topicName = newTwoWayReplicatedNonPersistentTopicName();
+        Producer<String> producer1 = client1.newProducer(Schema.STRING).topic(topicName).create();
+        Producer<String> producer2 = client2.newProducer(Schema.STRING).topic(topicName).create();
+        waitTwoWayReplicationStarted(topicName);
+
+        producer1.close();
+        producer2.close();
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertTrue(broker1.getTopicReference(topicName).isEmpty(), "The topic should be deleted in " + cluster1);
+            assertTrue(broker2.getTopicReference(topicName).isEmpty(), "The topic should be deleted in " + cluster2);
+        });
+    }
+
+    private String newTwoWayReplicatedNonPersistentTopicName() throws Exception {
+        final String namespace = BrokerTestUtil.newUniqueName(defaultTenant + "/two-way");
+        admin1.namespaces().createNamespace(namespace, Sets.newHashSet(cluster1, cluster2));
+        if (!usingGlobalZK) {
+            admin2.namespaces().createNamespace(namespace, Sets.newHashSet(cluster1, cluster2));
+        }
+        return BrokerTestUtil.newUniqueName("non-persistent://" + namespace + "/tp_");
+    }
+
+    private void waitTwoWayReplicationStarted(String topicName) {
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(broker1.getTopicReference(topicName).get().getReplicators().get(cluster2).isConnected());
+            assertTrue(broker2.getTopicReference(topicName).get().getReplicators().get(cluster1).isConnected());
+        });
     }
 }
