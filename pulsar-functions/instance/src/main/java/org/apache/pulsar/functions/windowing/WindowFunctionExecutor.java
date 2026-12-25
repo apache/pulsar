@@ -24,10 +24,13 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import net.jodah.typetools.TypeResolver;
+import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.Context;
@@ -227,8 +230,7 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
 
         X output = null;
         try {
-            output = this.process(
-                    new WindowImpl<>(tuples, newTuples, expiredTuples, getWindowStartTs(referenceTime), referenceTime),
+            output = this.process(newWindow(tuples, newTuples, expiredTuples, referenceTime),
                     new WindowContextImpl(context));
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -239,8 +241,10 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
                     for (Record<T> record : tuples) {
                         if (ex == null) {
                             record.ack();
-                        } else {
+                        } else if (!isEventTime()) {
                             // The context has already logged the error. Fail the record so that it is redelivered.
+                            // With event time, the watermark has passed the record, so a redelivered copy would be
+                            // handled as late data instead of being processed again.
                             record.fail();
                         }
                     }
@@ -254,6 +258,31 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
                 }
             }
         }
+    }
+
+    /**
+     * Creates the window for the function. A message that is redelivered while the window still holds an earlier
+     * delivery of it is tracked more than once, but the function must process it only once.
+     */
+    private Window<Record<T>> newWindow(List<Record<T>> tuples, List<Record<T>> newTuples,
+                                        List<Record<T>> expiredTuples, Long referenceTime) {
+        // Messages that were in the previous window too. A redelivered copy of one is not new, and an earlier
+        // delivery of one that left the window is not expired.
+        Set<Record<T>> newRecords = new HashSet<>(newTuples);
+        Set<MessageId> retained = tuples.stream()
+                .filter(record -> !newRecords.contains(record))
+                .flatMap(record -> record.getMessage().stream())
+                .map(Message::getMessageId)
+                .collect(Collectors.toSet());
+        return new WindowImpl<>(distinctMessages(tuples, Set.of()), distinctMessages(newTuples, retained),
+                distinctMessages(expiredTuples, retained), getWindowStartTs(referenceTime), referenceTime);
+    }
+
+    private static <T> List<Record<T>> distinctMessages(List<Record<T>> records, Set<MessageId> excluded) {
+        Set<MessageId> seen = new HashSet<>(excluded);
+        return records.stream()
+                .filter(record -> record.getMessage().map(Message::getMessageId).map(seen::add).orElse(true))
+                .collect(Collectors.toList());
     }
 
     private Long getWindowStartTs(Long endTs) {

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.windowing;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doNothing;
@@ -40,7 +41,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.functions.api.Context;
 import org.apache.pulsar.functions.api.Record;
@@ -57,11 +60,12 @@ public class WindowFunctionExecutorTest {
     private static class TestWindowFunctionExecutor extends WindowFunctionExecutor<Long, Long> {
 
         List<Window<Record<Long>>> windows = new ArrayList<>();
+        Long result;
 
         @Override
         public Long process(Window<Record<Long>> inputWindow, WindowContext context) throws Exception {
             windows.add(inputWindow);
-            return null;
+            return result;
         }
     }
 
@@ -205,6 +209,90 @@ public class WindowFunctionExecutorTest {
             verify(tuple.get(), never()).ack();
             verify(tuple.get(), times(1)).fail();
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testEventTimeMessagesAreNotFailedWhenPublishingResultFails() throws Exception {
+        windowConfig.setProcessingGuarantees(WindowConfig.ProcessingGuarantees.ATLEAST_ONCE);
+        doReturn(Optional.of(new Gson().fromJson(new Gson().toJson(windowConfig), Map.class))).when(context)
+                .getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY);
+        testWindowedPulsarFunction.result = 1L;
+        doReturn(CompletableFuture.failedFuture(new RuntimeException("publish failed")))
+                .when(context).publish(any(), any(), any());
+
+        List<Record<Long>> records = new ArrayList<>();
+        for (long ts : new long[]{603, 605, 636}) {
+            records.add(processMessage(ts));
+        }
+        testWindowedPulsarFunction.waterMarkEventGenerator.run();
+
+        assertThat(testWindowedPulsarFunction.windows).as("windows").isNotEmpty();
+        verify(context, times(testWindowedPulsarFunction.windows.size())).publish(any(), any(), any());
+        for (Record<Long> record : records) {
+            verify(record, never()).ack();
+            verify(record, never()).fail();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testMessageRedeliveredIntoSameWindowIsProcessedOnce() throws Exception {
+        WindowConfig config = new WindowConfig();
+        config.setProcessingGuarantees(WindowConfig.ProcessingGuarantees.ATLEAST_ONCE);
+        config.setWindowLengthCount(4);
+        config.setSlidingIntervalCount(2);
+        config.setActualWindowFunctionClassName(TestFunction.class.getName());
+        doReturn(Optional.of(new Gson().fromJson(new Gson().toJson(config), Map.class))).when(context)
+                .getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY);
+        testWindowedPulsarFunction.result = 1L;
+        doReturn(CompletableFuture.failedFuture(new RuntimeException("publish failed")),
+                CompletableFuture.completedFuture(null)).when(context).publish(any(), any(), any());
+
+        List<Record<Long>> firstDelivery = List.of(processMessage(1), processMessage(2));
+        for (Record<Long> record : firstDelivery) {
+            verify(record, times(1)).fail();
+        }
+
+        // The window still holds the first delivery of both messages.
+        List<Record<Long>> redelivery = List.of(processMessage(1), processMessage(2));
+        assertWindow(1, List.of(1L, 2L), List.of(), List.of());
+        for (int i = 0; i < 2; i++) {
+            verify(firstDelivery.get(i), times(1)).ack();
+            verify(redelivery.get(i), times(1)).ack();
+        }
+
+        // The first delivery leaves the window, but the redelivered copies are still in it.
+        processMessage(3);
+        processMessage(4);
+        assertWindow(2, List.of(1L, 2L, 3L, 4L), List.of(3L, 4L), List.of());
+
+        processMessage(5);
+        processMessage(6);
+        assertWindow(3, List.of(3L, 4L, 5L, 6L), List.of(5L, 6L), List.of(1L, 2L));
+    }
+
+    private void assertWindow(int index, List<Long> messages, List<Long> newMessages, List<Long> expiredMessages) {
+        assertThat(testWindowedPulsarFunction.windows).as("windows").hasSize(index + 1);
+        Window<Record<Long>> window = testWindowedPulsarFunction.windows.get(index);
+        assertThat(window.get()).as("messages").extracting(Record::getValue).isEqualTo(messages);
+        assertThat(window.getNew()).as("new messages").extracting(Record::getValue).isEqualTo(newMessages);
+        assertThat(window.getExpired()).as("expired messages").extracting(Record::getValue)
+                .isEqualTo(expiredMessages);
+    }
+
+    /** Delivers a message to the function. The value is also the entry id of the message. */
+    @SuppressWarnings("unchecked")
+    private Record<Long> processMessage(long value) throws Exception {
+        Message<Long> message = mock(Message.class);
+        doReturn(new MessageIdImpl(1, value, -1)).when(message).getMessageId();
+        Record<Long> record = mock(Record.class);
+        doReturn(Optional.of(message)).when(record).getMessage();
+        doReturn(Optional.of("test-source-topic")).when(record).getTopicName();
+        doReturn(value).when(record).getValue();
+        doReturn(record).when(context).getCurrentRecord();
+        testWindowedPulsarFunction.process(value, context);
+        return record;
     }
 
     @Test(expectedExceptions = RuntimeException.class)
