@@ -3889,6 +3889,15 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int replicationProducerQueueSize = 1000;
     @FieldContext(
         category = CATEGORY_REPLICATION,
+        doc = "Allow incoming geo-replication producers to publish alongside a local exclusive producer. "
+                + "When enabled, replicated messages can interleave with local messages. "
+                + "Requires a broker restart. "
+                + "Shared producers whose names start with \"<replicatorPrefix>.\" (default: \"pulsar.repl.\") "
+                + "are treated as replication producers. Reserve this prefix for geo-replication."
+    )
+    private boolean allowReplicatorsWithExclusiveProducers = false;
+    @FieldContext(
+        category = CATEGORY_REPLICATION,
         minValue = 1,
         doc = "Maximum read-processing steps per persistent replicator before yielding to the broker executor. "
                 + "A step initiates a read, processes a completed batch, or handles cancellation or rewind; "
