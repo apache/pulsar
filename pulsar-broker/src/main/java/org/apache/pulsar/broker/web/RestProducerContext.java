@@ -23,7 +23,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.apache.pulsar.broker.namespace.NamespaceBundleOwnershipListener;
 import org.apache.pulsar.broker.service.TopicEventsListener;
+import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
 
 /**
@@ -38,10 +40,9 @@ import org.apache.pulsar.common.naming.TopicName;
  * {@link TopicEvent#LOAD} listener notification.
  *
  * <p>Ownership is tracked as a map from partitioned-topic name to the set of partition indexes owned locally.
- * Entries are removed when a topic is unloaded: this class implements {@link TopicEventsListener} and reacts to
- * {@link TopicEvent#UNLOAD} events.
+ * Entries are removed when the topic or its namespace bundle is unloaded.
  */
-public class RestProducerContext implements TopicEventsListener {
+public class RestProducerContext implements TopicEventsListener, NamespaceBundleOwnershipListener {
     private final Map<String, Set<Integer>> owningTopics = new ConcurrentHashMap<>();
 
     public boolean isTopicOwned(String topic) {
@@ -52,8 +53,36 @@ public class RestProducerContext implements TopicEventsListener {
     public void handleEvent(String topicName, TopicEvent event, EventStage stage, Throwable t) {
         // remove topic from owning topics when it's unloaded
         if (event == TopicEvent.UNLOAD && stage == EventStage.SUCCESS) {
-            addOrRemoveTopic(topicName, true);
+            removeTopic(topicName);
         }
+    }
+
+    @Override
+    public boolean test(NamespaceBundle bundle) {
+        return true;
+    }
+
+    @Override
+    public void onLoad(NamespaceBundle bundle) {
+        // Only REST lookups populate the cache.
+    }
+
+    @Override
+    public void unLoad(NamespaceBundle bundle) {
+        // Partitions discovered by lookup but never loaded do not receive a topic UNLOAD event.
+        owningTopics.forEach((name, ignored) -> {
+            TopicName topic = TopicName.get(name);
+            if (topic.getNamespaceObject().equals(bundle.getNamespaceObject())) {
+                owningTopics.computeIfPresent(name, (key, partitions) -> {
+                    partitions.removeIf(index -> bundle.includes(topic.getPartition(index)));
+                    return partitions.isEmpty() ? null : partitions;
+                });
+            }
+        });
+    }
+
+    public void removeTopic(String topicName) {
+        addOrRemoveTopic(topicName, true);
     }
 
     public void addTopic(String topicName) {

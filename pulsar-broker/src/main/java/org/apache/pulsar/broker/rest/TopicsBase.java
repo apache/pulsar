@@ -466,12 +466,21 @@ public class TopicsBase extends PersistentTopicsBase {
 
         // Register the topic eagerly when this broker is the owner so that subsequent steps see it
         // in RestProducerContext without racing the asynchronous TopicEvent.LOAD listener notification.
-        return lookupFuture.thenApply(optResult -> {
+        return lookupFuture.thenCompose(optResult -> {
             if (optResult.isPresent()
                     && pulsar().getBrokerId().equals(optResult.get().getLookupData().getBrokerId())) {
-                restProducerContext().addTopic(partitionedTopicName.toString());
+                String name = partitionedTopicName.toString();
+                restProducerContext().addTopic(name);
+                // An unload may have already run while the lookup was in flight. Check after insertion
+                // so that a subsequent unload can always evict the entry.
+                return pulsar().getNamespaceService().isServiceUnitOwnedAsync(partitionedTopicName)
+                        .whenComplete((owned, error) -> {
+                            if (error != null || !owned) {
+                                restProducerContext().removeTopic(name);
+                            }
+                        }).thenApply(owned -> owned ? optResult : Optional.empty());
             }
-            return optResult;
+            return CompletableFuture.completedFuture(optResult);
         });
     }
 
