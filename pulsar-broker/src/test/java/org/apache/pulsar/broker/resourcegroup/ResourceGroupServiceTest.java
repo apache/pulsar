@@ -406,6 +406,15 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
             java.util.concurrent.ScheduledFuture<?> oldAgg = rgs.getAggregateLocalUsagePeriodicTask();
             java.util.concurrent.ScheduledFuture<?> oldCalc = rgs.getCalculateQuotaPeriodicTask();
 
+            // An invalid interval already in the metadata store must not cancel either task.
+            this.conf.setResourceUsageTransportPublishIntervalInSecs(0);
+            rgs.aggregateResourceGroupLocalUsages();
+            rgs.calculateQuotaForAllResourceGroups();
+            Assert.assertSame(rgs.getAggregateLocalUsagePeriodicTask(), oldAgg);
+            Assert.assertSame(rgs.getCalculateQuotaPeriodicTask(), oldCalc);
+            Assert.assertFalse(oldAgg.isDone());
+            Assert.assertFalse(oldCalc.isDone());
+
             // Change publish interval dynamically
             int newPeriod = oldInterval + 1;
             this.conf.setResourceUsageTransportPublishIntervalInSecs(newPeriod);
@@ -504,7 +513,10 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
     public void testStartOnTenantAttachment() throws Exception {
         final String rg = "rg-tenant-only";
         final String tenant = "t-attach";
+        final int oldInterval = conf.getResourceUsageTransportPublishIntervalInSecs();
 
+        // A stored override may already be invalid when the service starts.
+        conf.setResourceUsageTransportPublishIntervalInSecs(-1);
         try (ResourceGroupService rgs = createResourceGroupService()) {
             rgs.resourceGroupCreate(rg, new org.apache.pulsar.common.policies.data.ResourceGroup());
             rgs.registerTenant(rg, tenant);
@@ -527,6 +539,8 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
 
             rgs.resourceGroupDelete(rg);
             Assert.assertEquals(rgs.getNumResourceGroups(), 0, "Resource group should be deleted.");
+        } finally {
+            conf.setResourceUsageTransportPublishIntervalInSecs(oldInterval);
         }
     }
 
