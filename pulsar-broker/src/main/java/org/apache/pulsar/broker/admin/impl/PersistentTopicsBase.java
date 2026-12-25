@@ -1417,7 +1417,15 @@ public class PersistentTopicsBase extends AdminResource {
                                         }
                                     });
                                 }).thenAccept(unused3 -> resumeAsyncResponse(asyncResponse,
-                                                subscriptions, subscriptionFutures));
+                                                subscriptions, subscriptionFutures))
+                                .exceptionally(ex -> {
+                                    // If the exception is not redirect exception we need to log it.
+                                    if (isNot307And4xxException(ex)) {
+                                        log.error("Failed to get list of subscriptions for {}", topicName, ex);
+                                    }
+                                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                                    return null;
+                                });
                             } else {
                                 for (int i = 0; i < partitionMetadata.partitions; i++) {
                                     CompletableFuture<List<String>> subscriptionsAsync = pulsar()
