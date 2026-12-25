@@ -1191,7 +1191,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.RESET_CURSOR, subscription)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.seekSubscription(tn, subscription, timestampMs)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1236,7 +1236,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.SKIP, subscription)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.clearBacklog(tn, subscription)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1282,7 +1282,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateSegmentLayoutOperationAsync(tn)
-                .thenCompose(__ -> onControllerLeader(tn, svc -> svc.splitSegment(tn, segmentId)))
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn, svc -> svc.splitSegment(tn, segmentId)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
                             .attr("segmentId", segmentId).attr("topic", tn)
@@ -1329,7 +1329,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateSegmentLayoutOperationAsync(tn)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.rebucketSegment(tn, segmentId, bucketCount)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1387,7 +1387,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateSegmentLayoutOperationAsync(tn)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.mergeSegments(tn, segmentId1, segmentId2)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1443,6 +1443,21 @@ public class ScalableTopics extends AdminResource {
             Function<ScalableTopicService, CompletableFuture<T>> op) {
         return withScalableTopicService(svc -> redirectToControllerLeaderIfNeeded(tn)
                 .thenCompose(__ -> op.apply(svc)));
+    }
+
+    private <T> CompletableFuture<T> onExistingTopicControllerLeader(TopicName tn,
+            Function<ScalableTopicService, CompletableFuture<T>> op) {
+        return onControllerLeader(tn, svc -> resources().getScalableTopicMetadataAsync(tn)
+                // A topic may have just been created through another broker.
+                .thenCompose(metadata -> metadata.isPresent() ? CompletableFuture.completedFuture(metadata)
+                        : resources().getScalableTopicMetadataAsync(tn, true))
+                .thenCompose(metadata -> {
+                    if (metadata.isEmpty()) {
+                        return FutureUtil.failedFuture(new RestException(Response.Status.NOT_FOUND,
+                                "Scalable topic not found: " + tn));
+                    }
+                    return op.apply(svc);
+                }));
     }
 
     /**
