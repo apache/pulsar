@@ -25,7 +25,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Getter;
+import lombok.Setter;
+import lombok.ToString;
 import org.apache.pulsar.common.policies.data.SubscriptionStats;
 
 /**
@@ -64,6 +68,11 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
 
     /** Get the publish time of the earliest message in the backlog. */
     public long earliestMsgPublishTimeInBacklog;
+
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    @ToString.Exclude
+    private transient boolean hasAddedPartition;
 
     /**
      * Age of oldest unacknowledged message for this subscription, in seconds.
@@ -231,6 +240,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         nonContiguousDeletedMessagesRanges = 0;
         nonContiguousDeletedMessagesRangesSerializedSize = 0;
         earliestMsgPublishTimeInBacklog = 0L;
+        hasAddedPartition = false;
         oldestBacklogMessageAgeSeconds = -1;
         delayedMessageIndexSizeInBytes = 0;
         subscriptionProperties.clear();
@@ -287,17 +297,9 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         this.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
         this.nonContiguousDeletedMessagesRanges += stats.nonContiguousDeletedMessagesRanges;
         this.nonContiguousDeletedMessagesRangesSerializedSize += stats.nonContiguousDeletedMessagesRangesSerializedSize;
-        if (this.earliestMsgPublishTimeInBacklog != 0 && stats.earliestMsgPublishTimeInBacklog != 0) {
-            this.earliestMsgPublishTimeInBacklog = Math.min(
-                    this.earliestMsgPublishTimeInBacklog,
-                    stats.earliestMsgPublishTimeInBacklog
-            );
-        } else {
-            this.earliestMsgPublishTimeInBacklog = Math.max(
-                    this.earliestMsgPublishTimeInBacklog,
-                    stats.earliestMsgPublishTimeInBacklog
-            );
-        }
+        this.earliestMsgPublishTimeInBacklog = mergeEarliestBacklogTime(
+                this.earliestMsgPublishTimeInBacklog, stats.earliestMsgPublishTimeInBacklog, !hasAddedPartition);
+        hasAddedPartition = true;
         this.oldestBacklogMessageAgeSeconds = Math.max(
                 this.oldestBacklogMessageAgeSeconds, stats.oldestBacklogMessageAgeSeconds);
         this.delayedMessageIndexSizeInBytes += stats.delayedMessageIndexSizeInBytes;
@@ -321,5 +323,13 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         });
 
         return this;
+    }
+
+    static long mergeEarliestBacklogTime(long current, long next, boolean firstPartition) {
+        // The initial zero is not a reported value. An actual zero (unknown) takes precedence over -1 (empty).
+        if (firstPartition && current == 0) {
+            return next;
+        }
+        return current > 0 && next > 0 ? Math.min(current, next) : Math.max(current, next);
     }
 }
