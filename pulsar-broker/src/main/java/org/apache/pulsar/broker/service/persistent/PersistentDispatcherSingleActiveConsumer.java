@@ -40,6 +40,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -78,6 +79,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+    private Position cursorResetPosition;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -162,6 +164,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
             havePendingRead = false;
         }
+    }
+
+    @Override
+    public synchronized void cursorIsReset(Position position) {
+        // Adding the next consumer initializes the read state when the dispatcher is empty.
+        cursorResetPosition = consumers.isEmpty() ? null : position;
     }
 
     synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
@@ -436,6 +444,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 if (-1 == messagesToRead || bytesToRead == -1) {
                     // Skip read as topic/dispatcher has exceed the dispatch rate.
                     return;
+                }
+
+                if (cursorResetPosition != null) {
+                    // Apply the reset after any earlier read has finished. An explicit position at the start of
+                    // the first retained ledger can have the same mark-delete position as an earliest reset.
+                    isFirstRead = PositionFactory.EARLIEST.equals(cursorResetPosition);
+                    originalLedgerReadPosition = null;
+                    cursorResetPosition = null;
                 }
 
                 // Schedule read
