@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.worker.rest.api.v3;
 
 import static org.apache.pulsar.client.api.SubscriptionInitialPosition.Latest;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -522,6 +523,46 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updated.getSource().getSubscriptionPosition()).isEqualTo(SubscriptionPosition.LATEST);
         assertThat(updated.getSink().isForwardSourceMessageProperty()).isFalse();
         assertThat(updated.getParallelism()).isEqualTo(PARALLELISM + 1);
+    }
+
+    @DataProvider
+    public Object[][] updatedParallelism() {
+        return new Object[][] {{null}, {PARALLELISM + 1}};
+    }
+
+    @Test(dataProvider = "updatedParallelism")
+    public void testUpdatePythonFunctionStoresChangedTypeClassNames(Integer parallelism) {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.setRuntime(FunctionDetails.Runtime.PYTHON);
+        existing.getSource().setTypeClassName("old.Input");
+        existing.getSink().setTypeClassName("old.Output");
+        FunctionConfig update = new FunctionConfig();
+        update.setInputTypeClassName("new.Input");
+        update.setOutputTypeClassName("new.Output");
+        update.setParallelism(parallelism);
+
+        FunctionDetails updated = updateAndGetDetails(update);
+        assertThat(updated.getSource().getTypeClassName()).isEqualTo("new.Input");
+        assertThat(updated.getSink().getTypeClassName()).isEqualTo("new.Output");
+    }
+
+    @Test
+    public void testUpdateJavaFunctionKeepsTypeClassNamesOfPackage() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setTypeClassName(String.class.getName());
+        existing.getSink().setTypeClassName(String.class.getName());
+        FunctionConfig update = new FunctionConfig();
+        update.setInputTypeClassName("new.Input");
+        update.setOutputTypeClassName("new.Output");
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        assertThatThrownBy(() -> updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null))
+                .isInstanceOf(RestException.class)
+                .hasMessage("Update contains no change");
+
+        update.setParallelism(PARALLELISM + 1);
+        FunctionDetails updated = updateAndGetDetails(update);
+        assertThat(updated.getSource().getTypeClassName()).isEqualTo(String.class.getName());
+        assertThat(updated.getSink().getTypeClassName()).isEqualTo(String.class.getName());
     }
 
     private SourceSpec updateAndGetSource(FunctionConfig update) {
