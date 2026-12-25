@@ -672,12 +672,6 @@ public class FunctionConfigUtilsTest {
                 // a new sliding interval replaces the one of the other type
                 {createDurationWindowConfig(1000L, null).setSlidingIntervalCount(5),
                         createDurationWindowConfig(null, 200L), createDurationWindowConfig(1000L, 200L)},
-                {createCountWindowConfig(10, 5), createDurationWindowConfig(null, 1000L),
-                        createCountWindowConfig(10, null).setSlidingIntervalDurationMs(1000L)},
-                // a count window that slides by time keeps its sliding interval
-                {createCountWindowConfig(10, null).setSlidingIntervalDurationMs(1000L),
-                        createCountWindowConfig(20, null),
-                        createCountWindowConfig(20, null).setSlidingIntervalDurationMs(1000L)},
                 // a sliding interval larger than the length is kept when it was already larger, or not in use
                 {createCountWindowConfig(3, 5), createCountWindowConfig(4, null), createCountWindowConfig(4, 5)},
                 {createDurationWindowConfig(1000L, 500L).setSlidingIntervalCount(5),
@@ -750,6 +744,15 @@ public class FunctionConfigUtilsTest {
         assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existingConfig, createWindowConfigUpdate(update)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Please set the sliding interval too");
+    }
+
+    @Test
+    public void testMergeSlidingIntervalDurationIntoCountWindow() {
+        FunctionConfig existingConfig = registerWindowFunction(createCountWindowConfig(10, 5));
+        assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existingConfig,
+                createWindowConfigUpdate(createDurationWindowConfig(null, 1000L))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Please set the sliding interval count");
     }
 
     /**

@@ -87,9 +87,7 @@ public class WindowConfigUtils {
             windowConfig.setSlidingIntervalDurationMs(windowConfig.getWindowLengthDurationMs());
         }
 
-        // The function uses the count interval when both are set, so it must not hide a given duration interval.
-        if (windowConfig.getWindowLengthCount() != null && windowConfig.getSlidingIntervalCount() == null
-                && windowConfig.getSlidingIntervalDurationMs() == null) {
+        if (windowConfig.getWindowLengthCount() != null && windowConfig.getSlidingIntervalCount() == null) {
             windowConfig.setSlidingIntervalCount(windowConfig.getWindowLengthCount());
         }
 
@@ -131,6 +129,12 @@ public class WindowConfigUtils {
 
         boolean sameType = (merged.getWindowLengthCount() == null) == (existing.getWindowLengthCount() == null);
         if (newInterval) {
+            // A count window ignores a duration interval, so it would silently become a tumbling window.
+            if (!newLength && merged.getWindowLengthCount() != null && update.getSlidingIntervalCount() == null) {
+                throw new IllegalArgumentException("The registered window length is a count ["
+                        + merged.getWindowLengthCount() + "], so the function would ignore the sliding interval "
+                        + "duration. Please set the sliding interval count, or set the window length duration too.");
+            }
             merged.setSlidingIntervalCount(update.getSlidingIntervalCount());
             merged.setSlidingIntervalDurationMs(update.getSlidingIntervalDurationMs());
         } else if (sameType) {
