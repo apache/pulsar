@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.windowing;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doNothing;
@@ -31,6 +32,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.fail;
 import static org.testng.internal.junit.ArrayAsserts.assertArrayEquals;
 import com.google.gson.Gson;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -38,12 +40,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.functions.api.Context;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
+import org.apache.pulsar.functions.utils.WindowConfigUtils;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -55,7 +60,7 @@ public class WindowFunctionExecutorTest {
 
     private static class TestWindowFunctionExecutor extends WindowFunctionExecutor<Long, Long> {
 
-        List<Window<Record<Long>>> windows = new ArrayList<>();
+        List<Window<Record<Long>>> windows = new CopyOnWriteArrayList<>();
 
         @Override
         public Long process(Window<Record<Long>> inputWindow, WindowContext context) throws Exception {
@@ -129,6 +134,50 @@ public class WindowFunctionExecutorTest {
     @AfterMethod(alwaysRun = true)
     public void cleanUp() {
         testWindowedPulsarFunction.shutdown();
+    }
+
+    @Test
+    public void testTimeTriggerBeforeCountWindowIsFull() throws Exception {
+        windowConfig.setWindowLengthDurationMs(null).setWindowLengthCount(10)
+                .setTimestampExtractorClassName(null).setSlidingIntervalDurationMs(50L);
+        WindowConfigUtils.inferMissingArguments(windowConfig);
+        doReturn(Optional.of(windowConfig)).when(context).getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY);
+
+        testWindowedPulsarFunction.process(1L, context);
+        Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> testWindowedPulsarFunction.windows.size() >= 2);
+        testWindowedPulsarFunction.close();
+        assertThat(testWindowedPulsarFunction.windows.get(0).get()).hasSize(1);
+        assertThat(testWindowedPulsarFunction.windows.get(1).getNew()).isEmpty();
+        int count = testWindowedPulsarFunction.windows.size();
+        Awaitility.await().during(Duration.ofMillis(200)).atMost(Duration.ofSeconds(2))
+                .until(() -> testWindowedPulsarFunction.windows.size() == count);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testTimeTriggeredCountWindowAcknowledgesBurstOnce() throws Exception {
+        windowConfig.setWindowLengthDurationMs(null).setWindowLengthCount(2).setMaxLagMs(0L)
+                .setProcessingGuarantees(WindowConfig.ProcessingGuarantees.ATLEAST_ONCE);
+        WindowConfigUtils.inferMissingArguments(windowConfig);
+        doReturn(Optional.of(windowConfig)).when(context).getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY);
+
+        List<Record<?>> records = new ArrayList<>();
+        for (long ts : new long[]{607, 608, 609, 610, 620}) {
+            Record<?> record = mock(Record.class);
+            records.add(record);
+            doReturn(Optional.of("test-source-topic")).when(record).getTopicName();
+            doReturn(ts).when(record).getValue();
+            doReturn(record).when(context).getCurrentRecord();
+            testWindowedPulsarFunction.process(ts, context);
+        }
+        testWindowedPulsarFunction.waterMarkEventGenerator.run();
+
+        assertThat(testWindowedPulsarFunction.windows).hasSize(2);
+        assertThat(testWindowedPulsarFunction.windows.get(0).get()).extracting(Record::getValue)
+                .containsExactly(609L, 610L);
+        assertThat(testWindowedPulsarFunction.windows.get(1).get()).extracting(Record::getValue)
+                .containsExactly(610L, 620L);
+        records.forEach(record -> verify(record).ack());
     }
 
     @Test

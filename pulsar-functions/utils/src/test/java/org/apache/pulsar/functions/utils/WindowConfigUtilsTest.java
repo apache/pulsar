@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.utils;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.fail;
 import org.apache.pulsar.common.functions.WindowConfig;
 import org.testng.annotations.Test;
@@ -26,6 +27,22 @@ import org.testng.annotations.Test;
  * Unit test of {@link Exceptions}.
  */
 public class WindowConfigUtilsTest {
+
+    @Test
+    public void testInferCountWindowInterval() {
+        WindowConfig config = new WindowConfig().setWindowLengthCount(10).setSlidingIntervalDurationMs(1000L);
+        WindowConfigUtils.inferMissingArguments(config);
+        assertThat(config.getSlidingIntervalCount()).isNull();
+        assertThat(config.getSlidingIntervalDurationMs()).isEqualTo(1000L);
+
+        config.setSlidingIntervalDurationMs(null);
+        WindowConfigUtils.inferMissingArguments(config);
+        assertThat(config.getSlidingIntervalCount()).isEqualTo(10);
+
+        config.setSlidingIntervalCount(5).setSlidingIntervalDurationMs(1000L);
+        WindowConfigUtils.inferMissingArguments(config);
+        assertThat(config.getSlidingIntervalCount()).isEqualTo(5);
+    }
 
     @Test
     public void testSettingSlidingCountWindow() throws Exception {
