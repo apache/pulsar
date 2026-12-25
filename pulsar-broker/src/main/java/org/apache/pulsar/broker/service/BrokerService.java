@@ -3786,6 +3786,9 @@ public class BrokerService implements Closeable {
                     return;
                 }
                 forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
+            } else if (!closeFailedTopics && topicRef.get().isTransferring()) {
+                // A later unload cannot disconnect the clients of a half-closed topic once it leaves the cache.
+                forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
             }
             log.info()
                     .attr("value", serviceUnit.toString())

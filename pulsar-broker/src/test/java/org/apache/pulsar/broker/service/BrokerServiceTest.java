@@ -3366,6 +3366,29 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    public void testCleanFencedTopicsFromCacheDisconnectsHalfClosedTopic() throws Exception {
+        String name = "persistent://prop/ns-abc/transfer-" + UUID.randomUUID();
+        BrokerService broker = pulsar.getBrokerService();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+            NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(name));
+            Topic topic = broker.getTopicReference(name).orElseThrow();
+            var snapshot = broker.getTopicFuturesInBundle(bundle);
+            CompletableFuture<Optional<Topic>> loading = new CompletableFuture<>();
+            snapshot.put(name + "-loading", loading);
+            var unload = broker.unloadServiceUnit(bundle, false, true, 10, TimeUnit.SECONDS, snapshot);
+            loading.completeExceptionally(new BrokerServiceException.PersistenceException("Failed to load"));
+            expectThrows(ExecutionException.class, () -> unload.get(10, TimeUnit.SECONDS));
+            assertTrue(topic.isTransferring());
+            assertThat(topic.getProducers()).containsKey(producer.getProducerName());
+
+            broker.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            Awaitility.await().until(() -> topic.getProducers().isEmpty());
+            producer.send(new byte[1]);
+        }
+    }
+
+    @Test
     public void testCleanFencedTopicsFromCacheKeepsTopicWhoseCloseFailed() throws Exception {
         final String unfencedTopicName = "persistent://prop/ns-abc/cleanFencedKeepsUnfenced-" + UUID.randomUUID();
         final String fencedTopicName = "persistent://prop/ns-abc/cleanFencedRemovesFenced-" + UUID.randomUUID();
