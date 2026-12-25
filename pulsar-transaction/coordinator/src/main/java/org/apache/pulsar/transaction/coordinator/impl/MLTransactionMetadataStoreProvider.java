@@ -23,6 +23,7 @@ import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStore;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStoreProvider;
@@ -75,9 +76,17 @@ public class MLTransactionMetadataStoreProvider implements TransactionMetadataSt
                 managedLedgerFactory, managedLedgerConfig, txnLogBufferedWriterConfig, timer, bufferedWriterMetrics);
 
         // MLTransactionLogInterceptor will init sequenceId and update the sequenceId to managedLedger properties.
-        return txnLog.initialize().thenCompose(__ ->
-                new MLTransactionMetadataStore(transactionCoordinatorId, txnLog, timeoutTracker,
-                        mlTransactionSequenceIdGenerator, maxActiveTransactionsPerCoordinator).init(recoverTracker));
+        MLTransactionMetadataStore store = new MLTransactionMetadataStore(transactionCoordinatorId, txnLog,
+                timeoutTracker, mlTransactionSequenceIdGenerator, maxActiveTransactionsPerCoordinator);
+        return txnLog.initialize().thenCompose(__ -> store.init(recoverTracker)).exceptionallyCompose(error -> {
+            if (txnLog.getManagedLedger() == null) {
+                return CompletableFuture.failedFuture(error);
+            }
+            // A retry must reopen the ledger with its own sequence ID generator.
+            return FutureUtil.supplySafely(store::closeAsync).handle((__, closeError) -> {
+                throw FutureUtil.wrapToCompletionException(error);
+            });
+        });
     }
 
     private static class MLTransactionMetadataStoreBufferedWriterMetrics extends TxnLogBufferedWriterMetricsStats {

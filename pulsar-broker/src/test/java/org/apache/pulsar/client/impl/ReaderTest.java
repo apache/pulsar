@@ -64,7 +64,10 @@ import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.TopicMessageId;
+import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
@@ -534,6 +537,81 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
             assertTrue(Integer.parseInt(receivedMessage) <= StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
         }
 
+    }
+
+    @DataProvider
+    public static Object[][] terminateBeforeReading() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "terminateBeforeReading")
+    public void testEndOfTopicWhenLastMessageIsOutsideOfKeyHashRange(boolean terminateBeforeReading) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/key-hash-range-end-of-topic");
+        Range range = Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
+        publishMessagesInsideAndOutsideOfRange(topic, range);
+        if (terminateBeforeReading) {
+            admin.topics().terminateTopic(topic);
+        }
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName(subscription)
+                .startMessageId(MessageId.earliest).keyHashRange(range).create();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
+        assertFalse(reader.hasReachedEndOfTopic(), "The message inside of the range is not read yet");
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get(subscription).getMsgBacklog(), 0));
+        if (!terminateBeforeReading) {
+            assertFalse(reader.hasReachedEndOfTopic(), "The topic is not terminated yet");
+            admin.topics().terminateTopic(topic);
+        }
+        Awaitility.await().untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 60000)
+    public void testDurableSubscriptionKeepsMessagesOutsideOfKeyHashRange() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/key-hash-range-durable");
+        Range range = Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
+        publishMessagesInsideAndOutsideOfRange(topic, range);
+
+        ReaderConfigurationData<String> conf = new ReaderConfigurationData<>();
+        conf.setTopicName(topic);
+        conf.setSubscriptionName(subscription);
+        conf.setSubscriptionMode(SubscriptionMode.Durable);
+        conf.setSubscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+        conf.setStartMessageId(MessageId.earliest);
+        conf.setKeyHashRanges(List.of(range));
+        try (Reader<String> reader = ((PulsarClientImpl) pulsarClient).createReaderAsync(conf, Schema.STRING).get()) {
+            assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
+        }
+
+        // The next consumer of the subscription has no range, so it must get the message that the reader didn't get.
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName(subscription).subscribe();
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(message.getValue(), "outside");
+    }
+
+    private void publishMessagesInsideAndOutsideOfRange(String topic, Range range) throws Exception {
+        String insideKey = null;
+        String outsideKey = null;
+        for (int i = 0; insideKey == null || outsideKey == null; i++) {
+            String key = "key-" + i;
+            int slot = Murmur3_32Hash.getInstance().makeHash(key.getBytes())
+                    % StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE;
+            if (slot <= range.getEnd()) {
+                insideKey = key;
+            } else {
+                outsideKey = key;
+            }
+        }
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.newMessage().key(insideKey).value("inside").send();
+        producer.newMessage().key(outsideKey).value("outside").send();
     }
 
     @Test
