@@ -784,13 +784,55 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         CompletableFuture<Void> oldLedgerWrite = markDelete(cursor, second);
         Awaitility.await().until(() -> second.equals(cursor.inProgressMarkDeletePersistPosition));
         cursor.startCreatingNewMetadataLedger();
-        CompletableFuture<Void> queuedMarkDelete = markDelete(cursor, third);
+        // Let the deletion fail in the callback of the queued mark-delete, before the abandoned switch is completed
+        CompletableFuture<Boolean> reopened = markDelete(cursor, third).handle((ignored, error) -> error != null
+                && cursor.reopenAfterFailedDeletion(ManagedCursorImpl.State.SwitchingLedger));
         cursor.getAndSetState(ManagedCursorImpl.State.Deleting);
         oldLedgerWriteGate.complete(null);
 
         oldLedgerWrite.get(10, TimeUnit.SECONDS);
-        assertThat(queuedMarkDelete.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
+        assertThat(reopened.get(10, TimeUnit.SECONDS)).isTrue();
         assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgersBeforeSwitch);
+
+        // The abandoned switch must not block the cursor
+        markDelete(cursor, third).get(10, TimeUnit.SECONDS);
+        assertThat(cursor.getState()).isEqualTo("Open");
+        ledger.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedDeletionKeepsLedgerSwitchInProgress() throws Exception {
+        String ledgerName = "failed-delete-during-cursor-ledger-switch";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position second = ledger.addEntry("second".getBytes());
+
+        // Hold the add that initializes the new cursor ledger. The cursor stays in SwitchingLedger until released.
+        CompletableFuture<Void> releaseLedgerSwitch = bkc.addEntryResponseGate();
+        try {
+            CompletableFuture<Void> failedMarkDelete = markDelete(cursor, first);
+            Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.SwitchingLedger);
+
+            metadataStore.failConditional(new MetadataStoreException("injected cursor removal failure"),
+                    (operation, path) -> operation == FaultInjectionMetadataStore.OperationType.DELETE
+                            && path.equals("/managed-ledgers/" + ledgerName + "/cursor"));
+            assertThatThrownBy(() -> ledger.deleteCursor("cursor"))
+                    .isInstanceOf(MetaStoreException.class);
+            assertThat(failedMarkDelete).isCompletedExceptionally();
+            assertThat(cursor.getState()).isEqualTo("SwitchingLedger");
+
+            // The switch in progress serves the next mark-delete, without a second switch
+            CompletableFuture<Void> queuedMarkDelete = markDelete(cursor, second);
+            assertThat(queuedMarkDelete).isNotDone();
+            releaseLedgerSwitch.complete(null);
+            queuedMarkDelete.get(10, TimeUnit.SECONDS);
+        } finally {
+            releaseLedgerSwitch.complete(null);
+        }
+        assertThat(cursor.getState()).isEqualTo("Open");
+        assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(cursor.getCursorLedger());
+        ledger.close();
     }
 
     @DataProvider

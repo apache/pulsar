@@ -1975,12 +1975,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             }
 
-            // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
-                // We need to discard entries that were prior to startMessageId
-                log.debug().attr("startMessageId", startMessageId)
-                        .log("Ignoring message from before the startMessageId");
-
+            if (isEntryBeforeStart(msgId)) {
                 uncompressedPayload.release();
                 // This message is dropped instead of being delivered to the application, so its
                 // outstanding flow-control permit is never returned via messageProcessed(). Refund
@@ -2451,6 +2446,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (!failed && skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
         }
+    }
+
+    /**
+     * Whether an entry that is delivered as a single message has to be discarded because it is prior to
+     * {@link #startMessageId}.
+     */
+    boolean isEntryBeforeStart(MessageIdImpl messageId) {
+        // If the topic is non-persistent, we should not ignore any messages.
+        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
+            log.debug().attr("startMessageId", startMessageId)
+                    .log("Ignoring message from before the startMessageId");
+            return true;
+        }
+        return false;
     }
 
     private boolean isPriorEntryIndex(long idx) {

@@ -33,7 +33,9 @@ import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessagePayload;
 import org.apache.pulsar.client.api.MessagePayloadContext;
@@ -160,6 +162,60 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
             Assert.assertEquals(processor.getTotalRefCnt(), 2 * numBatches);
         } else {
             Assert.assertEquals(processor.getTotalRefCnt(), 2 * numMessages);
+        }
+    }
+
+    @DataProvider
+    public static Object[][] seekConfig() {
+        return new Object[][] {
+                // enableBatching / startMessageIdInclusive
+                { false, false },
+                { false, true },
+                { true, false },
+                { true, true }
+        };
+    }
+
+    @Test(dataProvider = "seekConfig")
+    public void testSeekToMessageId(boolean enableBatching, boolean startMessageIdInclusive) throws Exception {
+        final String topic = newTopicName();
+        final int numMessages = 5;
+
+        final ConsumerBuilder<String> consumerBuilder = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .messagePayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        if (startMessageIdInclusive) {
+            consumerBuilder.startMessageIdInclusive();
+        }
+        @Cleanup
+        final Consumer<String> consumer = consumerBuilder.subscribe();
+        @Cleanup
+        final Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(enableBatching)
+                .batchingMaxMessages(numMessages)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < numMessages; i++) {
+            producer.sendAsync("msg-" + i);
+        }
+        producer.flush();
+
+        final List<MessageId> messageIds = new ArrayList<>();
+        for (int i = 0; i < numMessages; i++) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s", i).isNotNull();
+            messageIds.add(message.getMessageId());
+            consumer.acknowledge(message);
+        }
+
+        consumer.seek(messageIds.get(2));
+
+        for (int i = startMessageIdInclusive ? 2 : 3; i < numMessages; i++) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s after the seek", i).isNotNull();
+            assertThat(message.getValue()).as("message after the seek").isEqualTo("msg-" + i);
         }
     }
 
