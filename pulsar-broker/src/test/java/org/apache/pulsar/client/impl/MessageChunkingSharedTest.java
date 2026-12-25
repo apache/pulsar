@@ -237,6 +237,10 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
 
         admin.topics().resetCursor(topic, "sub", chunkedId, true);
 
+        // The consumer would also get "last" first if chunks were left in the backlog, because it drops them
+        assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
+                .as("only the last message")
+                .isEqualTo(1);
         assertReceivedFirst(topic, "sub", "last");
     }
 
