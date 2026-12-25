@@ -377,6 +377,20 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testForceRecoveryDoesNotSkipTheLastLedgerOfTheSource() throws Exception {
+        ManagedLedger sourceML = factory.open("source_force_recovery", defaultConfig());
+        sourceML.addEntry("entry".getBytes());
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setLedgerForceRecovery(true);
+        // Opening the source's last ledger for the shadow succeeds, opening it again in
+        // ManagedLedgerImpl#initialize fails
+        bkc.failAfter(1, BKException.Code.LedgerRecoveryException);
+        assertThatThrownBy(() -> openShadowManagedLedger("shadow_force_recovery", "source_force_recovery", config))
+                .isInstanceOf(ManagedLedgerException.class);
+    }
+
+    @Test
     public void testShadowWrites() throws Exception {
         ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_ML", defaultConfig()
                 .setMaxEntriesPerLedger(2)
