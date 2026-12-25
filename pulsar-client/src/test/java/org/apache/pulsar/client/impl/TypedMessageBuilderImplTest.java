@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -27,6 +28,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Base64;
+import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
@@ -34,6 +36,7 @@ import org.apache.pulsar.client.impl.schema.SchemaTestUtils;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.mockito.Mock;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -352,6 +355,89 @@ public class TypedMessageBuilderImplTest {
         } finally {
             message.getDataBuffer().release();
             message.recycle();
+        }
+    }
+
+    @DataProvider
+    public Object[][] valueTransitions() {
+        return new Object[][] {{null, "v"}, {"v", null}};
+    }
+
+    @Test(dataProvider = "valueTransitions")
+    public void testReuseBuilderWithNullableValue(String first, String second) {
+        var builder = new TypedMessageBuilderImpl<>(null, Schema.STRING);
+        builder.key("k").property("name", "value");
+        builder.value(first);
+        var firstMessage = (MessageImpl<String>) builder.getMessage();
+        firstMessage.getDataBuffer().release();
+        firstMessage.recycle();
+
+        builder.value(second);
+        var message = (MessageImpl<String>) builder.getMessage();
+        try {
+            assertThat(message.getValue()).isEqualTo(second);
+            assertThat(message.getDataBuffer().readableBytes()).isEqualTo(second == null ? 0 : 1);
+            assertThat(message.getKey()).isEqualTo("k");
+            assertThat(message.getProperty("name")).isEqualTo("value");
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @DataProvider
+    public Object[][] separatedKeyValueTransitions() {
+        var present = new KeyValue<>("k", "v");
+        var nullKey = new KeyValue<>(null, "v");
+        var nullValue = new KeyValue<>("k", null);
+        return new Object[][] {
+                {nullKey, present}, {present, nullKey}, {nullValue, present}, {present, nullValue},
+                {present, null}, {null, present}
+        };
+    }
+
+    @Test(dataProvider = "separatedKeyValueTransitions")
+    public void testReuseBuilderWithSeparatedKeyValue(KeyValue<String, String> first, KeyValue<String, String> second) {
+        var schema = Schema.KeyValue(Schema.STRING, Schema.STRING, KeyValueEncodingType.SEPARATED);
+        var builder = new TypedMessageBuilderImpl<>(null, schema);
+        builder.value(first);
+        var firstMessage = (MessageImpl<KeyValue<String, String>>) builder.getMessage();
+        firstMessage.getDataBuffer().release();
+        firstMessage.recycle();
+
+        builder.value(second);
+        var message = (MessageImpl<KeyValue<String, String>>) builder.getMessage();
+        try {
+            var expected = second == null ? new KeyValue<String, String>(null, null) : second;
+            assertThat(message.getValue()).isEqualTo(expected);
+            assertThat(message.hasKey()).isEqualTo(expected.getKey() != null);
+            assertThat(message.hasBase64EncodedKey()).isEqualTo(expected.getKey() != null);
+            assertThat(message.getDataBuffer().readableBytes()).isEqualTo(expected.getValue() == null ? 0 : 1);
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testReuseBuilderWithAndWithoutSchemaId() {
+        var builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
+        builder.encodedValue(new EncodeData(new byte[] {1}, new byte[] {2}));
+        var first = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(first.getSchemaId()).isPresent();
+        } finally {
+            first.getDataBuffer().release();
+            first.recycle();
+        }
+
+        builder.encodedValue(new EncodeData(new byte[] {3}));
+        var second = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(second.getSchemaId()).isEmpty();
+        } finally {
+            second.getDataBuffer().release();
+            second.recycle();
         }
     }
 

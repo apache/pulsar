@@ -58,6 +58,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     private final transient TransactionImpl txn;
     private transient T value;
     private transient EncodeData encodedValue;
+    private transient boolean hasSeparatedKeyMetadata;
 
     public TypedMessageBuilderImpl(ProducerBase<?> producer, Schema<T> schema) {
         this(producer, schema, null);
@@ -73,6 +74,18 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     }
 
     private long beforeSend() {
+        content = EMPTY_CONTENT;
+        if (msgMetadata != null) {
+            msgMetadata.clearNullValue();
+            msgMetadata.clearSchemaId();
+            if (hasSeparatedKeyMetadata) {
+                msgMetadata.clearPartitionKey();
+                msgMetadata.clearPartitionKeyB64Encoded();
+                msgMetadata.clearNullPartitionKey();
+                hasSeparatedKeyMetadata = false;
+            }
+        }
+
         if (encodedValue != null) {
             content = ByteBuffer.wrap(encodedValue.data());
             if (encodedValue.hasSchemaId()) {
@@ -352,6 +365,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         } else {
             getOrCreateMetadata().setNullPartitionKey(true);
         }
+        hasSeparatedKeyMetadata = true;
 
         EncodeData valueEncoded = null;
         // set value as the payload
