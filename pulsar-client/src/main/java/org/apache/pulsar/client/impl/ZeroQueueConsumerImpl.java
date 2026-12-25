@@ -116,23 +116,23 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     }
 
     private Message<T> fetchSingleMessageFromBroker() throws PulsarClientException {
-        // Just being cautious
-        if (incomingMessages.size() > 0) {
-            log.error("The incoming message queue should never be greater than 0 when Queue size is 0");
-            clearIncomingMessages();
-        }
-
         Message<T> message;
         try {
-            // if cnx is null or if the connection breaks the connectionOpened function will send the flow again
-            synchronized (this) {
-                waitingOnReceiveForZeroQueueSize = true;
-                if (isConnected()) {
-                    increaseAvailablePermits(cnx());
-                }
-            }
             do {
-                message = incomingMessages.takeWithTerminationSignal();
+                synchronized (this) {
+                    // A cancelled or interrupted receive may have left a message in the queue.
+                    message = incomingMessages.poll();
+                    // Reconnect supplies the permit if we are already waiting.
+                    if (message == null && !waitingOnReceiveForZeroQueueSize) {
+                        waitingOnReceiveForZeroQueueSize = true;
+                        if (isConnected()) {
+                            increaseAvailablePermits(cnx());
+                        }
+                    }
+                }
+                if (message == null) {
+                    message = incomingMessages.takeWithTerminationSignal();
+                }
                 if (message == null) {
                     // Queue was terminated during close(). Preserve the existing exception type
                     // (generic PulsarClientException wrapping the synthetic signal). Do NOT touch
@@ -166,10 +166,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
             stats.incrementNumReceiveFailed();
             throw PulsarClientException.unwrap(e);
         } finally {
-            // Finally blocked is invoked in case the block on incomingMessages is interrupted
             waitingOnReceiveForZeroQueueSize = false;
-            // Clearing the queue in case there was a race with messageReceived
-            clearIncomingMessages();
         }
     }
 

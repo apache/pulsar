@@ -992,6 +992,36 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 30000)
+    public void testReceiveAfterCancellationAndInterruption() throws Exception {
+        String topic = newTopicName();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        // Both receives leave a permit at the broker after their callers stop waiting.
+        CompletableFuture<Message<String>> async = consumer.receiveAsync();
+        @Cleanup("shutdownNow") ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<Message<String>> blocking = executor.submit(() -> consumer.receive());
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isEqualTo(2));
+        assertThat(async.cancel(false)).isTrue();
+        assertThat(blocking.cancel(true)).isTrue();
+        executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        producer.send("m0");
+        producer.send("m1");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 2);
+        producer.send("m2");
+
+        assertThat(consumer.receive().getValue()).isEqualTo("m0");
+        assertThat(consumer.receive().getValue()).isEqualTo("m1");
+        // Wait for the broker to process any FLOW commands sent by the two receives.
+        consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
+        assertThat(getBrokerAvailablePermits(topic)).isZero();
+        assertThat(consumer.receive().getValue()).isEqualTo("m2");
+    }
+
+    @Test(timeOut = 30000)
     public void testReceiveAsyncRegisteredAfterReconnectionNotStuck() throws Exception {
         String topicName = newTopicName();
         @Cleanup PulsarClient client = newPulsarClient();
