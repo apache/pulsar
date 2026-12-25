@@ -575,6 +575,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         log.info("[{}] Remove cursor={}", ledgerName, cursorName);
 
         store.delete(path, Optional.empty())
+                .exceptionallyCompose(ex -> checkCursorRemoved(path, ex))
                 .thenAcceptAsync(v -> {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] [{}] cursor delete done", ledgerName, cursorName);
@@ -593,6 +594,27 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     });
                     return null;
                 });
+    }
+
+    /**
+     * A failed response does not prove that the store did not remove the cursor, so read it back. The sync is needed
+     * because a client that lost its connection may read from a ZooKeeper server that lags behind.
+     *
+     * @return a future that completes if the cursor is gone, and fails with {@code removalFailure} if it still exists
+     *         or cannot be read
+     */
+    private CompletableFuture<Void> checkCursorRemoved(String path, Throwable removalFailure) {
+        if (FutureUtil.unwrapCompletionException(removalFailure) instanceof MetadataStoreException.NotFoundException) {
+            return CompletableFuture.failedFuture(removalFailure);
+        }
+        return store.sync(path).thenCompose(__ -> store.get(path)).handle((cursor, readFailure) -> {
+            if (readFailure != null || cursor.isPresent()) {
+                throw FutureUtil.wrapToCompletionException(removalFailure);
+            }
+            log.info("Cursor is gone although its removal reported a failure, path={}: {}", path,
+                    removalFailure.getMessage());
+            return null;
+        });
     }
 
     @Override

@@ -4544,6 +4544,38 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     /**
+     * Puts the cursor back into service after its metadata could not be removed, because the cursor still exists then.
+     * A cursor that was closed before its deletion, or whose managed ledger was closed or fenced in the meantime, stays
+     * closed in {@link State#DeletingFailed}.
+     *
+     * @param stateBeforeDeletion the state of the cursor before it was moved to {@link State#Deleting}
+     * @return whether the cursor is in service again
+     */
+    boolean reopenAfterFailedDeletion(State stateBeforeDeletion) {
+        synchronized (pendingMarkDeleteOps) {
+            // The managed ledger is marked as closed before it closes its cursors, and closing a cursor takes this
+            // lock: the close either finds the cursor in service or has already skipped it. A fenced managed ledger
+            // does not serve its cursors again, and closing it does not close them.
+            ManagedLedgerImpl.State ledgerState = ledger.getState();
+            if (stateBeforeDeletion.isClosed() || ledgerState == ManagedLedgerImpl.State.Closed
+                    || ledgerState.isFenced()) {
+                state = State.DeletingFailed;
+                return false;
+            }
+            // A switch that waits for writes to the old ledger is started by the last of them. It is abandoned if that
+            // write completed while the cursor was being deleted.
+            boolean switchingLedger = creatingCursorLedger.get()
+                    || (stateBeforeDeletion == State.SwitchingLedger
+                    && PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) > 0);
+            // Without a switch in progress, the next mark-delete creates a new cursor ledger, as after a recovery.
+            state = switchingLedger ? State.SwitchingLedger : State.NoLedger;
+            // Mark-deletes and flushes that failed during the deletion have not been persisted.
+            isDirty = true;
+            return true;
+        }
+    }
+
+    /**
      * return BK error codes that are considered not likely to be recoverable.
      */
     public static boolean isBkErrorNotRecoverable(int rc) {
