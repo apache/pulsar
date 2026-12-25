@@ -1413,11 +1413,17 @@ public class ScalableTopics extends AdminResource {
     // --- Internal helpers ---
 
     private CompletableFuture<Void> checkScalableTopicExistsAsync(TopicName tn) {
-        return resources().getScalableTopicMetadataAsync(tn).thenAccept(optMd -> {
-            if (optMd.isEmpty()) {
-                throw new RestException(Response.Status.NOT_FOUND, "Scalable topic not found: " + tn);
-            }
-        });
+        var topicResources = resources();
+        // Another broker may have created the topic before the local cache received the notification.
+        return topicResources.getScalableTopicMetadataAsync(tn)
+                .thenCompose(record -> record.isEmpty()
+                        ? topicResources.getScalableTopicMetadataAsync(tn, true)
+                        : CompletableFuture.completedFuture(record))
+                .thenAccept(record -> {
+                    if (record.isEmpty()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Scalable topic not found: " + tn);
+                    }
+                });
     }
 
     /**
