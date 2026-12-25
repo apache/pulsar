@@ -42,6 +42,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.protobuf.util.JsonFormat;
+import io.grpc.StatusRuntimeException;
 import io.kubernetes.client.custom.Quantity;
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.AppsV1Api;
@@ -62,6 +63,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import okhttp3.Call;
@@ -339,6 +342,20 @@ public class KubernetesRuntimeTest {
         config.setClusterName("standalone");
 
         return config;
+    }
+
+    @Test
+    public void testGetMetricsFailsWhenInstanceIsUnavailable() throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        InstanceConfig config = createJavaInstanceConfig(FunctionDetails.Runtime.JAVA, false);
+        config.setFunctionDetails(config.getFunctionDetails().toBuilder().setParallelism(1).build());
+        KubernetesRuntime runtime = factory.createContainer(config, userJarFile, userJarFile, null, null, 30L);
+        runtime.reinitialize();
+        runtime.getChannel()[0].shutdownNow();
+
+        assertThat(runtime.getMetrics(0)).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(StatusRuntimeException.class);
     }
 
     @Test
