@@ -335,6 +335,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private boolean terminationLedgerCloseFailed;
     // Guarded by this. A successful BookKeeper close or recovery lets a retry skip straight to the metadata write.
     private boolean terminationPositionReady;
+    // A terminated ledger never rolls over. Only a read handle retained on reopen or recovery is safe to close
+    // after fencing, since closing a write handle can change the ledger metadata.
+    private volatile boolean hasTerminationReadHandle;
     // Ordinary metadata writes carry the position only after the dedicated termination write succeeds.
     private volatile Position persistedTerminationPosition;
     // Guarded by this.
@@ -636,6 +639,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                 boolean retainHandle = State.Terminated.equals(state);
                                 if (retainHandle) {
                                     currentLedger = lh;
+                                    hasTerminationReadHandle = true;
                                 }
                                 ledgers.compute(id, (ledgerId, oldInfo) -> {
                                     LedgerInfo info = new LedgerInfo();
@@ -2100,6 +2104,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (state == State.Terminated) {
                     adopted = true;
                     currentLedger = recovered;
+                    hasTerminationReadHandle = true;
                     terminationLedgerCloseFailed = false;
                     long lastAddConfirmed = recovered.getLastAddConfirmed();
                     lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
@@ -2325,6 +2330,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             factory.close(this);
             invalidateAllReadHandles();
             closeReadOnlyCursorLedgers();
+            if (hasTerminationReadHandle) {
+                closeReadHandleAsync(currentLedger, log);
+            }
             callback.closeFailed(new ManagedLedgerFencedException(), ctx);
             return;
         } else if (state == State.Closed) {

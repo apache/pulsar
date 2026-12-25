@@ -6017,6 +6017,59 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
+    @Test
+    public void testFencedCloseReleasesReopenedTerminatedLedger() throws Exception {
+        String name = "fenced-reopened-terminated";
+        ManagedLedger created = factory.open(name);
+        created.addEntry("entry".getBytes(UTF_8));
+        created.terminate();
+        created.close();
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name);
+        assertThat(ledger.isTerminated()).isTrue();
+        ledger.currentLedger = spy(ledger.currentLedger);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl otherFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        otherFactory.open(name).setProperty("owner", "other");
+        assertThatThrownBy(() -> ledger.setProperty("owner", "local"))
+                .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+
+        assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerFencedException.class);
+        verify(ledger.currentLedger).closeAsync();
+    }
+
+    @Test
+    public void testFencedCloseReleasesLedgerRecoveredDuringTermination() throws Exception {
+        String name = "fenced-recovered-termination";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name);
+        ledger.addEntry("entry".getBytes(UTF_8));
+        bkc.failNow(BKException.Code.WriteException);
+        assertThatThrownBy(ledger::terminate).isInstanceOf(ManagedLedgerException.class);
+
+        // The retry recovers the ledger, but fails to persist the terminated position.
+        metadataStore.failConditional(new MetadataStoreException.BadVersionException("stale version"),
+                (op, path) -> op == FaultInjectionMetadataStore.OperationType.PUT
+                        && path.equals("/managed-ledgers/" + name));
+        assertThatThrownBy(ledger::terminate).hasCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+        ledger.currentLedger = spy(ledger.currentLedger);
+        assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerFencedException.class);
+        verify(ledger.currentLedger).closeAsync();
+    }
+
+    @Test
+    public void testFencedClosePreservesWriteHandle() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("fenced-writer");
+        ledger.addEntry("entry".getBytes(UTF_8));
+        PulsarMockLedgerHandle writer = (PulsarMockLedgerHandle) ledger.currentLedger;
+        metadataStore.failConditional(new MetadataStoreException.BadVersionException("stale version"),
+                (op, path) -> op == FaultInjectionMetadataStore.OperationType.PUT
+                        && path.equals("/managed-ledgers/fenced-writer"));
+        assertThatThrownBy(() -> ledger.setProperty("owner", "local"))
+                .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerFencedException.class);
+        assertThat(writer.getAsyncCloseCount()).hasValue(0);
+    }
+
     @DataProvider
     public Object[][] closeFailures() {
         return new Object[][] {{true}, {false}};
