@@ -301,6 +301,16 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
         assertNull(msg4);
 
         Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+
+        consumer.seek(0L);
+        Awaitility.await().until(consumer::isConnected);
+        assertFalse(consumer.hasReachedEndOfTopic());
+        for (MessageId expected : List.of(msgId1, msgId2, msgId3)) {
+            Message<byte[]> replayed = consumer.receive();
+            assertEquals(replayed.getMessageId(), expected);
+            consumer.acknowledge(replayed);
+        }
+        Awaitility.await().until(consumer::hasReachedEndOfTopic);
     }
 
     @Test(timeOut = 20000)
@@ -375,6 +385,14 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
         assertNull(msg4);
 
         Awaitility.await().untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+
+        reader.seek(MessageId.earliest);
+        Awaitility.await().until(reader::isConnected);
+        assertFalse(reader.hasReachedEndOfTopic());
+        for (MessageId expected : List.of(msgId1, msgId2, msgId3)) {
+            assertEquals(reader.readNext().getMessageId(), expected);
+        }
+        Awaitility.await().until(reader::hasReachedEndOfTopic);
     }
 
     @Test(timeOut = 20000)
