@@ -1153,7 +1153,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         log.info("Subscribing to topic");
 
         long requestId = client.newRequestId();
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             acknowledgmentsGroupingTracker.flushAndClean();
         }
 
@@ -1410,9 +1410,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         currentMessageQueue.forEach(this::discardIncomingMessage);
 
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        MessageIdAdv seekMessageId = this.seekMessageId;
 
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             if (updateStartMessageId) {
                 startMessageId = seekMessageId;
             }
@@ -3590,7 +3589,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.PENDING)) {
             final String message = String.format(
                     "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
                     topic, subscription, seekBy);
@@ -3656,8 +3655,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
                           boolean byTimestamp, String seekBy) {
-        MessageIdAdv originSeekMessageId = seekMessageId;
+        // Set the position before the status: a reconnection that sees the seek as sent subscribes at this position.
         seekMessageId = seekId;
+        seekStatus.set(SeekStatus.IN_PROGRESS);
         log.info().attr("seekBy", seekBy)
                 .log("Seeking subscription to");
 
@@ -3693,7 +3693,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 future.complete(null);
             }
         }).exceptionally(e -> {
-            seekMessageId = originSeekMessageId;
             hasSoughtByTimestamp = originalHasSoughtByTimestamp;
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
@@ -3708,9 +3707,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void failSeek(Throwable throwable) {
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+        if (seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.NOT_STARTED)
+                || seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
             seekFuture.completeExceptionally(throwable);
         }
+    }
+
+    /**
+     * Whether the broker may have moved the subscription to {@link #seekMessageId}. Until the seek is sent, the
+     * consumer is still at its previous position.
+     */
+    private boolean isSeekSent() {
+        SeekStatus status = seekStatus.get();
+        return status == SeekStatus.IN_PROGRESS || status == SeekStatus.COMPLETED;
     }
 
     long getSeekCount() {
@@ -4584,7 +4593,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     enum SeekStatus {
         NOT_STARTED,
+        // Waiting for a connection, the seek command has not been sent
+        PENDING,
+        // The seek command has been sent
         IN_PROGRESS,
+        // The seek succeeded while the consumer was disconnected
         COMPLETED
     }
 
