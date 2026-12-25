@@ -99,7 +99,8 @@ public class ClientBuilderImpl implements ClientBuilder {
         ConfigurationDataUtils.rejectRemovedPip337TlsFactoryKeys(config);
         ClientConfigurationData updated = ConfigurationDataUtils.updateData(config, conf.clone());
         checkConnectionTimeout(updated.getConnectionTimeoutMs(), TimeUnit.MILLISECONDS);
-        checkStartingBackoffInterval(updated.getInitialBackoffIntervalNanos());
+        updated.setInitialBackoffIntervalNanos(
+                normalizeStartingBackoffInterval(updated.getInitialBackoffIntervalNanos()));
         conf = updated;
         // The authentication set on the builder is kept, unless the map changes the properties it is created from
         if (ConfigurationDataUtils.containsAuthenticationKeys(config)) {
@@ -412,13 +413,14 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder startingBackoffInterval(long duration, TimeUnit unit) {
-        checkStartingBackoffInterval(duration);
-        conf.setInitialBackoffIntervalNanos(unit.toNanos(duration));
+        conf.setInitialBackoffIntervalNanos(normalizeStartingBackoffInterval(unit.toNanos(duration)));
         return this;
     }
 
-    private static void checkStartingBackoffInterval(long duration) {
-        checkArgument(duration > 0, "startingBackoffInterval must be > 0");
+    private static long normalizeStartingBackoffInterval(long nanos) {
+        checkArgument(nanos > 0, "startingBackoffInterval must be > 0");
+        // Lookup retries interpret a delay of zero milliseconds as a timeout.
+        return Math.max(TimeUnit.MILLISECONDS.toNanos(1), nanos);
     }
 
     @Override

@@ -179,6 +179,13 @@ public class ClientBuilderImplTest {
 
     @Test
     public void testStartingBackoffIntervalMustBePositive() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        builder.startingBackoffInterval(1, TimeUnit.MICROSECONDS);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MILLISECONDS.toNanos(1));
+        builder.startingBackoffInterval(1500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MICROSECONDS.toNanos(1500));
         for (long value : new long[]{0, -100}) {
             assertThatThrownBy(() -> PulsarClient.builder().startingBackoffInterval(value, TimeUnit.MILLISECONDS))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("startingBackoffInterval");
@@ -196,7 +203,8 @@ public class ClientBuilderImplTest {
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("startingBackoffInterval");
         }
         assertThat(builder.getClientConfigurationData().getConnectionTimeoutMs()).isZero();
-        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos()).isEqualTo(1L);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MILLISECONDS.toNanos(1));
     }
 
     // Tests for loadConf and authentication
