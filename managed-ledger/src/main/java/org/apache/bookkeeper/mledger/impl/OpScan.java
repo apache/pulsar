@@ -45,6 +45,7 @@ class OpScan implements ReadEntriesCallback {
     private final long startTime = System.currentTimeMillis();
     private final int batchSize;
 
+    private OpReadEntry currentRead;
     Position searchPosition;
     Position lastSeenPosition = null;
 
@@ -69,8 +70,8 @@ class OpScan implements ReadEntriesCallback {
     public void readEntriesComplete(List<Entry> entries, Object ctx) {
         try {
             if (entries.isEmpty()) {
-                // Skipping lost entries can advance the cursor without returning any entries.
-                Position nextPosition = cursor.getReadPosition();
+                // A scan can skip lost entries below mark-delete, where the cursor position cannot advance.
+                Position nextPosition = currentRead.getNextReadPosition();
                 if (nextPosition.compareTo(searchPosition) > 0 && cursor.hasMoreEntries(nextPosition)) {
                     searchPosition = nextPosition;
                     find();
@@ -133,10 +134,10 @@ class OpScan implements ReadEntriesCallback {
             return;
         }
         if (cursor.hasMoreEntries(searchPosition)) {
-            OpReadEntry opReadEntry = OpReadEntry.create(cursor, searchPosition, batchSize, NO_MAX_SIZE_LIMIT,
+            currentRead = OpReadEntry.create(cursor, searchPosition, batchSize, NO_MAX_SIZE_LIMIT,
                     this, OpScan.this.ctx, null, null, false);
             cursor.readOperationStarted();
-            ledger.asyncReadEntries(opReadEntry);
+            ledger.asyncReadEntries(currentRead);
         } else {
             callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
         }
