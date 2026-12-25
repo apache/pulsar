@@ -116,6 +116,7 @@ import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
@@ -3493,5 +3494,78 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             lh.close();
         }
         return lh.getId();
+    }
+
+    @DataProvider
+    public Object[][] trimmedLedgers() {
+        return new Object[][] {{0}, {1}, {2}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "trimmedLedgers")
+    public void testIndividualAckAcrossCompactedLedgers(int trimmedLedgers) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compacted-ack");
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get().orElseThrow()).getManagedLedger();
+        ledger.getConfig().setRetentionTime(-1, TimeUnit.MINUTES);
+        ledger.getConfig().setRetentionSizeInMB(-1);
+        ledger.getConfig().setMaxEntriesPerLedger(2);
+        ledger.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        for (int i = 0; i < 4; i++) {
+            if (i == 3 && trimmedLedgers == 1) {
+                // Keep the second ledger open so only the first one can be trimmed.
+                ledger.getConfig().setMaxEntriesPerLedger(3);
+            }
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(ledger.getLedgersInfo().size(),
+                trimmedLedgers == 1 ? 2 : 3));
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).readCompacted(true)
+                .subscriptionName("sub").subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).isAckReceiptEnabled(true)
+                .startPaused(true).subscribe();
+        triggerAndWaitCompaction(topic);
+        if (trimmedLedgers > 0) {
+            ledger.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
+            ledger.getConfig().setRetentionSizeInMB(0);
+            Awaitility.await().untilAsserted(() -> {
+                CompletableFuture<Void> trimmed = new CompletableFuture<>();
+                ledger.trimConsumedLedgersInBackground(trimmed);
+                trimmed.get();
+                assertEquals(ledger.getLedgersInfo().size(), 1);
+            });
+        }
+
+        consumer.resume();
+        List<Message<String>> messages = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "key-" + i);
+            messages.add(message);
+        }
+        consumer.acknowledge(messages.get(3));
+        assertRedeliveredKeys(consumer, "key-0", "key-1", "key-2");
+
+        // Acknowledging the first entry must not bridge the gap to the next ledger.
+        consumer.acknowledge(messages.get(2));
+        consumer.acknowledge(messages.get(0));
+        assertRedeliveredKeys(consumer, "key-1");
+        consumer.acknowledge(messages.get(1));
+        assertRedeliveredKeys(consumer);
+    }
+
+    private void assertRedeliveredKeys(Consumer<String> consumer, String... keys) throws Exception {
+        consumer.redeliverUnacknowledgedMessages();
+        for (String key : keys) {
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), key);
+        }
+        assertNull(consumer.receive(1, TimeUnit.SECONDS));
     }
 }
