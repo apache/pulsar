@@ -1411,6 +1411,57 @@ public class ConsumerImplTest {
         verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
+    @Test(timeOut = 30000)
+    public void testSeekCompletesWhenConsumerClosesBeforeReconnecting() throws Exception {
+        CompletableFuture<ProducerResponse> seekResponse = new CompletableFuture<>();
+        CompletableFuture<Void> seek = seekAndDisconnect(seekResponse);
+        seekResponse.complete(null);
+        assertThat(seek).as("a confirmed seek waits for the reconnection").isNotDone();
+
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+
+        assertThat(seek).as("a closed consumer does not reconnect").isCompleted();
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekCompletesWhenResponseArrivesAfterClose() throws Exception {
+        CompletableFuture<ProducerResponse> seekResponse = new CompletableFuture<>();
+        CompletableFuture<Void> seek = seekAndDisconnect(seekResponse);
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        assertThat(seek).as("the broker has not answered the seek").isNotDone();
+
+        seekResponse.complete(null);
+
+        assertThat(seek).as("a closed consumer does not reconnect").isCompleted();
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekCallbacksRunOutsideConsumerLockWhenConsumerCloses() throws Exception {
+        CompletableFuture<ProducerResponse> seekResponse = new CompletableFuture<>();
+        CompletableFuture<Void> seek = seekAndDisconnect(seekResponse);
+        seekResponse.complete(null);
+        CompletableFuture<Boolean> lockHeld = seek.thenApply(ignore -> Thread.holdsLock(consumer));
+        // Without the executor, the closing thread fails the pending receives itself, while it holds the lock.
+        internalExecutor.shutdown();
+
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+
+        assertThat(lockHeld).isCompletedWithValue(false);
+    }
+
+    // Starts a seek, and disconnects the consumer as the broker does while it handles the seek.
+    private CompletableFuture<Void> seekAndDisconnect(CompletableFuture<ProducerResponse> seekResponse) {
+        ClientCnx cnx = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return seekResponse;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Void> seek = consumer.seekAsync(1L);
+        consumer.connectionClosed(cnx, Optional.of(0L), Optional.empty());
+        return seek;
+    }
+
     @Test
     public void testSeekRemovesChunkMappingsOfQueuedMessages() {
         // A reassembled chunked message registers its chunk message IDs in
