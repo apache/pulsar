@@ -298,6 +298,10 @@ public class MetadataToolTest extends BaseMetadataStoreTest {
                 } while (store.get(key + "/a", options).get(10, TimeUnit.SECONDS).isEmpty()
                         || store.get(key + "/a/b", options).get(10, TimeUnit.SECONDS).isPresent());
 
+                assertThat(run(new StringWriter(), "-md", url, "delete", "--partition-key", partitionKey, key + "/a"))
+                        .as("delete exit code with a parent on the shard of the key").isEqualTo(1);
+                assertThat(store.get(key + "/a", options).get(10, TimeUnit.SECONDS)).as("kept parent").isPresent();
+
                 assertThat(run(new StringWriter(), "-md", url, "delete", "-r", "--partition-key", partitionKey, key))
                         .as("recursive delete exit code with a parent on the shard of the key").isZero();
                 assertThat(store.get(path, options).get(10, TimeUnit.SECONDS)).as("recursively deleted record")

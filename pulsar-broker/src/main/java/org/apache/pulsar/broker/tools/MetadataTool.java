@@ -164,6 +164,10 @@ public class MetadataTool {
             }
             try (MetadataStore store = tool.createStore()) {
                 if (!recursive) {
+                    // The delete with the key looks for children only on the shard of the key, getChildren on all
+                    if (tool.partitionKey != null && !store.getChildren(path).get().isEmpty()) {
+                        throw new MetadataStoreException.NotEmptyException(path);
+                    }
                     store.delete(path, Optional.empty(), tool.storeOptions()).get();
                 } else if (!tool.exists(store, path) && store.get(path).get().isEmpty()) {
                     // The walks below also delete the record written without the key
