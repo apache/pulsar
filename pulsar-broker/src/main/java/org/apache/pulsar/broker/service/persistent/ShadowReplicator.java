@@ -33,7 +33,6 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
-import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Codec;
 
 /**
@@ -64,7 +63,7 @@ public class ShadowReplicator extends PersistentReplicator {
 
     @Override
     protected Replicator getCurrentReplicator() {
-        return localTopic.getShadowReplicators().get(TopicName.get(remoteTopicName).getPartitionedTopicName());
+        return localTopic.getShadowReplicators().containsValue(this) ? this : null;
     }
 
     @Override

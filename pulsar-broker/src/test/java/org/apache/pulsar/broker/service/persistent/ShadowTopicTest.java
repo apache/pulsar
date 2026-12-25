@@ -533,11 +533,18 @@ public class ShadowTopicTest extends BrokerTestBase {
         });
     }
 
-    @Test(dataProvider = "shadowSourceTopicTypes")
-    public void testShadowReplicatorRetriesProducerCreation(boolean partitioned) throws Exception {
+    @DataProvider(name = "shadowReplicatorRetryCases")
+    public Object[][] shadowReplicatorRetryCases() {
+        return new Object[][] {{false, false}, {true, false}, {false, true}, {true, true}};
+    }
+
+    @Test(dataProvider = "shadowReplicatorRetryCases")
+    public void testShadowReplicatorRetriesProducerCreation(boolean partitioned, boolean shortShadowName)
+            throws Exception {
         String source = newTopicName();
         String namespace = BrokerTestUtil.newUniqueName("prop/shadow-retry");
         String shadow = "persistent://" + namespace + "/shadow";
+        String configuredShadow = shortShadowName ? namespace + "/shadow" : shadow;
         admin.namespaces().createNamespace(namespace);
         admin.namespaces().setAutoTopicCreation(namespace,
                 AutoTopicCreationOverride.builder().allowAutoTopicCreation(false).build());
@@ -547,9 +554,9 @@ public class ShadowTopicTest extends BrokerTestBase {
             admin.topics().createNonPartitionedTopic(source);
         }
         admin.topics().createShadowTopic(shadow, source);
-        admin.topics().setShadowTopics(source, Lists.newArrayList(shadow));
+        admin.topics().setShadowTopics(source, Lists.newArrayList(configuredShadow));
         String sourcePartition = partitioned ? TopicName.get(source).getPartition(0).toString() : source;
-        awaitUntilShadowReplicatorReady(sourcePartition, shadow);
+        awaitUntilShadowReplicatorReady(sourcePartition, configuredShadow);
 
         // Reload the source while its configured shadow topic is missing.
         admin.topics().unload(sourcePartition);
@@ -559,7 +566,7 @@ public class ShadowTopicTest extends BrokerTestBase {
             admin.topics().delete(shadow, true);
         }
         var topic = pulsar.getBrokerService().getTopicIfExists(sourcePartition).get().orElseThrow();
-        var replicator = (ShadowReplicator) topic.getShadowReplicators().get(shadow);
+        var replicator = (ShadowReplicator) topic.getShadowReplicators().get(configuredShadow);
         Awaitility.await().until(() -> replicator.getState() != State.Starting);
         admin.topics().createShadowTopic(shadow, source);
         Awaitility.await().untilAsserted(() -> assertThat(replicator.getState()).isEqualTo(State.Started));
