@@ -3695,7 +3695,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         ledger.getManagedLedgerInternalStats(includeLedgerMetadata)
             .thenCombine(getCompactedTopicContextAsync().exceptionally(ex -> {
-                log.debug().exception(ex).log("Skipping unavailable compacted ledger in internal stats");
+                log.warn().exception(ex).log("Skipping unavailable compacted ledger in internal stats");
                 return null;
             }), (ledgerInternalStats, compactedTopicContext) -> {
                 PersistentTopicInternalStats stats = new PersistentTopicInternalStats();
