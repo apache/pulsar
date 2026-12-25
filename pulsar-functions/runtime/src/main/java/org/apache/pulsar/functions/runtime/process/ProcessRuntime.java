@@ -180,6 +180,10 @@ class ProcessRuntime implements Runtime {
                     .build();
             stub = InstanceControlGrpc.newFutureStub(channel);
 
+            if (expectedHealthCheckInterval <= 0) {
+                return;
+            }
+
             timer = InstanceCache.getInstanceCache().getScheduledExecutorService()
                     .scheduleAtFixedRate(catchingAndLoggingThrowables(() -> {
                         CompletableFuture<InstanceCommunication.HealthCheckResult> result = healthCheck();
