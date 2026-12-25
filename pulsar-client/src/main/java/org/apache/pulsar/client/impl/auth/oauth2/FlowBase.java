@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.auth.oauth2;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -226,7 +227,14 @@ abstract class FlowBase implements Flow {
     }
 
     private long getParameterDurationToSeconds(String name, Duration value, Duration defaultValue) {
-        return getParameterDuration(name, value, defaultValue).getSeconds();
+        Duration duration = getParameterDuration(name, value, defaultValue);
+        // Only an explicit zero should disable the refresh.
+        return duration.compareTo(Duration.ZERO) > 0 ? Math.max(1L, duration.getSeconds()) : duration.getSeconds();
+    }
+
+    @VisibleForTesting
+    long getAutoCertRefreshSeconds() {
+        return autoCertRefreshSeconds;
     }
 
     private Duration getParameterDuration(String name, Duration value, Duration defaultValue) {
