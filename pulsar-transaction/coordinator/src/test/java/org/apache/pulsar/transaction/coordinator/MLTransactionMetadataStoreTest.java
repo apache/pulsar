@@ -33,7 +33,9 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -237,9 +239,14 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         }
 
         var failure = new MetadataStoreException("Failed to read the transaction log cursor");
-        metadataStore.failConditional(failure, (op, path) ->
-                op == OperationType.GET && path.endsWith("/" + MLTransactionLogImpl.TRANSACTION_SUBSCRIPTION_NAME));
+        // If lazy recovery has already failed, opening the cursor starts a second read on the same attempt.
+        var failReads = new AtomicBoolean(true);
+        BiPredicate<OperationType, String> cursorRead = (op, path) -> failReads.get() && op == OperationType.GET
+                && path.endsWith("/" + MLTransactionLogImpl.TRANSACTION_SUBSCRIPTION_NAME);
+        metadataStore.failConditional(failure, cursorRead);
+        metadataStore.failConditional(failure, cursorRead);
         assertThatThrownBy(() -> openStore.get().get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+        failReads.set(false);
 
         store = openStore.get().get(5, TimeUnit.SECONDS);
         try {
