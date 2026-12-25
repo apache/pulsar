@@ -28,6 +28,7 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessagePayload;
 import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
 import org.apache.pulsar.common.api.proto.BrokerEntryMetadata;
 import org.apache.pulsar.common.api.proto.KeyValue;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -52,6 +53,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private ConsumerImpl<?> consumer;
     private int redeliveryCount;
     private BitSet ackSetInMessageId;
+    private boolean ackSetSizedByProcessor;
+    private DiscardedBatchIndexes discardedBatchIndexes;
     private BitSetRecyclable ackBitSet;
     private long consumerEpoch;
 
@@ -74,8 +77,16 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         context.messageId = messageId;
         context.consumer = consumer;
         context.redeliveryCount = redeliveryCount;
-        context.ackBitSet = (ackSet != null && ackSet.size() > 0)
-                ? BitSetRecyclable.valueOf(SafeCollectionUtils.longListToArray(ackSet))
+        context.ackSetInMessageId = BatchMessageIdImpl.newAckSet(context.getNumMessages());
+        context.discardedBatchIndexes = (consumer.conf != null && consumer.conf.isBatchIndexAckEnabled())
+                ? null : new DiscardedBatchIndexes();
+        boolean isAckSetNotEmpty = ackSet != null && ackSet.size() > 0;
+        long[] ackSetArray = SafeCollectionUtils.longListToArray(ackSet);
+        if (isAckSetNotEmpty) {
+            context.ackSetInMessageId.and(BitSet.valueOf(ackSetArray));
+        }
+        context.ackBitSet = isAckSetNotEmpty
+                ? BitSetRecyclable.valueOf(ackSetArray)
                 : null;
         return context;
     }
@@ -89,6 +100,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         redeliveryCount = 0;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         ackSetInMessageId = null;
+        ackSetSizedByProcessor = false;
+        discardedBatchIndexes = null;
         if (ackBitSet != null) {
             ackBitSet.recycle();
             ackBitSet = null;
@@ -111,6 +124,19 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         return messageMetadata.getNumMessagesInBatch();
     }
 
+    int getUnackedMessageCount() {
+        // The broker counts all indexes of the ack set it sent, also those beyond the number in the metadata.
+        return ackBitSet != null ? ackBitSet.cardinality() : ackSetInMessageId.cardinality();
+    }
+
+    BitSet getAckSetInMessageId() {
+        return ackSetInMessageId;
+    }
+
+    DiscardedBatchIndexes getDiscardedBatchIndexes() {
+        return discardedBatchIndexes;
+    }
+
     @Override
     public boolean isBatch() {
         return consumer.isBatch(messageMetadata);
@@ -122,13 +148,16 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                                        MessagePayload payload,
                                        boolean containMetadata,
                                        Schema<T> schema) {
-        if (ackSetInMessageId == null) {
+        if (!ackSetSizedByProcessor) {
             // All message ids of the entry share this ack set. It must cover the number of messages that the processor
-            // reports, because the metadata only has the right number for the Pulsar format.
-            ackSetInMessageId = BatchMessageIdImpl.newAckSet(numMessages);
+            // reports, because the metadata only has the right number for the Pulsar format. It can be changed in place
+            // here because no message id refers to it yet.
+            ackSetInMessageId.clear();
+            ackSetInMessageId.set(0, numMessages);
             if (ackBitSet != null) {
                 ackSetInMessageId.and(BitSet.valueOf(ackBitSet.toLongArray()));
             }
+            ackSetSizedByProcessor = true;
         }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
@@ -143,6 +172,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                     containMetadata,
                     ackBitSet,
                     ackSetInMessageId,
+                    discardedBatchIndexes,
                     redeliveryCount,
                     consumerEpoch,
                     false);
