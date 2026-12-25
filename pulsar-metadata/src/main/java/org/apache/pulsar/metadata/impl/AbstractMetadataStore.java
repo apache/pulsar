@@ -40,7 +40,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -69,6 +68,7 @@ import org.apache.pulsar.metadata.api.MetadataEventSynchronizer;
 import org.apache.pulsar.metadata.api.MetadataNodeSizeStats;
 import org.apache.pulsar.metadata.api.MetadataSerde;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
@@ -257,8 +257,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                 log.debug().attr("path", event.getPath()).log("successfully updated");
                 return result.complete(null);
             }).exceptionally(ex -> {
-                log.warn().attr("path", event.getPath()).exception(ex.getCause()).log("Failed to update metadata");
-                if (ex.getCause() instanceof MetadataStoreException.BadVersionException) {
+                log.warn().attr("path", event.getPath()).exception(ex).log("Failed to update metadata");
+                if (FutureUtil.unwrapCompletionException(ex) instanceof BadVersionException) {
                     result.complete(null);
                 } else {
                     result.completeExceptionally(ex);
@@ -266,9 +266,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                 return false;
             });
         }).exceptionally(ex -> {
-            Throwable cause = FutureUtil.unwrapCompletionException(ex);
-            log.warn().attr("path", event.getPath()).exception(cause).log("Failed to handle metadata event");
-            result.completeExceptionally(cause);
+            log.warn().attr("path", event.getPath()).exception(ex).log("Failed to handle metadata event");
+            result.completeExceptionally(ex);
             return null;
         });
         return result;
@@ -641,10 +640,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
             return chain;
         }).whenComplete((v, ex) -> {
             if (ex != null) {
-                Throwable cause = ex instanceof CompletionException && ex.getCause() != null
-                        ? ex.getCause() : ex;
-                consumer.onError(cause);
-                result.completeExceptionally(cause);
+                consumer.onError(ex);
+                result.completeExceptionally(ex);
             } else {
                 consumer.onCompleted();
                 result.complete(null);
@@ -684,10 +681,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
             return chain;
         }).whenComplete((v, ex) -> {
             if (ex != null) {
-                Throwable cause = ex instanceof CompletionException && ex.getCause() != null
-                        ? ex.getCause() : ex;
-                consumer.onError(cause);
-                result.completeExceptionally(cause);
+                consumer.onError(ex);
+                result.completeExceptionally(ex);
             } else {
                 consumer.onCompleted();
                 result.complete(null);
@@ -788,12 +783,11 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
             return put(counterPath, encoded, expectedVersion, Set.of())
                     .thenApply(s -> newSeqs)
                     .exceptionallyCompose(ex -> {
-                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                        if (cause instanceof MetadataStoreException.BadVersionException) {
+                        if (FutureUtil.unwrapCompletionException(ex) instanceof BadVersionException) {
                             // Concurrent writer beat us — read the new counter value and retry.
                             return atomicIncrementSequenceCounter(prefix, deltas);
                         }
-                        return FutureUtil.failedFuture(cause);
+                        return FutureUtil.failedFuture(ex);
                     });
         });
     }

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -27,9 +28,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import lombok.Cleanup;
+import org.apache.pulsar.metadata.BaseMetadataStoreTest;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataEvent;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -38,10 +42,11 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
+import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStoreTest.TestMetadataEventSynchronizer;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
-public class MetadataEventSynchronizerTest {
+public class MetadataEventSynchronizerTest extends BaseMetadataStoreTest {
 
     @Test
     public void testPrivateInstance() throws Exception {
@@ -86,15 +91,43 @@ public class MetadataEventSynchronizerTest {
         });
     }
 
+    @Test(dataProvider = "impl")
+    public void testSyncListenerIgnoresRemoteUpdateWithStaleVersion(String provider, Supplier<String> urlSupplier)
+            throws Exception {
+        var synchronizer = new TestMetadataEventSynchronizer();
+        @Cleanup
+        MetadataStore metadataStore = MetadataStoreFactory.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().synchronizer(synchronizer).build());
+        String path = newKey();
+        byte[] originalValue = "original".getBytes(StandardCharsets.UTF_8);
+        byte[] updatedValue = "updated".getBytes(StandardCharsets.UTF_8);
+        metadataStore.put(path, originalValue, Optional.empty()).get(5, TimeUnit.SECONDS);
+        // Read the stored timestamp because ZooKeeper returns zero on create.
+        var originalStat = metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getStat();
+
+        var firstUpdate = new MetadataEvent(path, updatedValue, new HashSet<>(), originalStat.getVersion(),
+                originalStat.getModificationTimestamp() + 1, "remote-cluster", NotificationType.Modified);
+        synchronizer.listener.apply(firstUpdate).get(5, TimeUnit.SECONDS);
+        var updatedEntry = metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow();
+        assertThat(updatedEntry.getValue()).isEqualTo(updatedValue);
+
+        // A later timestamp lets each backend reject the stale version during the write.
+        var conflictingUpdate = new MetadataEvent(path, originalValue, new HashSet<>(), originalStat.getVersion(),
+                updatedEntry.getStat().getModificationTimestamp() + 1, "remote-cluster", NotificationType.Modified);
+        synchronizer.listener.apply(conflictingUpdate).get(5, TimeUnit.SECONDS);
+        assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue()).isEqualTo(updatedValue);
+    }
+
     @Test
     public void testHandleMetadataEventCompletesWhenGetFails() throws Exception {
+        // handleMetadataEvent must forward the original read failure, including its async stack trace.
+        var readFailure = new CompletionException(new MetadataStoreException("injected storeGet failure"));
         @Cleanup
         LocalMemoryMetadataStore store = new LocalMemoryMetadataStore("memory:local",
                 MetadataStoreConfig.builder().build()) {
             @Override
             public CompletableFuture<Optional<GetResult>> storeGet(String path, Set<Option> opts) {
-                return CompletableFuture.failedFuture(
-                        new MetadataStoreException("injected storeGet failure"));
+                return CompletableFuture.failedFuture(readFailure);
             }
         };
 
@@ -102,10 +135,10 @@ public class MetadataEventSynchronizerTest {
                 new HashSet<>(), null, System.currentTimeMillis(), "test-cluster", NotificationType.Modified);
 
         CompletableFuture<Void> result = store.handleMetadataEvent(event);
-        // The future must not hang when the initial get() fails: it should complete exceptionally
+        // A failed read must complete the listener's future without hanging.
         ExecutionException ex = expectThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
-        assertTrue(ex.getCause() instanceof MetadataStoreException,
-                "expected MetadataStoreException cause but got: " + ex.getCause());
+        assertThat(ex).hasCauseInstanceOf(MetadataStoreException.class);
+        assertThat(result.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(readFailure);
     }
 
     @Test
