@@ -912,7 +912,7 @@ public class TopicsImpl extends BaseResource implements Topics {
                                                        MessageId messageId, boolean isExcluded) {
         TopicName tn = validateTopic(topic);
         String encodedSubName = Codec.encode(subscriptionName);
-        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        ResetCursorData resetCursorData = isExcluded ? startingAt(messageId) : new ResetCursorData(messageId);
         resetCursorData.setExcluded(isExcluded);
         WebTarget path = topicPath(tn, "subscription", encodedSubName, "expireMessages");
         return asyncPostRequest(path, Entity.entity(resetCursorData, MediaType.APPLICATION_JSON));

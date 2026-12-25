@@ -4693,8 +4693,15 @@ public class PersistentTopicsBase extends AdminResource {
                 CompletableFuture<Integer> batchSizeFuture = new CompletableFuture<>();
                 getEntryBatchSize(batchSizeFuture, topic, messageId, batchIndex);
 
-                batchSizeFuture.thenAccept(bi -> {
-                    Position position = calculatePositionAckSet(isExcluded, bi, batchIndex, messageId);
+                batchSizeFuture.thenAccept(batchSize -> {
+                    // Mark-delete includes its boundary. Only a partial batch needs an ack set.
+                    Position position = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+                    int firstRetainedIndex = isExcluded ? batchIndex : batchIndex + 1;
+                    if (isExcluded && (batchSize == 0 || batchIndex == 0)) {
+                        position = topic.getManagedLedger().getPreviousPosition(position);
+                    } else if (firstRetainedIndex > 0 && firstRetainedIndex < batchSize) {
+                        position = calculatePositionAckSet(false, batchSize, firstRetainedIndex, messageId);
+                    }
                     try {
                         if (messageExpirer.expireMessages(position)) {
                             log.info()
