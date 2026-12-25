@@ -5439,6 +5439,38 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertThat(ledger.currentLedger).isSameAs(spyLedger);
     }
 
+    /**
+     * An add that waits for a new ledger has not been sent to BookKeeper yet, so the add timeout check must skip it.
+     */
+    @Test(timeOut = 30000)
+    public void testAddTimeoutCheckSkipsAddWaitingForLedger() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig())
+                .setMaxEntriesPerLedger(1)
+                .setAddEntryTimeoutSeconds(30);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("add_timeout_check_waiting_add", config);
+        CollectCtxAddEntryCallback callback = new CollectCtxAddEntryCallback();
+
+        // The first add fills the ledger. Hold the close of that ledger, so that the second add has to wait.
+        CompletableFuture<Void> ledgerClose = bkc.promiseAfter(1);
+        ledger.asyncAddEntry("entry-1".getBytes(UTF_8), callback, 1);
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.ClosingLedger);
+            assertThat(ledger.pendingAddEntries).isEmpty();
+        });
+        // Create the second add on this thread. On the managed ledger executor it could reuse the first one.
+        OpAddEntry waitingAdd = OpAddEntry.createNoRetainBuffer(ledger,
+                Unpooled.wrappedBuffer("entry-2".getBytes(UTF_8)), callback, 2, ledger.currentLedgerTimeoutTriggered);
+        ledger.internalAsyncAddEntry(waitingAdd);
+        assertThat(ledger.pendingAddEntries).containsExactly(waitingAdd);
+
+        ledger.scheduleAddTimeoutCheck();
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.currentLedgerTimeoutTriggered).as("timeout of an add that waits for a ledger").isFalse();
+
+        ledgerClose.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(callback.addCompleteCtxList).containsExactly(1, 2));
+    }
+
     private static class CollectCtxAddEntryCallback implements AddEntryCallback {
 
         public List<Object> addCompleteCtxList = new CopyOnWriteArrayList<>();
@@ -7236,11 +7268,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     private FaultInjectionMetadataStore gateCursorRemoval(String mlName, String cursorName,
                                                           CompletableFuture<Void> gate) {
         FaultInjectionMetadataStore spyStore = spy(metadataStore);
-        doAnswer(inv -> {
-            @SuppressWarnings("unchecked")
-            CompletableFuture<Void> removal = (CompletableFuture<Void>) inv.callRealMethod();
-            return removal.thenCompose(__ -> gate);
-        }).doCallRealMethod().when(spyStore).delete(eq("/managed-ledgers/" + mlName + "/" + cursorName), any());
+        // The cursor is only removed once the gate opens: if the gate fails, the cursor still exists
+        doAnswer(inv -> gate.thenCompose(__ -> metadataStore.delete(inv.getArgument(0), inv.getArgument(1))))
+                .doCallRealMethod().when(spyStore).delete(eq("/managed-ledgers/" + mlName + "/" + cursorName), any());
         return spyStore;
     }
 

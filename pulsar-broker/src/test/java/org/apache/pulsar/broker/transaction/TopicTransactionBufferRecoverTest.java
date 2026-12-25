@@ -33,6 +33,7 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.NavigableMap;
@@ -55,6 +56,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.AbstractTopic;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService;
@@ -947,6 +949,57 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
             assertFalse(abortedTxns.contains(message.getMessageId()));
         }
         assertNoMoreMessages(consumer);
+    }
+
+    @Test(dataProvider = "enableSnapshotSegment", timeOut = 60_000)
+    public void testRecoverAbortedTxnAfterTerminateWithEmptyCurrentLedger(boolean enableSnapshotSegment)
+            throws Exception {
+        String topic = "persistent://" + NAMESPACE1 + "/terminate-with-empty-ledger";
+        BrokerService brokerService = getPulsarServiceList().get(0).getBrokerService();
+        ServiceConfiguration config = getPulsarServiceList().get(0).getConfig();
+        config.setTransactionBufferSegmentedSnapshotEnabled(enableSnapshotSegment);
+        // No snapshot covers the abort, so the recovery has to replay the abort marker.
+        config.setTransactionBufferSnapshotMaxTransactionCount(1000);
+        config.setTransactionBufferSnapshotMinTimeInMillis(600_000);
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, SUBSCRIPTION_NAME, MessageId.earliest);
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        producer.send("normal");
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(30, TimeUnit.SECONDS)
+                .build().get();
+        producer.newMessage(txn).value("aborted").send();
+        txn.abort().get();
+        producer.close();
+
+        // Loading the topic creates an empty ledger, which is the last one when the topic is terminated.
+        admin.topics().unload(topic);
+        brokerService.getTopic(topic, false).get().orElseThrow();
+        admin.topics().terminateTopic(topic);
+        admin.topics().unload(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) brokerService.getTopic(topic, false).get().orElseThrow();
+        assertEquals(persistentTopic.getManagedLedger().getLastConfirmedEntry().getEntryId(), -1);
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(SUBSCRIPTION_NAME)
+                .subscribe();
+        // The consumer reaches the end of the topic once every message was delivered and acknowledged.
+        List<String> received = new ArrayList<>();
+        while (!consumer.hasReachedEndOfTopic()) {
+            Message<String> message = consumer.receive(100, TimeUnit.MILLISECONDS);
+            if (message != null) {
+                received.add(message.getValue());
+                consumer.acknowledge(message);
+            }
+        }
+        assertEquals(received, List.of("normal"));
     }
 
 }

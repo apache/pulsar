@@ -69,7 +69,13 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                 .thenCompose(ledgerHandle -> addEntry(ledgerHandle, metadataByteBuf)
                         .thenCompose(__ -> addSnapshotSegments(ledgerHandle, bucketSnapshotSegments))
                         .thenCompose(__ -> closeLedger(ledgerHandle))
-                        .thenApply(__ -> ledgerHandle.getId()));
+                        .thenApply(__ -> ledgerHandle.getId())
+                        .whenComplete((__, ex) -> {
+                            if (ex != null) {
+                                // The caller does not get the ledger id, so the ledger can only be deleted here.
+                                deleteLedgerOfFailedSnapshot(ledgerHandle.getId());
+                            }
+                        }));
     }
 
     @Override
@@ -258,12 +264,7 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                     }
                 }, null
         );
-
-        return future.whenComplete((__, ex) -> {
-            if (ex != null) {
-                deleteLedger(ledgerHandle.getId());
-            }
-        });
+        return future;
     }
 
     CompletableFuture<Enumeration<LedgerEntry>> getLedgerEntry(LedgerHandle ledger,
@@ -279,6 +280,14 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                 }, null
         );
         return future;
+    }
+
+    private void deleteLedgerOfFailedSnapshot(long ledgerId) {
+        deleteLedger(ledgerId).exceptionally(ex -> {
+            log.warn().attr("ledgerId", ledgerId).exception(ex)
+                    .log("Failed to delete the ledger of a bucket snapshot that could not be created");
+            return null;
+        });
     }
 
     private CompletableFuture<Void> deleteLedger(long ledgerId) {

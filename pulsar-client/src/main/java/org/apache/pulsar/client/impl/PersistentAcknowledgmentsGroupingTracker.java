@@ -22,6 +22,7 @@ import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowabl
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.EventLoopGroup;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -35,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import lombok.CustomLog;
@@ -42,6 +44,7 @@ import lombok.Getter;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.TimedCompletableFuture;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -92,6 +95,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     @VisibleForTesting
     volatile ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> pendingIndividualBatchIndexAcks;
 
+    // runs the periodic flush, and fails the receipts of the acks that were not sent before the close
+    private final EventExecutor eventLoop;
     // the periodic flush, shared with the other consumers' trackers of the event loop; null without grouping
     private final AcknowledgmentsGroupingFlushes.Registration periodicFlush;
     // Set after an ack is added to the pending acks and cleared by a flush before it takes them. An ack added while a
@@ -113,8 +118,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         this.currentIndividualAckFuture = new TimedCompletableFuture<>();
         this.currentCumulativeAckFuture = new TimedCompletableFuture<>();
 
+        this.eventLoop = eventLoopGroup.next();
         if (acknowledgementGroupTimeMicros > 0) {
-            periodicFlush = AcknowledgmentsGroupingFlushes.register(eventLoopGroup.next(),
+            periodicFlush = AcknowledgmentsGroupingFlushes.register(eventLoop,
                     acknowledgementGroupTimeMicros, catchingAndLoggingThrowables(this::periodicFlush));
         } else {
             periodicFlush = null;
@@ -214,19 +220,59 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
+    CompletableFuture<Void> acknowledgeDeferredBatchEntry(MessageIdAdv entryId, int batchSize) {
+        return completeIndividualEntryAck(entryId, batchSize, Collections.emptyMap(), false);
+    }
+
+    private CompletableFuture<Void> completeIndividualEntryAck(MessageIdAdv msgId, int ackedCount,
+                                                               Map<String, Long> properties,
+                                                               boolean groupedByCaller) {
+        consumer.getStats().incrementNumAcksSent(ackedCount);
+        consumer.getUnAckedMessageTracker().remove(msgId);
+        if (consumer.getPossibleSendToDeadLetterTopicMessages() != null) {
+            consumer.getPossibleSendToDeadLetterTopicMessages().remove(msgId);
+        }
+        // List acknowledgments already hold the grouping lock and flush after processing the list.
+        return groupedByCaller ? doIndividualAckAsync(msgId) : doIndividualAck(msgId, properties);
+    }
+
+    private boolean acknowledgeBatch(MessageIdAdv batchMessageId, boolean individual) {
+        if (batchIndexAckEnabled) {
+            return MessageIdAdvUtils.acknowledge(batchMessageId, individual);
+        }
+        final BitSet ackSet = batchMessageId.getAckSet();
+        if (ackSet == null) {
+            return false;
+        }
+        final DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(batchMessageId);
+        final int batchIndex = batchMessageId.getBatchIndex();
+        synchronized (ackSet) {
+            if (individual) {
+                ackSet.clear(batchIndex);
+            } else {
+                ackSet.clear(0, batchIndex + 1);
+            }
+            if (ackSet.isEmpty()) {
+                if (discardedIndexes != null) {
+                    discardedIndexes.markEntryAcknowledged();
+                }
+                return true;
+            }
+            if (discardedIndexes != null) {
+                discardedIndexes.markDeferredOrdinaryAck();
+            }
+            return false;
+        }
+    }
+
     private CompletableFuture<Void> addIndividualAcknowledgment(
             MessageIdAdv msgId,
             @Nullable MessageIdAdv batchMessageId,
             Map<String, Long> properties,
             boolean groupedByCaller) {
-        if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, true)) {
-            consumer.getStats().incrementNumAcksSent((batchMessageId != null) ? batchMessageId.getBatchSize() : 1);
-            consumer.getUnAckedMessageTracker().remove(msgId);
-            if (consumer.getPossibleSendToDeadLetterTopicMessages() != null) {
-                consumer.getPossibleSendToDeadLetterTopicMessages().remove(msgId);
-            }
-            // List acknowledgments already hold the grouping lock and flush after processing the list.
-            return groupedByCaller ? doIndividualAckAsync(msgId) : doIndividualAck(msgId, properties);
+        if (batchMessageId == null || acknowledgeBatch(batchMessageId, true)) {
+            return completeIndividualEntryAck(msgId, (batchMessageId != null) ? batchMessageId.getBatchSize() : 1,
+                    properties, groupedByCaller);
         } else if (batchIndexAckEnabled) {
             return groupedByCaller ? doIndividualBatchAckAsync(batchMessageId)
                     : doIndividualBatchAck(batchMessageId, properties);
@@ -255,7 +301,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 } else {
                     consumer.onAcknowledgeCumulative(msgId, null);
                 }
-                if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, false)) {
+                if (batchMessageId == null || acknowledgeBatch(batchMessageId, false)) {
                     return doCumulativeAck(msgId, properties, null);
                 } else if (batchIndexAckEnabled) {
                     return doCumulativeBatchIndexAck(batchMessageId, properties);
@@ -660,7 +706,38 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             if (periodicFlush != null) {
                 periodicFlush.close();
             }
+            if (ackReceiptEnabled) {
+                // Without a connection the flush sent nothing, and no other flush follows. The consumer closes under
+                // its lock, which must not be held while the application's callbacks run: fail the receipts on the
+                // event loop, where the broker's responses complete them too.
+                try {
+                    eventLoop.execute(this::failUnsentAckReceipts);
+                } catch (RejectedExecutionException e) {
+                    // the event loop is shut down
+                    failUnsentAckReceipts();
+                }
+            }
         }
+    }
+
+    private void failUnsentAckReceipts() {
+        final CompletableFuture<Void> individualAckReceipt;
+        final CompletableFuture<Void> cumulativeAckReceipt;
+        // Waits for a concurrent flush to hand the receipts of the acks it sends to their requests. acquireWriteLock()
+        // doesn't lock without a connection.
+        lock.writeLock().lock();
+        try {
+            // They are not replaced, so that an ack that is added while the consumer closes fails as well.
+            individualAckReceipt = currentIndividualAckFuture;
+            cumulativeAckReceipt = currentCumulativeAckFuture;
+        } finally {
+            lock.writeLock().unlock();
+        }
+        PulsarClientException.AlreadyClosedException e = new PulsarClientException.AlreadyClosedException(
+                String.format("The consumer which subscribes the topic %s with subscription name %s was closed before "
+                        + "the acknowledgment was sent", consumer.getTopic(), consumer.getSubscription()));
+        individualAckReceipt.completeExceptionally(e);
+        cumulativeAckReceipt.completeExceptionally(e);
     }
 
     private CompletableFuture<Void> newImmediateAckAndFlush(long consumerId, MessageIdAdv msgId,

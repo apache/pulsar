@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.persistent;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -39,6 +40,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
@@ -58,6 +60,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.DelayedDeliveryPolicies;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -997,6 +1000,89 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
         admin.topics().deletePartitionedTopic(topic);
     }
 
+
+    @DataProvider(name = "reloadTopic")
+    public Object[][] reloadTopic() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "reloadTopic", timeOut = 60_000)
+    public void testUnsubscribeDeletesSnapshotsWhenDelayedDeliveryDisabled(boolean reloadTopic) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testUnsubscribeAfterDisable");
+        Set<Long> snapshotLedgers = createSnapshotsAndCloseConsumer(topic, "sub");
+
+        admin.topicPolicies().setDelayedDeliveryPolicy(topic,
+                DelayedDeliveryPolicies.builder().active(false).tickTime(1000).build());
+        if (reloadTopic) {
+            // The reloaded subscription has no dispatcher until a consumer connects.
+            admin.topics().unload(topic);
+        }
+        Awaitility.await().untilAsserted(() ->
+                assertThat(getPersistentTopic(topic).isDelayedDeliveryEnabled()).isFalse());
+        assertThat(getPersistentTopic(topic).getSubscription("sub").getDispatcher() == null).isEqualTo(reloadTopic);
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgers()).containsAll(snapshotLedgers);
+
+        admin.topics().deleteSubscription(topic, "sub");
+
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgers())
+                .as("ledgers after unsubscribing").doesNotContainAnyElementsOf(snapshotLedgers);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testUnsubscribeDeletesSnapshotsAfterSubscriptionTypeSwitch() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testUnsubscribeTypeSwitch");
+        Set<Long> snapshotLedgers = createSnapshotsAndCloseConsumer(topic, "sub");
+
+        // The dispatcher of an Exclusive subscription has no delayed delivery tracker to clear.
+        pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Exclusive).subscribe().close();
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgers()).containsAll(snapshotLedgers);
+
+        admin.topics().deleteSubscription(topic, "sub");
+
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgers())
+                .as("ledgers after unsubscribing").doesNotContainAnyElementsOf(snapshotLedgers);
+    }
+
+    /**
+     * Publishes delayed messages to a Shared subscription until its cursor references bucket snapshots.
+     *
+     * @return the ledger IDs of the snapshots
+     */
+    private Set<Long> createSnapshotsAndCloseConsumer(String topic, String subscriptionName) throws Exception {
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < 200; i++) {
+            producer.newMessage().value("msg").deliverAfter(1, TimeUnit.HOURS).send();
+        }
+        Dispatcher dispatcher = getPersistentTopic(topic).getSubscription(subscriptionName).getDispatcher();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(200);
+            assertThat(getSnapshotLedgers(topic, subscriptionName)).isNotEmpty();
+        });
+        consumer.close();
+        return getSnapshotLedgers(topic, subscriptionName);
+    }
+
+    private Set<Long> getSnapshotLedgers(String topic, String subscriptionName) {
+        return findCursor(topic, subscriptionName).getCursorProperties().entrySet().stream()
+                .filter(x -> x.getKey().startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX))
+                .map(x -> Long.valueOf(x.getValue()))
+                .collect(Collectors.toSet());
+    }
+
+    private PersistentTopic getPersistentTopic(String topic) {
+        return (PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join().orElseThrow();
+    }
 
     private ManagedCursor findCursor(String topic, String subscriptionName) {
         PersistentTopic persistentTopic =
