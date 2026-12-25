@@ -62,6 +62,13 @@ final class PulsarClientV5 implements PulsarClient {
     @VisibleForTesting
     final Set<TrackedConsumer> consumers = ConcurrentHashMap.newKeySet();
 
+    /**
+     * How long to wait for the V5 producers and consumers to close before closing the v4 client anyway,
+     * which ends what is left of them. The same as the v4 client waits for its own.
+     */
+    @VisibleForTesting
+    volatile Duration closeTimeout = Duration.ofSeconds(60);
+
     /** Set before the producers and consumers are closed: a consumer registered later is closed at once. */
     private volatile boolean closing = false;
 
@@ -106,14 +113,18 @@ final class PulsarClientV5 implements PulsarClient {
         consumers.remove(consumer);
     }
 
-    /** Close the V5 producers and consumers, before the v4 client and its executors. Never fails. */
+    /**
+     * Close the V5 producers and consumers, before the v4 client and its executors. Never fails, and
+     * completes after {@link #closeTimeout} at the latest.
+     */
     private CompletableFuture<Void> closeProducersAndConsumersAsync() {
         closing = true;
         return CompletableFuture.allOf(Stream.concat(
                         producers.stream().map(ScalableTopicProducer::closeAsync),
                         consumers.stream().map(TrackedConsumer::closeAsync))
                 .map(closed -> closed.exceptionally(__ -> null))
-                .toArray(CompletableFuture[]::new));
+                .toArray(CompletableFuture[]::new))
+                .completeOnTimeout(null, closeTimeout.toMillis(), TimeUnit.MILLISECONDS);
     }
 
     @Override

@@ -21,7 +21,6 @@ package org.apache.pulsar.client.api.v5;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
-import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
@@ -29,7 +28,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
-import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.testng.annotations.Test;
 
 /**
@@ -352,10 +350,9 @@ public class V5MultipleConsumersTest extends V5ClientBaseTest {
 
     /**
      * If a consumer disconnects and stays away past the controller grace period, its
-     * session is evicted and segments rebalanced to remaining peers. We force a
-     * disconnect by closing the v4 client underneath alice's dedicated client (closing the
-     * V5 client also closes alice, which leaves the group without a grace period), then
-     * trust the rebalance to land while bob drains the second batch.
+     * session is evicted and segments rebalanced to remaining peers. We disconnect
+     * alice's dedicated client, then trust the rebalance to land while bob drains the
+     * second batch.
      */
     @Test
     public void testStreamConsumerDisconnectPastGraceTriggersReassignment() throws Exception {
@@ -400,9 +397,7 @@ public class V5MultipleConsumersTest extends V5ClientBaseTest {
 
         // Sever alice's connection. The broker arms the grace timer; once it fires the
         // rebalance pushes a new assignment to bob covering every active segment.
-        Field v4Client = aliceClient.getClass().getDeclaredField("v4Client");
-        v4Client.setAccessible(true);
-        ((PulsarClientImpl) v4Client.get(aliceClient)).close();
+        disconnect(aliceClient);
 
         // Produce immediately and drain bob until we've received all second-batch
         // messages — the rebalance will land mid-drain and bob picks up alice's

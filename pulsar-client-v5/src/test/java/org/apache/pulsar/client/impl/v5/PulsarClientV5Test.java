@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timer;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -73,6 +74,15 @@ public class PulsarClientV5Test {
 
         second.complete(null);
         closed.get(5, TimeUnit.SECONDS);
+        verify(v4).closeAsync();
+    }
+
+    @Test
+    public void closesTheV4ClientWhenAConsumerDoesNotFinishClosing() throws Exception {
+        client.closeTimeout = Duration.ofMillis(100);
+        client.registerConsumer(CompletableFuture::new);
+
+        client.closeAsync().get(5, TimeUnit.SECONDS);
         verify(v4).closeAsync();
     }
 

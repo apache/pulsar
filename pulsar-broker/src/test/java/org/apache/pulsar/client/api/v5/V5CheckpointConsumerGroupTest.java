@@ -291,10 +291,8 @@ public class V5CheckpointConsumerGroupTest extends V5ClientBaseTest {
         String topic = newScalableTopic(2);
         String group = "group-cleanup";
 
-        // Open two members of the group on dedicated clients. Closing the client
-        // severs the underlying connection, which is what the broker observes as a
-        // disconnect — only then does the grace timer arm and eventually evict the
-        // session. (consumer.close() alone removes only the local registration.)
+        // Open two members of the group on dedicated clients, so that they can be disconnected.
+        // Closing them instead would remove them from the group at once, without the grace timer.
         PulsarClient cli1 = newV5Client();
         cli1.newCheckpointConsumer(Schema.string())
                 .topic(topic)
@@ -308,11 +306,11 @@ public class V5CheckpointConsumerGroupTest extends V5ClientBaseTest {
                 .startPosition(Checkpoint.earliest())
                 .create();
 
-        cli1.close();
-        cli2.close();
+        long disconnectedAt = System.nanoTime();
+        disconnect(cli1);
+        disconnect(cli2);
 
-        // Once the broker grace timer fires (default 60s; SharedPulsarCluster will
-        // lower this once PR #25619 lands), the controller evicts the sessions and
+        // Once the broker grace timer fires, the controller evicts the sessions and
         // deletes the persisted registrations. After that, the topic stats must report
         // zero consumers in the group.
         Awaitility.await().atMost(Duration.ofSeconds(90)).untilAsserted(() -> {
@@ -322,6 +320,9 @@ public class V5CheckpointConsumerGroupTest extends V5ClientBaseTest {
                     "group '" + group + "' must leave no consumers behind, got "
                             + (sub == null ? "null" : sub.getConsumers().size() + " consumers"));
         });
+        Duration gracePeriod = Duration.ofSeconds(getConfig().getScalableTopicConsumerSessionGracePeriodSeconds());
+        assertTrue(System.nanoTime() - disconnectedAt >= gracePeriod.toNanos(),
+                "the members must be evicted by the grace timer, not leave the group on their own");
     }
 
     // --- Helpers ---

@@ -297,19 +297,11 @@ public class V5ReceiveQueueTest {
         CompletableFuture<Message<Integer>> registered = q.receiveAsync();
         busyExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
         // A receive callback of the application that is still running when the client is closed.
-        busyExecutor.execute(() -> {
-            try {
-                new CountDownLatch(1).await();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
+        busyExecutor.execute(V5ReceiveQueueTest::blockUntilInterrupted);
         List<CompletableFuture<?>> receives = List.of(registered, q.receiveAsync(),
                 q.receiveAsync(Duration.ofMinutes(1)), q.receiveMultiAsync(2, Duration.ofMinutes(1)));
 
-        q.close();
-        // As the client does: discards the tasks queued behind the callback.
-        provider.shutdownNow();
+        closeWithClient(q, provider);
 
         for (CompletableFuture<?> receive : receives) {
             assertFailsWithAlreadyClosed(receive);
@@ -319,6 +311,94 @@ public class V5ReceiveQueueTest {
         assertFailsWithAlreadyClosed(q.receiveAsync());
         assertFailsWithAlreadyClosed(q.receiveAsync(Duration.ofMinutes(1)));
         assertFailsWithAlreadyClosed(q.receiveMultiAsync(2, Duration.ofMinutes(1)));
+    }
+
+    @Test
+    public void closeFailsABatchThatTakesAMessageWhileTheExecutorIsShutDown() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(provider.getExecutor(), timer, 4);
+        CountDownLatch callbackRunning = new CountDownLatch(1);
+        q.receiveAsync().thenRun(() -> {
+            callbackRunning.countDown();
+            blockUntilInterrupted();
+        });
+        CompletableFuture<?> batch = q.receiveMultiAsync(10, Duration.ofMinutes(1));
+        provider.getExecutor().submit(() -> { }).get(5, TimeUnit.SECONDS);
+        q.offer(msg(1));
+        assertTrue(callbackRunning.await(5, TimeUnit.SECONDS));
+        // The batch gets this one when the interrupted callback returns.
+        q.offer(msg(2));
+
+        closeWithClient(q, provider);
+
+        assertFailsWithAlreadyClosed(batch);
+    }
+
+    @Test
+    public void closeFailsABatchThatIsStillDrainingWhenTheExecutorIsShutDown() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        ExecutorService busyExecutor = provider.getExecutor();
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(busyExecutor, timer, 4);
+        CompletableFuture<Void> capacity = null;
+        for (int i = 0; i < 4; i++) {
+            capacity = q.offer(msg(i));
+        }
+        busyExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertTrue(!capacity.isDone(), "the producer must be paused");
+        CountDownLatch start = new CountDownLatch(1);
+        busyExecutor.submit(() -> start.await(5, TimeUnit.SECONDS));
+        // Takes the first message, and queues draining the others behind the callback.
+        CompletableFuture<?> batch = q.receiveMultiAsync(10, Duration.ofMinutes(1));
+        CountDownLatch callbackRunning = new CountDownLatch(1);
+        busyExecutor.execute(() -> {
+            callbackRunning.countDown();
+            blockUntilInterrupted();
+        });
+        start.countDown();
+        assertTrue(callbackRunning.await(5, TimeUnit.SECONDS));
+
+        closeWithClient(q, provider);
+
+        assertFailsWithAlreadyClosed(batch);
+        capacity.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void closeFailsATimedReceiveThatIsBeingRegisteredWhenTheTimerIsStopped() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(provider.getExecutor(), timer, 4);
+        CountDownLatch callbackRunning = new CountDownLatch(1);
+        q.receiveAsync().thenRun(() -> {
+            callbackRunning.countDown();
+            blockUntilInterrupted();
+        });
+        provider.getExecutor().submit(() -> { }).get(5, TimeUnit.SECONDS);
+        // Registering the timed receive hands this message to the older one, which runs its callback.
+        assertTrue(q.enqueueToBuffer(msg(1)));
+        CompletableFuture<?> timed = q.receiveAsync(Duration.ofMinutes(1));
+        assertTrue(callbackRunning.await(5, TimeUnit.SECONDS));
+
+        closeWithClient(q, provider);
+
+        assertFailsWithAlreadyClosed(timed);
+    }
+
+    /**
+     * Closes the queue as closing the client does: the timer is stopped next, and the executor interrupts the
+     * running task and discards the queued ones.
+     */
+    private void closeWithClient(V5ReceiveQueue<Integer> q, ExecutorProvider provider) {
+        q.close();
+        timer.stop();
+        provider.shutdownNow();
+    }
+
+    private static void blockUntilInterrupted() {
+        try {
+            new CountDownLatch(1).await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void assertFailsWithAlreadyClosed(CompletableFuture<?> receive) {
