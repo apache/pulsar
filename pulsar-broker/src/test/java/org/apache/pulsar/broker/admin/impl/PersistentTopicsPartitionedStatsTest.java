@@ -46,6 +46,8 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ErrorData;
+import org.apache.pulsar.common.policies.data.PartitionedTopicInternalStats;
+import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
@@ -236,6 +238,61 @@ public class PersistentTopicsPartitionedStatsTest {
         assertThat(error.getMessage()).as("reason of the failed partition").isEqualTo("partition unavailable");
     }
 
+    @Test
+    public void testInternalStatsReturnsPartitionFailureWhenAllPartitionsFail() throws Exception {
+        PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
+        topics.requestInternalStats(List.of(unavailablePartition(), unavailablePartition()));
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(503);
+        assertThat(error.getMessage()).isEqualTo("partition unavailable");
+    }
+
+    @Test
+    public void testInternalStatsReturnsPartitionFailureWhenOtherPartitionsAreMissing() throws Exception {
+        PartitionedStatsTopics topics = new PartitionedStatsTopics(3);
+        topics.requestInternalStats(List.of(missingPartition(), unavailablePartition(), missingPartition()));
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(503);
+        assertThat(error.getMessage()).isEqualTo("partition unavailable");
+    }
+
+    @Test
+    public void testInternalStatsReturnsNotFoundWhenAllPartitionsAreMissing() throws Exception {
+        PartitionedStatsTopics topics = new PartitionedStatsTopics(2);
+        topics.requestInternalStats(List.of(missingPartition(), missingPartition()));
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(404);
+        assertThat(error.getMessage()).isEqualTo("Internal topics have not been generated yet");
+    }
+
+    @Test
+    public void testInternalStatsReturnsSuccessfulPartitionsWhenOthersFail() throws Exception {
+        PartitionedStatsTopics topics = new PartitionedStatsTopics(3);
+        PersistentTopicInternalStats partitionStats = new PersistentTopicInternalStats();
+        topics.requestInternalStats(List.of(unavailablePartition(), CompletableFuture.completedFuture(partitionStats),
+                missingPartition()));
+
+        ArgumentCaptor<PartitionedTopicInternalStats> result =
+                ArgumentCaptor.forClass(PartitionedTopicInternalStats.class);
+        verify(topics.response).resume(result.capture());
+        verifyNoMoreInteractions(topics.response);
+        assertThat(result.getValue().partitions).containsOnlyKeys(topics.statsTopicName.getPartition(1).toString());
+        assertThat(result.getValue().partitions.values()).singleElement().isSameAs(partitionStats);
+    }
+
+    private static CompletableFuture<PersistentTopicInternalStats> unavailablePartition() {
+        return CompletableFuture.failedFuture(new PulsarAdminException("partition unavailable",
+                new RuntimeException("HTTP 503"), "partition unavailable", 503));
+    }
+
+    private static CompletableFuture<PersistentTopicInternalStats> missingPartition() {
+        return CompletableFuture.failedFuture(new PulsarAdminException.NotFoundException(
+                new RuntimeException("HTTP 404"), "partition not found", 404));
+    }
+
     private static RestException resumedError(AsyncResponse response) {
         ArgumentCaptor<RestException> result = ArgumentCaptor.forClass(RestException.class);
         verify(response).resume(result.capture());
@@ -290,6 +347,14 @@ public class PersistentTopicsPartitionedStatsTest {
 
         private void requestStats(boolean perPartition) {
             internalGetPartitionedStats(response, false, perPartition, GetStatsOptions.builder().build());
+        }
+
+        private void requestInternalStats(List<CompletableFuture<PersistentTopicInternalStats>> partitions) {
+            for (int i = 0; i < partitions.size(); i++) {
+                when(adminTopics.getInternalStatsAsync(statsTopicName.getPartition(i).toString(), false))
+                        .thenReturn(partitions.get(i));
+            }
+            internalGetPartitionedStatsInternal(response, false);
         }
 
         private void failPartitionStats(Throwable failure) {
