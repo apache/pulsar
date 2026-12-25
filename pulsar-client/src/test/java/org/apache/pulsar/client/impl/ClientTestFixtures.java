@@ -47,6 +47,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.mockito.Mockito;
 
@@ -69,6 +70,7 @@ class ClientTestFixtures {
         ClientConfigurationData clientConf = new ClientConfigurationData();
         when(clientMock.getConfiguration()).thenReturn(clientConf);
         when(clientMock.timer()).thenReturn(mock(Timer.class));
+        when(clientMock.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
 
         when(clientMock.getInternalExecutorService()).thenReturn(internalExecutorService);
         when(clientMock.externalExecutorProvider()).thenReturn(executorProvider);
