@@ -1185,8 +1185,7 @@ public class CmdTopics extends CmdBase {
                 System.out.println("Properties:");
                 print(message.getProperties());
             }
-            ByteBuf data = Unpooled.wrappedBuffer(message.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(data));
+            printMessagePayload(message.getData());
         }
     }
 
@@ -1247,8 +1246,7 @@ public class CmdTopics extends CmdBase {
                     System.out.println("Properties:");
                     print(message.getProperties());
                 }
-                ByteBuf date = Unpooled.wrappedBuffer(message.getData());
-                System.out.println(ByteBufUtil.prettyHexDump(date));
+                printMessagePayload(message.getData());
             }
         }
     }
@@ -1360,6 +1358,19 @@ public class CmdTopics extends CmdBase {
         }
     }
 
+    static void printMessagePayload(byte[] data) {
+        if (data == null) {
+            System.out.println("Null value");
+            return;
+        }
+        ByteBuf buffer = Unpooled.wrappedBuffer(data);
+        try {
+            System.out.println(ByteBufUtil.prettyHexDump(buffer));
+        } finally {
+            buffer.release();
+        }
+    }
+
     public static void printMessages(List<Message<byte[]>> messages, boolean showServerMarker, CliCommand cli) {
         if (messages == null) {
             return;
@@ -1405,8 +1416,7 @@ public class CmdTopics extends CmdBase {
                 System.out.println("Properties:");
                 cli.print(msg.getProperties());
             }
-            ByteBuf data = Unpooled.wrappedBuffer(msg.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(data));
+            printMessagePayload(msg.getData());
         }
     }
 
