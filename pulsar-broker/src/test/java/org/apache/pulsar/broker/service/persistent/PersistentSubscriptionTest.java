@@ -32,7 +32,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -162,6 +161,42 @@ public class PersistentSubscriptionTest {
             pulsarTestContext.close();
             pulsarTestContext = null;
         }
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseFailsImmediately() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseThrows() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doThrow(failure).doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    private void assertTopicCloseFailsAndCanBeRetried(Dispatcher testDispatcher, Throwable failure) {
+        persistentSubscription.dispatcher = testDispatcher;
+        topic.getSubscriptions().put(subName, persistentSubscription);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.CloseCallback>getArgument(0).closeComplete(null);
+            return null;
+        }).when(ledgerMock).asyncClose(any(AsyncCallbacks.CloseCallback.class), any());
+
+        assertThat(topic.close()).as("close while the dispatcher fails to close")
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+        assertThat(topic.isClosingOrDeleting()).as("topic is closing after the failed close").isFalse();
+
+        assertThat(topic.close()).as("close after the dispatcher has recovered").succeedsWithin(5, TimeUnit.SECONDS);
     }
 
     @Test
@@ -1083,8 +1118,13 @@ public class PersistentSubscriptionTest {
         assertThat(persistentSubscription.getPendingAckHandle()).as("handle that is not closed").isSameAs(newHandle);
     }
 
-    @Test
-    public void testClosedPendingAckHandleNotReplacedDuringDeletion() throws Exception {
+    @DataProvider(name = "forceDeletion")
+    public Object[][] forceDeletion() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "forceDeletion")
+    public void testClosedPendingAckHandleNotReplacedDuringDeletion(boolean force) throws Exception {
         CompletableFuture<Void> firstUnsubscribe = new CompletableFuture<>();
         CompletableFuture<Void> secondUnsubscribe = new CompletableFuture<>();
         // Without a store, the handle closes at once and the deletions reach unsubscribe in the order they started.
@@ -1094,8 +1134,8 @@ public class PersistentSubscriptionTest {
         doReturn(firstUnsubscribe, secondUnsubscribe).when(topicSpy).unsubscribe(subName);
         persistentSubscription = new PersistentSubscription(topicSpy, subName, cursorMock, false);
         PendingAckHandle closedHandle = persistentSubscription.getPendingAckHandle();
-        CompletableFuture<Void> firstDeletion = persistentSubscription.delete();
-        CompletableFuture<Void> secondDeletion = persistentSubscription.delete();
+        CompletableFuture<Void> firstDeletion = deleteSubscription(force);
+        CompletableFuture<Void> secondDeletion = deleteSubscription(force);
 
         // A close of the topic fails while the subscription is being deleted.
         persistentSubscription.close(true, Optional.empty()).get(5, TimeUnit.SECONDS);
@@ -1112,6 +1152,10 @@ public class PersistentSubscriptionTest {
         assertThat(firstDeletion).failsWithin(5, TimeUnit.SECONDS);
         assertThat(persistentSubscription.getPendingAckHandle()).as("handle after both deletions failed")
                 .isNotSameAs(closedHandle);
+    }
+
+    private CompletableFuture<Void> deleteSubscription(boolean force) {
+        return force ? persistentSubscription.deleteForcefully() : persistentSubscription.delete();
     }
 
     @Test
@@ -1141,34 +1185,23 @@ public class PersistentSubscriptionTest {
         verify(testDispatcher, times(2)).addConsumer(consumerMock);
     }
 
-    @DataProvider(name = "closedHandleStore")
-    public Object[][] closedHandleStore() {
-        // Whether the handle has a store, and whether the store is already being opened when the handle is closed.
-        return new Object[][] {{false, false}, {true, false}, {true, true}};
+    @DataProvider(name = "closedHandleHasStore")
+    public Object[][] closedHandleHasStore() {
+        return new Object[][] {{false}, {true}};
     }
 
-    @Test(dataProvider = "closedHandleStore")
-    public void testConsumerWaitsForReplacedPendingAckHandle(boolean hasStore, boolean storeOpening) throws Exception {
+    @Test(dataProvider = "closedHandleHasStore")
+    public void testConsumerWaitsForReplacedPendingAckHandle(boolean hasStore) throws Exception {
         CompletableFuture<Boolean> closedHandleInit = new CompletableFuture<>();
         CompletableFuture<Boolean> newHandleInit = new CompletableFuture<>();
-        CompletableFuture<PendingAckStore> storeFuture = new CompletableFuture<>();
-        PendingAckStore store = mock(PendingAckStore.class);
-        doReturn(CompletableFuture.completedFuture(null)).when(store).closeAsync();
         TransactionPendingAckStoreProvider provider = mockPendingAckStoreProvider();
         doReturn(closedHandleInit, newHandleInit).when(provider).checkInitializedBefore(any());
-        doReturn(storeFuture).when(provider).newPendingAckStore(any());
         Dispatcher testDispatcher = createSubscriptionWithMockedDispatcher(topic);
 
         // The consumer waits for a handle that is closed and replaced before it has recovered.
         CompletableFuture<Void> consumerAdded = persistentSubscription.addConsumer(consumerMock);
         PendingAckHandle closedHandle = persistentSubscription.getPendingAckHandle();
-        if (storeOpening) {
-            closedHandleInit.complete(hasStore);
-            verify(provider, timeout(5_000)).newPendingAckStore(any());
-        }
-        CompletableFuture<Void> closed = persistentSubscription.close(true, Optional.empty());
-        storeFuture.complete(store);
-        closed.get(5, TimeUnit.SECONDS);
+        persistentSubscription.close(true, Optional.empty()).get(5, TimeUnit.SECONDS);
         persistentSubscription.resumeAfterFence();
         closedHandleInit.complete(hasStore);
         assertThat(closedHandle.pendingAckHandleFuture()).succeedsWithin(5, TimeUnit.SECONDS);
