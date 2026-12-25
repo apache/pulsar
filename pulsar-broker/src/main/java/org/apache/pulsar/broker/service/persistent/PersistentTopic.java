@@ -98,6 +98,7 @@ import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer.CursorInfo;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
@@ -3896,9 +3897,31 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private boolean hasBacklogForInactiveTopicDeletion(PersistentSubscription sub) {
-        return sub.hasBacklog(false)
-                || (sub.getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer dispatcher
-                && dispatcher.hasCompactedBacklog());
+        if (sub.hasBacklog(false)) {
+            return true;
+        }
+        if (!(sub.getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer dispatcher)) {
+            return false;
+        }
+        Consumer consumer = dispatcher.getActiveConsumer();
+        if (consumer == null || !consumer.readCompacted()) {
+            return false;
+        }
+        var horizon = topicCompactionService.getLastCompactedPosition();
+        if (!horizon.isDone() || horizon.isCompletedExceptionally()) {
+            // Defer deletion without waiting for the compacted ledger to open.
+            return true;
+        }
+        Position last = horizon.resultNow();
+        if (last == null) {
+            return false;
+        }
+        ManagedCursor cursor = sub.getCursor();
+        // Trimming can move the cursor past the compacted ledger before the first read. A reader
+        // already waiting for new entries on the original ledger has finished its compacted reads.
+        return cursor.getReadPosition().compareTo(last) <= 0
+                || (dispatcher.isFirstRead() && MessageId.earliest.equals(consumer.getStartMessageId())
+                && !(cursor instanceof ManagedCursorImpl impl && impl.hasPendingReadRequest()));
     }
 
     private boolean hasBacklogs(boolean getPreciseBacklog) {

@@ -3053,8 +3053,15 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             });
         }
         Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        // With no prefetch, the first compacted read has not started yet.
         try (var reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
-                    .startMessageId(MessageId.earliest).receiverQueueSize(1).create()) {
+                .startMessageId(MessageId.earliest).receiverQueueSize(0).create()) {
+            assertTrue(reader.isConnected());
+            assertTrue(persistentTopic.isActive(mode));
+        }
+        Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        try (var reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .startMessageId(MessageId.earliest).receiverQueueSize(1).create()) {
             assertEquals(reader.readNext(5, TimeUnit.SECONDS).getValue(), "value-0");
             persistentTopic.checkGC();
             assertFalse(persistentTopic.isFenced());
