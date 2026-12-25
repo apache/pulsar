@@ -65,6 +65,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ManagedLedgerInfoCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -1769,7 +1770,21 @@ public class PersistentTopicsBase extends AdminResource {
 
                                             @Override
                                             public void getInfoFailed(ManagedLedgerException exception, Object ctx) {
-                                                asyncResponse.resume(exception);
+                                                if (!(exception instanceof MetadataNotFoundException)) {
+                                                    asyncResponse.resume(exception);
+                                                    return;
+                                                }
+                                                // A cursor can disappear while reading the info for an existing topic.
+                                                managedLedgerFactory.asyncExists(managedLedger)
+                                                        .whenComplete((exists, error) -> {
+                                                            if (error == null && !exists) {
+                                                                asyncResponse.resume(new RestException(
+                                                                        Status.NOT_FOUND, getTopicNotFoundErrorMessage(
+                                                                                topicName.toString())));
+                                                            } else {
+                                                                asyncResponse.resume(exception);
+                                                            }
+                                                        });
                                             }
                                         }, null);
                             })

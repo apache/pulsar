@@ -260,6 +260,18 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testGetInternalInfoForNonPartitionedTopic() throws Exception {
+        String existingTopic = newTopicName();
+        admin.topics().createNonPartitionedTopic(existingTopic);
+        assertThat(admin.topics().getInternalInfo(existingTopic)).isNotBlank();
+
+        String missingTopic = newTopicName();
+        assertThatThrownBy(() -> admin.topics().getInternalInfo(missingTopic))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class)
+                .hasMessageContaining("Topic " + missingTopic + " not found");
+    }
+
+    @Test
     public void testGetLastMessageIdForDeletedPartition() throws Exception {
         String topic = newTopicName();
         String partition = TopicName.get(topic).getPartition(0).toString();
