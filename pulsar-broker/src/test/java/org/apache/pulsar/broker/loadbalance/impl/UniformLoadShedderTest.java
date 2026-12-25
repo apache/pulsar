@@ -343,6 +343,111 @@ public class UniformLoadShedderTest {
         assertTrue(bundlesToUnload.containsEntry("broker-1", "bundle-Y"));
     }
 
+    @DataProvider
+    public Object[][] fractionalBundleTraffic() {
+        // {shed by message rate, traffic of each bundle}
+        return new Object[][]{{true, 0.5}, {true, 1.5}, {false, 0.5}};
+    }
+
+    @Test(dataProvider = "fractionalBundleTraffic")
+    public void testUnloadsNoMoreThanTargetWithFractionalBundleTraffic(boolean byMsgRate, double bundleTraffic) {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setMinUnloadMessageThroughput(0);
+
+        // broker-1 owns 5000 bundles with the same traffic and broker-2 carries as much as 1000 of them, so the
+        // traffic to unload is (5000 - 1000) * 0.5 = 2000 bundles.
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+        LoadData loadData = new LoadData();
+        for (int i = 0; i < 5000; i++) {
+            TimeAverageMessageData shortTermData = new TimeAverageMessageData();
+            if (byMsgRate) {
+                shortTermData.setMsgRateIn(bundleTraffic);
+            } else {
+                shortTermData.setMsgThroughputIn(bundleTraffic);
+            }
+            BundleData bundle = new BundleData();
+            bundle.setShortTermData(shortTermData);
+            loadData.getBundleData().put("bundle-" + i, bundle);
+            broker1.getBundles().add("bundle-" + i);
+        }
+        if (byMsgRate) {
+            broker1.setMsgRateIn(5000 * bundleTraffic);
+            broker2.setMsgRateIn(1000 * bundleTraffic);
+        } else {
+            broker1.setMsgThroughputIn(5000 * bundleTraffic);
+            broker2.setMsgThroughputIn(1000 * bundleTraffic);
+        }
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        Multimap<String, String> bundlesToUnload = uniformLoadShedder.findBundlesForUnloading(loadData, conf);
+
+        assertThat(bundlesToUnload.get("broker-1")).hasSize(2000);
+    }
+
+    @Test
+    public void testUnloadsBundleWithThroughputAboveIntegerMaxValue() {
+        double gib = 1024 * 1024 * 1024;
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+        LoadData loadData = new LoadData();
+        for (int i = 0; i < 3; i++) {
+            TimeAverageMessageData shortTermData = new TimeAverageMessageData();
+            shortTermData.setMsgThroughputIn(4 * gib);
+            BundleData bundle = new BundleData();
+            bundle.setShortTermData(shortTermData);
+            loadData.getBundleData().put("bundle-" + i, bundle);
+            broker1.getBundles().add("bundle-" + i);
+        }
+        broker1.setMsgThroughputIn(12 * gib);
+        broker2.setMsgThroughputIn(gib);
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        Multimap<String, String> bundlesToUnload =
+                uniformLoadShedder.findBundlesForUnloading(loadData, new ServiceConfiguration());
+
+        // The traffic to unload is (12 GiB/s - 1 GiB/s) * 0.5 = 5.5 GiB/s, enough for one bundle of 4 GiB/s.
+        assertThat(bundlesToUnload.get("broker-1")).hasSize(1);
+    }
+
+    @DataProvider
+    public Object[][] brokerThroughputsAboveIntegerMaxValue() {
+        // {GiB/s of broker-1, GiB/s of broker-2, expected number of unloaded bundles with 0.25 GiB/s}
+        return new Object[][]{
+                // The ratio is 1.2, which is below the threshold of 4.
+                {12, 10, 0},
+                // The ratio is 6 and the traffic to unload is (30 GiB/s - 5 GiB/s) * 0.5 = 12.5 GiB/s.
+                {30, 5, 50}};
+    }
+
+    @Test(dataProvider = "brokerThroughputsAboveIntegerMaxValue")
+    public void testComparesBrokersWithThroughputAboveIntegerMaxValue(int broker1Gib, int broker2Gib,
+                                                                      int expectedBundles) {
+        double gib = 1024 * 1024 * 1024;
+        LocalBrokerData broker1 = new LocalBrokerData();
+        LocalBrokerData broker2 = new LocalBrokerData();
+        LoadData loadData = new LoadData();
+        for (int i = 0; i < broker1Gib * 4; i++) {
+            TimeAverageMessageData shortTermData = new TimeAverageMessageData();
+            shortTermData.setMsgThroughputIn(0.25 * gib);
+            BundleData bundle = new BundleData();
+            bundle.setShortTermData(shortTermData);
+            loadData.getBundleData().put("bundle-" + i, bundle);
+            broker1.getBundles().add("bundle-" + i);
+        }
+        broker1.setMsgThroughputIn(broker1Gib * gib);
+        broker2.setMsgThroughputIn(broker2Gib * gib);
+        loadData.getBrokerData().put("broker-1", new BrokerData(broker1));
+        loadData.getBrokerData().put("broker-2", new BrokerData(broker2));
+
+        Multimap<String, String> bundlesToUnload =
+                uniformLoadShedder.findBundlesForUnloading(loadData, new ServiceConfiguration());
+
+        assertThat(bundlesToUnload.get("broker-1")).hasSize(expectedBundles);
+    }
+
     @Test
     public void testSkipsBundleWhenLatestOwnerMsgRateExceedsRemainingBudget() {
         // Same as above for the msg-rate branch: bundle-X's short-term average (2600 msg/s) lags the owner's
