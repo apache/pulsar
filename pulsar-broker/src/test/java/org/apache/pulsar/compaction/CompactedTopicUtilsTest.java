@@ -130,6 +130,7 @@ public class CompactedTopicUtilsTest {
         // Retention deleted ledger 1, so the compacted ledger is the only copy of the data at 1:95.
         TopicCompactionService service = mockService(PositionFactory.create(3, 0));
         ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 95), PositionFactory.create(2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition()).thenReturn(PositionFactory.create(1, 95));
         Entry compacted = mockEntry(PositionFactory.create(2, 5));
         Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted))))
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());

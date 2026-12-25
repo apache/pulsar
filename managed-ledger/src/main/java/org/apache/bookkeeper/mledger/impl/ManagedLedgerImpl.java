@@ -358,6 +358,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     volatile Position lastConfirmedEntry;
 
+    @Getter
+    private volatile Position lastTrimmedPosition;
+
     protected ManagedLedgerInterceptor managedLedgerInterceptor;
 
     protected volatile long lastAddEntryTimeMs = 0;
@@ -5317,6 +5320,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 throw e;
             }
 
+            final Position previousLastTrimmedPosition = lastTrimmedPosition;
             // After an asynchronous failure, only deletion excludes concurrent cursor creation.
             final boolean restoreOnAsyncFailure = currentState == State.FencedForDeletion;
             final AtomicBoolean callbackCompleted = new AtomicBoolean();
@@ -5380,6 +5384,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         if (restoreOnAsyncFailure) {
                             synchronized (ManagedLedgerImpl.this) {
                                 restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                                lastTrimmedPosition = previousLastTrimmedPosition;
                             }
                         }
                         metadataMutex.unlock();
@@ -5411,6 +5416,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (callbackCompleted.compareAndSet(false, true)) {
                     // Submission failed while we still hold the monitor. No new cursor has seen the trimmed list.
                     restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                    lastTrimmedPosition = previousLastTrimmedPosition;
                     metadataMutex.unlock();
                     trimmerMutex.unlock();
                     submitFailure = t;
@@ -5479,6 +5485,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             invalidateReadHandle(ls.getLedgerId());
 
+            // Publish the boundary before readers can observe the next ledger as the first retained one.
+            if (ls.getEntries() > 0) {
+                lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), ls.getEntries() - 1);
+            }
             ledgers.remove(ls.getLedgerId());
             NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, -ls.getEntries());
             TOTAL_SIZE_UPDATER.addAndGet(this, -ls.getSize());

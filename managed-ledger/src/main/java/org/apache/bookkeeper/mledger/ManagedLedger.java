@@ -789,6 +789,11 @@ public interface ManagedLedger {
 
     Position getFirstPosition();
 
+    /** Last entry trimmed during this managed ledger's lifetime, or null if unknown. */
+    default Position getLastTrimmedPosition() {
+        return null;
+    }
+
     /**
      * Get the timestamp in milliseconds of the last successful add entry operation.
      *
