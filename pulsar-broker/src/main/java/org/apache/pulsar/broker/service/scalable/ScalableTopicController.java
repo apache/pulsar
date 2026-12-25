@@ -2294,15 +2294,7 @@ public class ScalableTopicController {
         try {
             return brokerService.getPulsar().getAdminClient()
                     .scalableTopics()
-                    .createSegmentSubscriptionAsync(segmentTopicName, subscription)
-                    .exceptionally(ex -> {
-                        Throwable cause = org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
-                        if (cause instanceof org.apache.pulsar.client.admin.PulsarAdminException.ConflictException) {
-                            // Subscription already exists on this segment — treat as success.
-                            return null;
-                        }
-                        throw org.apache.pulsar.common.util.FutureUtil.wrapToCompletionException(cause);
-                    });
+                    .createSegmentSubscriptionAsync(segmentTopicName, subscription);
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);
         }
