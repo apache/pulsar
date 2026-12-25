@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -790,6 +791,67 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         oldLedgerWrite.get(10, TimeUnit.SECONDS);
         assertThat(queuedMarkDelete.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
         assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgersBeforeSwitch);
+    }
+
+    @DataProvider
+    public Object[][] positionInMetadataStore() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "positionInMetadataStore", timeOut = 30000)
+    public void testCloseAfterFailedLedgerSwitchKeepsIndividualAcks(boolean positionInMetadataStore)
+            throws Exception {
+        String ledgerName = "close-after-failed-cursor-ledger-switch-" + positionInMetadataStore;
+        ManagedLedgerConfig config = defaultConfig().setMaxUnackedRangesToPersistInMetadataStore(1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position caughtUp = ledger.addEntry("caught-up".getBytes());
+        markDelete(cursor, first).get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.Open);
+        long oldCursorLedgerId = cursor.getCursorLedger();
+
+        // Only the next mark-delete is persisted right away. The later ACKs stay in memory until the close.
+        cursor.setThrottleMarkDelete(0.001);
+        if (!positionInMetadataStore) {
+            markDelete(cursor, caughtUp).get(10, TimeUnit.SECONDS);
+        }
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        cursor.startCreatingNewMetadataLedger();
+        // A mark-delete queued behind the failed switch is stored in the metadata store instead.
+        CompletableFuture<Void> queuedMarkDelete = positionInMetadataStore
+                ? markDelete(cursor, caughtUp) : CompletableFuture.completedFuture(null);
+        createGate.completeExceptionally(BKException.create(BKException.Code.NotEnoughBookiesException));
+        queuedMarkDelete.get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.NoLedger);
+        long referencedLedgerId = positionInMetadataStore ? -1 : oldCursorLedgerId;
+        assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(referencedLedgerId);
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            positions.add(ledger.addEntry(new byte[1]));
+        }
+        for (int i : new int[] {1, 3, 5}) {
+            delete(cursor, positions.get(i)).get(10, TimeUnit.SECONDS);
+        }
+        close(cursor).get(10, TimeUnit.SECONDS);
+        assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(referencedLedgerId);
+        ledger.close();
+
+        ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("cursor");
+        List<Entry> entries = reopenedCursor.readEntries(100);
+        try {
+            assertThat(entries).extracting(Entry::getPosition)
+                    .containsExactly(positions.get(0), positions.get(2), positions.get(4));
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        if (positionInMetadataStore) {
+            // Nothing references the old cursor ledger anymore, so the close deletes it.
+            Awaitility.await().untilAsserted(() -> assertThat(bkc.getLedgers()).doesNotContain(oldCursorLedgerId));
+        }
+        reopenedLedger.close();
     }
 
     private ManagedLedgerImpl openLedgerWithOwnershipChecker(ManagedLedgerFactoryImpl factory, String ledgerName,
