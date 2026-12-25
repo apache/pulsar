@@ -18,6 +18,12 @@
  */
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.github.benmanes.caffeine.cache.Scheduler;
+import com.github.benmanes.caffeine.cache.Ticker;
+import com.google.common.annotations.VisibleForTesting;
 import io.opentelemetry.api.metrics.ObservableLongUpDownCounter;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.GaugeWithCallback;
@@ -55,8 +61,14 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
     public TransactionBufferClientStatsImpl(@NonNull PulsarService pulsarService,
                                             boolean exposeTopicLevelMetrics,
                                             @NonNull TransactionBufferHandler handler) {
+        this(pulsarService, exposeTopicLevelMetrics, handler, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    TransactionBufferClientStatsImpl(PulsarService pulsarService, boolean exposeTopicLevelMetrics,
+                                     TransactionBufferHandler handler, Ticker ticker) {
         this.brokerService = Objects.requireNonNull(pulsarService.getBrokerService());
-        this.prometheusStats = PrometheusStats.getInstance(exposeTopicLevelMetrics, handler);
+        this.prometheusStats = PrometheusStats.getInstance(exposeTopicLevelMetrics, handler, ticker);
         this.pendingTransactionCounter = pulsarService.getOpenTelemetry().getMeter()
                 .upDownCounterBuilder(PENDING_TRANSACTION_COUNTER)
                 .setDescription("The number of pending transactions in the transaction buffer client.")
@@ -103,6 +115,11 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
                 .map(t -> ((PersistentTopic) t).getPersistentTopicMetrics().getTransactionBufferClientMetrics());
     }
 
+    @VisibleForTesting
+    void cleanUp() {
+        prometheusStats.labels.cleanUp();
+    }
+
     @Override
     public void close() {
         if (this.closed.compareAndSet(false, true)) {
@@ -132,10 +149,11 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
         private final GaugeWithCallback pendingRequests;
 
         private final boolean exposeTopicLevelMetrics;
+        private final Cache<String, String[]> labels;
 
         private static PrometheusStats instance;
 
-        private PrometheusStats(boolean exposeTopicLevelMetrics, TransactionBufferHandler handler) {
+        private PrometheusStats(boolean exposeTopicLevelMetrics, TransactionBufferHandler handler, Ticker ticker) {
             this.exposeTopicLevelMetrics = exposeTopicLevelMetrics;
             String[] labelNames = exposeTopicLevelMetrics
                     ? new String[]{"namespace", "topic"} : new String[]{"namespace"};
@@ -153,6 +171,20 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
                     this.buildSummary("pulsar_txn_tb_client_abort_latency", "-", labelNames);
             this.commitLatency =
                     this.buildSummary("pulsar_txn_tb_client_commit_latency", "-", labelNames);
+
+            // The topic may be owned by another broker. Expire idle label sets even without local delete events
+            // or further transactions. Evict synchronously so a delayed removal cannot erase a recreated series.
+            labels = Caffeine.newBuilder()
+                    .ticker(ticker)
+                    .expireAfterAccess(QUANTILE_WINDOW_SECONDS, TimeUnit.SECONDS)
+                    .scheduler(Scheduler.systemScheduler())
+                    .evictionListener((String key, String[] values, RemovalCause cause) -> {
+                        abortFailed.remove(values);
+                        commitFailed.remove(values);
+                        abortLatency.remove(values);
+                        commitLatency.remove(values);
+                    })
+                    .build();
 
             this.pendingRequests = GaugeWithCallback.builder()
                     .name("pulsar_txn_tb_client_pending_requests")
@@ -173,21 +205,23 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
         }
 
         static synchronized PrometheusStats getInstance(boolean exposeTopicLevelMetrics,
-                                                        TransactionBufferHandler handler) {
+                                                        TransactionBufferHandler handler, Ticker ticker) {
             if (null == instance) {
-                instance = new PrometheusStats(exposeTopicLevelMetrics, handler);
+                instance = new PrometheusStats(exposeTopicLevelMetrics, handler, ticker);
             }
             return instance;
         }
 
         private String[] labelValues(String topic) {
+            String namespace;
             try {
-                TopicName topicName = TopicName.get(topic);
-                return exposeTopicLevelMetrics
-                        ? new String[]{topicName.getNamespace(), topic} : new String[]{topicName.getNamespace()};
+                namespace = TopicName.get(topic).getNamespace();
             } catch (Throwable t) {
                 return exposeTopicLevelMetrics ? new String[]{"unknown", "unknown"} : new String[]{"unknown"};
             }
+            return exposeTopicLevelMetrics
+                    ? labels.get(topic, key -> new String[]{namespace, key})
+                    : labels.get(namespace, key -> new String[]{key});
         }
 
         void close() {
