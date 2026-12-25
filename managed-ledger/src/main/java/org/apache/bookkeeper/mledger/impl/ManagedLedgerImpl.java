@@ -1571,13 +1571,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             @Override
             public void operationFailed(MetaStoreException e) {
-                cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
                 cursor.failPendingMarkDeletesOnDelete("Cursor deletion failed");
+                boolean reopened = cursor.reopenAfterFailedDeletion(beforeChangingState);
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
-                // Unload skips normal cursor cleanup in the DeletingFailed state.
-                cursor.closeReadOnlyCursorLedger();
+                if (!reopened) {
+                    // Unload skips normal cursor cleanup in the DeletingFailed state.
+                    cursor.closeReadOnlyCursorLedger();
+                }
                 callback.deleteCursorFailed(e, ctx);
                 deleteFuture.completeExceptionally(e);
             }
@@ -2534,9 +2536,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (lh != null) {
                 log.warn().attr("rc", rc)
                         .attr("ledgerId", lh != null ? lh.getId() : -1)
-                        .log("Ledger create completed after the managed ledger is closed,"
-                                + " so just close this ledger handle");
-                lh.closeAsync();
+                        .log("Ledger create completed after the managed ledger is closed, deleting the ledger");
+                // The ledger was not added to the ledgers list, so nothing else would delete it
+                discardUnpublishedLedger(lh);
             }
             return;
         }
@@ -5706,13 +5708,21 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @VisibleForTesting
     CompletableFuture<Void> asyncDeleteLedger(long ledgerId, long retry) {
+        if (!ownsLedgerData()) {
+            log.debug().attr("ledgerId", ledgerId).log("Skipping deletion of ledger not owned by this managed ledger");
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         asyncDeleteLedgerWithRetry(future, ledgerId, retry);
         return future;
     }
 
+    /**
+     * Deletes a ledger without checking {@link #ownsLedgerData()}. The caller must make sure that the ledger doesn't
+     * belong to another managed ledger.
+     */
     private void asyncDeleteLedgerWithRetry(CompletableFuture<Void> future, long ledgerId, long retry) {
-        asyncDeleteLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
+        asyncDeleteOwnedLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
             if (isNoSuchLedgerExistsException(rc)) {
                 log.warn().attr("ledgerId", ledgerId).log("Ledger was already deleted");
                 future.complete(null);
@@ -5739,7 +5749,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Delete a ledger asynchronously, applying a concurrency limit if configured.
+     * Delete a ledger asynchronously, applying a concurrency limit if configured. Reports success without deleting the
+     * ledger if this managed ledger doesn't own the ledgers it lists.
      * @param ledgerId
      * @param cb
      * @param ctx
@@ -5752,6 +5763,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             cb.deleteComplete(BKException.Code.OK, ctx);
             return;
         }
+        asyncDeleteOwnedLedgerWithConcurrencyLimit(ledgerId, cb, ctx);
+    }
+
+    private void asyncDeleteOwnedLedgerWithConcurrencyLimit(long ledgerId, AsyncCallback.DeleteCallback cb,
+                                                            Object ctx) {
         if (deleteLedgerSemaphore != null) {
             AsyncCallback.DeleteCallback cbWrapper = (rc, ctx1) -> {
                 deleteLedgerSemaphore.release();
@@ -6011,6 +6027,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
         LedgerInfo info = ledgersToOffload.poll();
+        // The list can be outdated: a manual offload builds it before it takes the offload mutex, and the offload that
+        // held the mutex until then can have completed some of its ledgers. Offloading such a ledger again would delete
+        // the completed data.
+        while (info != null && isOffloadComplete(info.getLedgerId())) {
+            log.info().attr("ledgerId", info.getLedgerId()).log("Skipping ledger that is already offloaded");
+            info = ledgersToOffload.poll();
+        }
         if (info == null) {
             if (firstError.isPresent()) {
                 promise.completeExceptionally(firstError.get());
@@ -6102,6 +6125,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         }
                     });
         }
+    }
+
+    private boolean isOffloadComplete(long ledgerId) {
+        LedgerInfo info = ledgers.get(ledgerId);
+        return info != null && info.hasOffloadContext() && info.getOffloadContext().isComplete();
     }
 
     interface LedgerInfoTransformation {
@@ -6220,24 +6248,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private CompletableFuture<Void> prepareLedgerInfoForOffloaded(long ledgerId, UUID uuid, String offloadDriverName,
             Map<String, String> offloadDriverMetadata) {
         log.info().attr("ledgerId", ledgerId).attr("uuid", uuid).log("Preparing metadata to offload ledger");
+        AtomicReference<LedgerInfo> previousAttempt = new AtomicReference<>();
         return transformLedgerInfo(ledgerId,
                                    (oldInfo) -> {
                                        if (oldInfo.getOffloadContext().hasUidMsb()) {
-                                           UUID oldUuid = new UUID(oldInfo.getOffloadContext().getUidMsb(),
-                                                                   oldInfo.getOffloadContext().getUidLsb());
-                                           log.info().attr("ledgerId", ledgerId)
-                                                   .attr("oldUuid", oldUuid)
-                                                   .attr("uuid", uuid)
-                                                   .log("Found previous offload attempt, cleaning up");
-                                           OffloadUtils.cleanupOffloaded(
-                                               ledgerId,
-                                               oldUuid,
-                                               config,
-                                               OffloadUtils.getOffloadDriverMetadata(oldInfo,
-                                                   config.getLedgerOffloader().getOffloadDriverMetadata()),
-                                               "Previous failed offload",
-                                               name,
-                                               scheduledExecutor);
+                                           previousAttempt.set(oldInfo);
                                        }
                                        LedgerInfo newInfo = new LedgerInfo();
                                        newInfo.copyFrom(oldInfo);
@@ -6260,8 +6275,33 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         log.info().attr("ledgerId", ledgerId)
                                 .attr("uuid", uuid)
                                 .log("Metadata prepared for offload");
+                        // The previous attempt can be complete in the metadata store without this broker knowing it.
+                        // This write only succeeds if the broker's metadata was current, so the data of the previous
+                        // attempt must not be deleted until it has succeeded.
+                        if (previousAttempt.get() != null) {
+                            cleanupPreviousOffloadAttempt(previousAttempt.get(), uuid);
+                        }
                     }
                 });
+    }
+
+    private void cleanupPreviousOffloadAttempt(LedgerInfo previousInfo, UUID uuid) {
+        long ledgerId = previousInfo.getLedgerId();
+        UUID oldUuid = new UUID(previousInfo.getOffloadContext().getUidMsb(),
+                                previousInfo.getOffloadContext().getUidLsb());
+        log.info().attr("ledgerId", ledgerId)
+                .attr("oldUuid", oldUuid)
+                .attr("uuid", uuid)
+                .log("Found previous offload attempt, cleaning up");
+        OffloadUtils.cleanupOffloaded(
+            ledgerId,
+            oldUuid,
+            config,
+            OffloadUtils.getOffloadDriverMetadata(previousInfo,
+                config.getLedgerOffloader().getOffloadDriverMetadata()),
+            "Previous failed offload",
+            name,
+            scheduledExecutor);
     }
 
     private CompletableFuture<Void> completeLedgerInfoForOffloaded(long ledgerId, UUID uuid) {
@@ -7151,7 +7191,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 if (rc == BKException.Code.OK) {
                     log.warn().attr("ledgerId", lh.getId()).log("Ledger creation timed-out, deleting ledger");
-                    asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
+                    // The ledger was just created for this managed ledger or one of its cursors, and nothing references
+                    // it. Delete it even if this managed ledger doesn't own the ledgers it lists.
+                    asyncDeleteLedgerWithRetry(new CompletableFuture<>(), lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
                 }
                 return true;
             }

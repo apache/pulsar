@@ -141,6 +141,8 @@ public interface ReaderBuilder<T> extends Cloneable {
      * eg: rollbackDuration in minute = 5 suggests broker to find message which was published 5 mins back and set the
      * inital position on that messageId.
      *
+     * <p>The rollback has a granularity of one second. A positive duration below one second is raised to one second.
+     *
      * @param rollbackDuration
      *            duration which position should be rolled back.
      * @return
