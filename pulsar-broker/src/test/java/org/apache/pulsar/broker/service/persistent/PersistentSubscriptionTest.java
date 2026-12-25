@@ -158,6 +158,42 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseFailsImmediately() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseThrows() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doThrow(failure).doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    private void assertTopicCloseFailsAndCanBeRetried(Dispatcher testDispatcher, Throwable failure) {
+        persistentSubscription.dispatcher = testDispatcher;
+        topic.getSubscriptions().put(subName, persistentSubscription);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.CloseCallback>getArgument(0).closeComplete(null);
+            return null;
+        }).when(ledgerMock).asyncClose(any(AsyncCallbacks.CloseCallback.class), any());
+
+        assertThat(topic.close()).as("close while the dispatcher fails to close")
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+        assertThat(topic.isClosingOrDeleting()).as("topic is closing after the failed close").isFalse();
+
+        assertThat(topic.close()).as("close after the dispatcher has recovered").succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testRepeatedClearBacklogQueuesFreshClearBehindInFlightOne() throws Exception {
         List<AsyncCallbacks.ClearBacklogCallback> callbacks = new ArrayList<>();
         doAnswer(invocation -> {

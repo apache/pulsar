@@ -212,21 +212,40 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         return null;
     }
 
+    /**
+     * A closed handle doesn't open or replay its store, so nothing else completes the handle future. The consumers that
+     * wait for it need the error to subscribe again once the topic is loaded. {@link #closeAsync()} must not fail the
+     * future itself: without a store, {@link #init()} still completes it, and the subscription needs that to accept
+     * consumers again if the close or the deletion fails afterwards.
+     */
+    private void failHandleFutureIfClosed() {
+        if (checkIfClose()) {
+            pendingAckHandleCompletableFuture.completeExceptionally(
+                    new ServiceUnitNotReadyException("PendingAckHandle have been closed!"));
+        }
+    }
+
     private void initPendingAckStore() {
-        CompletableFuture<PendingAckStore> storeFuture;
+        CompletableFuture<PendingAckStore> storeFuture = null;
         synchronized (this) {
-            if (!changeToInitializingState()) {
-                return;
+            if (changeToInitializingState()) {
+                // Publish ownership before calling the provider so closeAsync() also waits for a store
+                // whose creation has started but whose future has not yet been returned.
+                storeFuture = new CompletableFuture<>();
+                this.pendingAckStoreFuture = storeFuture;
             }
-            // Publish ownership before calling the provider so closeAsync() also waits for a store
-            // whose creation has started but whose future has not yet been returned.
-            storeFuture = new CompletableFuture<>();
-            this.pendingAckStoreFuture = storeFuture;
+        }
+        if (storeFuture == null) {
+            // Outside the lock, because this runs the callbacks of the waiting consumers.
+            failHandleFutureIfClosed();
+            return;
         }
         storeFuture.thenAccept(pendingAckStore -> {
             if (!checkIfClose()) {
                 recoverTime.setRecoverStartTime(System.currentTimeMillis());
                 pendingAckStore.replayAsync(this, internalPinnedExecutor);
+            } else {
+                failHandleFutureIfClosed();
             }
         }).exceptionallyAsync(e -> {
             exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));

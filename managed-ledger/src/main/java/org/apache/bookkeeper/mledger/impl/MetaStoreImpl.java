@@ -371,7 +371,8 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         // A rejected callback dispatch must not turn a successful deletion into a failed one.
         FutureUtil.supplySafely(() -> {
             checkCursorWriteAllowed();
-            return store.delete(path, Optional.empty());
+            return store.delete(path, Optional.empty())
+                    .exceptionallyCompose(ex -> checkCursorRemoved(path, ex));
         }).whenComplete((ignored, error) ->
                 dispatchCursorRemoval(ledgerName, () -> {
                     if (error == null) {
@@ -387,6 +388,27 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                     callback.operationComplete(null, null);
                 }));
+    }
+
+    /**
+     * A failed response does not prove that the store did not remove the cursor, so read it back. The sync is needed
+     * because a client that lost its connection may read from a ZooKeeper server that lags behind.
+     *
+     * @return a future that completes if the cursor is gone, and fails with {@code removalFailure} if it still exists
+     *         or cannot be read
+     */
+    private CompletableFuture<Void> checkCursorRemoved(String path, Throwable removalFailure) {
+        if (FutureUtil.unwrapCompletionException(removalFailure) instanceof MetadataStoreException.NotFoundException) {
+            return CompletableFuture.failedFuture(removalFailure);
+        }
+        return store.sync(path).thenCompose(__ -> store.get(path)).handle((cursor, readFailure) -> {
+            if (readFailure != null || cursor.isPresent()) {
+                throw FutureUtil.wrapToCompletionException(removalFailure);
+            }
+            log.info().attr("path", path).exceptionMessage(removalFailure)
+                    .log("Cursor is gone although its removal reported a failure");
+            return null;
+        });
     }
 
     @Override
