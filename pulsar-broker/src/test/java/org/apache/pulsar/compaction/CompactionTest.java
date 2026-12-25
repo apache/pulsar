@@ -63,6 +63,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
@@ -87,6 +89,7 @@ import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.ServerCnx;
+import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -104,6 +107,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
@@ -111,6 +115,7 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.ReaderImpl;
 import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -121,6 +126,7 @@ import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.Murmur3_32Hash;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -2961,6 +2967,48 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         final var emptyLedgerId = persistentTopic.getManagedLedger().getLedgersInfo().lastEntry().getKey();
         assertEquals(persistentTopic.getTopicCompactionService().getLastCompactedPosition().get(),
                 PositionFactory.create(emptyLedgerId, -1L));
+    }
+
+    @Test(timeOut = 60000)
+    public void testNoEarlyEndOfTopicForKeyHashRangeReaderWhenLedgerIsTrimmed() throws Exception {
+        final var topic = "persistent://my-tenant/my-ns/key-hash-range-reader-trimmed-ledger";
+        final var range = Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
+        final var keysByInside = IntStream.range(0, 100).mapToObj(i -> "key-" + i).collect(Collectors.partitioningBy(
+                key -> Murmur3_32Hash.getInstance().makeHash(key.getBytes())
+                        % StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE <= range.getEnd()));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var insideId = (MessageIdAdv) producer.newMessage().key(keysByInside.get(true).get(0)).value("inside")
+                .send();
+        // Put the message outside of the range into a second ledger, and keep only this ledger after the compaction.
+        final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
+                .orElseThrow();
+        final var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(1);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ml.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+        admin.topics().createSubscription(topic, "keep-second-ledger", MessageId.earliest);
+        final var outsideId = (MessageIdAdv) producer.newMessage().key(keysByInside.get(false).get(0)).value("outside")
+                .send();
+        triggerAndWaitCompaction(topic);
+        persistentTopic.getSubscription("keep-second-ledger").getCursor()
+                .markDelete(PositionFactory.create(insideId.getLedgerId(), insideId.getEntryId()));
+        Awaitility.await().untilAsserted(() -> {
+            final var trimFuture = new CompletableFuture<Void>();
+            ml.trimConsumedLedgersInBackground(trimFuture);
+            trimFuture.get();
+            assertFalse(ml.getLedgersInfo().containsKey(insideId.getLedgerId()));
+        });
+        assertTrue(ml.getLedgersInfo().containsKey(outsideId.getLedgerId()));
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).readCompacted(true).topic(topic)
+                .startMessageId(MessageId.earliest).keyHashRange(range).create();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
+        assertFalse(reader.hasReachedEndOfTopic(), "The message inside of the range is not read yet");
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
     }
 
     private ManagedCursorInfo readCursorInfo(String ledgerName, String cursorName) throws InterruptedException {
