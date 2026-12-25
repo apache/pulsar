@@ -103,6 +103,7 @@ public class LocalRunner implements AutoCloseable {
     private UserCodeClassLoader transformFunctionCodeClassLoader;
     private RuntimeFactory runtimeFactory;
     private HTTPServer metricsServer;
+    private Timer statusCheckTimer;
 
     public enum RuntimeEnv {
         THREAD,
@@ -308,6 +309,11 @@ public class LocalRunner implements AutoCloseable {
                 // ignore possible "Shutdown in progress"
             }
 
+            if (statusCheckTimer != null) {
+                statusCheckTimer.cancel();
+                statusCheckTimer = null;
+            }
+
             if (metricsServer != null) {
                 metricsServer.close();
             }
@@ -342,7 +348,6 @@ public class LocalRunner implements AutoCloseable {
     }
 
     public void start(boolean blocking) throws Exception {
-        List<RuntimeSpawner> local = new LinkedList<>();
         synchronized (this) {
             if (!running.compareAndSet(false, true)) {
                 throw new IllegalArgumentException("Pulsar Function local run already started!");
@@ -453,23 +458,20 @@ public class LocalRunner implements AutoCloseable {
                 startProcessMode(functionDetails, parallelism, instanceIdOffset, serviceUrl,
                         stateStorageServiceUrl, authConfig, userCodeFile, transformFunctionFile);
             }
-            local.addAll(spawners);
-        }
 
-        if (blocking) {
-            if (exitOnError) {
-                for (RuntimeSpawner spawner : local) {
-                    spawner.join();
-                    log.info().exception(spawner.getRuntime().getDeathException())
-                            .log("RuntimeSpawner quit");
-                }
-                close();
-            } else {
-                synchronized (this) {
-                    while (running.get()) {
-                        this.wait();
+            while (blocking && running.get()) {
+                if (exitOnError) {
+                    // Joining in order would hide a failed instance behind a healthy one.
+                    for (RuntimeSpawner spawner : spawners) {
+                        var runtime = spawner.getRuntime();
+                        if (runtime != null && !runtime.isAlive()) {
+                            log.info().exception(runtime.getDeathException()).log("RuntimeSpawner quit");
+                            close();
+                            return;
+                        }
                     }
                 }
+                this.wait(exitOnError ? 1000 : 0);
             }
         }
     }
@@ -597,14 +599,15 @@ public class LocalRunner implements AutoCloseable {
             spawners.add(runtimeSpawner);
             runtimeSpawner.start();
         }
-        Timer statusCheckTimer = new Timer();
+        List<RuntimeSpawner> instances = List.copyOf(spawners);
+        statusCheckTimer = new Timer();
         statusCheckTimer.scheduleAtFixedRate(new TimerTask() {
             @Override
             public void run() {
                 @SuppressWarnings({"unchecked", "rawtypes"})
-                CompletableFuture<String>[] futures = new CompletableFuture[spawners.size()];
+                CompletableFuture<String>[] futures = new CompletableFuture[instances.size()];
                 int index = 0;
-                for (RuntimeSpawner spawner : spawners) {
+                for (RuntimeSpawner spawner : instances) {
                     futures[index] = spawner.getFunctionStatusAsJson(index);
                     index++;
                 }
@@ -620,7 +623,6 @@ public class LocalRunner implements AutoCloseable {
                 }
             }
         }, 30000, 30000);
-        java.lang.Runtime.getRuntime().addShutdownHook(new Thread(statusCheckTimer::cancel));
     }
 
 
