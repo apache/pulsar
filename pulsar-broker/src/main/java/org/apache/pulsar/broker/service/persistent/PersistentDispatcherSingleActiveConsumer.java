@@ -25,7 +25,6 @@ import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -79,8 +78,6 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
-    // The mark-delete position when the most recent first read (see isFirstRead) was issued. Guarded by "this".
-    private Position firstReadMarkDeletePosition;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -158,11 +155,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private void rewindCursor(boolean readCompacted) {
         cursor.rewind(readCompacted);
         // The compacted ledger can have unacknowledged messages before the mark-delete position, because a new cursor
-        // starts at the first retained ledger. The first read starts before them, so repeat it as long as the
-        // mark-delete position did not move. After that, it would deliver acknowledged messages again.
-        if (Objects.equals(cursor.getMarkDeletedPosition(), firstReadMarkDeletePosition)) {
-            isFirstRead = true;
-        }
+        // starts at the first retained ledger. The first read starts before them, so repeat it. readMoreEntries
+        // doesn't repeat it if the mark-delete position has moved by then.
+        isFirstRead = true;
     }
 
     @Override
@@ -467,7 +462,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
                 if (isFirstRead) {
-                    firstReadMarkDeletePosition = cursor.getMarkDeletedPosition();
+                    Position markDeletePosition = cursor.getMarkDeletedPosition();
+                    if (firstReadMarkDeletePosition == null) {
+                        firstReadMarkDeletePosition = markDeletePosition;
+                    } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
+                        // The position can move after the rewind, while the consumer has no permits. A repeated first
+                        // read would then deliver acknowledged messages again.
+                        isFirstRead = false;
+                    }
                 }
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())

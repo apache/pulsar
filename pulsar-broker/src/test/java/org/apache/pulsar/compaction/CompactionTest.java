@@ -3504,21 +3504,74 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             consumer.acknowledge(message);
         }
 
-        // All messages of the first retained ledger are acknowledged. The managed ledger then moves the mark-delete
-        // position to the start of the next ledger. It does so on a rollover, which may come before the acknowledgment.
         producer.newMessage().key("key-4").value("value-4").send();
-        ManagedCursor cursor = ((PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get()
-                .orElseThrow()).getSubscription("sub").getCursor();
-        Awaitility.await().untilAsserted(() -> {
-            ml.maybeUpdateCursorBeforeTrimmingConsumedLedger().get();
-            assertTrue(cursor.getMarkDeletedPosition().getLedgerId() > firstRetainedLedgerId);
-            assertEquals(cursor.getMarkDeletedPosition().getEntryId(), -1L);
-        });
+        awaitMarkDeleteAtStartOfNextLedger(ml, topic, firstRetainedLedgerId);
         assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
 
         consumer.redeliverUnacknowledgedMessages();
         assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @Test(timeOut = 60000)
+    public void testAcknowledgeMessagesOfTrimmedLedgerBeforeRedelivery() throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/ack-before-redelivery-trimmed-ledger");
+        ManagedLedgerImpl ml = publishAndTrimFirstLedger(topic);
+        long firstRetainedLedgerId = ml.getLedgersInfo().firstKey();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        producer.newMessage().key("key-3").value("value-3").send();
+
+        // The paused consumer has no permits left after 4 messages, so the redelivery request only rewinds the cursor
+        @Cleanup
+        Consumer<String> consumer = compactedConsumer(topic, SubscriptionType.Exclusive).receiverQueueSize(4)
+                .subscribe();
+        consumer.pause();
+        List<Message<String>> messages = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "key-" + i);
+            messages.add(message);
+        }
+        consumer.redeliverUnacknowledgedMessages();
+        ManagedCursor cursor = getCursor(topic);
+        Awaitility.await().untilAsserted(() -> assertEquals(cursor.getReadPosition(),
+                PositionFactory.create(firstRetainedLedgerId, 0)));
+
+        // Everything is acknowledged before the consumer has permits for the next read
+        for (Message<String> message : messages) {
+            consumer.acknowledge(message);
+        }
+        producer.newMessage().key("key-4").value("value-4").send();
+        awaitMarkDeleteAtStartOfNextLedger(ml, topic, firstRetainedLedgerId);
+        consumer.resume();
+        assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
+
+        consumer.redeliverUnacknowledgedMessages();
+        assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    private ManagedCursor getCursor(String topic) throws Exception {
+        return ((PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().orElseThrow())
+                .getSubscription("sub").getCursor();
+    }
+
+    /**
+     * When all messages of a ledger are acknowledged, the managed ledger moves the mark-delete position to the start
+     * of the next ledger. It does so on a rollover, which may come before the acknowledgment.
+     */
+    private void awaitMarkDeleteAtStartOfNextLedger(ManagedLedgerImpl ml, String topic, long ledgerId)
+            throws Exception {
+        ManagedCursor cursor = getCursor(topic);
+        Awaitility.await().untilAsserted(() -> {
+            ml.maybeUpdateCursorBeforeTrimmingConsumedLedger().get();
+            assertTrue(cursor.getMarkDeletedPosition().getLedgerId() > ledgerId);
+            assertEquals(cursor.getMarkDeletedPosition().getEntryId(), -1L);
+        });
     }
 
     /**
