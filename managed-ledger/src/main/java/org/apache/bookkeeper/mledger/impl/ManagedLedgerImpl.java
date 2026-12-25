@@ -6793,7 +6793,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (spaceQuotaReached || maxLedgerTimeReached) {
             if (config.getMinimumRolloverTimeMs() > 0) {
 
-                boolean switchLedger = timeSinceLedgerCreationMs > config.getMinimumRolloverTimeMs();
+                boolean switchLedger = timeSinceLedgerCreationMs >= config.getMinimumRolloverTimeMs();
                 log.debug().attr("diffMs", () -> clock.millis() - lastLedgerCreatedTimestamp)
                         .attr("thresholdMs", config.getMinimumRolloverTimeMs())
                         .attr("switchLedger", switchLedger).log("Checking ledger rollover");
@@ -7593,6 +7593,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             lh.getLedgerMetadata().getAllEnsembles().values().forEach(ensembles::addAll);
             return CompletableFuture.completedFuture(ensembles);
         });
+    }
+
+    @VisibleForTesting
+    ScheduledFuture<?> getCheckLedgerRollTask() {
+        return checkLedgerRollTask;
     }
 
     protected void updateLastLedgerCreatedTimeAndScheduleRolloverTask() {
