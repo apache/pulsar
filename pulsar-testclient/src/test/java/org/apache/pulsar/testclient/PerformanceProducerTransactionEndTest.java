@@ -26,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -77,14 +78,37 @@ public class PerformanceProducerTransactionEndTest {
                 .isEqualTo(2);
     }
 
+    @Test(timeOut = 30000)
+    public void replacesOnlyFailedSendsBeforeClosing() {
+        AtomicInteger sends = new AtomicInteger();
+        AtomicInteger acknowledged = new AtomicInteger();
+        FakeTransactionalProducer producer = new FakeTransactionalProducer(false, () -> {
+            if (sends.incrementAndGet() == 1) {
+                return CompletableFuture.failedFuture(new IllegalStateException("send failed"));
+            }
+            return later(20).thenRun(acknowledged::incrementAndGet);
+        }, () -> CompletableFuture.completedFuture(null));
+        producer.arguments.isEnableTransaction = false;
+        producer.arguments.exitOnFailure = false;
+
+        producer.produce(10);
+
+        assertThat(sends).hasValue(11);
+        assertThat(acknowledged).hasValue(10);
+    }
+
     /** 75 messages stop the run 25 messages into the second transaction, which must be ended too. */
     @Test(dataProvider = "awaitSends", timeOut = 30000)
     public void endsTheTransactionTheRunStopsIn(boolean awaitSends) {
-        FakeTransactionalProducer producer = new FakeTransactionalProducer(awaitSends,
-                () -> CompletableFuture.completedFuture(null), () -> later(50));
+        AtomicInteger sends = new AtomicInteger();
+        FakeTransactionalProducer producer = new FakeTransactionalProducer(awaitSends, () -> {
+            sends.incrementAndGet();
+            return later(20);
+        }, () -> later(50));
 
         producer.produce(75);
 
+        assertThat(sends).hasValue(75);
         assertThat(producer.opened).as("transactions opened").containsExactly(1, 2);
         assertThat(producer.ended).as("transactions ended").containsExactly(1, 2);
         assertThat(producer.endsCountedWhenClientClosed)
