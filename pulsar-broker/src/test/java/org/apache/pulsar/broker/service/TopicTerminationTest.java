@@ -18,11 +18,13 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.util.HashedWheelTimer;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,7 +34,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotAllowedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -44,14 +49,18 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderListener;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class TopicTerminationTest extends SharedPulsarBaseTest {
+
+    private static final String SUBSCRIPTION = "my-sub";
 
     @Test
     public void testSimpleTermination() throws Exception {
@@ -449,5 +458,112 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
                 .subscriptionName("my-sub").subscribe();
 
         Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @DataProvider
+    public Object[][] sharedSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    /**
+     * The read that waits for new entries when the topic is terminated stays pending while a consumer is connected, so
+     * it can't report the end of the topic to a consumer that joins later.
+     */
+    @Test(dataProvider = "sharedSubscriptionTypes", timeOut = 30000)
+    public void testEndOfTopicForConsumerJoiningAfterTermination(SubscriptionType subscriptionType) throws Exception {
+        String topicName = newTopicName();
+        EndOfTopicListener listener1 = new EndOfTopicListener();
+        @Cleanup
+        Consumer<byte[]> consumer1 = subscribe(topicName, subscriptionType, listener1);
+        publishAndDrain(topicName);
+
+        admin.topics().terminateTopicAsync(topicName).get();
+        Awaitility.await().untilAsserted(() -> assertThat(listener1.notifications).hasValue(1));
+
+        EndOfTopicListener listener2 = new EndOfTopicListener();
+        @Cleanup
+        Consumer<byte[]> consumer2 = subscribe(topicName, subscriptionType, listener2);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(listener2.notifications)
+                .describedAs("notifications of the consumer that joined after the termination").hasValue(1));
+        assertThat(consumer2.hasReachedEndOfTopic()).isTrue();
+
+        assertNotifiedOnce(listener1, listener2);
+    }
+
+    @Test(dataProvider = "sharedSubscriptionTypes", timeOut = 30000)
+    public void testEndOfTopicForConsumerJoiningDuringTermination(SubscriptionType subscriptionType) throws Exception {
+        String topicName = newTopicName();
+        EndOfTopicListener listener1 = new EndOfTopicListener();
+        @Cleanup
+        Consumer<byte[]> consumer1 = subscribe(topicName, subscriptionType, listener1);
+        publishAndDrain(topicName);
+
+        // The termination completes on the executor of the managed ledger
+        PersistentTopic topic = (PersistentTopic) getTopicReference(topicName).get();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+        CountDownLatch completeTermination = new CountDownLatch(1);
+        ledger.getExecutor().execute(() -> Uninterruptibles.awaitUninterruptibly(completeTermination));
+        try {
+            CompletableFuture<MessageId> termination = admin.topics().terminateTopicAsync(topicName);
+            Awaitility.await().until(ledger::isTerminated);
+
+            EndOfTopicListener listener2 = new EndOfTopicListener();
+            @Cleanup
+            Consumer<byte[]> consumer2 = subscribe(topicName, subscriptionType, listener2);
+            // Wait until the dispatcher has handled the flow requests of both consumers
+            Awaitility.await().untilAsserted(() -> assertThat(topic.getSubscription(SUBSCRIPTION).getConsumers())
+                    .hasSize(2)
+                    .allMatch(consumer -> consumer.getAvailablePermitsForDispatcherRemoval() > 0));
+            assertThat(termination).isNotDone();
+
+            completeTermination.countDown();
+            termination.get();
+            assertNotifiedOnce(listener1, listener2);
+        } finally {
+            completeTermination.countDown();
+        }
+    }
+
+    private Consumer<byte[]> subscribe(String topicName, SubscriptionType subscriptionType,
+                                       EndOfTopicListener listener) throws PulsarClientException {
+        return pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName(SUBSCRIPTION)
+                .subscriptionType(subscriptionType)
+                .messageListener(listener)
+                .subscribe();
+    }
+
+    /**
+     * Publishes a message and waits until it is acknowledged and the dispatcher waits for new entries.
+     */
+    private void publishAndDrain(String topicName) throws Exception {
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
+        producer.send("test-msg".getBytes());
+
+        PersistentTopic topic = (PersistentTopic) getTopicReference(topicName).get();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(topic.getSubscription(SUBSCRIPTION).getNumberOfEntriesInBacklog(true)).isZero();
+            assertThat(((ManagedLedgerImpl) topic.getManagedLedger()).getWaitingCursorsCount()).isEqualTo(1);
+        });
+    }
+
+    private static void assertNotifiedOnce(EndOfTopicListener... listeners) {
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(listeners).allSatisfy(listener -> assertThat(listener.notifications).hasValue(1)));
+    }
+
+    private static class EndOfTopicListener implements MessageListener<byte[]> {
+        private final AtomicInteger notifications = new AtomicInteger();
+
+        @Override
+        public void received(Consumer<byte[]> consumer, Message<byte[]> msg) {
+            consumer.acknowledgeAsync(msg);
+        }
+
+        @Override
+        public void reachedEndOfTopic(Consumer<byte[]> consumer) {
+            notifications.incrementAndGet();
+        }
     }
 }

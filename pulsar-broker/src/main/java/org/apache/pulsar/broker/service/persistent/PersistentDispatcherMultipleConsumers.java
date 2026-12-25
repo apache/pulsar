@@ -123,6 +123,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     protected volatile boolean havePendingRead = false;
     protected volatile boolean havePendingReplayRead = false;
+    // Guarded by this. Whether the pending normal read was already pending when the topic was terminated. If that read
+    // waits for new entries, it stays pending until all consumers have disconnected.
+    private boolean normalReadPendingSinceTermination = false;
     // Positions removed from the replay queue while a yielded normal read is in flight, recorded so
     // that the read's skip predicate still excludes a position that a concurrent replay dispatch
     // drained after the read started. Null unless a yielded read is pending. Volatile so a replay
@@ -382,6 +385,30 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .attr("additionalNumberOfMessages", additionalNumberOfMessages)
                 .log("Trigger new read after receiving flow control message");
         readMoreEntriesAsync();
+        notifyEndOfTopicIfReadPendingSinceTermination(consumer);
+    }
+
+    /**
+     * Consumers are told about the end of a terminated topic when a read fails because there are no more entries. No
+     * read can start while the one from before the termination is still waiting for new entries, so a consumer that
+     * joined after the termination has to be told here.
+     */
+    private void notifyEndOfTopicIfReadPendingSinceTermination(Consumer consumer) {
+        if (havePendingRead && normalReadPendingSinceTermination && !consumer.isNotifiedEndOfTopic()
+                && !cursor.hasBacklog(false)) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(List.of(consumer));
+        }
+    }
+
+    /**
+     * Called when the termination of the topic has completed. The consumers are notified under the dispatcher monitor,
+     * so that a consumer that joins at the same time is notified exactly once, either here or on its flow request.
+     */
+    synchronized void topicTerminated() {
+        normalReadPendingSinceTermination = havePendingRead;
+        if (!cursor.hasBacklog(false)) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(consumerList);
+        }
     }
 
     @Override
@@ -510,6 +537,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                         .attr("consumersCount", consumerList.size())
                         .log("Schedule read of messages");
                 havePendingRead = true;
+                normalReadPendingSinceTermination = false;
                 normalReadStarved = false;
                 boolean readStarted = false;
                 try {

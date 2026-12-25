@@ -184,6 +184,10 @@ public class Consumer {
     @Getter
     private final Instant connectedSince = Instant.now();
 
+    /** Whether this consumer was told that it reached the end of the topic. */
+    @Getter
+    private volatile boolean notifiedEndOfTopic = false;
+
     private volatile Attributes openTelemetryAttributes;
     private static final AtomicReferenceFieldUpdater<Consumer, Attributes> OPEN_TELEMETRY_ATTRIBUTES_FIELD_UPDATER =
             AtomicReferenceFieldUpdater.newUpdater(Consumer.class, Attributes.class, "openTelemetryAttributes");
@@ -1227,6 +1231,7 @@ public class Consumer {
 
     public void reachedEndOfTopic() {
         cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
+        notifiedEndOfTopic = true;
     }
 
     public void topicMigrated(Optional<ClusterUrl> clusterUrl) {

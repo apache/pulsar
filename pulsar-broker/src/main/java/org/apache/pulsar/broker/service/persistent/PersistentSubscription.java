@@ -1975,7 +1975,9 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     void topicTerminated() {
-        if (!cursor.hasBacklog(false)) {
+        if (dispatcher instanceof PersistentDispatcherMultipleConsumers multipleConsumersDispatcher) {
+            multipleConsumersDispatcher.topicTerminated();
+        } else if (!cursor.hasBacklog(false)) {
             // notify the consumers if there are consumers connected to this topic.
             if (null != dispatcher) {
                 // Immediately notify the consumer that there are no more available messages
