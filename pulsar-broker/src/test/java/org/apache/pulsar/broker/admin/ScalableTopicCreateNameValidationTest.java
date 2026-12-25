@@ -48,6 +48,29 @@ public class ScalableTopicCreateNameValidationTest extends SharedPulsarBaseTest 
     }
 
     @Test
+    public void testCreateRejectsMissingNamespace() throws Exception {
+        assertCreateNotFound(getNamespace() + "-missing");
+    }
+
+    @Test
+    public void testCreateRejectsMissingTenant() throws Exception {
+        assertCreateNotFound("missing-" + getNamespace());
+    }
+
+    private void assertCreateNotFound(String namespace) throws Exception {
+        String path = namespace + "/topic";
+        URI uri = URI.create(getWebServiceUrl() + "/admin/v2/scalable/" + path + "?numInitialSegments=2");
+        HttpResponse<String> response = send(HttpRequest.newBuilder(uri)
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{}")));
+
+        assertThat(response.statusCode()).isEqualTo(404);
+        assertThat(response.body()).contains("Namespace does not exist");
+        assertThat(getPulsar().getPulsarResources().getScalableTopicResources()
+                .getScalableTopicMetadataAsync(TopicName.get("topic://" + path)).get()).isEmpty();
+    }
+
+    @Test
     public void testCreateRejectsPartitionSuffixedName() throws Exception {
         String topic = scalableTopic("x", "-partition-0");
 
