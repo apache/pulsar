@@ -2416,6 +2416,50 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         return result;
     }
 
+    @DataProvider
+    public Object[][] terminationRecoveryAddsEntry() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "terminationRecoveryAddsEntry")
+    public void testTerminationRetryWakesWaitingReadOnlyForRecoveredEntry(boolean recoverEntry) throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setNewEntriesCheckDelayInMillis(0);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-recovery-read", config);
+        Position first = ledger.addEntry("entry-0".getBytes(UTF_8));
+        @Cleanup
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        RecordingReadEntriesCallback read = new RecordingReadEntriesCallback();
+        cursor.asyncReadEntriesOrWait(1, read, null, PositionFactory.LATEST);
+        assertThat(ledger.getWaitingCursorsCount()).isOne();
+
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        try {
+            if (recoverEntry) {
+                // Store the entry in BookKeeper without confirming it to the managed ledger.
+                ledger.asyncAddEntry("entry-1".getBytes(UTF_8), mock(AddEntryCallback.class), null);
+                Awaitility.await().until(() -> responseGate.getNumberOfDependents() > 0);
+            }
+            bkc.failNow(BKException.Code.WriteException);
+            assertThatThrownBy(ledger::terminate).isInstanceOf(ManagedLedgerException.class);
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(first);
+            assertThat(ledger.terminate()).isEqualTo(recoverEntry ? first.getNext() : first);
+            if (recoverEntry) {
+                assertThat(read.await()).as("Recovery must wake the waiting read before the add callback").isTrue();
+                assertThat(read.failure.get()).isNull();
+                assertThat(read.entries).extracting(Entry::getPosition).containsExactly(first.getNext());
+            } else {
+                assertThat(ledger.getWaitingCursorsCount()).isOne();
+                assertThat(read.latch.getCount()).isOne();
+            }
+        } finally {
+            cursor.cancelPendingReadRequest();
+            read.entries.forEach(Entry::release);
+            responseGate.complete(null);
+        }
+    }
+
     @Test
     public void testOrdinaryTerminationRetryDoesNotCommitFailedMigration() throws Exception {
         String ledgerName = "ordinary-termination-retry-during-migration-failure";
