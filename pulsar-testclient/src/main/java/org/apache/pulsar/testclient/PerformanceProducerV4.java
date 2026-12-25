@@ -50,7 +50,14 @@ public class PerformanceProducerV4
 
     public PerformanceProducerV4(PerformanceProducer arguments) {
         super(arguments);
-        this.isolatedClients = arguments.v4.isolatedClients;
+        // At most one client per producer: a worker without producers would never end.
+        this.isolatedClients = Math.min(arguments.v4.isolatedClients, arguments.numProducers);
+        if (isolatedClients < arguments.v4.isolatedClients) {
+            log.warn()
+                    .attr("requested", arguments.v4.isolatedClients)
+                    .attr("used", isolatedClients)
+                    .log("More isolated clients than producers requested, using one client per producer");
+        }
     }
 
     @Override
