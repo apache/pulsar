@@ -149,7 +149,16 @@ public class PackagesBase extends AdminResource {
                                   AsyncResponse asyncResponse) {
         checkPermissions(tenant, namespace)
             .thenCompose(ignore -> getPackageNameAsync(type, tenant, namespace, packageName, version))
-            .thenCompose(name -> getPackagesManagement().upload(name, metadata, uploadedInputStream))
+            .thenCompose(name -> {
+                PackagesManagement packagesManagement = getPackagesManagement();
+                return namespaceResources().namespaceExistsAsync(NamespaceName.get(tenant, namespace))
+                    .thenCompose(exists -> {
+                        if (!exists) {
+                            throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                        }
+                        return packagesManagement.upload(name, metadata, uploadedInputStream);
+                    });
+            })
             .thenAccept(ignore -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(e -> handleError(e.getCause(), asyncResponse));
     }
