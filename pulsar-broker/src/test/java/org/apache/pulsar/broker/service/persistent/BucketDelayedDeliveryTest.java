@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.persistent;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -31,6 +32,7 @@ import static org.testng.Assert.fail;
 import com.google.common.collect.Multimap;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -44,16 +46,19 @@ import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
@@ -83,6 +88,42 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
     @AfterClass(alwaysRun = true)
     public void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @DataProvider
+    public Object[][] delayedSubscriptionTypes() {
+        return new Object[][]{{SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    @Test(dataProvider = "delayedSubscriptionTypes")
+    public void testNonDurableDelayedSnapshots(SubscriptionType type) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/non-durable-delayed");
+        List<Long> snapshots;
+        PersistentTopic persistentTopic;
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(type).subscriptionMode(SubscriptionMode.NonDurable).subscribe();
+             Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            for (int i = 0; i < 200; i++) {
+                producer.newMessage().key("key").value(new byte[1]).deliverAfter(1, TimeUnit.HOURS).send();
+            }
+            persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+            PersistentSubscription sub = persistentTopic.getSubscription("sub");
+            Awaitility.await().until(() -> sub.getDispatcher().getNumberOfDelayedMessages() == 200);
+            snapshots = sub.getCursor().getCursorProperties().entrySet().stream()
+                    .filter(e -> e.getKey().startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX))
+                    .map(e -> Long.valueOf(e.getValue())).toList();
+        }
+        Awaitility.await().until(() -> persistentTopic.getSubscription("sub") == null);
+        admin.topics().delete(topic);
+        byte[] delayedIndexTopic = topic.getBytes(StandardCharsets.UTF_8);
+        Awaitility.await().untilAsserted(() -> {
+            List<Long> remaining = pulsarTestContext.getMockBookKeeper().getLedgerMap().values().stream()
+                    .filter(ledger -> Arrays.equals(delayedIndexTopic, ledger.getLedgerMetadata().getCustomMetadata()
+                            .get(LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_TOPIC)))
+                    .map(LedgerHandle::getId).toList();
+            assertThat(remaining).as("Snapshot ledgers remaining after topic deletion").isEmpty();
+        });
+        assertThat(snapshots).as("Snapshot references while the subscription was active").isEmpty();
     }
 
     @Test
