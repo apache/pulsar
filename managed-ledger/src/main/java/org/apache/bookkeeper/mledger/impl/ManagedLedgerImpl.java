@@ -4534,22 +4534,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private CompletableFuture<Void> prepareLedgerInfoForOffloaded(long ledgerId, UUID uuid, String offloadDriverName,
             Map<String, String> offloadDriverMetadata) {
         log.info("[{}] Preparing metadata to offload ledger {} with uuid {}", name, ledgerId, uuid);
+        AtomicReference<LedgerInfo> previousAttempt = new AtomicReference<>();
         return transformLedgerInfo(ledgerId,
                                    (oldInfo) -> {
                                        if (oldInfo.getOffloadContext().hasUidMsb()) {
-                                           UUID oldUuid = new UUID(oldInfo.getOffloadContext().getUidMsb(),
-                                                                   oldInfo.getOffloadContext().getUidLsb());
-                                           log.info("[{}] Found previous offload attempt for ledger {}, old uuid {}"
-                                                    + ", uuid {}, cleaning up", name, ledgerId, oldUuid, uuid);
-                                           OffloadUtils.cleanupOffloaded(
-                                               ledgerId,
-                                               oldUuid,
-                                               config,
-                                               OffloadUtils.getOffloadDriverMetadata(oldInfo,
-                                                   config.getLedgerOffloader().getOffloadDriverMetadata()),
-                                               "Previous failed offload",
-                                               name,
-                                               scheduledExecutor);
+                                           previousAttempt.set(oldInfo);
                                        }
                                        LedgerInfo.Builder builder = oldInfo.toBuilder();
                                        builder.getOffloadContextBuilder()
@@ -4568,8 +4557,31 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                  name, ledgerId, uuid, exception);
                     } else {
                         log.info("[{}] Metadata prepared for offload of ledger {} with uuid {}", name, ledgerId, uuid);
+                        // The previous attempt can be complete in the metadata store without this broker knowing it.
+                        // This write only succeeds if the broker's metadata was current, so the data of the previous
+                        // attempt must not be deleted until it has succeeded.
+                        if (previousAttempt.get() != null) {
+                            cleanupPreviousOffloadAttempt(previousAttempt.get(), uuid);
+                        }
                     }
                 });
+    }
+
+    private void cleanupPreviousOffloadAttempt(LedgerInfo previousInfo, UUID uuid) {
+        long ledgerId = previousInfo.getLedgerId();
+        UUID oldUuid = new UUID(previousInfo.getOffloadContext().getUidMsb(),
+                                previousInfo.getOffloadContext().getUidLsb());
+        log.info("[{}] Found previous offload attempt for ledger {}, old uuid {}, uuid {}, cleaning up",
+                name, ledgerId, oldUuid, uuid);
+        OffloadUtils.cleanupOffloaded(
+            ledgerId,
+            oldUuid,
+            config,
+            OffloadUtils.getOffloadDriverMetadata(previousInfo,
+                config.getLedgerOffloader().getOffloadDriverMetadata()),
+            "Previous failed offload",
+            name,
+            scheduledExecutor);
     }
 
     private CompletableFuture<Void> completeLedgerInfoForOffloaded(long ledgerId, UUID uuid) {
