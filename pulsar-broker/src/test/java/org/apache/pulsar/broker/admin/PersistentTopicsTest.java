@@ -539,6 +539,60 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response, never()).resume(any(Object.class));
     }
 
+    @DataProvider(name = "partitionCreateSubscriptionErrors")
+    public Object[][] partitionCreateSubscriptionErrors() {
+        PulsarAdminException conflict = new PulsarAdminException.ConflictException(
+                new RuntimeException("Conflict"), "Conflict", 409);
+        PulsarAdminException unavailable = new PulsarAdminException.ServerSideErrorException(
+                new RuntimeException("Service unavailable"), "Service unavailable", "Service unavailable", 503);
+        return new Object[][]{
+                // A partition that already has the subscription must not hide the failure of the other partition
+                {List.of(unavailable, conflict), true, 503},
+                {List.of(conflict, unavailable), true, 503},
+                // Neither must a partition that refuses the subscription
+                {List.of(unavailable, conflict), false, 503},
+                {List.of(conflict, unavailable), false, 503},
+                // The subscription already exists on every partition
+                {List.of(conflict, conflict), true, 409},
+        };
+    }
+
+    @Test(dataProvider = "partitionCreateSubscriptionErrors")
+    public void testCreateSubscriptionWhenAllPartitionsFail(List<PulsarAdminException> partitionErrors,
+                                                            boolean existsAfterConflict,
+                                                            int expectedStatus) throws Exception {
+        String testLocalTopicName = "topic-create-subscription-failed-partitions";
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, testLocalTopicName,
+                partitionErrors.size(), true);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
+        assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+
+        // The futures have already failed, so the failures are handled in the order of the partitions
+        PulsarAdmin mockAdmin = ownMock(mock(PulsarAdmin.class));
+        Topics mockTopics = ownMock(mock(Topics.class));
+        doReturn(mockTopics).when(mockAdmin).topics();
+        doAnswer(invocation -> {
+            String topic = invocation.getArgument(0);
+            return CompletableFuture.failedFuture(partitionErrors.get(TopicName.get(topic).getPartitionIndex()));
+        }).when(mockTopics).createSubscriptionAsync(anyString(), anyString(), any(), anyBoolean(), any());
+        doReturn(CompletableFuture.completedFuture(existsAfterConflict ? List.of("test") : List.of()))
+                .when(mockTopics).getSubscriptionsAsync(anyString());
+        doReturn(mockAdmin).when(pulsar).getAdminClient();
+
+        response = mock(AsyncResponse.class);
+        persistentTopics.createSubscription(response, testTenant, testNamespace, testLocalTopicName, "test", true,
+                new ResetCursorData(MessageId.latest), false);
+
+        ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
+        assertThat(errorCaptor.getValue().getResponse().getStatus())
+                .as("status of the response when the partitions fail with %s and the subscription exists after a"
+                        + " conflict: %s", partitionErrors, existsAfterConflict)
+                .isEqualTo(expectedStatus);
+    }
+
     @Test
     public void testTerminate() {
         String testLocalTopicName = "topic-not-found";
@@ -692,6 +746,24 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         verify(response3, timeout(5000).times(1)).resume(metaResponseCaptor2.capture());
         Assert.assertNotNull(metaResponseCaptor2.getValue());
         Assert.assertEquals(metaResponseCaptor2.getValue().get("key1"), "value1");
+    }
+
+    @Test
+    public void testDeleteTopicAnswersWhenPartitionedTopicCheckFails() {
+        NamespaceResources.PartitionedTopicResources partitionedTopicResources =
+                mock(NamespaceResources.PartitionedTopicResources.class);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("metadata store failure")))
+                .when(partitionedTopicResources).partitionedTopicExistsAsync(any());
+        namespaceResourcesOverride = mock(NamespaceResources.class);
+        doReturn(partitionedTopicResources).when(namespaceResourcesOverride).getPartitionedTopicResources();
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.deleteTopic(response, testTenant, testNamespace, "test-topic", false, true);
+
+        ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
+        Assert.assertEquals(errorCaptor.getValue().getResponse().getStatus(),
+                Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
     }
 
     @Test
