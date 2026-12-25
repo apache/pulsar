@@ -57,10 +57,12 @@ import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferEx
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.compaction.CompactedTopicUtils;
 import org.apache.pulsar.compaction.Compactor;
+import org.jspecify.annotations.Nullable;
 
 public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcherSingleActiveConsumer
         implements Dispatcher {
@@ -85,12 +87,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
     // These positions are only tracked for a non-durable consumer that reads compacted data with a key hash range, see
     // acknowledgeDroppedEntries. Guarded by "this".
-    // The last entry that was sent to the consumer, or that will be read again because an entry filter rescheduled it.
+    // The last entry that was sent to the consumer, or that was not sent and is not acknowledged either.
     private Position lastSentEntry;
     // The last entry that was dropped because it is outside of the range, until it is acknowledged.
     private Position lastDroppedEntry;
     // The last entry that the consumer acknowledged cumulatively. The cursor doesn't know it if the ledger was trimmed.
     private Position lastCumulativeAck;
+    // Whether an entry filter rescheduled an entry that the consumer can only get after the next rewind of the cursor.
+    private boolean hasRescheduledEntry;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -304,11 +308,21 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private void resetSentAndDroppedEntries() {
         lastSentEntry = null;
         lastDroppedEntry = null;
+        hasRescheduledEntry = false;
+    }
+
+    /**
+     * The cursor can't tell that the entry is still needed if its ledger was trimmed, because the entry is before the
+     * mark-delete position then. This is also called if the filtering fails for a later entry of the same read.
+     */
+    @Override
+    protected void onEntryRescheduled(@Nullable MessageMetadata msgMetadata, Consumer consumer) {
+        hasRescheduledEntry = true;
     }
 
     private void trackSentAndDroppedEntries(List<Entry> entries, List<Position> positions, Position droppedEntry) {
         for (int i = entries.size() - 1; i >= 0; i--) {
-            // An entry that is not sent was either acknowledged, or an entry filter rescheduled it
+            // An entry that is not sent can still be unacknowledged, for example if a transaction acknowledges it
             if (entries.get(i) != null || !cursor.isMessageDeleted(positions.get(i))) {
                 lastSentEntry = positions.get(i);
                 break;
@@ -328,9 +342,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
      * They are acknowledged cumulatively, because the entries that compaction removed in between are in the backlog
      * too. Waiting for the consumer is necessary because the backlog doesn't include the entries of trimmed ledgers,
      * which are only left in the compacted ledger: the end could be reported before the consumer has read them.
+     * <p>
+     * Nothing is acknowledged while an entry that an entry filter rescheduled waits for its redelivery, or it would be
+     * skipped. The redelivery rewinds the cursor, and the dropped entries are read again.
      */
     private void acknowledgeDroppedEntries() {
-        if (lastDroppedEntry == null) {
+        if (lastDroppedEntry == null || hasRescheduledEntry) {
             return;
         }
         if (lastSentEntry != null && (lastDroppedEntry.compareTo(lastSentEntry) < 0
