@@ -2825,6 +2825,30 @@ public class ConsumerImplTest {
     }
 
     @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testSparseRedeliveryReturnsOnlyChargedPermits(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setPayloadProcessor(payloadProcessor);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        int initialPermits = consumer.getAvailablePermits();
+
+        byte[] payload = concatByteArrays(
+                serializeSingleBatchEntry("m0"),
+                serializeSingleBatchEntry("m1"),
+                serializeSingleBatchEntry("m2"),
+                serializeSingleBatchEntry("m3"),
+                serializeSingleBatchEntry("m4"));
+        // The broker charges one permit because only index 4 is still unacknowledged.
+        deliverBatchFrameAndAssertReleased(consumer.getClientCnx(), 13L, 40L, 5, payload, 1, description, 0x10L);
+
+        assertReceivesPayload("m4", description);
+        assertThat(consumer.getAvailablePermits() - initialPermits)
+                .as("permits returned after receiving the only unacknowledged index (%s)", description)
+                .isEqualTo(1);
+    }
+
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
     public void testSparseRedeliveryTruncatedBatchDoesNotOverCreditPermits(
             String description, MessagePayloadProcessor payloadProcessor) throws Exception {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();

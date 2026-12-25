@@ -96,6 +96,7 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -1762,7 +1763,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
         final BitSet deliveredIndexes = new BitSet();
         int chargedPermits = 0;
-        boolean failed = false;
+        int permitsToReturn = 0;
         try {
             entryContext = MessagePayloadContextImpl.get(
                     brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
@@ -1785,8 +1786,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     skippedMessages.incrementAndGet();
                 }
             });
+            // The broker did not charge permits for batch indexes it already acknowledged.
+            permitsToReturn = conf.getPayloadProcessor() == MessagePayloadProcessor.DEFAULT && entryContext.isBatch()
+                    ? chargedPermits - deliveredMessages.get() : skippedMessages.get();
         } catch (Throwable throwable) {
-            failed = true;
             log.warn().attr("messageId", messageId).exception(throwable)
                     .log("unable to obtain message in batch");
             int remainingPermits = Math.max(0, chargedPermits - deliveredMessages.get());
@@ -1810,8 +1813,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             payload.release(); // byteBuf.release() is called in this method
         }
 
-        if (!failed && skippedMessages.get() > 0) {
-            increaseAvailablePermits(cnx(), skippedMessages.get());
+        if (permitsToReturn > 0) {
+            increaseAvailablePermits(cnx(), permitsToReturn);
         }
 
         tryTriggerListener();
