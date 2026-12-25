@@ -148,7 +148,7 @@ public class SinkConfigUtils {
         if (sinkConfig.getInputSpecs() != null) {
             sinkConfig.getInputSpecs().forEach((topic, spec) -> {
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topic)
-                        .setIsRegexPattern(spec.isRegexPattern());
+                        .setIsRegexPattern(spec.isRegexPattern() || topic.equals(sinkConfig.getTopicsPattern()));
                 if (StringUtils.isNotBlank(spec.getSchemaType())) {
                     bldr.setSchemaType(spec.getSchemaType());
                 } else if (StringUtils.isNotBlank(spec.getSerdeClassName())) {

@@ -46,6 +46,7 @@ import org.apache.pulsar.client.impl.schema.JSONSchema;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.CryptoConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
@@ -139,6 +140,23 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(convertedConfig)
         );
+    }
+
+    @Test
+    public void testConvertTopicsPatternWithInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build())).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getParallelism()).isEqualTo(2);
+        assertThat(stored.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
     }
 
     @DataProvider(name = "pulsarClientMemoryLimit")

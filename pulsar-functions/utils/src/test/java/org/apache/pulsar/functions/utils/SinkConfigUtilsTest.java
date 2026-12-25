@@ -44,6 +44,7 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.Resources;
+import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SinkConfig;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
@@ -184,6 +185,23 @@ public class SinkConfigUtilsTest {
                 new Gson().toJson(sinkConfig),
                 JSONCompareMode.STRICT
         );
+    }
+
+    @Test
+    public void testConvertTopicsPatternWithInputSpec() throws IOException {
+        String pattern = "persistent://public/default/in-.*";
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build())).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+
+        config.setParallelism(2);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getParallelism()).isEqualTo(2);
+        assertThat(stored.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
     }
 
     @Test

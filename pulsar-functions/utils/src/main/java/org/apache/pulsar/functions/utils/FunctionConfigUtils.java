@@ -149,7 +149,8 @@ public class FunctionConfigUtils {
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, consumerConf) -> {
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topicName)
-                        .setIsRegexPattern(consumerConf.isRegexPattern());
+                        .setIsRegexPattern(consumerConf.isRegexPattern()
+                                || topicName.equals(functionConfig.getTopicsPattern()));
                 if (isNotBlank(consumerConf.getSchemaType())) {
                     bldr.setSchemaType(consumerConf.getSchemaType());
                 } else if (isNotBlank(consumerConf.getSerdeClassName())) {
