@@ -233,6 +233,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private volatile boolean readHandlesReleased = false;
     protected final NavigableMap<Long, LedgerInfo> ledgers = new ConcurrentSkipListMap<>();
     protected volatile Stat ledgersStat;
+    // The last ledger skipped by managedLedgerForceRecovery, reported once the ledger list without it is stored
+    private volatile long skippedLastLedgerId = -1;
 
     // contains all cursors, where durable cursors are ordered by mark delete position
     private final ManagedCursorContainer cursors = new ManagedCursorContainerImpl();
@@ -671,6 +673,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                 log.warn().attr("ledgerId", id).log("Ledger not found");
                                 ledgers.remove(id);
                                 initializeBookKeeper(callback);
+                            } else if (shouldSkipUnrecoverableLastLedger(rc)) {
+                                log.warn().attr("ledgerId", id)
+                                        .attr("rc", BKException.getMessage(rc))
+                                        .log("Failed to recover the last ledger, skipping it because"
+                                                + " managedLedgerForceRecovery is enabled");
+                                ledgers.remove(id);
+                                skippedLastLedgerId = id;
+                                initializeBookKeeper(callback);
                             } else {
                                 log.error().attr("ledgerId", id)
                                         .attr("rc", BKException.getMessage(rc))
@@ -740,6 +750,30 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         });
     }
 
+    /**
+     * Whether the last ledger, which failed to open with {@code rc}, may be dropped instead of failing the open, as
+     * PIP-327 allows. Opening with recovery reports any recovery failure as {@code LedgerRecoveryException}, including
+     * one caused by bookies that are only temporarily unavailable; timeouts, authorization failures and errors raised
+     * before recovery starts still fail the open. A managed ledger that doesn't own its ledgers never drops one here.
+     */
+    private boolean shouldSkipUnrecoverableLastLedger(int rc) {
+        return config.isLedgerForceRecovery() && ownsLedgerData() && rc == BKException.Code.LedgerRecoveryException;
+    }
+
+    private void reportSkippedLastLedger() {
+        long ledgerId = skippedLastLedgerId;
+        if (ledgerId == -1) {
+            return;
+        }
+        skippedLastLedgerId = -1;
+        log.error().attr("ledgerId", ledgerId)
+                .log("Skipped the last ledger, which can't be recovered, because managedLedgerForceRecovery is"
+                        + " enabled. Its entries are lost, and the ledger is left in BookKeeper");
+        if (config.getNonRecoverableDataMetricsCallback() != null) {
+            config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(ledgerId);
+        }
+    }
+
     private boolean isLastLedgerDeletedFromBookKeeper() {
         LedgerInfo lastLedger = ledgers.lastEntry().getValue();
         return lastLedger.hasOffloadContext()
@@ -779,6 +813,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationComplete(Void v, Stat stat) {
                 ledgersStat = stat;
+                reportSkippedLastLedger();
                 emptyLedgersToBeDeleted.forEach(ledgerId -> {
                     long timestampOfDeletingEmptyLedgers = System.currentTimeMillis();
                     asyncDeleteLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
