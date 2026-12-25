@@ -23,6 +23,7 @@ import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -175,6 +176,37 @@ public class WindowFunctionExecutorTest {
             verify(tuple.get(), times(1)).ack();
         }
     }
+
+    @SuppressWarnings({"deprecation", "unchecked"})
+    @Test
+    public void testMessagesAreFailedWhenPublishingResultFails() throws Exception {
+        WindowConfig config = new WindowConfig();
+        config.setProcessingGuarantees(WindowConfig.ProcessingGuarantees.ATLEAST_ONCE);
+        WindowFunctionExecutor<Long, Long> windowFunctionExecutor = spy(WindowFunctionExecutor.class);
+        windowFunctionExecutor.windowConfig = config;
+        doReturn(1L).when(windowFunctionExecutor).process(any(Window.class), any(WindowContext.class));
+        CompletableFuture<Void> publishFuture = new CompletableFuture<>();
+        doReturn(publishFuture).when(context).publish(any(), any(), any());
+
+        List<Event<Record<Long>>> tuples = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            Record<Long> record = mock(Record.class);
+            tuples.add(new EventImpl<>(record, 0L, record));
+        }
+        windowFunctionExecutor.newWindowLifecycleListener(context)
+                .onActivation(tuples, new ArrayList<>(), new ArrayList<>(), 0L);
+        for (Event<Record<Long>> tuple : tuples) {
+            verify(tuple.get(), never()).ack();
+            verify(tuple.get(), never()).fail();
+        }
+
+        publishFuture.completeExceptionally(new RuntimeException("publish failed"));
+        for (Event<Record<Long>> tuple : tuples) {
+            verify(tuple.get(), never()).ack();
+            verify(tuple.get(), times(1)).fail();
+        }
+    }
+
     @Test(expectedExceptions = RuntimeException.class)
     public void testExecuteWithWrongWrongTimestampExtractorType() throws Exception {
         WindowConfig windowConfig = new WindowConfig();

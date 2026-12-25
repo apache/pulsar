@@ -234,10 +234,15 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
             throw new RuntimeException(e);
         }
         if (output != null) {
-            context.publish(context.getOutputTopic(), output, context.getOutputSchemaType()).thenAccept(__ -> {
+            context.publish(context.getOutputTopic(), output, context.getOutputSchemaType()).whenComplete((__, ex) -> {
                 if (windowConfig.getProcessingGuarantees() == WindowConfig.ProcessingGuarantees.ATLEAST_ONCE) {
                     for (Record<T> record : tuples) {
-                        record.ack();
+                        if (ex == null) {
+                            record.ack();
+                        } else {
+                            // The context has already logged the error. Fail the record so that it is redelivered.
+                            record.fail();
+                        }
                     }
                 }
             });
