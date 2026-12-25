@@ -691,6 +691,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                                 + " managedLedgerForceRecovery is enabled");
                                 ledgers.remove(id);
                                 skippedLastLedgerId = id;
+                                if (managedLedgerInterceptor != null) {
+                                    managedLedgerInterceptor.onManagedLedgerLastLedgerLost(name);
+                                }
                                 initializeBookKeeper(callback);
                             } else {
                                 log.error().attr("ledgerId", id)

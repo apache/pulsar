@@ -53,7 +53,6 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
-import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException.TransactionNotFoundException;
@@ -323,18 +322,34 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         assertEquals(txnID.getLeastSigBits(), 1);
     }
 
-    @Test
-    public void testTxnIdsAreNotReusedAfterLastLedgerIsLost() throws Exception {
+    @DataProvider
+    public static Object[][] lastLedgerLosses() {
+        // The last ledger no longer exists, or it can't be recovered and managedLedgerForceRecovery skips it
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "lastLedgerLosses")
+    public void testTxnIdsAreNotReusedAfterLastLedgerIsLost(boolean skippedByForceRecovery) throws Exception {
+        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        managedLedgerConfig.setLedgerForceRecovery(skippedByForceRecovery);
         List<TxnID> txnIds = new ArrayList<>();
         // The last ledger is lost twice, so that the third log continues from the IDs which the second one skipped to.
+        long lostLedgerId = -1;
         for (int i = 0; i < 3; i++) {
+            if (i > 0) {
+                if (skippedByForceRecovery) {
+                    bkc.failNow(BKException.Code.LedgerRecoveryException);
+                } else {
+                    bkc.deleteLedger(lostLedgerId);
+                }
+            }
             MLTransactionMetadataStore transactionMetadataStore =
-                    openTransactionMetadataStore(new ManagedLedgerConfig());
+                    openTransactionMetadataStore(managedLedgerConfig);
+            assertThat(getTransactionLogLedger().getLedgersInfo()).doesNotContainKey(lostLedgerId);
             txnIds.add(transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS));
             txnIds.add(transactionMetadataStore.newTransaction(5000, null).get(10, TimeUnit.SECONDS));
-            long lastLedgerId = getTransactionLogLedger().getLastConfirmedEntry().getLedgerId();
+            lostLedgerId = getTransactionLogLedger().getLastConfirmedEntry().getLedgerId();
             transactionMetadataStore.closeAsync().get(10, TimeUnit.SECONDS);
-            bkc.deleteLedger(lastLedgerId);
         }
         assertThat(txnIds).as("transaction IDs issued by the coordinator").hasSize(6).doesNotHaveDuplicates();
     }
@@ -376,7 +391,7 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
         bkc.addEntryFailAfter(0, BKException.Code.NotEnoughBookiesException);
         String managedLedgerPath = "/managed-ledgers/" + managedLedger.getName();
         metadataStore.failConditional(new MetadataStoreException("injected failure"), (op, path) ->
-                op == FaultInjectionMetadataStore.OperationType.PUT && path.equals(managedLedgerPath));
+                op == OperationType.PUT && path.equals(managedLedgerPath));
         assertThat(transactionMetadataStore.newTransaction(5000, null))
                 .failsWithin(Duration.ofSeconds(10));
         assertThat(managedLedger.getLedgersInfo()).containsOnlyKeys(firstLedgerId, secondLedgerId);
