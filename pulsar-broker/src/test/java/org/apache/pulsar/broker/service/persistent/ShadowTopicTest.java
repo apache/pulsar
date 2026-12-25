@@ -607,6 +607,42 @@ public class ShadowTopicTest extends BrokerTestBase {
         Assert.assertEquals(msg.getValue(), content);
     }
 
+    @Test(dataProvider = "trueFalse", timeOut = 60000)
+    public void testResetCursorWithEmptyLastShadowLedger(boolean reloadShadow) throws Exception {
+        String source = newTopicName();
+        String shadow = source + "-shadow";
+        admin.topics().createNonPartitionedTopic(source);
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(source).create()) {
+            for (int i = 0; i < 3; i++) {
+                producer.send(new byte[1]);
+            }
+        }
+        admin.topics().createShadowTopic(shadow, source);
+        admin.topics().createSubscription(shadow, "sub", MessageId.earliest);
+
+        // Reload the source without publishing to its new ledger.
+        PersistentTopic topic =
+                (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(shadow).get().orElseThrow();
+        ShadowManagedLedgerImpl ledger = (ShadowManagedLedgerImpl) topic.getManagedLedger();
+        admin.topics().unload(source);
+        pulsar.getBrokerService().getTopicIfExists(source).get().orElseThrow();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.getLedgersInfo()).hasSize(2);
+            assertThat(ledger.getCurrentLedger().getId()).isEqualTo(ledger.getLedgersInfo().lastKey());
+        });
+        if (reloadShadow) {
+            admin.topics().unload(shadow);
+            topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(shadow).get().orElseThrow();
+        }
+
+        PersistentSubscription subscription = topic.getSubscription("sub");
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+        long resetTime = System.currentTimeMillis()
+                + conf.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis() + 1;
+        admin.topics().resetCursor(shadow, "sub", resetTime);
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog after reset").isZero();
+    }
+
     @Test
     public void testConsumeShadowMessageWithoutCache() throws Exception {
         String sourceTopic = newTopicName();

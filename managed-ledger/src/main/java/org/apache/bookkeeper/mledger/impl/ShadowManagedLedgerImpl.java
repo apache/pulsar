@@ -205,8 +205,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
             } else if (li.getLedgerId() != currentLedger.getId()) {
-                //do not remove the last empty ledger.
                 iterator.remove();
+            } else {
+                // Recovery sets a close time, but the empty current ledger is still open in the source.
+                li.setTimestamp(0);
             }
         }
 
@@ -368,11 +370,12 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                         mbean.endDataLedgerOpenOp();
                         log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened new source ledger");
                         if (rc == BKException.Code.OK) {
+                            long entries = lh.getLastAddConfirmed() + 1;
                             LedgerInfo info = new LedgerInfo()
                                     .setLedgerId(lastLedgerId)
-                                    .setEntries(lh.getLastAddConfirmed() + 1)
+                                    .setEntries(entries)
                                     .setSize(lh.getLength())
-                                    .setTimestamp(clock.millis());
+                                    .setTimestamp(entries == 0 ? 0 : clock.millis());
                             ledgers.put(lastLedgerId, info);
                             currentLedger = lh;
                             currentLedgerEntries = 0;
