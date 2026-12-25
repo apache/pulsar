@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.fail;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
@@ -28,6 +29,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import lombok.SneakyThrows;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
@@ -127,6 +129,53 @@ public class ClientBuilderImplTest {
             fail();
         } catch (IllegalArgumentException e){
         }
+    }
+
+    @Test
+    public void testConnectionTimeoutRange() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        assertThatThrownBy(() -> builder.connectionTimeout(-1, TimeUnit.MICROSECONDS))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connectionTimeout");
+        // Narrowing to int would wrap 30 days to a negative value and 50 days to a positive one.
+        for (int days : new int[]{30, 50}) {
+            assertThatThrownBy(() -> builder.connectionTimeout(days, TimeUnit.DAYS))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connectionTimeout");
+        }
+        builder.connectionTimeout(Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
+        assertThat(builder.getClientConfigurationData().getConnectionTimeoutMs()).isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
+    public void testStartingBackoffIntervalMustBePositive() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        builder.startingBackoffInterval(1, TimeUnit.MICROSECONDS);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MILLISECONDS.toNanos(1));
+        builder.startingBackoffInterval(1500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MICROSECONDS.toNanos(1500));
+        for (long value : new long[]{0, -100}) {
+            assertThatThrownBy(() -> PulsarClient.builder().startingBackoffInterval(value, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("startingBackoffInterval");
+        }
+    }
+
+    @Test
+    public void testLoadConfValidatesConnectionTimeoutAndStartingBackoff() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        Map<String, Object> config = new HashMap<>();
+        config.put("connectionTimeoutMs", 0);
+        config.put("initialBackoffIntervalNanos", 1L);
+        builder.loadConf(config);
+        assertThatThrownBy(() -> builder.loadConf(Collections.singletonMap("connectionTimeoutMs", -1)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("connectionTimeout");
+        for (long value : new long[]{0, -1}) {
+            assertThatThrownBy(() -> builder.loadConf(Collections.singletonMap("initialBackoffIntervalNanos", value)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("startingBackoffInterval");
+        }
+        assertThat(builder.getClientConfigurationData().getConnectionTimeoutMs()).isZero();
+        assertThat(builder.getClientConfigurationData().getInitialBackoffIntervalNanos())
+                .isEqualTo(TimeUnit.MILLISECONDS.toNanos(1));
     }
 
     // Tests for loadConf and authentication

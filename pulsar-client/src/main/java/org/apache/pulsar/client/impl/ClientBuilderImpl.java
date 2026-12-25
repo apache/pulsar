@@ -78,7 +78,11 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder loadConf(Map<String, Object> config) {
-        conf = ConfigurationDataUtils.loadData(config, conf, ClientConfigurationData.class);
+        ClientConfigurationData updated = ConfigurationDataUtils.loadData(config, conf, ClientConfigurationData.class);
+        checkConnectionTimeout(updated.getConnectionTimeoutMs(), TimeUnit.MILLISECONDS);
+        updated.setInitialBackoffIntervalNanos(
+                normalizeStartingBackoffInterval(updated.getInitialBackoffIntervalNanos()));
+        conf = updated;
         setAuthenticationFromPropsIfAvailable(conf);
         return this;
     }
@@ -346,14 +350,26 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder connectionTimeout(int duration, TimeUnit unit) {
+        checkConnectionTimeout(duration, unit);
         conf.setConnectionTimeoutMs((int) unit.toMillis(duration));
         return this;
     }
 
+    private static void checkConnectionTimeout(int duration, TimeUnit unit) {
+        checkArgument(duration >= 0 && unit.toMillis(duration) <= Integer.MAX_VALUE,
+                "connectionTimeout must be between 0 and %s ms", Integer.MAX_VALUE);
+    }
+
     @Override
     public ClientBuilder startingBackoffInterval(long duration, TimeUnit unit) {
-        conf.setInitialBackoffIntervalNanos(unit.toNanos(duration));
+        conf.setInitialBackoffIntervalNanos(normalizeStartingBackoffInterval(unit.toNanos(duration)));
         return this;
+    }
+
+    private static long normalizeStartingBackoffInterval(long nanos) {
+        checkArgument(nanos > 0, "startingBackoffInterval must be > 0");
+        // Lookup retries interpret a delay of zero milliseconds as a timeout.
+        return Math.max(TimeUnit.MILLISECONDS.toNanos(1), nanos);
     }
 
     @Override
