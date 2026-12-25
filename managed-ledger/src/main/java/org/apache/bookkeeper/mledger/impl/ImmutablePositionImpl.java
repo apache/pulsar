@@ -23,15 +23,25 @@ import org.apache.bookkeeper.mledger.Position;
 public final class ImmutablePositionImpl implements Position {
     private final long ledgerId;
     private final long entryId;
+    private final boolean acknowledgedLedgerBoundary;
 
     public ImmutablePositionImpl(long ledgerId, long entryId) {
+        this(ledgerId, entryId, false);
+    }
+
+    ImmutablePositionImpl(long ledgerId, long entryId, boolean acknowledgedLedgerBoundary) {
+        this.acknowledgedLedgerBoundary = acknowledgedLedgerBoundary;
         this.ledgerId = ledgerId;
         this.entryId = entryId;
     }
 
     public ImmutablePositionImpl(Position other) {
-        this.ledgerId = other.getLedgerId();
-        this.entryId = other.getEntryId();
+        this(other.getLedgerId(), other.getEntryId(), other.isAcknowledgedLedgerBoundary());
+    }
+
+    @Override
+    public boolean isAcknowledgedLedgerBoundary() {
+        return acknowledgedLedgerBoundary;
     }
 
     public long getLedgerId() {

@@ -87,6 +87,9 @@ message PositionInfo {
 
     // If the cursor was idle (e.g. its subscription had no consumers), the time since then (Unix time, milliseconds)
     optional int64 idleSince = 7;
+
+    // Entry -1 reached by advancing past a consumed ledger, rather than by opening a cursor.
+    optional bool acknowledgedLedgerBoundary = 8;
 }
 
 message NestedPositionInfo {
@@ -149,6 +152,7 @@ message ManagedCursorInfo {
 
     // Unique to each logical metadata write, including property-only updates.
     optional string publication = 10;
+    optional bool acknowledgedLedgerBoundary = 11;
 }
 
 enum CompressionType {

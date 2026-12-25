@@ -911,8 +911,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 if (info.getCursorsLedgerId() == -1L) {
                     // There is no cursor ledger to read the last position from. It means the cursor has been properly
                     // closed and the last mark-delete position is stored in the ManagedCursorInfo itself.
-                    Position recoveredPosition = PositionFactory.create(info.getMarkDeleteLedgerId(),
-                            info.getMarkDeleteEntryId());
+                    Position recoveredPosition = new ImmutablePositionImpl(info.getMarkDeleteLedgerId(),
+                            info.getMarkDeleteEntryId(), info.isAcknowledgedLedgerBoundary());
                     if (info.getIndividualDeletedMessagesCount() > 0) {
                         recoverIndividualDeletedMessages(info.getIndividualDeletedMessagesCount(),
                                 info::getIndividualDeletedMessageAt);
@@ -1019,7 +1019,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                     Map<String, Long> recoveredProperties =
                             recoverProperties(positionInfo.getPropertiesCount(), positionInfo::getPropertyAt);
 
-                    Position position = PositionFactory.create(positionInfo.getLedgerId(), positionInfo.getEntryId());
+                    Position position = new ImmutablePositionImpl(positionInfo.getLedgerId(),
+                            positionInfo.getEntryId(), positionInfo.isAcknowledgedLedgerBoundary());
                     recoverIndividualDeletedMessages(positionInfo);
                     if (getConfig().isDeletionAtBatchIndexLevelEnabled()
                             && positionInfo.getBatchedEntryDeletionIndexInfosCount() > 0) {
@@ -1186,7 +1187,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             if (nextExistingLedger == null) {
                 log.info().attr("position", position).log("Couldn't find next valid ledger for recovery");
             }
-            position = nextExistingLedger != null ? PositionFactory.create(nextExistingLedger, -1) : position;
+            position = nextExistingLedger != null ? new ImmutablePositionImpl(nextExistingLedger, -1,
+                    position.isAcknowledgedLedgerBoundary()) : position;
         }
         Pair<Position, Long> lastPositionAndCounter = ledger.getLastPositionAndCounter();
         Position lastPosition = lastPositionAndCounter.getLeft();
@@ -2909,6 +2911,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .log("Moved ack position");
             lastMarkDeleteAdvancedAt = clock.millis();
             MSG_CONSUMED_COUNTER_UPDATER.addAndGet(this, skippedEntries);
+            // Keep the distinction on the immutable checkpoint itself, including queued and throttled writes.
+            if (newMarkDeletePosition.getEntryId() == -1 && isDurable()
+                    && (oldMarkDeletePosition.getEntryId() >= 0 || oldMarkDeletePosition.isAcknowledgedLedgerBoundary()
+                    || skippedEntries > 0)) {
+                newMarkDeletePosition = new ImmutablePositionImpl(newMarkDeletePosition.getLedgerId(), -1, true);
+            }
+        } else if (oldMarkDeletePosition.isAcknowledgedLedgerBoundary()) {
+            newMarkDeletePosition = oldMarkDeletePosition;
         }
 
         // markDelete-position and clear out deletedMsgSet
@@ -4074,6 +4084,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 .setMarkDeleteLedgerId(position.getLedgerId())
                 .setMarkDeleteEntryId(position.getEntryId())
                 .setLastActive(Math.abs(lastActiveToPersist));
+        if (position.isAcknowledgedLedgerBoundary()) {
+            info.setAcknowledgedLedgerBoundary(true);
+        }
         if (lastActiveToPersist < 0) {
             info.setIdleSince(-lastActiveToPersist);
         }
@@ -4710,6 +4723,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .setEntryId(position.getEntryId())
                     .addAllBatchedEntryDeletionIndexInfos(batchedEntryDeletionIndexInfos)
                     .addAllProperties(propertiesList);
+            if (position.isAcknowledgedLedgerBoundary()) {
+                pi.setAcknowledgedLedgerBoundary(true);
+            }
             if (lastActiveToPersist < 0) {
                 pi.setIdleSince(-lastActiveToPersist);
             }
@@ -5226,7 +5242,8 @@ public class ManagedCursorImpl implements ManagedCursor {
     private Position getRollbackPosition(ManagedCursorInfo info) {
         Position firstPosition = ledger.getFirstPosition();
         Position snapshottedPosition =
-                PositionFactory.create(info.getMarkDeleteLedgerId(), info.getMarkDeleteEntryId());
+                new ImmutablePositionImpl(info.getMarkDeleteLedgerId(), info.getMarkDeleteEntryId(),
+                        info.isAcknowledgedLedgerBoundary());
         if (firstPosition == null) {
             // There are no ledgers in the ML, any position is good
             return snapshottedPosition;

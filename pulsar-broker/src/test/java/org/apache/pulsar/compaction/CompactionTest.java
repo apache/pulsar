@@ -2428,6 +2428,47 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(result, List.of("V3", "V4", "V5"));
     }
 
+    @Test(timeOut = 60000)
+    public void testDurableCompactedRollover() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compacted-rollover");
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.newMessage().key("key").value("old").send();
+        triggerAndWaitCompaction(topic);
+        var builder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true)
+                .isAckReceiptEnabled(true);
+        try (Consumer<String> consumer = builder.subscribe()) {
+            consumer.acknowledge(consumer.receive(10, TimeUnit.SECONDS));
+            var ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
+                    .getTopicReference(topic).orElseThrow()).getManagedLedger();
+            ml.getConfig().setMaxEntriesPerLedger(1);
+            ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            ml.rollCurrentLedgerIfFull();
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ml.openCursor("sub").getMarkDeletedPosition().getEntryId(), -1L));
+        }
+        producer.newMessage().key("next").value("new").send();
+        try (Consumer<String> consumer = builder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "new");
+        }
+
+        admin.topics().unload(topic);
+        var reloaded = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).get().orElseThrow();
+        var trimmed = new CompletableFuture<Void>();
+        reloaded.getManagedLedger().trimConsumedLedgersInBackground(trimmed);
+        trimmed.get();
+        assertEquals(admin.topics().getInternalStats(topic, false).numberOfEntries, 1L);
+        try (Consumer<String> consumer = builder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "new");
+        }
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        try (Consumer<String> consumer = builder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "old");
+        }
+    }
+
     @Test
     public void testAcknowledgeWithReconnection() throws Exception {
         final String topicName = newUniqueName("persistent://my-tenant/my-ns/testAcknowledge");

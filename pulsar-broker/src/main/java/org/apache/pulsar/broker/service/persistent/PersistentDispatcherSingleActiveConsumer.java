@@ -478,7 +478,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                            || hasValidMarkDeletePosition(cursor));
+                            || isInitialMarkDeletePosition(cursor));
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
                             originalLedgerReadPosition, originalLedgerRead::set);
@@ -502,11 +502,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
     }
 
-    private boolean hasValidMarkDeletePosition(ManagedCursor cursor) {
-        // If `markDeletedPosition.entryID == -1L` then the md-position is an invalid position,
-        // since the initial md-position of the consumer will be set to it.
-        // See ManagedLedgerImpl#asyncOpenCursor and ManagedLedgerImpl#getFirstPosition
-        return cursor.getMarkDeletedPosition() != null && cursor.getMarkDeletedPosition().getEntryId() == -1L;
+    private boolean isInitialMarkDeletePosition(ManagedCursor cursor) {
+        Position position = cursor.getMarkDeletedPosition();
+        return position != null && position.getEntryId() == -1 && !position.isAcknowledgedLedgerBoundary();
     }
 
     @Override
