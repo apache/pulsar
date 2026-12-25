@@ -722,13 +722,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 expectMoreIncomingMessages();
                 OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
                 pendingBatchReceives.add(opBatchReceive);
-                if (batchReceiveNeedsPermits(getAvailablePermits())) {
-                    synchronized (this) {
-                        if (isConnected()) {
-                            flushAvailablePermitsToBroker(cnx());
-                        }
-                    }
-                }
+                flushBatchReceivePermits();
                 triggerBatchReceiveTimeoutTask();
                 cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
             }
@@ -2542,11 +2536,27 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
     }
 
+    @Override
+    protected void completePendingBatchReceive(CompletableFuture<Messages<T>> future, Messages<T> messages) {
+        flushBatchReceivePermits();
+        super.completePendingBatchReceive(future, messages);
+    }
+
+    private void flushBatchReceivePermits() {
+        if (batchReceiveNeedsPermits(getAvailablePermits())) {
+            synchronized (this) {
+                if (isConnected()) {
+                    flushAvailablePermitsToBroker(cnx());
+                }
+            }
+        }
+    }
+
     private boolean batchReceiveNeedsPermits(int available) {
         // A capped queue may not fit a full batch while we hold back permits below the usual threshold.
         return available > 0 && conf.isAutoScaledReceiverQueueSizeEnabled()
                 && batchReceivePolicy.getMaxNumMessages() > maxReceiverQueueSize - available
-                && hasPendingBatchReceive();
+                && !drainingBatch && hasPendingBatchReceive();
     }
 
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
