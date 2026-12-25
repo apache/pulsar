@@ -159,6 +159,41 @@ public class FunctionConfigUtilsTest {
         assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
     }
 
+    @Test
+    public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        String serde = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .customSerdeInputs(Map.of(pattern, serde)).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSchemaAndInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .customSchemaInputs(Map.of(pattern, "{\"schemaType\":\"STRING\"}")).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
+    }
+
     @DataProvider(name = "pulsarClientMemoryLimit")
     public Object[][] pulsarClientMemoryLimit() {
         return new Object[][] {

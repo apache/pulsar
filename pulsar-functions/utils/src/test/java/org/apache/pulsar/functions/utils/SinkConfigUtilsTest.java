@@ -205,6 +205,41 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() throws IOException {
+        String pattern = "persistent://public/default/in-.*";
+        String serde = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .topicToSerdeClassName(Map.of(pattern, serde)).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSchemaAndInputSpec() throws IOException {
+        String pattern = "persistent://public/default/in-.*";
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .topicToSchemaType(Map.of(pattern, "STRING")).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
+    }
+
+    @Test
     public void testConvertSchemaPropertiesRoundTrip() throws IOException {
         SinkConfig sinkConfig = new SinkConfig();
         sinkConfig.setTenant("test-tenant");
