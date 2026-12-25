@@ -652,9 +652,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (!conf.isRetryEnable()) {
             return FutureUtil.failedFuture(new PulsarClientException(RECONSUME_LATER_ERROR_MSG));
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive subscription"));
+                    "Cumulative retries require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use reconsumeLater() for individual messages."));
         }
         return doReconsumeLater(message, AckType.Cumulative, customProperties, delayTime, unit);
     }
@@ -699,9 +700,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         } catch (PulsarClientException e) {
             return FutureUtil.failedFuture(e);
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive/non-failover subscription"));
+                    "Cumulative acknowledgments require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use acknowledge() for individual messages."));
         }
 
         TransactionImpl txnImpl = null;
@@ -855,8 +857,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
     }
 
-    private boolean isCumulativeAcknowledgementAllowed(SubscriptionType type) {
-        return SubscriptionType.Shared != type && SubscriptionType.Key_Shared != type;
+    private boolean isCumulativeAcknowledgementAllowed() {
+        SubType type = getSubType();
+        return type != SubType.Shared && type != SubType.Key_Shared;
     }
 
     protected SubType getSubType() {
