@@ -116,6 +116,8 @@ public class PersistentTopicsBacklogTest {
                     .thenReturn(CompletableFuture.completedFuture(Optional.of(new Policies())));
             when(brokerService.getManagedLedgerConfig(topicName))
                     .thenReturn(CompletableFuture.completedFuture(config));
+            when(brokerService.resolvePartitionLedgersTopicAsync(topicName))
+                    .thenReturn(CompletableFuture.completedFuture(topicName));
             when(brokerService.getManagedLedgerFactoryForTopic(topicName, config.getStorageClassName()))
                     .thenReturn(factory);
         }

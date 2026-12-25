@@ -3712,11 +3712,13 @@ public class PersistentTopicsBase extends AdminResource {
                                 ManagedLedgerOfflineBacklog offlineTopicBacklog =
                                         new ManagedLedgerOfflineBacklog(config.getDigestType(), config.getPassword(),
                                                 pulsar().getAdvertisedAddress(), false);
-                                return offlineTopicBacklog.estimateUnloadedTopicBacklogAsync(
-                                                pulsar().getBrokerService()
-                                                        .getManagedLedgerFactoryForTopic(topicName,
-                                                                config.getStorageClassName()),
-                                                topicName, pulsar().getExecutor())
+                                return pulsar().getBrokerService().resolvePartitionLedgersTopicAsync(topicName)
+                                        .thenCompose(ledgersTopicName -> offlineTopicBacklog
+                                                .estimateUnloadedTopicBacklogAsync(
+                                                        pulsar().getBrokerService()
+                                                                .getManagedLedgerFactoryForTopic(topicName,
+                                                                        config.getStorageClassName()),
+                                                        topicName, ledgersTopicName, pulsar().getExecutor()))
                                         .thenApply(estimateOfflineTopicStats -> {
                                             pulsar().getBrokerService()
                                                     .cacheOfflineTopicStats(topicName, estimateOfflineTopicStats);

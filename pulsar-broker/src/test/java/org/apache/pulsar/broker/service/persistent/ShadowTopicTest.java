@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.Lists;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -65,6 +66,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -286,6 +288,67 @@ public class ShadowTopicTest extends BrokerTestBase {
                                 + pulsarTestContext.getMockBookKeeper().getLedgers()));
     }
 
+    @DataProvider(name = "shadowPartitionLoadedBefore")
+    public Object[][] shadowPartitionLoadedBefore() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "shadowPartitionLoadedBefore")
+    public void testOfflineBacklogOfShadowPartitionWithoutStoredSourceProperty(boolean loadedBefore) throws Exception {
+        String sourceTopic = newTopicName();
+        String shadowTopic = sourceTopic + "-shadow";
+        String sourceTopicPartition = TopicName.get(sourceTopic).getPartition(0).toString();
+        String shadowTopicPartition = TopicName.get(shadowTopic).getPartition(0).toString();
+        admin.topics().createPartitionedTopic(sourceTopic, 1);
+        publishMessages(sourceTopicPartition, 5);
+        admin.topics().createShadowTopic(shadowTopic, sourceTopic);
+        if (loadedBefore) {
+            admin.topics().createSubscription(shadowTopicPartition, "sub", MessageId.earliest);
+            admin.topics().unload(shadowTopicPartition);
+            // Partition metadata as written by earlier versions, without the shadow source.
+            removeStoredSourceProperty(TopicName.get(shadowTopicPartition).getPersistenceNamingEncoding());
+        }
+
+        // The source continues in a new ledger.
+        admin.topics().unload(sourceTopicPartition);
+        publishMessages(sourceTopicPartition, 6);
+
+        JsonNode backlog = getOfflineBacklog(shadowTopicPartition);
+        assertThat(pulsar.getBrokerService().getTopicReference(shadowTopicPartition)).isEmpty();
+        assertThat(backlog.path("totalMessages").asLong(-1)).isEqualTo(11);
+        assertThat(backlog.path("storageSize").asLong(-1)).isEqualTo(
+                admin.topics().getInternalStats(sourceTopicPartition).totalSize);
+        assertThat(backlog.path("messageBacklog").asLong(-1)).isEqualTo(loadedBefore ? 11 : 0);
+
+        // Partitions that only the source has are not partitions of the shadow topic.
+        admin.topics().updatePartitionedTopic(sourceTopic, 2);
+        publishMessages(TopicName.get(sourceTopic).getPartition(1).toString(), 1);
+        assertThat(getOfflineBacklog(TopicName.get(shadowTopic).getPartition(1).toString())
+                .path("totalMessages").asLong(-1)).isZero();
+    }
+
+    private void publishMessages(String topic, int count) throws Exception {
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            for (int i = 0; i < count; i++) {
+                producer.send(new byte[10]);
+            }
+        }
+    }
+
+    private JsonNode getOfflineBacklog(String topic) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(topicUri(topic, "backlog")).build();
+        HttpResponse<String> response =
+                HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        return ObjectMapperFactory.getMapper().reader().readTree(response.body());
+    }
+
+    private URI topicUri(String topic, String resource) {
+        TopicName topicName = TopicName.get(topic);
+        return URI.create(pulsar.getWebServiceAddress() + "/admin/v2/persistent/" + topicName.getTenant() + "/"
+                + topicName.getNamespacePortion() + "/" + topicName.getEncodedLocalName() + "/" + resource);
+    }
+
     @Test
     public void testShadowSourcePropertyCannotBeUpdatedToNull() throws Exception {
         String sourceTopic = newTopicName();
@@ -335,10 +398,7 @@ public class ShadowTopicTest extends BrokerTestBase {
      * Sends the request directly, since the admin client leaves out properties with a null value.
      */
     private int updatePropertiesWithNullSource(String topic) throws Exception {
-        TopicName topicName = TopicName.get(topic);
-        URI uri = URI.create(pulsar.getWebServiceAddress() + "/admin/v2/persistent/" + topicName.getTenant() + "/"
-                + topicName.getNamespacePortion() + "/" + topicName.getEncodedLocalName() + "/properties");
-        HttpRequest request = HttpRequest.newBuilder(uri)
+        HttpRequest request = HttpRequest.newBuilder(topicUri(topic, "properties"))
                 .header("Content-Type", "application/json")
                 .PUT(HttpRequest.BodyPublishers.ofString("{\"" + PROPERTY_SOURCE_TOPIC_KEY + "\":null}"))
                 .build();
