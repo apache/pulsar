@@ -9913,4 +9913,107 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertEquals(ranges, List.of(LongLongPair.of(0L, 3L), LongLongPair.of(13L, 13L)));
         assertEquals(mergedHoles, List.of(LongLongPair.of(1L, 1L)));
     }
+
+    @DataProvider(name = "maxEntriesForPayloadProcessorFailure")
+    public static Object[][] maxEntriesForPayloadProcessorFailure() {
+        return new Object[][]{
+                // The add that the processor fails fills the ledger
+                {2},
+                // The add after it fills the ledger. It fails because the ledger is not un-fenced yet
+                {3}
+        };
+    }
+
+    @Test(timeOut = 30_000, dataProvider = "maxEntriesForPayloadProcessorFailure")
+    public void testAddsContinueAfterPayloadProcessorFailsOnAddThatFillsLedger(int maxEntriesPerLedger)
+            throws Exception {
+        AtomicBoolean processorFails = new AtomicBoolean();
+        ManagedLedger ledger = openLedgerWithPayloadProcessor(maxEntriesPerLedger, processorFails::get);
+
+        Position first = addEntry(ledger, "first").get(10, TimeUnit.SECONDS);
+        processorFails.set(true);
+        for (int i = 1; i < maxEntriesPerLedger; i++) {
+            assertThatThrownBy(() -> addEntry(ledger, "failed").get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerInterceptException.class);
+        }
+        processorFails.set(false);
+        unfenceLikeTopic(ledger);
+
+        assertThat(addEntry(ledger, "second").get(10, TimeUnit.SECONDS))
+                .as("the next add goes to the ledger that is still open")
+                .isEqualTo(PositionFactory.create(first.getLedgerId(), 1));
+        assertThat(addEntry(ledger, "third").get(10, TimeUnit.SECONDS).getLedgerId())
+                .as("the ledger was rolled over after that add")
+                .isGreaterThan(first.getLedgerId());
+        assertThat(ledger.getNumberOfEntries()).isEqualTo(3);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testAddsContinueAfterPayloadProcessorFailsOnQueuedAddThatFillsNewLedger() throws Exception {
+        // The first two adds fill the first ledger. The fourth one fills the second ledger
+        AtomicInteger processed = new AtomicInteger();
+        ManagedLedger ledger = openLedgerWithPayloadProcessor(2, () -> processed.incrementAndGet() == 4);
+
+        List<CompletableFuture<Position>> adds = new ArrayList<>();
+        // The adds need this lock, so none of them runs before all of them are submitted. The adds after the second
+        // one are then queued until the second ledger is created
+        synchronized (ledger) {
+            for (int i = 0; i < 6; i++) {
+                adds.add(addEntry(ledger, "entry-" + i));
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            adds.get(i).get(10, TimeUnit.SECONDS);
+        }
+        for (int i = 3; i < 6; i++) {
+            CompletableFuture<Position> failed = adds.get(i);
+            assertThatThrownBy(() -> failed.get(10, TimeUnit.SECONDS)).as("add %s", i)
+                    .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerInterceptException.class);
+        }
+        unfenceLikeTopic(ledger);
+
+        long secondLedgerId = adds.get(2).join().getLedgerId();
+        assertThat(secondLedgerId).isGreaterThan(adds.get(1).join().getLedgerId());
+        assertThat(addEntry(ledger, "next").get(10, TimeUnit.SECONDS))
+                .isEqualTo(PositionFactory.create(secondLedgerId, 1));
+        assertThat(addEntry(ledger, "last").get(10, TimeUnit.SECONDS).getLedgerId()).isGreaterThan(secondLedgerId);
+        assertThat(ledger.getNumberOfEntries()).isEqualTo(5);
+    }
+
+    private ManagedLedger openLedgerWithPayloadProcessor(int maxEntriesPerLedger, Supplier<Boolean> processorFails)
+            throws Exception {
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        doAnswer(invocation -> {
+            if (processorFails.get()) {
+                throw new RuntimeException("payload processor failure");
+            }
+            return null;
+        }).when(interceptor).processPayloadBeforeLedgerWrite(any(), any());
+        ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig());
+        config.setMaxEntriesPerLedger(maxEntriesPerLedger);
+        config.setManagedLedgerInterceptor(interceptor);
+        return factory.open("payload_processor_failure_test_ledger", config);
+    }
+
+    /** What the broker does when it un-fences a topic, after all its pending adds completed. */
+    private static void unfenceLikeTopic(ManagedLedger ledger) {
+        ledger.readyToCreateNewLedger();
+        ledger.unfenceForInterceptorException();
+    }
+
+    private static CompletableFuture<Position> addEntry(ManagedLedger ledger, String data) {
+        CompletableFuture<Position> result = new CompletableFuture<>();
+        ledger.asyncAddEntry(data.getBytes(Encoding), new AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                result.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                result.completeExceptionally(exception);
+            }
+        }, null);
+        return result;
+    }
 }

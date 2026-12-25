@@ -155,6 +155,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             ManagedLedgerException exbw = ml.interceptorException;
             if (exbw != null) {
                 ml.pendingAddEntries.remove(this);
+                keepLedgerOpen();
                 this.failed(exbw);
                 // Don't recycle the object here, see: https://lists.apache.org/thread/po08w0tkhc7q8gc5khpdft6stxnr1v2y
                 return;
@@ -178,6 +179,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
                     ReferenceCountUtil.safeRelease(duplicateBuffer);
                     log.error().attr("managedLedger", ml.getName()).exception(e)
                             .log("Error processing payload before ledger write");
+                    keepLedgerOpen();
                     this.failed(mle);
                     // Don't recycle the object here
                     // see: https://lists.apache.org/thread/po08w0tkhc7q8gc5khpdft6stxnr1v2y
@@ -201,6 +203,17 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             log.warn().attr("managedLedger", ml.getName())
                     .attr("state", state)
                     .log("initiate with unexpected state, expect OPEN state");
+        }
+    }
+
+    /**
+     * An add that fills its ledger closes it in {@link #run()}, once it is written. This add failed before it was
+     * written, so take the managed ledger back out of the closing state: the next add closes the ledger instead.
+     */
+    private void keepLedgerOpen() {
+        if (closeWhenDone) {
+            ManagedLedgerImpl.STATE_UPDATER.compareAndSet(ml, ManagedLedgerImpl.State.ClosingLedger,
+                    ManagedLedgerImpl.State.LedgerOpened);
         }
     }
 
