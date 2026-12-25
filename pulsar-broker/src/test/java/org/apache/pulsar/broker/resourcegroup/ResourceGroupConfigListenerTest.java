@@ -194,6 +194,8 @@ public class ResourceGroupConfigListenerTest extends MockedPulsarServiceBaseTest
     @Test
     public void testResourceGroupAttachToNamespace() throws Exception {
         createResourceGroup(rgName, testAddRg);
+        String newRgName = "newRG";
+        createResourceGroup(newRgName, testAddRg);
         admin.tenants().createTenant(tenantName,
                 new TenantInfoImpl(Sets.newHashSet("fake-admin-role"), Sets.newHashSet(clusterName)));
         admin.namespaces().createNamespace(namespaceName);
@@ -203,6 +205,14 @@ public class ResourceGroupConfigListenerTest extends MockedPulsarServiceBaseTest
                 assertNotNull(pulsar.getResourceGroupServiceManager()
                         .getNamespaceResourceGroup(NamespaceName.get(namespaceName))));
 
+        admin.namespaces().setNamespaceResourceGroup(namespaceName, newRgName);
+        Awaitility.await().untilAsserted(() -> {
+            var group = pulsar.getResourceGroupServiceManager()
+                    .getNamespaceResourceGroup(NamespaceName.get(namespaceName));
+            assertNotNull(group);
+            assertEquals(group.resourceGroupName, newRgName);
+        });
+
         admin.namespaces().removeNamespaceResourceGroup(namespaceName);
         Awaitility.await().untilAsserted(() ->
                 assertNull(pulsar.getResourceGroupServiceManager()
@@ -210,6 +220,7 @@ public class ResourceGroupConfigListenerTest extends MockedPulsarServiceBaseTest
 
         deleteNamespaceWithRetry(namespaceName, false);
         deleteResourceGroup(rgName);
+        deleteResourceGroup(newRgName);
     }
 
     @Test
