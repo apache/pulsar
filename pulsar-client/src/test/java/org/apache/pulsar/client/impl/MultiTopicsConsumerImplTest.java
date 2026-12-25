@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doReturn;
@@ -68,6 +69,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1255,6 +1257,39 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(replacementReceives.size(), 2);
         verify(replacement, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
         verify(slowConsumer).increaseAvailablePermits(cnx, receiverQueueSize);
+    }
+
+    // The seek fails when the last partition consumer is closed, which is before the close of the parent is set up
+    @Test(timeOut = 10000)
+    public void testSeekCallbackCanCloseConsumerDuringClose() throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        PulsarClientImpl client = impl.getClient();
+        // The retry of the seek never runs, as when closing the client shuts down the executor
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(client.getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        when(client.getConnection(anyString(), anyInt())).thenReturn(new CompletableFuture<>());
+        for (int i = 0; i < 2; i++) {
+            String partition = "persistent://public/default/topic-partition-" + i;
+            impl.consumers.put(partition, ConsumerImpl.newConsumerImpl(client, partition, conf, executorProvider, i,
+                    true, new CompletableFuture<>(), null, Schema.BYTES, null, true));
+        }
+        CompletableFuture<Void> seek = impl.seekAsync(MessageId.earliest);
+        verify(scheduler, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+        CompletableFuture<Throwable> callback = seek.handle((__, e) -> {
+            try {
+                impl.close();
+                return e;
+            } catch (PulsarClientException closeFailure) {
+                throw new CompletionException(closeFailure);
+            }
+        });
+
+        impl.closeAsync().get();
+
+        assertThat(callback.get()).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
     // Seek one partition only: by a message id of the partition, or by a function that gives no position for the other

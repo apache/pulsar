@@ -56,6 +56,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -1384,9 +1385,7 @@ public class ConsumerImplTest {
         consumer.setClientCnx(cnx);
         CompletableFuture<Void> close = consumer.closeAsync();
         retry.getValue().run();
-        assertThat(disconnectedSeek).isCompletedExceptionally();
-        assertThatThrownBy(disconnectedSeek::join)
-                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertFailedWithAlreadyClosed(disconnectedSeek);
 
         closeResponse.complete(null);
         close.join();
@@ -1404,16 +1403,19 @@ public class ConsumerImplTest {
     @Test(dataProvider = "reconnectedBeforeClose", timeOut = 30000)
     public void testCloseFailsSeekThatWaitsForConnection(boolean reconnected) {
         CompletableFuture<Void> seek = seekWithoutConnection();
-        CompletableFuture<Boolean> lockHeld = seek.handle((ignore, e) -> Thread.holdsLock(consumer));
+        CompletableFuture<Void> closeReturned = new CompletableFuture<Void>().orTimeout(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> callback = seek.exceptionally(e -> closeReturned.join());
         if (reconnected) {
             // The broker does not answer the close request
             consumer.setClientCnx(mockConnection(new CompletableFuture<>()));
         }
 
         consumer.closeAsync();
+        closeReturned.complete(null);
 
         assertFailedWithAlreadyClosed(seek);
-        assertThat(lockHeld).as("callbacks run under the consumer's lock").isCompletedWithValue(false);
+        assertThat(callback).as("the close returns while a callback of the seek is blocked")
+                .succeedsWithin(10, TimeUnit.SECONDS);
     }
 
     @Test(timeOut = 30000)
@@ -1446,8 +1448,8 @@ public class ConsumerImplTest {
     }
 
     private static void assertFailedWithAlreadyClosed(CompletableFuture<Void> seek) {
-        assertThat(seek).isCompletedExceptionally();
-        assertThatThrownBy(seek::join).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertThat(seek).failsWithin(5, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
     @Test

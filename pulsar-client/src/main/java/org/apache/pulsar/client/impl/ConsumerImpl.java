@@ -3328,7 +3328,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             seek.release();
         }
         if (state == State.Closing || state == State.Closed) {
-            failPendingSeek();
+            failSeek(SeekStatus.PENDING,
+                    new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
             return;
         }
 
@@ -3410,20 +3411,26 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      * closing the client shuts down the executor that would run it.
      */
     private void failPendingSeek() {
-        failSeek(SeekStatus.PENDING, new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+        CompletableFuture<Void> future = endSeek(SeekStatus.PENDING);
+        if (future != null) {
+            // Not on this thread, since the application's callbacks may wait for the close that it is running. The
+            // client's own executors may already have stopped, so use an executor that the client doesn't own.
+            CLOSE_FAILURE_EXECUTOR.execute(() -> future.completeExceptionally(
+                    new PulsarClientException.AlreadyClosedException("Consumer was already closed")));
+        }
     }
 
     private void failSeek(SeekStatus expectedStatus, Throwable throwable) {
-        CompletableFuture<Void> future = null;
-        synchronized (this) {
-            if (seekStatus.compareAndSet(expectedStatus, SeekStatus.NOT_STARTED)) {
-                future = seekFuture;
-            }
-        }
+        CompletableFuture<Void> future = endSeek(expectedStatus);
         // Outside the lock, since this runs the application's callbacks
         if (future != null) {
             future.completeExceptionally(throwable);
         }
+    }
+
+    // Returns the future of the seek, for the caller to fail it, or null if there is no seek in the expected status
+    private synchronized CompletableFuture<Void> endSeek(SeekStatus expectedStatus) {
+        return seekStatus.compareAndSet(expectedStatus, SeekStatus.NOT_STARTED) ? seekFuture : null;
     }
 
     long getSeekCount() {

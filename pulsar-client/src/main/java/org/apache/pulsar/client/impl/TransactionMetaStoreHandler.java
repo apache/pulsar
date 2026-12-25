@@ -34,9 +34,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -65,18 +63,6 @@ import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 @CustomLog
 public class TransactionMetaStoreHandler extends HandlerState
         implements ConnectionHandler.Connection, Closeable, TimerTask {
-
-    // Completes the futures of requests failed on close. A blocked callback must not hold back the other
-    // futures, so use the common pool only when it has more than one worker; otherwise use a thread per task, as
-    // CompletableFuture's default async executor does on Java 21. On Java 25 that executor is always the common
-    // pool, which has a single worker on a host with 2 CPUs.
-    private static final Executor CLOSE_FAILURE_EXECUTOR = ForkJoinPool.getCommonPoolParallelism() > 1
-            ? ForkJoinPool.commonPool()
-            : task -> {
-                Thread thread = new Thread(task, "pulsar-txn-close-failure");
-                thread.setDaemon(true);
-                thread.start();
-            };
 
     private final long transactionCoordinatorId;
     private final ConnectionHandler connectionHandler;
