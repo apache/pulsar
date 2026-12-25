@@ -789,7 +789,7 @@ public class Consumer {
         if (hasTxn) {
             CompletableFuture<Void> txnFuture = transactionIndividualAcknowledge(
                     ack.getTxnidMostBits(), ack.getTxnidLeastBits(),
-                    txnPositions.stream().map(Pair::getRight).collect(Collectors.toList()));
+                    txnPositions.stream().map(Pair::getRight).collect(Collectors.toCollection(ArrayList::new)));
             if (Subscription.isIndividualAckMode(subType)) {
                 txnFuture.whenComplete((v, e) ->
                         txnPositions.forEach(positionPair -> {
@@ -1033,9 +1033,20 @@ public class Consumer {
             long txnidMostBits,
             long txnidLeastBits,
             List<MutablePair<Position, Integer>> positionList) {
-        if (subscription instanceof PersistentSubscription) {
+        if (subscription instanceof PersistentSubscription persistentSubscription) {
+            if (readCompacted) {
+                // Compacted entries retain their original IDs after trimming. The cursor has nothing to
+                // delete for them. Exclude them before logging so replay still sees the retained acks.
+                Position first = persistentSubscription.getCursor().getManagedLedger().getFirstPosition();
+                if (first != null) {
+                    positionList.removeIf(pair -> pair.left.getLedgerId() < first.getLedgerId());
+                    if (positionList.isEmpty()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                }
+            }
             TxnID txnID = new TxnID(txnidMostBits, txnidLeastBits);
-            return ((PersistentSubscription) subscription).transactionIndividualAcknowledge(txnID, positionList);
+            return persistentSubscription.transactionIndividualAcknowledge(txnID, positionList);
         } else {
             String error = "Transaction acknowledge only support the `PersistentSubscription`.";
             log.error(error);
