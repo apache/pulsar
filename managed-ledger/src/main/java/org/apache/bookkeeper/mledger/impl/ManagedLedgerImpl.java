@@ -6439,18 +6439,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             currentLedgerId = nextValidPosition.getLedgerId();
             currentEntryId = nextValidPosition.getEntryId();
         }
-        // A shadow cursor can wait at entry zero of a replacement ledger before its handle opens.
-        // Bound the walk by the confirmed position observed before reading the ledger counts.
+        // A shadow handle can lag behind a termination notification or point to an unconfirmed
+        // replacement. Bound the walk by the LAC sampled before reading the ledger counts.
         Position lac = lastConfirmedEntry;
         while (entriesToSkip >= 0) {
             if (currentLedgerId > lac.getLedgerId()) {
                 return lac;
             }
-            LedgerHandle current = currentLedger;
-            boolean isCurrentLedger = current != null && currentLedgerId == current.getId();
+            boolean lastLedger = currentLedgerId == lac.getLedgerId();
             long totalEntriesInCurrentLedger;
-            if (isCurrentLedger && currentLedgerId == lac.getLedgerId()) {
-                // A shadow handle can already expose entry zero while currentLedgerEntries is still zero.
+            if (lastLedger) {
                 totalEntriesInCurrentLedger = lac.getEntryId() + 1;
             } else {
                 LedgerInfo ledgerInfo = ledgers.get(currentLedgerId);
@@ -6466,7 +6464,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 // skip remaining entry from the next ledger
                 entriesToSkip -= unreadEntriesInCurrentLedger;
-                if (isCurrentLedger) {
+                if (lastLedger) {
                     currentEntryId = totalEntriesInCurrentLedger;
                     break;
                 }
@@ -6586,8 +6584,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (info == null || entryId < 0) {
             return false;
         }
-        if (entryId == 0 && current != null && ledgerId >= current.getId()) {
-            // A cursor can wait at entry zero even while the new ledger handle is still being opened.
+        if (entryId == 0 && current != null && ledgerId >= current.getId() && ledgerId >= lac.getLedgerId()) {
+            // A cursor can wait for a new handle until the LAC advances past this ledger.
             return true;
         }
         // The source can publish the final count before the shadow switches handles or updates its LAC.

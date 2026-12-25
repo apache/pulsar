@@ -314,6 +314,10 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         Position tail = source.addEntry(new byte[] {1});
         Awaitility.await().until(() -> shadow.getNextValidLedger(tail.getLedgerId()) != null);
         long emptyLedger = shadow.getNextValidLedger(tail.getLedgerId());
+        cursor.markDelete(tail);
+        cursor.rewind();
+        Position start = PositionFactory.create(emptyLedger, 0);
+        assertThat(cursor.getReadPosition()).isEqualTo(start);
         bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
         Position replacement = source.addEntry(new byte[] {2});
         assertThat(replacement.getLedgerId()).isGreaterThan(emptyLedger);
@@ -323,9 +327,6 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         CompletableFuture.runAsync(() -> { }, shadow.getExecutor()).get(5, TimeUnit.SECONDS);
         doCallRealMethod().when(shadowBookKeeper).newOpenLedgerOp();
         assertThat(shadow.getCurrentLedger().getId()).isEqualTo(first.getLedgerId());
-        cursor.markDelete(tail);
-        cursor.rewind();
-        Position start = PositionFactory.create(emptyLedger, 0);
         assertThat(cursor.getReadPosition()).isEqualTo(start);
         assertThat(cursor.hasMoreEntries()).isTrue();
 
@@ -333,6 +334,12 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertThat(readOne(cursor, start).get(5, TimeUnit.SECONDS)).isEmpty();
         assertThat(cursor.getReadPosition()).isGreaterThan(start);
         assertThat(readOne(cursor, PositionFactory.LATEST).get(5, TimeUnit.SECONDS)).containsExactly(replacement);
+
+        // A new search from the ACK boundary must not probe entry zero of the discarded ledger.
+        assertThat(cursor.findNewestMatching(entry -> {
+            entry.release();
+            return true;
+        })).isEqualTo(replacement);
     }
 
     @Test(timeOut = 30000)
@@ -374,6 +381,13 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         CompletableFuture.runAsync(() -> { }, shadow.getExecutor()).get(5, TimeUnit.SECONDS);
         doCallRealMethod().when(shadowBookKeeper).newOpenLedgerOp();
         assertThat(readOne(cursor, PositionFactory.LATEST).get(5, TimeUnit.SECONDS)).containsExactly(first);
+
+        // The original handle still points at the first ledger, but both tail and first are confirmed.
+        assertThat(shadow.getCurrentLedger().getId()).isEqualTo(tail.getLedgerId());
+        cursor.skipEntries(2, ManagedCursor.IndividualDeletedEntries.Exclude);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
+        cursor.rewind();
+        assertThat(readOne(cursor, end).get(5, TimeUnit.SECONDS)).containsExactly(first.getNext());
     }
 
     @Test
