@@ -997,6 +997,7 @@ public class ScalableTopics extends AdminResource {
         // Served by the controller leader: the STREAM consumer sessions (connected state,
         // segment assignment) only exist in the leader's memory.
         validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn, svc -> svc.getStats(tn)))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
@@ -1108,6 +1109,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.SUBSCRIBE, subscription)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn,
                         svc -> svc.createSubscription(tn, subscription, type)))
                 .thenAccept(__ -> {
@@ -1151,6 +1153,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.UNSUBSCRIBE, subscription)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn,
                         svc -> svc.deleteSubscription(tn, subscription)))
                 .thenAccept(__ -> {
@@ -1415,6 +1418,20 @@ public class ScalableTopics extends AdminResource {
     }
 
     // --- Internal helpers ---
+
+    private CompletableFuture<Void> checkScalableTopicExistsAsync(TopicName tn) {
+        var topicResources = resources();
+        // Another broker may have created the topic before the local cache received the notification.
+        return topicResources.getScalableTopicMetadataAsync(tn)
+                .thenCompose(record -> record.isEmpty()
+                        ? topicResources.getScalableTopicMetadataAsync(tn, true)
+                        : CompletableFuture.completedFuture(record))
+                .thenAccept(record -> {
+                    if (record.isEmpty()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Scalable topic not found: " + tn);
+                    }
+                });
+    }
 
     /**
      * Authorize a manual change of the segment layout (split, merge, rebucket) as the equivalent operation on a
