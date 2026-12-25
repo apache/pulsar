@@ -367,8 +367,12 @@ public class ThresholdShedderTest {
             for (int j = 0; j < numBundles; j++) {
                 BundleData bundle = new BundleData();
                 TimeAverageMessageData timeAverageMessageData = new TimeAverageMessageData();
-                timeAverageMessageData.setMsgThroughputIn(i == lowLoadNode ? 0 : throughput);
-                timeAverageMessageData.setMsgThroughputOut(i == lowLoadNode ? 0 : throughput);
+                if (i != lowLoadNode && j == 0) {
+                    timeAverageMessageData.setMsgThroughputIn(throughput);
+                    timeAverageMessageData.setMsgThroughputOut(throughput);
+                } else if (j == 1) {
+                    timeAverageMessageData.setMsgThroughputIn(1024 * 1024);
+                }
                 bundle.setShortTermData(timeAverageMessageData);
                 String broker2BundleName = "broker-" + i + "-bundle-" + j;
                 loadData.getBundleData().put(broker2BundleName, bundle);
@@ -387,6 +391,11 @@ public class ThresholdShedderTest {
         bundlesToUnload = thresholdShedder.findBundlesForUnloading(loadData, conf);
         assertFalse(bundlesToUnload.isEmpty());
         assertEquals(bundlesToUnload.size(), 1);
-        assertTrue(bundlesToUnload.containsKey("broker-3"));
+        assertEquals(bundlesToUnload.get("broker-3"), List.of("broker-3-bundle-0"));
+
+        // Only 1 MiB/s remains eligible for the 10 MiB/s target. The eight idle bundles should stay put.
+        loadData.getRecentlyUnloadedBundles().put("broker-3-bundle-0", 1L);
+        assertEquals(thresholdShedder.findBundlesForUnloading(loadData, conf).get("broker-3"),
+                List.of("broker-3-bundle-1"));
     }
 }
