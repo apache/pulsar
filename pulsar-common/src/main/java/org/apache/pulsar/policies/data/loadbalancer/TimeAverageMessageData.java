@@ -54,6 +54,15 @@ public class TimeAverageMessageData implements Comparable<TimeAverageMessageData
     public TimeAverageMessageData() {
     }
 
+    TimeAverageMessageData(TimeAverageMessageData source) {
+        maxSamples = source.maxSamples;
+        numSamples = source.numSamples;
+        msgThroughputIn = source.msgThroughputIn;
+        msgThroughputOut = source.msgThroughputOut;
+        msgRateIn = source.msgRateIn;
+        msgRateOut = source.msgRateOut;
+    }
+
     /**
      * Initialize this TimeAverageData to 0 values.
      *

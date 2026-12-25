@@ -323,7 +323,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             // no read count handler, unless the cache evicts entries by their expected read count
             int expectedReadCount = EntryImpl.NO_EXPECTED_READ_COUNT;
             // only use expectedReadCount if cache eviction is enabled by expected read count
-            if (ml.getConfig().isCacheEvictionByExpectedReadCount()) {
+            if (ml.isCacheEvictionByExpectedReadCount()) {
                 // use the number of active cursors as the expected read count
                 expectedReadCount = ml.getActiveCursors().size();
             }

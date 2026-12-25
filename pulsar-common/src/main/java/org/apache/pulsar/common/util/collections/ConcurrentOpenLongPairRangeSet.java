@@ -106,7 +106,9 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
             }
             // No-op if values are not valid eg: if lower == LongPair.earliest or upper == LongPair.latest then nothing
             // to set
-        } else {
+        } else if (lowerValueOpen < upperValue) {
+            // No-op if the range is empty: a bitSet without any value must not be added to the map, because firstRange,
+            // lastRange and span read the first and the last bitSet without checking for it
             long key = lowerKey;
             BitSet rangeBitSet = rangeBitSetMap.computeIfAbsent(key, (k) -> createNewBitSet());
             rangeBitSet.set((int) lowerValue, (int) upperValue + 1);

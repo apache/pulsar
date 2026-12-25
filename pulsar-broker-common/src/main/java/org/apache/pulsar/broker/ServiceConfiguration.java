@@ -3108,7 +3108,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_ML,
-        doc = "Skip managed ledger failure to forcefully recover managed ledger."
+        doc = "Skip managed ledger failure to forcefully recover managed ledger.\n\n"
+            + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
+            + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
+            + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
+            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
@@ -3540,6 +3544,22 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "Interval to flush dynamic resource quota to ZooKeeper"
     )
     private int loadBalancerResourceQuotaUpdateIntervalMinutes = 15;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        minValue = 0,
+        doc = "Maximum number of bundle and broker time-average metadata writes per batch on the "
+                + "ModularLoadManagerImpl leader. Zero (default) submits the whole round at once. Set a positive "
+                + "value, for example 32, to pace large clusters and avoid a burst of metadata store writes."
+    )
+    private int loadBalancerLoadDataWriteBatchSize = 0;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        minValue = 0,
+        doc = "Delay in milliseconds between completion of one load data write batch and the next batch "
+                + "on the ModularLoadManagerImpl leader. Applies only when loadBalancerLoadDataWriteBatchSize "
+                + "is positive. Zero disables the delay."
+    )
+    private long loadBalancerLoadDataWriteBatchDelayMillis = 100;
     @Deprecated
     @FieldContext(
         category = CATEGORY_LOAD_BALANCER,

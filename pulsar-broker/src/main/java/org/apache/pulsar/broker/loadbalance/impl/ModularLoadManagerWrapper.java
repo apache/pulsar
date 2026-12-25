@@ -118,6 +118,22 @@ public class ModularLoadManagerWrapper implements LoadManager {
         loadManager.writeBundleDataOnZooKeeper();
     }
 
+    /**
+     * Periodic version of {@link #writeResourceQuotasToZooKeeper()}. {@link ModularLoadManagerImpl} runs the round on
+     * its own worker and returns without waiting for it. Other implementations write synchronously.
+     */
+    public CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
+        if (loadManager instanceof ModularLoadManagerImpl modularLoadManager) {
+            return modularLoadManager.writeBundleDataOnZooKeeperAsync();
+        }
+        try {
+            loadManager.writeBundleDataOnZooKeeper();
+            return CompletableFuture.completedFuture(null);
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
     public ModularLoadManager getLoadManager() {
         return loadManager;
     }

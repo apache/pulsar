@@ -233,7 +233,7 @@ public class CmdProduce extends AbstractCmd {
             v4.keyValueEncodingType = KEY_VALUE_ENCODING_TYPE_NOT_SET;
         }
 
-        int totalMessages = (messages.size() + messageFileNames.size()) * numTimesProduce;
+        long totalMessages = ((long) messages.size() + messageFileNames.size()) * numTimesProduce;
         if (totalMessages > MAX_MESSAGES) {
             String msg = "Attempting to send " + totalMessages + " messages. Please do not send more than "
                     + MAX_MESSAGES + " messages";

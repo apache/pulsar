@@ -1495,6 +1495,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 ServerError.AuthorizationError, msg);
                         return;
                     }
+                    // Lookup accepts aliases, but controller registration requires the resolved parent.
+                    if (topicName.getDomain() != TopicDomain.topic) {
+                        getCommandSender().sendScalableTopicSubscribeError(requestId,
+                                ServerError.InvalidTopicName,
+                                "ScalableTopicSubscribe requires the resolved topic:// name from ScalableTopicLookup");
+                        return;
+                    }
                     // Record the registration BEFORE starting it, carrying its future: an
                     // unsubscribe (or the channelInactive sweep) arriving mid-registration
                     // chains behind it instead of silently missing it. The client's subscribe
@@ -3966,6 +3973,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .map(p -> p.subscriptionPatternMaxLength)
                     .orElseGet(conf::getSubscriptionPatternMaxLength);
 
+            // Validate the pattern before the topic list is read, so that an invalid pattern is answered with the
+            // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+            // The compiled pattern is not kept: a request that waits for memory permits must not retain it, it is
+            // fetched from the cache again when the topics are filtered.
+            final boolean filterByPattern = effectiveEvaluation && topicsPattern.isPresent()
+                    && topicsPattern.get().length() <= effectiveMaxLength;
+            if (filterByPattern) {
+                try {
+                    service.getTopicsPatternCache().get(topicsPattern.get(),
+                            conf.getTopicsPatternRegexImplementation());
+                } catch (Exception e) {
+                    log.warn()
+                            .attr("namespace", namespace)
+                            .attr("requestId", requestId)
+                            .attr("topicsPattern", topicsPattern.get())
+                            .exception(e)
+                            .log("Error GetTopicsOfNamespace: invalid pattern");
+                    commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
+            }
+
             BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
             TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
                     .getTopicListSize(namespaceName.toString(), mode, properties);
@@ -3984,7 +4015,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                     List<String> filteredTopics = topics;
 
                                                     if (effectiveEvaluation && topicsPattern.isPresent()) {
-                                                        if (topicsPattern.get().length() <= effectiveMaxLength) {
+                                                        if (filterByPattern) {
                                                             filterTopics = true;
                                                             TopicsPattern.RegexImplementation regexImpl =
                                                                     conf.getTopicsPatternRegexImplementation();

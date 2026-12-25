@@ -158,7 +158,7 @@ public class TenantResources extends BaseResources<TenantInfo> {
                         // it's not a valid namespace-node
                         checkNs.complete(null);
                     } else {
-                        checkNs.completeExceptionally(cause);
+                        checkNs.completeExceptionally(ex);
                     }
                     return null;
                 });
@@ -166,11 +166,11 @@ public class TenantResources extends BaseResources<TenantInfo> {
             FutureUtil.waitForAll(activeNamespaceListFuture).thenAccept(r -> {
                 activeNamespaceFuture.complete(null);
             }).exceptionally(ex -> {
-                activeNamespaceFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
+                activeNamespaceFuture.completeExceptionally(ex);
                 return null;
             });
         }).exceptionally(ex -> {
-            activeNamespaceFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
+            activeNamespaceFuture.completeExceptionally(ex);
             return null;
         });
         return activeNamespaceFuture;

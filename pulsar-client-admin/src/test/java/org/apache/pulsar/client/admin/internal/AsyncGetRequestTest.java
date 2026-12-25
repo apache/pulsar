@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.policies.data.TransactionInBufferStats.TransactionStatus;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -55,6 +57,22 @@ public class AsyncGetRequestTest {
     void afterClass() {
         if (server != null) {
             server.stop();
+        }
+    }
+
+    @Test
+    public void testTransactionInBufferStatsFromOlderBroker() throws Exception {
+        server.stubFor(get(urlEqualTo("/admin/v3/transactions/transactionInBufferStats/public/default/test/1/2"))
+                .willReturn(aResponse().withHeader("Content-Type", "application/json")
+                        .withBody("{\"aborted\":false}")));
+        try (PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(adminUrl).build()) {
+            var stats = admin.transactions().getTransactionInBufferStats(new TxnID(1, 2),
+                    "persistent://public/default/test");
+            assertThat(stats.tbState).isNull();
+            assertThat(stats.getTransactionStatus(7)).isEqualTo(TransactionStatus.BROKER_UNSUPPORTED);
+            assertThat(stats.firstLedgerId).isNull();
+            assertThat(stats.startPosition).isNull();
+            assertThat(stats.aborted).isFalse();
         }
     }
 

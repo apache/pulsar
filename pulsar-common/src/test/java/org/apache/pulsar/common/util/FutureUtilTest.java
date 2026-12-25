@@ -31,6 +31,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -128,6 +129,14 @@ public class FutureUtilTest {
         } catch (ExecutionException executionException) {
             assertEquals(executionException.getCause(), e);
         }
+    }
+
+    @Test
+    public void testGetExceptionFromCancelledFuture() {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        future.cancel(false);
+
+        assertThat(FutureUtil.getException(future).orElseThrow()).isInstanceOf(CancellationException.class);
     }
 
     @Test

@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.google.common.io.Closer;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
@@ -50,7 +51,8 @@ public class NamespaceResourcesIntegrationTest {
 
             Throwable failure = resources.deletePoliciesAsync(namespace)
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
-            assertThat(failure).isInstanceOf(MetadataStoreException.class)
+            assertThat(failure).isInstanceOf(CompletionException.class)
+                    .cause().isInstanceOf(MetadataStoreException.class)
                     .hasCauseInstanceOf(KeeperException.NotEmptyException.class);
         }
     }

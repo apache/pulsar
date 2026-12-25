@@ -404,6 +404,37 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @DataProvider
+    public Object[][] chunkRedeliveryCounts() {
+        return new Object[][] {{MAX_REDELIVERIES}, {MAX_REDELIVERIES + 1}};
+    }
+
+    @Test(dataProvider = "chunkRedeliveryCounts", timeOut = 30000)
+    public void testDeadLetterFailureBatchesChunkRedelivery(int redeliveryCount) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
+            fixture.sourceEntries.clear();
+            for (long i = 0; i < 1001; i++) {
+                fixture.sourceEntries.add(2 * i + 1);
+            }
+            fixture.deliverChunks(redeliveryCount);
+            if (redeliveryCount == MAX_REDELIVERIES) {
+                assertThat(fixture.sends).isEmpty();
+                expireMessage(fixture.consumer, fixture.receiveChunk());
+            }
+            assertThat(fixture.sends).hasSize(1);
+            assertThat(fixture.writtenEntries).isEmpty();
+            fixture.completeSend(0, SendCompletion.FAILURE);
+
+            assertThat(fixture.acknowledgments).isEmpty();
+            fixture.assertEntries(fixture.writtenEntries.stream().flatMap(List::stream).toList());
+            assertThat(fixture.writtenEntries).extracting(List::size)
+                    .hasSizeGreaterThan(1)
+                    .allMatch(size -> size > 0 && size <= 1000);
+            // The fixture normally checks each command against the entire sequence on close.
+            fixture.writtenEntries.clear();
+        }
+    }
+
     @Test(dataProvider = "duplicateBatchMessages", timeOut = 30000)
     public void testDuplicateBatchMessagesAreReleasedAndExcludedFromDeadLetter(int redeliveryCount,
                                                                              int acknowledgedMessages)
@@ -1413,7 +1444,7 @@ public class ConsumerDeadLetterProcessingTest {
                         boolean groupAcknowledgments, boolean retryEnable,
                         ScheduledExecutorService customScheduledExecutor, ChunkTimeout timeoutMode) throws Exception {
             // Other messages can be interleaved with the chunks.
-            this.sourceEntries = timeoutMode == null ? List.of(1L) : List.of(1L, 3L, 5L);
+            this.sourceEntries = timeoutMode == null ? List.of(1L) : new ArrayList<>(List.of(1L, 3L, 5L));
             this.batch = batch;
             ClientConfigurationData clientConf = new ClientConfigurationData();
             clientConf.setStatsIntervalSeconds(0);

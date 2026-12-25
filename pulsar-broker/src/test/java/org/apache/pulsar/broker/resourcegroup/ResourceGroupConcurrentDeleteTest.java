@@ -1,0 +1,155 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.resourcegroup;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import java.util.Collections;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.qos.MonotonicClock;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.ResourceGroupResources;
+import org.apache.pulsar.broker.resources.TenantResources;
+import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.metadata.api.MetadataStore;
+import org.testng.annotations.Test;
+
+/**
+ * A resource group that a concurrent resourceGroupDelete has already half-deleted (limiter cleared, still in the
+ * map) must not turn an update or a publish-rate read into a NullPointerException (issue #28365).
+ */
+public class ResourceGroupConcurrentDeleteTest {
+
+    @Test
+    public void testResourceGroupUpdateDuringDeleteDoesNotThrowNpe() throws Exception {
+        final String rgName = "rgConcurrentDelete-" + UUID.randomUUID();
+        final ResourceGroupService rgs = newServiceWithMockedPulsar();
+        try {
+            rgs.resourceGroupCreate(rgName, newRGConfig());
+            simulateDeleteWindow(rgs, rgName);
+            assertThatThrownBy(() -> rgs.resourceGroupUpdate(rgName, newRGConfig()))
+                    .as("update of a resource group that is being deleted")
+                    .isInstanceOf(PulsarAdminException.class)
+                    .hasMessageContaining("does not exist");
+        } finally {
+            rgs.close();
+        }
+    }
+
+    @Test
+    public void testGetPublishRateLimitersDuringDeleteDoesNotThrowNpe() throws Exception {
+        final String rgName = "rgConcurrentDeleteRead-" + UUID.randomUUID();
+        final ResourceGroupService rgs = newServiceWithMockedPulsar();
+        try {
+            rgs.resourceGroupCreate(rgName, newRGConfig());
+            simulateDeleteWindow(rgs, rgName);
+            assertThatThrownBy(() -> rgs.getPublishRateLimiters(rgName))
+                    .as("publish rate read of a resource group that is being deleted")
+                    .isInstanceOf(PulsarAdminException.class)
+                    .hasMessageContaining("does not exist");
+        } finally {
+            rgs.close();
+        }
+    }
+
+    /** Puts the group in the state resourceGroupDelete leaves it in before removing it from the map. */
+    private static void simulateDeleteWindow(ResourceGroupService rgs, String rgName) {
+        final ResourceGroup rg = rgs.getResourceGroupInternal(rgName);
+        assertThat(rg).as("resource group " + rgName).isNotNull();
+        rg.resourceGroupPublishLimiter = null;
+    }
+
+    /**
+     * Builds a {@link ResourceGroupService} on a mocked {@link PulsarService}: enough of the metadata-store
+     * wiring for the config listeners to initialize against empty lists, and an executor that runs tasks
+     * inline, so no broker or metadata store is needed for this test.
+     */
+    private static ResourceGroupService newServiceWithMockedPulsar() {
+        final PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
+        when(pulsar.getMonotonicClock()).thenReturn(mock(MonotonicClock.class));
+
+        final ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.getArgument(0, Runnable.class).run();
+            return null;
+        }).when(executor).execute(any(Runnable.class));
+        when(pulsar.getExecutor()).thenReturn(executor);
+
+        final PulsarResources resources = mock(PulsarResources.class);
+        when(pulsar.getPulsarResources()).thenReturn(resources);
+
+        final MetadataStore rgStore = mock(MetadataStore.class);
+        when(rgStore.registerCancellableListener(any())).thenReturn(() -> {
+        });
+        final ResourceGroupResources rgResources = mock(ResourceGroupResources.class);
+        when(rgResources.getStore()).thenReturn(rgStore);
+        when(rgResources.listResourceGroupsAsync())
+                .thenReturn(CompletableFuture.completedFuture(Collections.emptyList()));
+        when(resources.getResourcegroupResources()).thenReturn(rgResources);
+
+        final MetadataStore nsStore = mock(MetadataStore.class);
+        when(nsStore.registerCancellableListener(any())).thenReturn(() -> {
+        });
+        final NamespaceResources nsResources = mock(NamespaceResources.class);
+        when(nsResources.getStore()).thenReturn(nsStore);
+        when(resources.getNamespaceResources()).thenReturn(nsResources);
+
+        final TenantResources tenantResources = mock(TenantResources.class);
+        when(tenantResources.listTenantsAsync())
+                .thenReturn(CompletableFuture.completedFuture(Collections.emptyList()));
+        when(resources.getTenantResources()).thenReturn(tenantResources);
+
+        final ResourceQuotaCalculator unusedQuotaCalculator = new ResourceQuotaCalculator() {
+            @Override
+            public boolean needToReportLocalUsage(long currentBytesUsed, long lastReportedBytes,
+                                                  long currentMessagesUsed, long lastReportedMessages,
+                                                  long lastReportTimeMSecsSinceEpoch) {
+                return false;
+            }
+
+            @Override
+            public long computeLocalQuota(long confUsage, long myUsage, long[] allUsages) {
+                return 0;
+            }
+        };
+        return new ResourceGroupService(pulsar, TimeUnit.MILLISECONDS, mock(ResourceUsageTopicTransportManager.class),
+                unusedQuotaCalculator);
+    }
+
+    private static org.apache.pulsar.common.policies.data.ResourceGroup newRGConfig() {
+        final org.apache.pulsar.common.policies.data.ResourceGroup config =
+                new org.apache.pulsar.common.policies.data.ResourceGroup();
+        config.setPublishRateInMsgs(0);
+        config.setPublishRateInBytes(0L);
+        config.setDispatchRateInMsgs(0);
+        config.setDispatchRateInBytes(0L);
+        return config;
+    }
+}

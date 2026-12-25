@@ -1314,6 +1314,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         assertEquals(topicMetadata2.partitions, 2);
         // cleanup.
         admin1.topics().setReplicationClusters(topicName, Arrays.asList(cluster1));
+        admin2.lookups().lookupPartitionedTopic(topicName);
         waitReplicatorStopped(partition0, false);
         waitReplicatorStopped(partition1, false);
         admin1.topics().deletePartitionedTopic(topicName);

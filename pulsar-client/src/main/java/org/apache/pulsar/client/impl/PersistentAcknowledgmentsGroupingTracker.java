@@ -42,6 +42,7 @@ import lombok.Getter;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.TimedCompletableFuture;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -214,19 +215,59 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
+    CompletableFuture<Void> acknowledgeDeferredBatchEntry(MessageIdAdv entryId, int batchSize) {
+        return completeIndividualEntryAck(entryId, batchSize, Collections.emptyMap(), false);
+    }
+
+    private CompletableFuture<Void> completeIndividualEntryAck(MessageIdAdv msgId, int ackedCount,
+                                                               Map<String, Long> properties,
+                                                               boolean groupedByCaller) {
+        consumer.getStats().incrementNumAcksSent(ackedCount);
+        consumer.getUnAckedMessageTracker().remove(msgId);
+        if (consumer.getPossibleSendToDeadLetterTopicMessages() != null) {
+            consumer.getPossibleSendToDeadLetterTopicMessages().remove(msgId);
+        }
+        // List acknowledgments already hold the grouping lock and flush after processing the list.
+        return groupedByCaller ? doIndividualAckAsync(msgId) : doIndividualAck(msgId, properties);
+    }
+
+    private boolean acknowledgeBatch(MessageIdAdv batchMessageId, boolean individual) {
+        if (batchIndexAckEnabled) {
+            return MessageIdAdvUtils.acknowledge(batchMessageId, individual);
+        }
+        final BitSet ackSet = batchMessageId.getAckSet();
+        if (ackSet == null) {
+            return false;
+        }
+        final DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(batchMessageId);
+        final int batchIndex = batchMessageId.getBatchIndex();
+        synchronized (ackSet) {
+            if (individual) {
+                ackSet.clear(batchIndex);
+            } else {
+                ackSet.clear(0, batchIndex + 1);
+            }
+            if (ackSet.isEmpty()) {
+                if (discardedIndexes != null) {
+                    discardedIndexes.markEntryAcknowledged();
+                }
+                return true;
+            }
+            if (discardedIndexes != null) {
+                discardedIndexes.markDeferredOrdinaryAck();
+            }
+            return false;
+        }
+    }
+
     private CompletableFuture<Void> addIndividualAcknowledgment(
             MessageIdAdv msgId,
             @Nullable MessageIdAdv batchMessageId,
             Map<String, Long> properties,
             boolean groupedByCaller) {
-        if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, true)) {
-            consumer.getStats().incrementNumAcksSent((batchMessageId != null) ? batchMessageId.getBatchSize() : 1);
-            consumer.getUnAckedMessageTracker().remove(msgId);
-            if (consumer.getPossibleSendToDeadLetterTopicMessages() != null) {
-                consumer.getPossibleSendToDeadLetterTopicMessages().remove(msgId);
-            }
-            // List acknowledgments already hold the grouping lock and flush after processing the list.
-            return groupedByCaller ? doIndividualAckAsync(msgId) : doIndividualAck(msgId, properties);
+        if (batchMessageId == null || acknowledgeBatch(batchMessageId, true)) {
+            return completeIndividualEntryAck(msgId, (batchMessageId != null) ? batchMessageId.getBatchSize() : 1,
+                    properties, groupedByCaller);
         } else if (batchIndexAckEnabled) {
             return groupedByCaller ? doIndividualBatchAckAsync(batchMessageId)
                     : doIndividualBatchAck(batchMessageId, properties);
@@ -255,7 +296,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 } else {
                     consumer.onAcknowledgeCumulative(msgId, null);
                 }
-                if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, false)) {
+                if (batchMessageId == null || acknowledgeBatch(batchMessageId, false)) {
                     return doCumulativeAck(msgId, properties, null);
                 } else if (batchIndexAckEnabled) {
                     return doCumulativeBatchIndexAck(batchMessageId, properties);

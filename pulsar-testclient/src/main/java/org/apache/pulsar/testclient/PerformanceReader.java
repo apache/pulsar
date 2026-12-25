@@ -68,7 +68,8 @@ public class PerformanceReader extends PerformanceTopicListArguments {
     public long numMessages = 0;
 
     @Option(names = {"-time",
-            "--test-duration"}, description = "Test duration in secs. If <= 0, it will keep consuming")
+            "--test-duration"}, description = "Test duration in secs. If <= 0, it will keep consuming",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
 
     @ArgGroup(exclusive = false, validate = false, order = 1, heading = ClientApiOptionGroups.V4_HEADING)

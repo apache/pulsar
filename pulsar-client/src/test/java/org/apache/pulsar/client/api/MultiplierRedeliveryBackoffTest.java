@@ -28,6 +28,19 @@ import org.testng.annotations.Test;
  */
 public class MultiplierRedeliveryBackoffTest {
 
+    @Test
+    public void testMultiplierCloseToOne() {
+        RedeliveryBackoff backoff = MultiplierRedeliveryBackoff.builder()
+                .minDelayMs(1_000)
+                .maxDelayMs(60_000)
+                .multiplier(Math.nextUp(1.0))
+                .build();
+
+        assertEquals(backoff.next(1), 1_000L);
+        // Even the largest redelivery count increases the delay by less than one millisecond.
+        assertEquals(backoff.next(Integer.MAX_VALUE), 1_000L);
+    }
+
     @SuppressWarnings("deprecation")
     @Test
     public void testNext() {

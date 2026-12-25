@@ -60,6 +60,7 @@ import jakarta.ws.rs.core.Response;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -332,8 +333,10 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().setOffloadPolicies(myNamespace, namespacePolicies);
         Awaitility.await().untilAsserted(() ->
                 assertEquals(admin.namespaces().getOffloadPolicies(myNamespace), namespacePolicies));
+        // The applied policies carry the default read threads when no level sets them.
+        OffloadPoliciesImpl appliedNamespacePolicies = applied(namespacePolicies);
         assertEquals(
-                admin.topics().getOffloadPolicies(topicName, true), namespacePolicies);
+                admin.topics().getOffloadPolicies(topicName, true), appliedNamespacePolicies);
 
         OffloadPoliciesImpl topicPolicies = new OffloadPoliciesImpl();
         topicPolicies.setManagedLedgerOffloadThresholdInBytes(200L);
@@ -343,18 +346,23 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         topicPolicies.setManagedLedgerOffloadBucket("buck2");
 
         admin.topics().setOffloadPolicies(topicName, topicPolicies);
+        OffloadPoliciesImpl appliedTopicPolicies = applied(topicPolicies);
         Awaitility.await().untilAsserted(()
-                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), topicPolicies));
+                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), appliedTopicPolicies));
 
         admin.topics().removeOffloadPolicies(topicName);
         Awaitility.await().untilAsserted(()
-                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), namespacePolicies));
+                -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), appliedNamespacePolicies));
 
         admin.namespaces().removeOffloadPolicies(myNamespace);
         Awaitility.await().untilAsserted(()
                 -> assertEquals(admin.topics().getOffloadPolicies(topicName, true), brokerPolicies));
     }
 
+
+    private static OffloadPoliciesImpl applied(OffloadPoliciesImpl policies) {
+        return OffloadPoliciesImpl.mergeConfiguration(policies, null, new Properties());
+    }
 
     @Test
     public void testSetNamespaceOffloadPolicies() throws Exception {
