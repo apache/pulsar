@@ -435,7 +435,7 @@ public class KubernetesRuntime implements Runtime {
 
             @Override
             public void onError(Throwable throwable) {
-                retval.complete(new MetricsData());
+                retval.completeExceptionally(throwable);
             }
 
             @Override

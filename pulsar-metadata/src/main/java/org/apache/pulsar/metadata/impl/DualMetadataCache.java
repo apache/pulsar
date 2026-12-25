@@ -20,6 +20,7 @@ package org.apache.pulsar.metadata.impl;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -125,8 +126,22 @@ public class DualMetadataCache<T> implements MetadataCache<T> {
     }
 
     @Override
+    public CompletableFuture<T> readModifyUpdate(String path, Function<T, T> modifyFunction,
+                                                 Function<T, Map<String, String>> indexExtractor) {
+        return dualMetadataStore.cacheWrite(this, path, Set.of(),
+                () -> metadataCache.get().readModifyUpdate(path, modifyFunction, indexExtractor));
+    }
+
+    @Override
     public CompletableFuture<Void> create(String path, T value) {
         return dualMetadataStore.cacheWrite(this, path, Set.of(), () -> metadataCache.get().create(path, value));
+    }
+
+    @Override
+    public CompletableFuture<Void> create(String path, T value,
+                                          Function<T, Map<String, String>> indexExtractor) {
+        return dualMetadataStore.cacheWrite(this, path, Set.of(),
+                () -> metadataCache.get().create(path, value, indexExtractor));
     }
 
     @Override

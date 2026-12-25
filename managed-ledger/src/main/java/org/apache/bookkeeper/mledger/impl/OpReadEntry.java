@@ -368,6 +368,10 @@ class OpReadEntry implements ReadEntriesCallback {
                 PositionFactory.create(ledgerId, lastEntry + 1));
     }
 
+    Position getNextReadPosition() {
+        return nextReadPosition;
+    }
+
     void updateReadPosition(Position newReadPosition) {
         readOneByOne = false;
         nextReadPosition = newReadPosition;

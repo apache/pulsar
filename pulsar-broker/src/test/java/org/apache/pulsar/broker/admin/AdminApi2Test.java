@@ -88,6 +88,7 @@ import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerWrapper;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.AbstractTopic;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -4554,4 +4555,31 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
         assertEquals(partitionedStatsAfterReload.getLastPublishTimeStamp(), 0);
     }
 
+    @Test
+    public void testGrantPermissionOnSubscriptionOfMissingNamespaceReturnsNotFound() {
+        String namespace = newUniqueName(defaultTenant + "/missing-ns");
+
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.consume)));
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role")));
+    }
+
+    @Test
+    public void testGrantPermissionOnSubscriptionWithReadOnlyPoliciesReturnsConflict() throws Exception {
+        String namespace = newUniqueName(defaultTenant + "/readonly-ns");
+        admin.namespaces().createNamespace(namespace, Set.of("test"));
+        pulsar.getConfigurationMetadataStore()
+                .put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, "0".getBytes(), Optional.empty()).join();
+        try {
+            expectThrows(PulsarAdminException.ConflictException.class,
+                    () -> admin.namespaces().grantPermissionOnNamespace(namespace, "role",
+                            Set.of(AuthAction.consume)));
+            expectThrows(PulsarAdminException.ConflictException.class,
+                    () -> admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role")));
+        } finally {
+            pulsar.getConfigurationMetadataStore()
+                    .delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+        }
+    }
 }

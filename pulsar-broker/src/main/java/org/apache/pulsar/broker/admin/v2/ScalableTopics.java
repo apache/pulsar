@@ -181,6 +181,7 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "401",
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission on the namespace"),
+            @ApiResponse(responseCode = "404", description = "Namespace does not exist"),
             @ApiResponse(responseCode = "409", description = "Scalable topic already exists, or is being created "
                     + "or migrated to"),
             @ApiResponse(responseCode = "412", description = "Invalid configuration, or a topic name ending with "
@@ -213,6 +214,12 @@ public class ScalableTopics extends AdminResource {
                     if (numInitialSegments < 1) {
                         throw new RestException(Response.Status.fromStatusCode(412),
                                 "numInitialSegments must be >= 1");
+                    }
+                    return namespaceResources().refreshAndGetPoliciesAsync(namespaceName);
+                })
+                .thenCompose(policies -> {
+                    if (policies.isEmpty() || policies.get().deleted) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
                     }
                     Map<String, String> props = properties != null ? properties : Map.of();
                     ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(
