@@ -68,6 +68,10 @@ public class TopicMessageIdImpl implements MessageIdAdv, TopicMessageId, Traceab
         return msgId;
     }
 
+    MessageIdAdv getWrappedMessageId() {
+        return msgId;
+    }
+
     @Override
     public boolean equals(Object obj) {
         return msgId.equals(obj);

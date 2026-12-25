@@ -108,7 +108,6 @@ import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
@@ -1596,7 +1595,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return;
         }
 
-        if (!(brokerService.getDelayedDeliveryTrackerFactory() instanceof BucketDelayedDeliveryTrackerFactory)) {
+        if (!(brokerService.getDelayedDeliveryTrackerFactory()
+                instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory)) {
             // The subscription can still have bucket snapshots from the time when the broker was configured with the
             // bucket tracker. Only the cursor properties reference them, so delete them before the cursor.
             BookkeeperBucketSnapshotStorage.deleteBucketSnapshots(brokerService.getPulsar(), topic, subscriptionName,
@@ -1610,36 +1610,22 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return;
         }
 
-        if (!isDelayedDeliveryEnabled()) {
-            asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
-            return;
-        }
-
+        // Only the cursor properties reference the bucket snapshots, so delete the snapshots before the cursor. The
+        // current policy and dispatcher don't tell whether there are any: the snapshots can predate a policy change,
+        // and a dispatcher clears only the snapshots of its own tracker.
         Dispatcher dispatcher = persistentSubscription.getDispatcher();
-        if (dispatcher == null) {
-            DelayedDeliveryTrackerFactory delayedDeliveryTrackerFactory =
-                    brokerService.getDelayedDeliveryTrackerFactory();
-            if (delayedDeliveryTrackerFactory instanceof BucketDelayedDeliveryTrackerFactory
-                    bucketDelayedDeliveryTrackerFactory) {
-                ManagedCursor cursor = persistentSubscription.getCursor();
-                bucketDelayedDeliveryTrackerFactory.cleanResidualSnapshots(cursor).whenComplete((__, ex) -> {
+        CompletableFuture<Void> clearFuture = dispatcher == null
+                ? CompletableFuture.completedFuture(null) : dispatcher.clearDelayedMessages();
+        clearFuture
+                .thenCompose(__ -> bucketDelayedDeliveryTrackerFactory
+                        .cleanResidualSnapshots(persistentSubscription.getCursor()))
+                .whenComplete((__, ex) -> {
                     if (ex != null) {
                         unsubscribeFuture.completeExceptionally(ex);
                     } else {
                         asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
                     }
                 });
-            }
-            return;
-        }
-
-        dispatcher.clearDelayedMessages().whenComplete((__, ex) -> {
-            if (ex != null) {
-                unsubscribeFuture.completeExceptionally(ex);
-            } else {
-                asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
-            }
-        });
     }
 
     private void asyncDeleteCursorWithCleanCompactionLedger(PersistentSubscription subscription,
