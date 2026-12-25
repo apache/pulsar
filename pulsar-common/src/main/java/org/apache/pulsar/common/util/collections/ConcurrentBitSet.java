@@ -433,7 +433,7 @@ public class ConcurrentBitSet extends BitSet {
         if (o == this) {
             return true;
         }
-        if (!(o instanceof ConcurrentBitSet)) {
+        if (!(o instanceof BitSet)) {
             return false;
         }
         long stamp = rwLock.tryOptimisticRead();

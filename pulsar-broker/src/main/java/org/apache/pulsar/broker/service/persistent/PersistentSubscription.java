@@ -1446,29 +1446,31 @@ public class PersistentSubscription extends AbstractSubscription {
             return fenceFuture;
         }
 
-        fenceFuture = new CompletableFuture<>();
+        // If the close fails immediately, resumeAfterFence() clears the field before this method returns.
+        CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+        fenceFuture = closeFuture;
 
         // block any further consumers on this subscription
         IS_FENCED_UPDATER.set(this, TRUE);
 
         (dispatcher != null
-                ? dispatcher.close(disconnectConsumers, assignedBrokerLookupData)
+                ? FutureUtil.supplySafely(() -> dispatcher.close(disconnectConsumers, assignedBrokerLookupData))
                 : CompletableFuture.completedFuture(null))
                 // checkActiveConsumers is false since we just closed all of them if we wanted.
                 .thenCompose(__ -> closeCursor(false)).thenRun(() -> {
                     log.info()
                             .log("Successfully closed the subscription");
-                    fenceFuture.complete(null);
+                    closeFuture.complete(null);
                 }).exceptionally(exception -> {
                     log.error()
                             .exception(exception)
                             .log("Error closing the subscription");
-                    fenceFuture.completeExceptionally(exception);
+                    closeFuture.completeExceptionally(exception);
                     resumeAfterFence();
                     return null;
                 });
 
-        return fenceFuture;
+        return closeFuture;
     }
 
     /**
