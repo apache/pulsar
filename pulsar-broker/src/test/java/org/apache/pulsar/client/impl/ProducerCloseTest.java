@@ -128,7 +128,8 @@ public class ProducerCloseTest extends SharedPulsarBaseTest {
                      .enableBatching(false).sendTimeout(3, TimeUnit.SECONDS).create()) {
             // Withhold both send receipts and the close response without disconnecting.
             ClientCnx cnx = producer.getClientCnx();
-            cnx.channel().config().setAutoRead(false);
+            var channel = cnx.channel();
+            channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
             List<CompletableFuture<MessageId>> sends = List.of(producer.sendAsync(new byte[1]),
                     producer.sendAsync(new byte[1]));
             assertThat(producer.getPendingQueueSize()).isEqualTo(2);
