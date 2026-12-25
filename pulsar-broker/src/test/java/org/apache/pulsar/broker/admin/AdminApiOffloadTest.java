@@ -42,6 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -53,9 +54,11 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.fasterxml.jackson.databind.JsonNode;
 import io.opentelemetry.api.common.Attributes;
 import jakarta.ws.rs.client.Client;
 import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.util.HashMap;
 import java.util.Map;
@@ -66,6 +69,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
+import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
+import org.apache.bookkeeper.mledger.OffloadedLedgerMetadataConsumer;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -84,12 +89,14 @@ import org.apache.pulsar.common.policies.data.OffloadPolicies;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
@@ -163,6 +170,41 @@ public class AdminApiOffloadTest extends MockedPulsarServiceBaseTest {
         assertEquals(offloadPolicies.getManagedLedgerExtraConfigurations(),
                 Map.of("tieredStorageBucketPrefix", "broker-prefix"));
         verify(offloader).scanLedgers(any(), anyMap());
+    }
+
+    @DataProvider
+    public Object[][] scanResultCounts() {
+        return new Object[][] {{0}, {1}, {2}};
+    }
+
+    @Test(dataProvider = "scanResultCounts")
+    public void testScanOffloadedLedgersReturnsValidJson(int ledgerCount) throws Exception {
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        doReturn(Map.of()).when(offloader).getOffloadDriverMetadata();
+        doReturn(offloader).when(pulsar).getManagedLedgerOffloader(eq(NamespaceName.get(myNamespace)), any());
+        doAnswer(invocation -> {
+            OffloadedLedgerMetadataConsumer consumer = invocation.getArgument(0);
+            for (int ledgerId = 1; ledgerId <= ledgerCount; ledgerId++) {
+                consumer.accept(OffloadedLedgerMetadata.builder().ledgerId(ledgerId).build());
+            }
+            return null;
+        }).when(offloader).scanLedgers(any(), anyMap());
+
+        String url = pulsar.getWebServiceAddress() + "/admin/v2/namespaces/" + myNamespace + "/scanOffloadedLedgers";
+        try (Client client = ClientBuilder.newClient(); Response response = client.target(url).request().get()) {
+            assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
+            assertTrue(response.getMediaType().isCompatible(MediaType.APPLICATION_JSON_TYPE));
+            JsonNode body = ObjectMapperFactory.create().readTree(response.readEntity(String.class));
+            JsonNode objects = body.required("objects");
+            assertTrue(objects.isArray());
+            assertEquals(objects.size(), ledgerCount);
+            for (int i = 0; i < ledgerCount; i++) {
+                assertEquals(objects.get(i).required("ledger").asInt(-1), i + 1);
+            }
+            assertEquals(body.required("total").asInt(-1), ledgerCount);
+            assertEquals(body.required("errors").asInt(-1), 0);
+            assertEquals(body.required("unknown").asInt(-1), ledgerCount);
+        }
     }
 
     private void testOffload(String topicName, String mlName) throws Exception {
