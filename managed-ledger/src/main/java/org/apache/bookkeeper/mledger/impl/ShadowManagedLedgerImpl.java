@@ -468,4 +468,13 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     boolean shouldCacheAddedEntry() {
         return false;
     }
+
+    /**
+     * A shadow managed ledger doesn't write its adds to BookKeeper, so they can't time out. Handling an add as timed
+     * out would close the handle of the source's ledger and create a ledger that the source doesn't have.
+     */
+    @Override
+    void scheduleAddTimeoutCheck() {
+        // No check is needed
+    }
 }
