@@ -145,7 +145,9 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> startMessageFromRollbackDuration(long rollbackDuration, TimeUnit timeunit) {
-        conf.setStartMessageFromRollbackDurationInSec(timeunit.toSeconds(rollbackDuration));
+        // The rollback is sent to the broker in seconds, where 0 means that no rollback is specified.
+        long seconds = timeunit.toSeconds(rollbackDuration);
+        conf.setStartMessageFromRollbackDurationInSec(rollbackDuration > 0 ? Math.max(1L, seconds) : seconds);
         return this;
     }
 
