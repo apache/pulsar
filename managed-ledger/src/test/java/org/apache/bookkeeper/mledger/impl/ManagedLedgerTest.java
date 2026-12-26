@@ -165,6 +165,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
+import org.apache.bookkeeper.mledger.util.MockClock;
 import org.apache.bookkeeper.net.BookieId;
 import org.apache.bookkeeper.net.BookieSocketAddress;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -3536,6 +3537,85 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         ledger.addEntry("data".getBytes());
 
         assertEquals(ledger.getLedgersInfoAsList().size(), 2);
+    }
+
+    @Test
+    public void testRolloverTimeExactBoundary() throws Exception {
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig conf = defaultConfig();
+        initManagedLedgerConfig(conf);
+        conf.setClock(clock);
+        conf.setMaxEntriesPerLedger(5);
+        conf.setMinimumRolloverTime(60, TimeUnit.SECONDS);
+        conf.setMaximumRolloverTime(60, TimeUnit.SECONDS);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_equal_rollover_boundary", conf);
+        ledger.openCursor("c1");
+        ledger.addEntry("data".getBytes());
+
+        clock.advance(59_999, TimeUnit.MILLISECONDS);
+        assertFalse(ledger.currentLedgerIsFull());
+
+        clock.advance(1, TimeUnit.MILLISECONDS);
+        assertTrue(ledger.currentLedgerIsFull());
+
+        ledger.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(ledger.getLedgersInfoAsList().size(), 2);
+        });
+        ledger.close();
+
+        // Also verify space-quota rollover at the exact minimum rollover time boundary
+        MockClock spaceQuotaClock = new MockClock();
+        ManagedLedgerConfig spaceQuotaConf = defaultConfig();
+        initManagedLedgerConfig(spaceQuotaConf);
+        spaceQuotaConf.setClock(spaceQuotaClock);
+        spaceQuotaConf.setMaxEntriesPerLedger(1);
+        spaceQuotaConf.setMinimumRolloverTime(60, TimeUnit.SECONDS);
+        spaceQuotaConf.setMaximumRolloverTime(240, TimeUnit.SECONDS);
+
+        ManagedLedgerImpl spaceQuotaLedger =
+                (ManagedLedgerImpl) factory.open("my_test_min_rollover_boundary", spaceQuotaConf);
+        spaceQuotaLedger.openCursor("c1");
+        spaceQuotaLedger.addEntry("data".getBytes());
+
+        spaceQuotaClock.advance(59_999, TimeUnit.MILLISECONDS);
+        assertFalse(spaceQuotaLedger.currentLedgerIsFull());
+
+        spaceQuotaClock.advance(1, TimeUnit.MILLISECONDS);
+        assertTrue(spaceQuotaLedger.currentLedgerIsFull());
+
+        spaceQuotaLedger.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(spaceQuotaLedger.getLedgersInfoAsList().size(), 2);
+        });
+        spaceQuotaLedger.close();
+    }
+
+    @Test
+    public void testEqualRolloverTimeScheduledRollover() throws Exception {
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig conf = defaultConfig();
+        initManagedLedgerConfig(conf);
+        conf.setClock(clock);
+        conf.setMaxEntriesPerLedger(5);
+        conf.setMinimumRolloverTime(1, TimeUnit.SECONDS);
+        conf.setMaximumRolloverTime(1, TimeUnit.SECONDS);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_equal_rollover_scheduled", conf);
+        ledger.openCursor("c1");
+        ledger.addEntry("data".getBytes());
+
+        ScheduledFuture<?> rollTask = ledger.getCheckLedgerRollTask();
+        assertNotNull(rollTask);
+
+        clock.advance(1, TimeUnit.SECONDS);
+        rollTask.get(5, TimeUnit.SECONDS);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(ledger.getLedgersInfoAsList().size(), 2);
+        });
+        ledger.close();
     }
 
     @Test
