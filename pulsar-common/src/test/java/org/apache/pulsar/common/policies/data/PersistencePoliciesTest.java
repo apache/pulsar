@@ -18,8 +18,10 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
 
 public class PersistencePoliciesTest {
@@ -30,5 +32,17 @@ public class PersistencePoliciesTest {
         PersistencePolicies policy1 = new PersistencePolicies();
         assertEquals(policy1, policy0);
         assertNotEquals(new OldPolicies(), policy0);
+    }
+
+    @Test
+    public void testStorageClassNameEqualityAfterJsonRoundTrip() throws Exception {
+        PersistencePolicies policy = new PersistencePolicies(2, 2, 2, -1, "storage-a");
+        var mapper = ObjectMapperFactory.getMapper();
+        byte[] json = mapper.writer().writeValueAsBytes(policy);
+        PersistencePolicies decoded = mapper.reader().readValue(json, PersistencePolicies.class);
+
+        assertThat(decoded).isEqualTo(policy).hasSameHashCodeAs(policy);
+        assertThat(decoded).isNotEqualTo(new PersistencePolicies(2, 2, 2, -1, "storage-b"));
+        assertThat(decoded).isNotEqualTo(new PersistencePolicies(2, 2, 2, -1, null));
     }
 }
