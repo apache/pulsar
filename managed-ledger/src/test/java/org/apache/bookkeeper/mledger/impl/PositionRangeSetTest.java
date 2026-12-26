@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableInt;
@@ -157,6 +158,47 @@ public class PositionRangeSetTest {
         for (long i = 0; i <= 20; i++) {
             assertFalse(rangeSet.isDirtyLedgers(i));
         }
+    }
+
+    @DataProvider
+    public static Object[][] rangesWithOpenUpperBound() {
+        return new Object[][] {
+                {Range.open(pos(1, 5), pos(1, 10)), "[(1:5..1:9]]"},
+                {Range.closedOpen(pos(1, 5), pos(1, 10)), "[(1:4..1:9]]"},
+                {Range.closedOpen(pos(1, 5), pos(2, 3)), "[(1:4..1:5],(2:-1..2:2]]"},
+                // no entry of the upper ledger is in the range
+                {Range.closedOpen(pos(1, 5), pos(2, 0)), "[(1:4..1:5]]"},
+                {Range.closedOpen(pos(1, 5), pos(2, -1)), "[(1:4..1:5]]"},
+        };
+    }
+
+    @Test(dataProvider = "rangesWithOpenUpperBound")
+    public void testAddOpenUpperBoundExcludesUpperEndpoint(Range<Position> range, String expected) {
+        PositionRangeSet set = newSet();
+        set.add(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @DataProvider
+    public static Object[][] emptyRangesWithOpenUpperBound() {
+        return new Object[][] {
+                {Range.open(pos(1, 5), pos(1, 6))},
+                {Range.closedOpen(pos(1, 5), pos(1, 5))},
+        };
+    }
+
+    @Test(dataProvider = "emptyRangesWithOpenUpperBound")
+    public void testAddEmptyRangeRefreshesCachedResults(Range<Position> range) {
+        PositionRangeSet set = newSet();
+        assertEquals(set.size(), 0);
+        assertEquals(set.toString(), "[]");
+
+        set.add(range);
+
+        // size() and toString() are cached, and must agree with asRanges(), which is not
+        List<Range<Position>> ranges = set.asRanges();
+        assertEquals(set.size(), ranges.size());
+        assertEquals(set.toString(), ranges.stream().map(String::valueOf).collect(Collectors.joining(",", "[", "]")));
     }
 
     @Test
