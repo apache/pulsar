@@ -83,6 +83,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -291,6 +292,8 @@ public class BrokerService implements Closeable {
     // Multi-layer topics map:
     // Namespace --> Bundle --> topicName --> topic
     private final Map<String, Map<String, Map<String, Topic>>> multiLayerTopicsMap = new ConcurrentHashMap<>();
+    // Incremented whenever a bundle split/transfer refreshes the index so in-flight insertions retry.
+    private final AtomicLong topicStatsMapsRefreshVersion = new AtomicLong();
     private final Runnable cancelLocalMetadataStoreListener;
     private final Runnable cancelConfigurationMetadataStoreListener;
     private long numberOfNamespaceBundles = 0;
@@ -3207,19 +3210,9 @@ public class BrokerService implements Closeable {
     }
 
     private void addTopicToStatsMaps(TopicName topicName, Topic topic) {
+        long refreshVersion = topicStatsMapsRefreshVersion.get();
         pulsar.getNamespaceService().getBundleAsync(topicName)
-                .thenAccept(namespaceBundle -> {
-                    if (namespaceBundle != null) {
-                        synchronized (multiLayerTopicsMap) {
-                            String serviceUnit = namespaceBundle.toString();
-                            multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
-                                    __ -> new ConcurrentHashMap<>()
-                            ).computeIfAbsent(serviceUnit, __ -> new ConcurrentHashMap<>()
-                            ).put(topicName.toString(), topic);
-                        }
-                    }
-                    invalidateOfflineTopicStatCache(topicName);
-                })
+                .thenCompose(namespaceBundle -> addTopicToStatsMaps(topicName, topic, namespaceBundle, refreshVersion))
                 .exceptionally(ex -> {
                     log.warn()
                             .exception(ex)
@@ -3228,22 +3221,56 @@ public class BrokerService implements Closeable {
                 });
     }
 
+    private CompletableFuture<Void> addTopicToStatsMaps(TopicName topicName, Topic topic,
+                                                        NamespaceBundle namespaceBundle, long refreshVersion) {
+        if (namespaceBundle == null) {
+            invalidateOfflineTopicStatCache(topicName);
+            return CompletableFuture.completedFuture(null);
+        }
+        boolean retry;
+        synchronized (multiLayerTopicsMap) {
+            if (refreshVersion != topicStatsMapsRefreshVersion.get()) {
+                retry = true;
+            } else {
+                String serviceUnit = namespaceBundle.toString();
+                multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
+                        __ -> new ConcurrentHashMap<>()
+                ).computeIfAbsent(serviceUnit, __ -> new ConcurrentHashMap<>()
+                ).put(topicName.toString(), topic);
+                retry = false;
+            }
+        }
+        if (retry) {
+            // A split or transfer refreshed the index while this lookup was in flight. Re-resolve the current
+            // bundle instead of recreating an entry for the retired bundle.
+            long currentRefreshVersion = topicStatsMapsRefreshVersion.get();
+            return pulsar.getNamespaceService().getBundleAsync(topicName)
+                    .thenCompose(currentBundle ->
+                            addTopicToStatsMaps(topicName, topic, currentBundle, currentRefreshVersion));
+        }
+        invalidateOfflineTopicStatCache(topicName);
+        return CompletableFuture.completedFuture(null);
+    }
+
     public void refreshTopicToStatsMaps(NamespaceBundle oldBundle) {
         requireNonNull(oldBundle);
         try {
-            // retrieve all topics under existing old bundle
-            List<Topic> topics = getAllTopicsFromNamespaceBundle(oldBundle.getNamespaceObject().toString(),
-                    oldBundle.toString());
+            List<Topic> topics;
+            synchronized (multiLayerTopicsMap) {
+                topicStatsMapsRefreshVersion.incrementAndGet();
+                // retrieve all topics under existing old bundle
+                topics = getAllTopicsFromNamespaceBundle(oldBundle.getNamespaceObject().toString(),
+                        oldBundle.toString());
+                // remove old bundle from the map
+                final var namespaceTopicsMap = multiLayerTopicsMap.get(oldBundle.getNamespaceObject().toString());
+                if (namespaceTopicsMap != null) {
+                    namespaceTopicsMap.remove(oldBundle.toString());
+                }
+                pulsarStats.invalidBundleStats(oldBundle.toString());
+            }
             if (!isEmpty(topics)) {
                 // add topic under new split bundles which already updated into NamespaceBundleFactory.bundleCache
-                topics.stream().forEach(t -> {
-                    addTopicToStatsMaps(TopicName.get(t.getName()), t);
-                });
-                // remove old bundle from the map
-                synchronized (multiLayerTopicsMap) {
-                    multiLayerTopicsMap.get(oldBundle.getNamespaceObject().toString()).remove(oldBundle.toString());
-                    pulsarStats.invalidBundleStats(oldBundle.toString());
-                }
+                topics.forEach(t -> addTopicToStatsMaps(TopicName.get(t.getName()), t));
             }
         } catch (Exception e) {
             log.warn().exception(e).log("Got exception while refreshing topicStats map");
