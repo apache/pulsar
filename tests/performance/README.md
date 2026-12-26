@@ -110,6 +110,10 @@ the run report are written for the IoT domain.
 [The IoT telemetry scenario](scenarios/docs/iot-telemetry.md) describes the workload's settings and the maintained
 scenarios in detail.
 
+For isolated disk-full/read-only, journal I/O-error and stalled-write regressions, see
+[Storage-failure checks](docs/storage-failures.md). The opt-in `storageCheck` task checks publish failure,
+ensemble replacement and confirmed-message recovery on disposable volumes; it is not a performance measurement.
+
 ### Deduplication fault regression
 
 The telemetry tracker classifies duplicates of each device's latest tracked message; it is not a full-history
