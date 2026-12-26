@@ -3724,10 +3724,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             seekCount.incrementAndGet();
             // Messages already delivered to the application can still be acknowledged after the seek and keep their
             // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+            int discardedMessages = 0;
             Message<T> queued;
             while ((queued = incomingMessages.poll()) != null) {
                 unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
                 discardIncomingMessage(queued);
+                discardedMessages++;
+            }
+            if (discardedMessages > 0 && !topicName.isPersistent()) {
+                // A non-persistent subscription keeps the connection on seek, so no reconnection resets its permits.
+                increaseAvailablePermits(cnx, discardedMessages);
             }
             CompletableFuture<Void> future = null;
             synchronized (this) {
