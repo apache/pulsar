@@ -27,6 +27,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.Replicator;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -52,6 +53,11 @@ public class ShadowReplicator extends PersistentReplicator {
     @Override
     protected String getProducerName() {
         return replicatorPrefix + "-" + localTopicName + REPL_PRODUCER_NAME_DELIMITER + remoteTopicName;
+    }
+
+    @Override
+    protected Replicator getCurrentReplicator() {
+        return localTopic.getShadowReplicators().containsValue(this) ? this : null;
     }
 
     @Override

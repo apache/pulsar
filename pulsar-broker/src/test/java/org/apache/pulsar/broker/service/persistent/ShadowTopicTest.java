@@ -52,6 +52,8 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.MetaStore;
 import org.apache.bookkeeper.mledger.impl.ShadowManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedLedgerInfo;
+import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.service.AbstractReplicator.State;
 import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -63,11 +65,13 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Slf4j
@@ -450,6 +454,45 @@ public class ShadowTopicTest extends BrokerTestBase {
             Assert.assertEquals(String.valueOf(replicator.getState()), "Started");
         });
     }
+    @DataProvider(name = "shadowReplicatorRetryCases")
+    public Object[][] shadowReplicatorRetryCases() {
+        return new Object[][] {{false, false}, {true, false}, {false, true}, {true, true}};
+    }
+
+    @Test(dataProvider = "shadowReplicatorRetryCases")
+    public void testShadowReplicatorRetriesProducerCreation(boolean partitioned, boolean shortShadowName)
+            throws Exception {
+        String source = newTopicName();
+        String namespace = BrokerTestUtil.newUniqueName("prop/shadow-retry");
+        String shadow = "persistent://" + namespace + "/shadow";
+        String configuredShadow = shortShadowName ? namespace + "/shadow" : shadow;
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().setAutoTopicCreation(namespace,
+                AutoTopicCreationOverride.builder().allowAutoTopicCreation(false).build());
+        if (partitioned) {
+            admin.topics().createPartitionedTopic(source, 1);
+        } else {
+            admin.topics().createNonPartitionedTopic(source);
+        }
+        admin.topics().createShadowTopic(shadow, source);
+        admin.topics().setShadowTopics(source, Lists.newArrayList(configuredShadow));
+        String sourcePartition = partitioned ? TopicName.get(source).getPartition(0).toString() : source;
+        awaitUntilShadowReplicatorReady(sourcePartition, configuredShadow);
+
+        // Reload the source while its configured shadow topic is missing.
+        admin.topics().unload(sourcePartition);
+        if (partitioned) {
+            admin.topics().deletePartitionedTopic(shadow, true);
+        } else {
+            admin.topics().delete(shadow, true);
+        }
+        var topic = pulsar.getBrokerService().getTopicIfExists(sourcePartition).get().orElseThrow();
+        var replicator = (ShadowReplicator) topic.getShadowReplicators().get(configuredShadow);
+        Awaitility.await().until(() -> replicator.getState() != State.Starting);
+        admin.topics().createShadowTopic(shadow, source);
+        Awaitility.await().untilAsserted(() -> assertThat(replicator.getState()).isEqualTo(State.Started));
+    }
+
     @Test
     public void testShadowTopicConsuming() throws Exception {
         String sourceTopic = newShadowSourceTopicName();
