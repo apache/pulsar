@@ -369,7 +369,15 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
-            functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            var details = functionMetaDataObj.getFunctionDetails();
+            if (sourceConfig.getSecrets() != null) {
+                details.clearSecretsMap();
+            }
+            prepareProducerUpdate(details, functionDetails, sourceConfig.getProducerConfig());
+            if (isNotBlank(sourceConfig.getArchive())) {
+                details.getSource().clearBuiltin();
+            }
+            details.copyFrom(functionDetails);
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

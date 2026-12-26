@@ -45,8 +45,11 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.MemoryLimit;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.proto.ConsumerSpec;
@@ -541,6 +544,37 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(result.isIsRegexPattern()).isTrue();
         assertThat(result.isPoolMessages()).isTrue();
         assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(expectedSize);
+    }
+
+    @Test
+    public void testUpdateFunctionResetsDefaults() {
+        var details = mockedFunctionMetadata.getFunctionDetails();
+        details.getSource().setCleanupSubscription(true);
+        details.setUserConfig("{\"a\":\"b\"}");
+        details.setRetryDetails().setMaxMessageRetries(5);
+        details.setPulsarClientMemoryLimit().setLimitInBytes(1000000L);
+        details.getSink().putSchemaProperties("key", "value");
+        details.getSink().setProducerSpec().setUseThreadLocalProducers(true)
+                .setBatchingSpec().setEnabled(true).setBatchingMaxMessages(50);
+        FunctionConfig update = new FunctionConfig();
+        update.setCleanupSubscription(false);
+        update.setUserConfig(Map.of());
+        update.setMaxMessageRetries(0);
+        update.setPulsarClientMemoryLimit(new MemoryLimit().setPercentOfMaxDirectMemory(50.0));
+        update.setProducerConfig(ProducerConfig.builder().useThreadLocalProducers(false)
+                .batchingConfig(BatchingConfig.builder().enabled(false).build()).build());
+
+        var result = updateAndGetDetails(update);
+        assertThat(result.getSource().isCleanupSubscription()).isFalse();
+        assertThat(result.getUserConfig()).isIn("", "{}");
+        assertThat(result.getRetryDetails().getMaxMessageRetries()).isZero();
+        assertThat(result.getPulsarClientMemoryLimit().getLimitInBytes()).isZero();
+        assertThat(result.getPulsarClientMemoryLimit().getPercentOfMaxDirectMemory()).isEqualTo(50.0);
+        assertThat(result.getSink().getSchemaProperties("key")).isEqualTo("value");
+        var producer = result.getSink().getProducerSpec();
+        assertThat(producer.isUseThreadLocalProducers()).isFalse();
+        assertThat(producer.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producer.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(50);
     }
 
     @Test
