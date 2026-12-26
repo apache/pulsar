@@ -686,7 +686,8 @@ public class CmdFunctions extends CmdBase {
 
             if (functionType != null) {
                 functionConfig.setJar("builtin://" + functionType);
-            } else if (functionConfig.getFunctionType() != null) {
+            } else if (jarFile == null && pyFile == null && goFile == null
+                    && functionConfig.getFunctionType() != null) {
                 functionConfig.setJar("builtin://" + functionConfig.getFunctionType());
             }
 

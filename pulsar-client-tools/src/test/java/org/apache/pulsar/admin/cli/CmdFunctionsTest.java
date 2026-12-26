@@ -136,6 +136,96 @@ public class CmdFunctionsTest {
         assertEquals(submitted.getOutputSchemaType(), "json");
     }
 
+    /**
+     * A package specified on the command line must win over {@code functionType} from the
+     * {@code --function-config-file}.
+     *
+     * @see <a href="https://github.com/apache/pulsar/issues/29217">pulsar#29217</a>
+     */
+    @Test
+    public void testCommandLineJarOverridesConfigFileFunctionType() throws Exception {
+        Path jarFile = tempDir.resolve("my-function.jar");
+        Files.createFile(jarFile);
+        Path configFile = tempDir.resolve("function.yaml");
+        Files.write(configFile, ("tenant: public\n"
+                + "namespace: default\n"
+                + "name: test-function\n"
+                + "className: org.example.TestFunction\n"
+                + "functionType: exclamation\n").getBytes(StandardCharsets.UTF_8));
+
+        boolean result = cmdFunctions.run(new String[] {"create", "--function-config-file", configFile.toString(),
+                "--jar", jarFile.toString()});
+        assertTrue(result, "pulsar-admin functions create should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).createFunction(configCaptor.capture(), eq(jarFile.toString()));
+        FunctionConfig submitted = configCaptor.getValue();
+        assertEquals(submitted.getJar(), jarFile.toString());
+        assertEquals(submitted.getPy(), null);
+        assertEquals(submitted.getGo(), null);
+    }
+
+    @Test
+    public void testCommandLinePyOverridesConfigFileFunctionType() throws Exception {
+        Path pyFile = tempDir.resolve("function.py");
+        Files.createFile(pyFile);
+        Path configFile = tempDir.resolve("function.yaml");
+        Files.write(configFile, ("tenant: public\n"
+                + "namespace: default\n"
+                + "name: test-function\n"
+                + "className: org.example.TestFunction\n"
+                + "functionType: exclamation\n").getBytes(StandardCharsets.UTF_8));
+
+        boolean result = cmdFunctions.run(new String[] {"create", "--function-config-file", configFile.toString(),
+                "--py", pyFile.toString()});
+        assertTrue(result, "pulsar-admin functions create should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).createFunction(configCaptor.capture(), eq(pyFile.toString()));
+        FunctionConfig submitted = configCaptor.getValue();
+        assertEquals(submitted.getJar(), null);
+        assertEquals(submitted.getPy(), pyFile.toString());
+        assertEquals(submitted.getGo(), null);
+    }
+
+    @Test
+    public void testCommandLineGoOverridesConfigFileFunctionType() throws Exception {
+        Path goFile = tempDir.resolve("function-go");
+        Files.createFile(goFile);
+        Path configFile = tempDir.resolve("function.yaml");
+        Files.write(configFile, ("tenant: public\n"
+                + "namespace: default\n"
+                + "name: test-function\n"
+                + "functionType: exclamation\n").getBytes(StandardCharsets.UTF_8));
+
+        boolean result = cmdFunctions.run(new String[] {"create", "--function-config-file", configFile.toString(),
+                "--go", goFile.toString()});
+        assertTrue(result, "pulsar-admin functions create should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).createFunction(configCaptor.capture(), eq(goFile.toString()));
+        FunctionConfig submitted = configCaptor.getValue();
+        assertEquals(submitted.getJar(), null);
+        assertEquals(submitted.getPy(), null);
+        assertEquals(submitted.getGo(), goFile.toString());
+    }
+
+    @Test
+    public void testConfigFileFunctionTypeStillUsedWithoutCommandLinePackage() throws Exception {
+        Path configFile = tempDir.resolve("function.yaml");
+        Files.write(configFile, ("tenant: public\n"
+                + "namespace: default\n"
+                + "name: test-function\n"
+                + "functionType: exclamation\n").getBytes(StandardCharsets.UTF_8));
+
+        boolean result = cmdFunctions.run(new String[] {"create", "--function-config-file", configFile.toString()});
+        assertTrue(result, "pulsar-admin functions create should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).createFunction(configCaptor.capture(), eq("builtin://exclamation"));
+        assertEquals(configCaptor.getValue().getJar(), "builtin://exclamation");
+    }
+
     @Test
     public void testUpdateSendsOnlyTheGivenResources() throws Exception {
         boolean result = cmdFunctions.run(new String[] {"update", "--name", "test-function", "--cpu", "2"});
