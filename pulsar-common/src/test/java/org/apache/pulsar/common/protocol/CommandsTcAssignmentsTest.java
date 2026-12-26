@@ -54,6 +54,15 @@ public class CommandsTcAssignmentsTest {
         assertEquals(cmd.getType(), BaseCommand.Type.WATCH_TC_ASSIGNMENTS);
         assertTrue(cmd.hasWatchTcAssignments());
         assertEquals(cmd.getWatchTcAssignments().getWatchId(), 7L);
+        assertFalse(cmd.getWatchTcAssignments().hasAdvertisedListenerName());
+    }
+
+    @Test
+    public void testNewWatchTcAssignmentsWithListenerName() {
+        BaseCommand cmd = parseFrame(Commands.newWatchTcAssignments(7L, "external"));
+        assertEquals(cmd.getWatchTcAssignments().getAdvertisedListenerName(), "external");
+        assertFalse(parseFrame(Commands.newWatchTcAssignments(7L, " ")).getWatchTcAssignments()
+                .hasAdvertisedListenerName());
     }
 
     @Test
