@@ -6772,6 +6772,341 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider
+    public static Object[][] cursorNodeWrites() {
+        return new Object[][] {{"publication"}, {"properties"}, {"ackFallback"}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "cursorNodeWrites")
+    public void testCursorWithoutOwnershipCheckerAdoptsItsOwnWriteWithUnknownResult(String unknownWrite)
+            throws Exception {
+        String ledgerName = "cursor_own_write_unknown_result_" + unknownWrite;
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        // Like the transaction log, the ledger is opened without an ownership checker.
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 3);
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        // The write commits, but the cursor sees neither its response nor the stored record.
+        failNextPut.set(true);
+        switch (unknownWrite) {
+            case "publication" -> {
+                failNextRead.set(true);
+                assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                        .hasMessageContaining("write response was lost");
+            }
+            case "properties" -> {
+                failNextRead.set(true);
+                assertThat(cursor.setCursorProperties(Map.of("key", "value"))).failsWithin(5, TimeUnit.SECONDS)
+                        .withThrowableThat().withMessageContaining("write response was lost");
+            }
+            default -> {
+                bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+                assertThat(expectThrows(ManagedLedgerException.class, () -> cursor.markDelete(positions.get(1))))
+                        .hasMessageContaining("write response was lost");
+            }
+        }
+        assertThat(committed.get()).as("the write committed before its response failed").isNotNull();
+        assertThat(failNextRead.get()).as("the read of the stored record failed").isFalse();
+
+        // The metadata store works from here on. Only the write that finds the newer version fails.
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .isInstanceOf(MetaStoreException.BadVersionException.class);
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        long published = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
+        assertThat(cursor.getCursorLedger()).isEqualTo(published);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("the candidates of the failed publications are deleted").containsExactly(published));
+        cursor.markDelete(positions.get(2));
+        cursor.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(positions.get(2));
+        assertThat(recovered.getCursorProperties())
+                .isEqualTo(unknownWrite.equals("properties") ? Map.of("key", "value") : Map.of());
+    }
+
+    @DataProvider
+    public static Object[][] conflictingCursorNodeWrites() {
+        return new Object[][] {{"properties"}, {"ackFallback"}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "conflictingCursorNodeWrites")
+    public void testConflictingWriteWithoutOwnershipCheckerRefreshesToOwnWrite(String conflictingWrite)
+            throws Exception {
+        String ledgerName = "cursor_conflict_refreshes_to_own_write_" + conflictingWrite;
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 3);
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        failNextRead.set(true);
+        failNextPut.set(true);
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write response was lost");
+        assertThat(committed.get()).as("the publication committed before its response failed").isNotNull();
+
+        if (conflictingWrite.equals("properties")) {
+            assertThat(cursor.setCursorProperties(Map.of("key", "value"))).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(MetaStoreException.BadVersionException.class);
+        } else {
+            bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+            assertThat(expectThrows(ManagedLedgerException.class, () -> cursor.markDelete(positions.get(1))))
+                    .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        }
+
+        // The conflict has refreshed the version, so nothing fails from here on.
+        assertThat(cursor.setCursorProperties(Map.of("key", "retried"))).succeedsWithin(5, TimeUnit.SECONDS);
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        cursor.markDelete(positions.get(2));
+        cursor.close();
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(positions.get(2));
+        assertThat(recovered.getCursorProperties()).isEqualTo(Map.of("key", "retried"));
+    }
+
+    @Test(timeOut = 20000)
+    public void testCloseDuringConflictingFallbackWriteWithoutOwnershipCheckerPersistsThePosition() throws Exception {
+        String ledgerName = "cursor_close_during_conflicting_fallback_write";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 2);
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        failNextRead.set(true);
+        failNextPut.set(true);
+        assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                .hasMessageContaining("write response was lost");
+        assertThat(committed.get()).as("the publication committed before its response failed").isNotNull();
+
+        // The fallback write conflicts, and the cursor closes before it has read the stored record.
+        CountDownLatch readStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            readStarted.countDown();
+            return releaseRead.thenCompose(ignored -> real);
+        }).when(spyStore).get(eq(path));
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        CompletableFuture<Void> acknowledgment = new CompletableFuture<>();
+        cursor.asyncMarkDelete(positions.get(1), new AsyncCallbacks.MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object context) {
+                acknowledgment.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException error, Object context) {
+                acknowledgment.completeExceptionally(error);
+            }
+        }, null);
+        assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the conflicting write must read the stored record");
+        CompletableFuture<Void> closing = new CompletableFuture<>();
+        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object context) {
+                closing.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException error, Object context) {
+                closing.completeExceptionally(error);
+            }
+        }, null);
+        releaseRead.complete(null);
+
+        assertThat(acknowledgment).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+        // The closing write waits for the fallback write, so it uses the refreshed version.
+        assertThat(closing).succeedsWithin(5, TimeUnit.SECONDS);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(positions.get(1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testNewCursorWithoutOwnershipCheckerPublishesAfterItsWriteHasAnUnknownResult() throws Exception {
+        String ledgerName = "new_cursor_own_write_unknown_result";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 1);
+        failNextRead.set(true);
+        failNextPut.set(true);
+        assertThat(cursor.setCursorProperties(Map.of("key", "value"))).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(committed.get()).as("the properties update committed before its response failed").isNotNull();
+
+        // Without the node's creation timestamp, the cursor reads the node before publishing and finds its own write.
+        cursor.markDelete(positions.get(0));
+
+        ManagedCursorInfo published = readCursorInfo(ledger, cursorName);
+        assertThat(published.getCursorsLedgerId()).isEqualTo(cursor.getCursorLedger());
+        assertThat(cursorPropertiesOf(published)).isEqualTo(Map.of("key", "value"));
+    }
+
+    @Test(timeOut = 20000)
+    public void testCursorWithoutOwnershipCheckerDoesNotAdoptAnotherWriterAfterAVersionConflict() throws Exception {
+        String ledgerName = "cursor_foreign_write_not_adopted";
+        String cursorName = "c1";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 2);
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        // Another owner opens the ledger and writes the cursor node.
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl otherFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor otherCursor = otherFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(otherCursor.setCursorProperties(Map.of("owner", "other"))).succeedsWithin(5, TimeUnit.SECONDS);
+        ManagedCursorInfo storedByOther = readCursorInfo(ledger, cursorName);
+
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        assertThat(expectThrows(ManagedLedgerException.class, () -> cursor.markDelete(positions.get(1))))
+                .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                    .isInstanceOf(MetaStoreException.BadVersionException.class);
+        }
+
+        assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(storedByOther.toByteArray());
+        assertThat(cursor.getCursorProperties()).isEmpty();
+    }
+
+    @Test(timeOut = 20000)
+    public void testNewCursorWithoutOwnershipCheckerDoesNotAdoptAnotherWriterBeforeItsFirstPublication()
+            throws Exception {
+        String ledgerName = "new_cursor_foreign_write_not_adopted";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        // Another owner opens the ledger and writes the cursor node before this cursor publishes its first ledger.
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl otherFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor otherCursor = otherFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(otherCursor.setCursorProperties(Map.of("owner", "other"))).succeedsWithin(5, TimeUnit.SECONDS);
+        ManagedCursorInfo storedByOther = readCursorInfo(ledger, cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        // Without the node's creation timestamp, the cursor reads the node before publishing.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThat(publicationFailure(createCursorMetadataLedger(cursor)))
+                    .isInstanceOf(MetaStoreException.BadVersionException.class);
+        }
+
+        assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(storedByOther.toByteArray());
+        assertThat(cursor.getCursorProperties()).isEmpty();
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore)).isEmpty());
+    }
+
+    @Test(timeOut = 20000)
+    public void testNewCursorWithoutOwnershipCheckerDeletesItsFirstLedgerWhenClosedBeforePublishingIt()
+            throws Exception {
+        String ledgerName = "new_cursor_closed_before_first_publication";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        reportNoCreationTimestampOnCreate(spyStore, path);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        // The cursor wrote the stored record, but it does not know that the write has committed.
+        failNextRead.set(true);
+        failNextPut.set(true);
+        assertThat(cursor.setCursorProperties(Map.of("key", "value"))).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(committed.get()).as("the properties update committed before its response failed").isNotNull();
+        ManagedCursorInfo stored = readCursorInfo(ledger, cursorName);
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+
+        // The cursor closes while it reads the node before its first publication.
+        CountDownLatch readStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            readStarted.countDown();
+            return releaseRead.thenCompose(ignored -> real);
+        }).when(spyStore).get(eq(path));
+        cursor.startCreatingNewMetadataLedger();
+        assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the cursor must read the node before publishing");
+        assertThat(ledgersCreatedSince(ledgersBefore)).as("the first ledger is ready to be published").hasSize(1);
+        CompletableFuture<Void> closing = new CompletableFuture<>();
+        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object context) {
+                closing.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException error, Object context) {
+                closing.completeExceptionally(error);
+            }
+        }, null);
+        releaseRead.complete(null);
+        closing.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+
+        assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(stored.toByteArray());
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("no node references the ledger that the closing cursor did not publish").isEmpty());
+    }
+
     @Test(timeOut = 20000)
     public void testCursorLedgerPublicationRequiresTheCompleteAttemptedInfo() throws Exception {
         String ledgerName = "cursor_ledger_publication_changed_info";
@@ -7312,6 +7647,18 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             }
             return invocation.callRealMethod();
         }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        return spyStore;
+    }
+
+    private FaultInjectionMetadataStore cursorStoreWithLostPutResponseAndFailedRead(String path,
+            AtomicBoolean failNextPut, AtomicBoolean failNextRead, AtomicReference<Stat> committed) {
+        FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
+        doAnswer(invocation -> {
+            if (committed.get() != null && failNextRead.compareAndSet(true, false)) {
+                return CompletableFuture.failedFuture(new MetadataStoreException("cursor node read unavailable"));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).get(eq(path));
         return spyStore;
     }
 

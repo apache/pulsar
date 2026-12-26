@@ -234,6 +234,11 @@ public class ManagedCursorImpl implements ManagedCursor {
     private CompletableFuture<Void> metadataWritesDrained;
     private volatile ManagedCursorInfo managedCursorInfo;
 
+    // Starts the publication ID of every cursor z-node write of this cursor instance. It identifies a stored record as
+    // written by this cursor, also when the cursor never learned that the write had committed.
+    private final String publicationPrefix = UUID.randomUUID() + "-";
+    private final AtomicLong publicationSequence = new AtomicLong();
+
     // Cursor ledgers whose publication in the cursor z-node may have committed, by ledger ID. Each is deleted once
     // the z-node moves past the version that its publication expected without referencing it.
     private final Map<Long, RetainedCursorLedger> retainedCursorLedgers = new ConcurrentHashMap<>();
@@ -675,6 +680,18 @@ public class ManagedCursorImpl implements ManagedCursor {
         return adopted;
     }
 
+    private String nextPublicationId() {
+        return publicationPrefix + publicationSequence.getAndIncrement();
+    }
+
+    /**
+     * Whether this cursor instance wrote the record that the cursor z-node holds. No other writer has then changed the
+     * z-node since, so the cursor can adopt the record's version even without an ownership checker.
+     */
+    private boolean isWrittenByThisCursor(ManagedCursorInfo storedInfo) {
+        return storedInfo.getPublication().startsWith(publicationPrefix);
+    }
+
     private void retainCursorLedger(LedgerHandle lh, long expectedVersion) {
         retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
     }
@@ -768,7 +785,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         ManagedCursorInfo copy = new ManagedCursorInfo();
         copy.copyFrom(ManagedCursorImpl.this.managedCursorInfo);
         // A property update starts a new write from the last persisted cursor state.
-        copy.clearPublication();
+        copy.setPublication(nextPublicationId());
         copy.clearCursorProperties();
         copy.addAllCursorProperties(buildStringPropertiesMap(newProperties));
 
@@ -798,20 +815,17 @@ public class ManagedCursorImpl implements ManagedCursor {
                             @Override
                             public void operationComplete(ManagedCursorInfo current, Stat stat) {
                                 // The publication id identifies this attempt's own committed write.
-                                // MetaStoreImpl stamps one on every cursor-info write; a store that
-                                // stamps none cannot be recognized, and the call fails with the
-                                // original error.
-                                boolean ownWrite = !copy.getPublication().isEmpty()
-                                        && copy.getPublication().equals(current.getPublication());
+                                boolean ownWrite = copy.getPublication().equals(current.getPublication());
                                 Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
                                 if (ledger.mlOwnershipChecker == null) {
                                     // Without a checker, adopt only this cursor's own write, never
-                                    // another writer's version, and not once the cursor is closed.
+                                    // another writer's version, and not once the cursor is closed. The
+                                    // write may be an earlier one whose result this cursor never learned.
+                                    if (isWrittenByThisCursor(current) && !state.isClosed()
+                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                        deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                    }
                                     if (ownWrite) {
-                                        if (!state.isClosed()
-                                                && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
-                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
-                                        }
                                         updateCursorPropertiesResult.complete(null);
                                     } else {
                                         fail.run();
@@ -4229,7 +4243,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 cursorPropertiesSnapshot, lastActiveToPersist, false, null);
         // Assign the publication ID here rather than leave it to the store: reconciliation compares the stored record
         // with the complete attempted bytes, which must include the ID.
-        info.setPublication(UUID.randomUUID().toString());
+        info.setPublication(nextPublicationId());
         byte[] attemptedBytes = info.toByteArray();
         updateCursorInfo(info, expectedStat,
                 new MetaStoreCallback<Void>() {
@@ -4274,8 +4288,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // Like other cursor z-node writes, a version conflict refreshes the cursor's version after an ownership
                 // check. It does so even if the z-node's creation timestamp is unknown or has changed, e.g. after a
                 // metadata store migration that keeps versions; otherwise every later publication would conflict.
+                // Without an ownership checker, it only refreshes to a version that this cursor wrote itself.
                 boolean refreshAfterBadVersion = originalError instanceof MetaStoreException.BadVersionException
-                        && ledger.mlOwnershipChecker != null;
+                        && (ledger.mlOwnershipChecker != null || isWrittenByThisCursor(current));
                 if (!committed && !refreshAfterBadVersion) {
                     fail.run();
                     return;
@@ -4446,11 +4461,15 @@ public class ManagedCursorImpl implements ManagedCursor {
             cursorPropertiesSnapshot = this.cursorProperties;
         }
         final long lastActiveToPersist = lastActive;
+        // A close waits for a write that is in progress, and its own write then needs the version that this one leaves.
+        // Nothing follows the closing write itself.
+        final boolean startedBeforeClose = !state.isClosed();
 
         // When closing we store the last mark-delete position in the z-node itself, so we won't need the cursor ledger,
         // hence we write it as -1. The cursor ledger is deleted once the z-node write is confirmed.
         ManagedCursorInfo cursorInfo = buildManagedCursorInfo(cursorsLedgerId, position, properties,
                 cursorPropertiesSnapshot, lastActiveToPersist, persistIndividualDeletedMessageRanges, submitted);
+        cursorInfo.setPublication(nextPublicationId());
 
         log.debug().attr("position", position).log("Closing cursor");
 
@@ -4471,40 +4490,45 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     .exceptionMessage(topLevelException)
                                     .log("Failed to update cursor metadata due to version conflict");
                             // it means previous owner of the ml might have updated the version incorrectly. So, check
-                            // the ownership and refresh the version again.
-                            if (ledger.mlOwnershipChecker != null) {
-                                FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((hasOwnership, t) -> {
-                                    if (t == null && Boolean.TRUE.equals(hasOwnership)) {
-                                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name,
-                                                new MetaStoreCallback<>() {
-                                                    @Override
-                                                    public void operationComplete(ManagedCursorInfo info, Stat stat) {
-                                                        // A close waiting for this write must not overwrite the
-                                                        // competing checkpoint using its freshly read version.
-                                                        if (!state.isClosed()) {
-                                                            updateCursorLedgerStat(info, stat, lastCursorLedgerStat);
-                                                        }
-                                                        // fail the top level call so that the caller can retry
-                                                        callback.operationFailed(topLevelException);
+                            // the ownership and refresh the version again. Without an ownership checker, only refresh
+                            // to a version that this cursor wrote itself.
+                            CompletableFuture<Boolean> ownership = ledger.mlOwnershipChecker == null
+                                    ? CompletableFuture.completedFuture(true)
+                                    : FutureUtil.supplySafely(ledger.mlOwnershipChecker);
+                            ownership.whenComplete((hasOwnership, t) -> {
+                                if (t == null && Boolean.TRUE.equals(hasOwnership)) {
+                                    ledger.getStore().asyncGetCursorInfo(ledger.getName(), name,
+                                            new MetaStoreCallback<>() {
+                                                @Override
+                                                public void operationComplete(ManagedCursorInfo info, Stat stat) {
+                                                    // With a checker, the record may be a competing checkpoint, so a
+                                                    // close waiting for this write must not overwrite it using its
+                                                    // freshly read version. Without one, only this cursor's own record
+                                                    // is adopted, which that close can safely replace.
+                                                    boolean refresh = ledger.mlOwnershipChecker != null
+                                                            ? !state.isClosed()
+                                                            : startedBeforeClose && isWrittenByThisCursor(info);
+                                                    if (refresh) {
+                                                        updateCursorLedgerStat(info, stat, lastCursorLedgerStat);
                                                     }
+                                                    // fail the top level call so that the caller can retry
+                                                    callback.operationFailed(topLevelException);
+                                                }
 
-                                                    @Override
-                                                    public void operationFailed(MetaStoreException e) {
-                                                        log.debug()
-                                                                .attr("errorMessage", e.getMessage())
-                                                                .log("Failed to refresh cursor metadata-version");
-                                                        // fail the top level call so that the caller can retry
-                                                        callback.operationFailed(topLevelException);
-                                                    }
-                                                });
-                                    } else {
-                                        // fail the top level call so that the caller can retry
-                                        callback.operationFailed(topLevelException);
-                                    }
-                                });
-                            } else {
-                                callback.operationFailed(topLevelException);
-                            }
+                                                @Override
+                                                public void operationFailed(MetaStoreException e) {
+                                                    log.debug()
+                                                            .attr("errorMessage", e.getMessage())
+                                                            .log("Failed to refresh cursor metadata-version");
+                                                    // fail the top level call so that the caller can retry
+                                                    callback.operationFailed(topLevelException);
+                                                }
+                                            });
+                                } else {
+                                    // fail the top level call so that the caller can retry
+                                    callback.operationFailed(topLevelException);
+                                }
+                            });
                         } else {
                             callback.operationFailed(topLevelException);
                         }
@@ -5445,7 +5469,8 @@ public class ManagedCursorImpl implements ManagedCursor {
      * ZooKeeper does not report the creation timestamp of a node that it has just created. Reconciling a failed
      * publication needs that timestamp to recognize the cursor node, so learn it before publishing: use the native
      * Stat while the node still holds this cursor's version and content, or else refresh to it after an ownership
-     * check, as a version conflict does. Otherwise, the publication fails before writing anything.
+     * check, as a version conflict does. Without an ownership checker, only refresh to a version that this cursor wrote
+     * itself. Otherwise, the publication fails before writing anything.
      */
     private void resolveCursorNodeIdentity(CursorLedgerPublicationCallback publication, Runnable publish) {
         Stat localStat = cursorLedgerStat;
@@ -5460,7 +5485,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 boolean sameVersion = stat.getVersion() == localStat.getVersion()
                         && Arrays.equals(localInfo.toByteArray(), info.toByteArray());
                 CompletableFuture<Boolean> usable = sameVersion || ledger.mlOwnershipChecker == null
-                        ? CompletableFuture.completedFuture(sameVersion)
+                        ? CompletableFuture.completedFuture(sameVersion || isWrittenByThisCursor(info))
                         : FutureUtil.supplySafely(ledger.mlOwnershipChecker);
                 usable.whenComplete((canUse, error) -> {
                     Runnable completion = () -> {
@@ -5472,6 +5497,12 @@ public class ManagedCursorImpl implements ManagedCursor {
                         }
                         if (!state.isClosed()) {
                             updateCursorLedgerStat(info, stat, localStat);
+                        } else if (!sameVersion && cursorLedgerStat.getVersion() == localStat.getVersion()) {
+                            // A closing cursor does not refresh its version, so the publication would conflict.
+                            // Without an ownership checker, nothing would then delete the retained ledger.
+                            publication.rejected(new MetaStoreException.BadVersionException(
+                                    "Cursor closed before it refreshed its metadata version"));
+                            return;
                         }
                         publish.run();
                     };
