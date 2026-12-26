@@ -391,7 +391,24 @@ public class PulsarSourceTest {
 
     @Test(dataProvider = "sourceImpls")
     @SuppressWarnings("unchecked")
+    public void testConnectorCanAckOnlyLastRecord(PulsarSourceConfig config) throws Exception {
+        config.setProcessingGuarantees(FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE);
+        PulsarSource source = getPulsarSource(config);
+        Consumer consumer = mock(Consumer.class);
+        Message first = mock(Message.class);
+        Message last = mock(Message.class);
+        when(first.getTopicName()).thenReturn(TOPIC);
+        when(last.getTopicName()).thenReturn(TOPIC);
+        when(consumer.acknowledgeCumulativeAsync(last)).thenReturn(CompletableFuture.completedFuture(null));
+        source.buildRecord(consumer, first);
+        source.buildRecord(consumer, last).ack();
+        Mockito.verify(consumer).acknowledgeCumulativeAsync(last);
+    }
+
+    @Test(dataProvider = "sourceImpls")
+    @SuppressWarnings("unchecked")
     public void testEffectivelyOnceAckOrder(PulsarSourceConfig config) throws Exception {
+        config.setOrderFunctionResults(true);
         config.setProcessingGuarantees(FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE);
         PulsarSource source = getPulsarSource(config);
         Consumer consumer = Mockito.mock(Consumer.class);

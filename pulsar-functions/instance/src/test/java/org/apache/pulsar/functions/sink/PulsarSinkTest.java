@@ -66,6 +66,7 @@ import org.apache.pulsar.client.api.schema.SchemaBuilder;
 import org.apache.pulsar.client.impl.ConnectionPool;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.schema.AutoConsumeSchema;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees;
@@ -199,6 +200,7 @@ public class PulsarSinkTest {
                 mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
         sink.open(Map.of(), mock(SinkContext.class));
         SingleConsumerPulsarSourceConfig input = new SingleConsumerPulsarSourceConfig();
+        input.setOrderFunctionResults(true);
         input.setProcessingGuarantees(ProcessingGuarantees.EFFECTIVELY_ONCE);
         SourceContext context = mock(SourceContext.class);
         Consumer<String> consumer = mock(Consumer.class);
@@ -230,6 +232,7 @@ public class PulsarSinkTest {
         verify(builder).sendAsync();
         first.completeExceptionally(new IOException("publish failed"));
         verify(context).fatal(any());
+        verify(client.newProducer()).enableBatching(false);
         Assert.expectThrows(ExecutionException.class, () -> filtered.getCompletion().get(5, TimeUnit.SECONDS));
         verify(builder).sendAsync();
         verify(consumer, never()).acknowledgeCumulativeAsync(any(Message.class));
@@ -239,6 +242,32 @@ public class PulsarSinkTest {
         sink.write(new SinkRecord<>(replay.record(2), "two"));
         verify(builder, times(3)).sendAsync();
         verify(consumer, times(2)).acknowledgeCumulativeAsync(any(Message.class));
+    }
+
+    @Test
+    public void testDeferredSendSnapshotsReusedBytes() throws Exception {
+        PulsarSink<byte[]> sink = new PulsarSink<>(getPulsarClient(), getPulsarConfigs(), Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        var processor = sink.new PulsarSinkEffectivelyOnceProcessor();
+        CompletableFuture<Void> previous = new CompletableFuture<>();
+        CompletableFuture<Byte> sent = new CompletableFuture<>();
+        byte[] value = {1};
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES) {
+            @Override
+            public CompletableFuture<MessageId> sendAsync() {
+                sent.complete(getMessage().getData()[0]);
+                return CompletableFuture.completedFuture(MessageId.latest);
+            }
+        };
+        Message<byte[]> message = mock(Message.class);
+        when(message.getMessageId()).thenReturn(new MessageIdImpl(0, 2, -1));
+        var input = PulsarRecord.<byte[]>builder().message(message).previousRecord(previous)
+                .ackFunction(() -> { }).build();
+        processor.sendOutputMessage(builder.value(value), new SinkRecord<>(input, value));
+        assertFalse(sent.isDone());
+        value[0] = 2;
+        previous.complete(null);
+        assertEquals(sent.get(5, TimeUnit.SECONDS).byteValue(), (byte) 1);
     }
 
     @Test(dataProvider = "deliveryTimes")

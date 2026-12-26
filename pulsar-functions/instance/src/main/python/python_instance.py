@@ -305,6 +305,8 @@ class PythonInstance(object):
       Log.debug("Setting up producer for topic %s" % self.instance_config.function_details.sink.topic)
 
       producer_config = util.producer_config_from_function_details(self.instance_config.function_details)
+      if self.effectively_once:
+        producer_config["batching_enabled"] = False
 
       self.output_schema = self.get_schema(self.instance_config.function_details.sink.schemaType,
                                            self.instance_config.function_details.sink.typeClassName,

@@ -295,6 +295,12 @@ class TestSinkProducerBatchingConfig(unittest.TestCase):
     _, kwargs = mock_pulsar_client.create_producer.call_args
     return kwargs
 
+  def test_effectively_once_skips_batch_timer(self):
+    details = Function_pb2.FunctionDetails()
+    details.sink.topic = "test_sink_topic"
+    details.processingGuarantees = Function_pb2.ProcessingGuarantees.Value("EFFECTIVELY_ONCE")
+    self.assertFalse(self._create_producer_kwargs(details)["batching_enabled"])
+
   def test_defaults_are_unchanged_without_a_producer_spec(self):
     # backwards compatibility: a function with no producer configuration must keep batching on
     # with a 10ms maximum publish delay, exactly as before this was configurable

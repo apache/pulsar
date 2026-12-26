@@ -72,6 +72,16 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         this.txn = txn;
     }
 
+    /** Encode before deferring a send. A schema may return the caller's mutable byte array. */
+    public void snapshotValue() {
+        beforeSend();
+        // beforeSend already stored key/value and schema ID metadata on this builder.
+        byte[] payload = new byte[content.remaining()];
+        content.duplicate().get(payload);
+        encodedValue = new EncodeData(payload);
+        value = null;
+    }
+
     private long beforeSend() {
         if (encodedValue != null) {
             content = ByteBuffer.wrap(encodedValue.data());

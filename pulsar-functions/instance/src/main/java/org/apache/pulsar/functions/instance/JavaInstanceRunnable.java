@@ -393,12 +393,7 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             Semaphore pending = new Semaphore(instanceConfig.getMaxPendingAsyncRequests());
             while (!stopRequested) {
                 currentRecord = readInput();
-                // Deferred publishes have not reached the producer's pending message limit yet.
-                if (currentRecord instanceof PulsarRecord<?> input && input.getCompletion() != null
-                        && sink instanceof PulsarSink) {
-                    pending.acquire();
-                    input.getCompletion().whenComplete((ignored, error) -> pending.release());
-                }
+                acquirePendingPermit(currentRecord, pending);
 
                 // increment number of records received from source
                 stats.incrTotalReceived();
@@ -615,6 +610,15 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             finalSchema = schema;
         }
         return new OutputRecordSinkRecord(srcRecord, record, decoded, finalSchema);
+    }
+
+    @VisibleForTesting
+    static void acquirePendingPermit(Record<?> record, Semaphore pending) throws InterruptedException {
+        // Filtered results also wait for earlier records, even when there is no output producer.
+        if (record instanceof PulsarRecord<?> input && input.getCompletion() != null) {
+            pending.acquire();
+            input.getCompletion().whenComplete((ignored, error) -> pending.release());
+        }
     }
 
     private Record<?> readInput() throws Exception {
@@ -994,6 +998,8 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                 pulsarSourceConfig = multiConsumerPulsarSourceConfig;
             }
 
+            // External connectors may cumulatively acknowledge only the last record of a batch.
+            pulsarSourceConfig.setOrderFunctionResults(sink instanceof PulsarSink || sink instanceof PulsarSinkDisable);
             pulsarSourceConfig.setSubscriptionName(
                     StringUtils.isNotBlank(sourceSpec.getSubscriptionName()) ? sourceSpec.getSubscriptionName()
                             : InstanceUtils.getDefaultSubscriptionName(instanceConfig.getFunctionDetails()));

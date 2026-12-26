@@ -143,8 +143,9 @@ public abstract class PulsarSource<T> implements Source<T> {
 
     protected Record<T> buildRecord(Consumer<T> consumer, Message<T> message) {
         // Register in delivery order, before asynchronous functions can reorder their results.
-        boolean ordered = pulsarSourceConfig.getProcessingGuarantees()
+        boolean effectivelyOnce = pulsarSourceConfig.getProcessingGuarantees()
                 == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE;
+        boolean ordered = effectivelyOnce && pulsarSourceConfig.isOrderFunctionResults();
         CompletableFuture<Void> completion = ordered ? new CompletableFuture<>() : null;
         String topic = message.getTopicName();
         CompletableFuture<Void> previous = ordered ? tails.put(topic, completion) : null;
@@ -167,20 +168,24 @@ public abstract class PulsarSource<T> implements Source<T> {
                     }
                 })
                 .ackFunction(() -> {
-                    if (ordered) {
+                    if (effectivelyOnce) {
                         consumer.acknowledgeCumulativeAsync(message)
                                 .whenComplete((unused, throwable) -> message.release());
-                        tails.remove(topic, completion);
-                        completion.complete(null);
+                        if (ordered) {
+                            tails.remove(topic, completion);
+                            completion.complete(null);
+                        }
                     } else {
                         consumer.acknowledgeAsync(message).whenComplete((unused, throwable) -> message.release());
                     }
                 }).failFunction(() -> {
                     try {
-                        if (ordered) {
+                        if (effectivelyOnce) {
                             RuntimeException failure = new RuntimeException("Failed to process message: "
                                     + message.getMessageId());
-                            completion.completeExceptionally(failure);
+                            if (ordered) {
+                                completion.completeExceptionally(failure);
+                            }
                             if (sourceContext != null) {
                                 sourceContext.fatal(failure);
                             }

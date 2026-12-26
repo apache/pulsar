@@ -27,12 +27,14 @@ import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.api.schema.KeyValueSchema;
+import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.schema.AutoConsumeSchema;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
@@ -233,6 +235,10 @@ public class PulsarSink<T> implements Sink<T> {
             Runnable publish = () -> msg.sendAsync().thenAccept(messageId -> record.ack())
                     .exceptionally(getPublishErrorHandler(record, true));
             if (record.getSourceRecord() instanceof PulsarRecord<?> input) {
+                if (input.getPreviousRecord() != null && !input.getPreviousRecord().isDone()
+                        && msg instanceof TypedMessageBuilderImpl<?> builder) {
+                    builder.snapshotValue();
+                }
                 input.runAfterPrevious(publish);
             } else {
                 publish.run();
@@ -351,9 +357,13 @@ public class PulsarSink<T> implements Sink<T> {
             if (v5ProducerFactory != null) {
                 return v5ProducerFactory.createProducer(topicName, schemaToUse, producerName, properties);
             }
-            return producerBuilderFactory.createProducerBuilder(topicName, schemaToUse, producerName)
-                    .properties(properties)
-                    .create();
+            ProducerBuilder<T> builder = producerBuilderFactory.createProducerBuilder(topicName, schemaToUse,
+                    producerName);
+            if (pulsarSinkConfig.getProcessingGuarantees() == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
+                // Only one send per input partition can be outstanding, so a batch cannot fill.
+                builder.enableBatching(false);
+            }
+            return builder.properties(properties).create();
         } catch (PulsarClientException e) {
             throw new RuntimeException("Failed to create Producer for topic " + topicName
                     + " producerName " + producerName + " schema " + schemaToUse, e);
