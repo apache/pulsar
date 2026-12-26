@@ -412,6 +412,54 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
 
     @Test
+    public void testUpdatePartitionedTopicDoesNotCopyCompactionSubscription() throws Exception {
+        TopicName topic = TopicName.get(
+                newUniqueName("persistent://my-tenant/my-ns/update-partitioned-topic-compaction"));
+        String partition0 = topic.getPartition(0).toString();
+        String partition1 = topic.getPartition(1).toString();
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        pulsarClient.newConsumer(Schema.STRING).topic(topic.toString()).subscriptionName("sub-1")
+                .subscribe().close();
+
+        @Cleanup
+        Producer<String> producer0 = pulsarClient.newProducer(Schema.STRING).topic(partition0)
+                .enableBatching(false).create();
+        producer0.newMessage().key("k0").value("v0").send();
+
+        @Cleanup
+        Producer<String> producer1 = pulsarClient.newProducer(Schema.STRING).topic(partition1)
+                .enableBatching(false).create();
+        for (int i = 0; i < 5; i++) {
+            producer1.newMessage().key("old" + i).value("value" + i).send();
+        }
+
+        triggerCompactionAndWait(partition0);
+        assertThat(admin.topics().getSubscriptions(partition1)).doesNotContain(COMPACTION_SUBSCRIPTION);
+
+        admin.topics().updatePartitionedTopic(topic.toString(), 2);
+        List<String> subscriptionsAfterUpdate = admin.topics().getSubscriptions(partition1);
+
+        producer1.newMessage().key("new").value("new-value").send();
+        triggerCompactionAndWait(partition1);
+
+        List<String> keys = new ArrayList<>();
+        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(partition1)
+                .startMessageId(MessageId.earliest).readCompacted(true).create()) {
+            while (true) {
+                Message<String> message = reader.readNext(2, TimeUnit.SECONDS);
+                if (message == null) {
+                    break;
+                }
+                keys.add(message.getKey());
+            }
+        }
+        assertThat(keys).containsExactlyInAnyOrder("old0", "old1", "old2", "old3", "old4", "new");
+        assertThat(subscriptionsAfterUpdate)
+                .contains("sub-1")
+                .doesNotContain(COMPACTION_SUBSCRIPTION);
+    }
+
+    @Test
     public void testReadCompactedBeforeCompaction() throws Exception {
         String topic = "persistent://my-tenant/my-ns/read-compacted-before-compaction";
 
