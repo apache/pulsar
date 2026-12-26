@@ -1852,6 +1852,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         .map(PersistentSubscription::getName).toList();
                         return FutureUtil.failedFuture(
                                 new TopicBusyException("Topic has subscriptions did not catch up: " + backlogSubs));
+                    } else if (hasShadowReplicatorBacklog()) {
+                        return FutureUtil.failedFuture(new TopicBusyException(
+                                "Topic has shadow replicators did not catch up: " + shadowReplicators.keySet()));
                     } else if (!producers.isEmpty()) {
                         return FutureUtil.failedFuture(new TopicBusyException(
                                 "Topic has " + producers.size() + " connected producers"));
@@ -3882,6 +3885,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public boolean isActive(InactiveTopicDeleteMode deleteMode) {
+        if (hasConfiguredShadowTopics()) {
+            return true;
+        }
         switch (deleteMode) {
             case delete_when_no_subscriptions:
                 if (!subscriptions.isEmpty()) {
@@ -3889,13 +3895,27 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
                 break;
             case delete_when_subscriptions_caught_up:
-                if (hasBacklogs(false)) {
+                if (hasBacklogs(false) || hasShadowReplicatorBacklog()) {
                     return true;
                 }
                 break;
         }
         // no local producers
         return hasProducersActive() || hasActiveReplicators();
+    }
+
+    private boolean hasConfiguredShadowTopics() {
+        return brokerService.pulsar().getConfiguration().isEnableShadowTopics()
+                && CollectionUtils.isNotEmpty(shadowTopics);
+    }
+
+    private boolean hasShadowReplicatorBacklog() {
+        for (Replicator replicator : shadowReplicators.values()) {
+            if (replicator.hasBacklog()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasBacklogs(boolean getPreciseBacklog) {
