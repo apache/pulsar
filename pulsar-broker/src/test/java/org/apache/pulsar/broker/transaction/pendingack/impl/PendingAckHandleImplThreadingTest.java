@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -242,6 +243,126 @@ public class PendingAckHandleImplThreadingTest {
         pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
         assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
         verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    @DataProvider
+    public Object[][] individualAckOutcomes() {
+        return new Object[][]{{PendingAckOp.COMMIT}, {PendingAckOp.ABORT}};
+    }
+
+    @Test(dataProvider = "individualAckOutcomes")
+    public void testEndIndividualTxnWhileAnotherHoldsCumulativeAck(PendingAckOp op) throws Exception {
+        TxnID cumulative = new TxnID(1, 1);
+        TxnID individual = new TxnID(1, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.individualAcknowledgeMessage(individual, positions(5, 5)).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(cumulative, List.of(PositionFactory.create(5, 2)))
+                .get(10, TimeUnit.SECONDS);
+
+        if (op == PendingAckOp.COMMIT) {
+            when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+            handle.commitTxn(individual, Map.of(), 0).get(10, TimeUnit.SECONDS);
+            verify(subscription).acknowledgeMessageAsync(
+                    List.of(PositionFactory.create(5, 5)), AckType.Individual, Map.of());
+        } else {
+            when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+            handle.abortTxn(individual, null, 0).get(10, TimeUnit.SECONDS);
+            verify(store).appendAbortMark(individual, AckType.Individual);
+            verify(subscription).redeliverUnacknowledgedMessages(null, List.of(PositionFactory.create(5, 5)));
+        }
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+        assertThat(handle.getTransactionInPendingAckStats(cumulative).cumulativeAckPosition).isEqualTo("5:2");
+    }
+
+    @Test
+    public void testReplayCumulativeAbortForAnotherTransaction() throws Exception {
+        TxnID cumulative = new TxnID(1, 1);
+        TxnID individual = new TxnID(1, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(individual, positions(5, 5));
+            handle.handleCumulativeAckRecover(cumulative, PositionFactory.create(5, 2));
+            // Older brokers wrote a cumulative abort for the transaction with individual acks.
+            handle.handleAbort(individual, AckType.Cumulative);
+        }).get(10, TimeUnit.SECONDS);
+
+        assertThat(handle.getTransactionInPendingAckStats(cumulative).cumulativeAckPosition).isEqualTo("5:2");
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+    }
+
+    @Test
+    public void testReplayRejectedCumulativeAckAfterCursorAdvances() throws Exception {
+        TxnID committed = new TxnID(1, 1);
+        TxnID rejected = new TxnID(1, 2);
+        Position first = PositionFactory.create(5, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(first);
+        pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(rejected, positions(5, 6));
+            // The cursor now covers the first ack, so replay recovers the originally conflicting ack.
+            handle.handleCumulativeAckRecover(committed, first);
+            handle.handleCumulativeAckRecover(rejected, PositionFactory.create(5, 5));
+            handle.handleCommit(committed, AckType.Cumulative, Map.of());
+            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
+            handle.handleAbort(rejected, AckType.Individual);
+        }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+    }
+
+    @Test
+    public void testReplayRejectedCumulativeAckClearedByIndividualCommit() throws Exception {
+        TxnID rejected = new TxnID(1, 2);
+        pinnedExecutor.submit(() -> {
+            handle.handleCumulativeAckRecover(rejected, PositionFactory.create(5, 5));
+            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isEqualTo("5:5");
+            handle.handleCommit(rejected, AckType.Individual, Map.of());
+        }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
+    }
+
+    @Test
+    public void testAbortRejectedCumulativeAckWritesCumulativeMark() throws Exception {
+        TxnID holder = new TxnID(1, 1);
+        TxnID rejected = new TxnID(1, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.cumulativeAcknowledgeMessage(holder, List.of(PositionFactory.create(5, 2)))
+                .get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(rejected, null, 0).get(10, TimeUnit.SECONDS);
+        verify(store).appendAbortMark(rejected, AckType.Cumulative);
+        assertThat(handle.getTransactionInPendingAckStats(holder).cumulativeAckPosition).isEqualTo("5:2");
+    }
+
+    @Test
+    public void testAbortIndividualAckWritesIndividualThenCumulativeMark() throws Exception {
+        TxnID holder = new TxnID(1, 1);
+        TxnID aborted = new TxnID(1, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.cumulativeAcknowledgeMessage(holder, List.of(PositionFactory.create(5, 2)))
+                .get(10, TimeUnit.SECONDS);
+        handle.individualAcknowledgeMessage(aborted, positions(5, 5)).get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(aborted, null, 0).get(10, TimeUnit.SECONDS);
+        var inOrder = inOrder(store);
+        inOrder.verify(store).appendAbortMark(aborted, AckType.Individual);
+        inOrder.verify(store).appendAbortMark(aborted, AckType.Cumulative);
+        assertThat(handle.getTransactionInPendingAckStats(holder).cumulativeAckPosition).isEqualTo("5:2");
+    }
+
+    @Test
+    public void testAbortWithNothingPendingWritesCumulativeMark() throws Exception {
+        TxnID txn = new TxnID(1, 3);
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.abortTxn(txn, null, 0).get(10, TimeUnit.SECONDS);
+        verify(store).appendAbortMark(txn, AckType.Cumulative);
     }
 
     @DataProvider
