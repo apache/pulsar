@@ -1358,8 +1358,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             }
             allTopicPartitionsNumber.addAndGet(numPartitions);
 
+            // Never divide down to 0: a total smaller than the partition count still asks for the smallest possible
+            // queues, and the batch receives that read from the partitions are rejected for a queue size of 0.
             int receiverQueueSize = Math.min(conf.getReceiverQueueSize(),
-                conf.getMaxTotalReceiverQueueSizeAcrossPartitions() / numPartitions);
+                Math.max(1, conf.getMaxTotalReceiverQueueSizeAcrossPartitions() / numPartitions));
             ConsumerConfigurationData<T> configurationData = getInternalConsumerConfig(topicName);
             configurationData.setReceiverQueueSize(receiverQueueSize);
 

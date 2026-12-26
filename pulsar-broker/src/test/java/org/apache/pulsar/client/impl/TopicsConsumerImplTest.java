@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest.retryStrategically;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
@@ -78,6 +79,7 @@ import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @SuppressWarnings({ "unchecked", "rawtypes" })
@@ -1277,6 +1279,62 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
             Assert.assertEquals(consumer.getPartitionsOfTheTopicMap(), 10);
             Assert.assertEquals(consumer.allTopicPartitionsNumber.intValue(), 10);
         });
+    }
+
+    @DataProvider(name = "totalReceiverQueueSizeBelowPartitionCount")
+    public Object[][] totalReceiverQueueSizeBelowPartitionCount() {
+        return new Object[][] {{0, false}, {3, false}, {3, true}};
+    }
+
+    @Test(dataProvider = "totalReceiverQueueSizeBelowPartitionCount", timeOut = testTimeout)
+    public void testTotalReceiverQueueSizeBelowPartitionCount(int totalReceiverQueueSize, boolean enableBatching)
+            throws Exception {
+        final int partitions = 4;
+        final int messagesPerPartition = 5;
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, partitions);
+
+        @Cleanup
+        MultiTopicsConsumerImpl<String> consumer = (MultiTopicsConsumerImpl<String>) pulsarClient
+                .newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("my-sub")
+                .maxTotalReceiverQueueSizeAcrossPartitions(totalReceiverQueueSize)
+                .subscribe();
+        List<ConsumerImpl<String>> partitionConsumers = consumer.getConsumers();
+
+        List<String> sent = new ArrayList<>();
+        for (int partition = 0; partition < partitions; partition++) {
+            @Cleanup
+            Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(TopicName.get(topic).getPartition(partition).toString())
+                    .enableBatching(enableBatching)
+                    .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                    .create();
+            for (int i = 0; i < messagesPerPartition; i++) {
+                String value = partition + "-" + i;
+                producer.sendAsync(value);
+                sent.add(value);
+            }
+            producer.flush();
+        }
+
+        List<String> received = new ArrayList<>();
+        while (received.size() < sent.size()) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message after %s", received).isNotNull();
+            received.add(message.getValue());
+        }
+        assertThat(received).containsExactlyInAnyOrderElementsOf(sent);
+        assertThat(partitionConsumers).hasSize(partitions)
+                .allSatisfy(partitionConsumer ->
+                        assertThat(partitionConsumer.getCurrentReceiverQueueSize()).isEqualTo(1));
+
+        consumer.close();
+        // Only this exception ends the receive loop of a partition, any other one makes it retry
+        assertThat(partitionConsumers).allSatisfy(partitionConsumer ->
+                assertThatThrownBy(partitionConsumer::batchReceive)
+                        .isInstanceOf(PulsarClientException.AlreadyClosedException.class));
     }
 
     @Test
