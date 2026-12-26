@@ -690,6 +690,23 @@ public class CmdFunctionsTest {
     }
 
     @Test
+    public void testCreateFunctionWithInputSpecsRegexPattern() throws Exception {
+        assertFunctionInputSpecsRegexPattern("regexPattern");
+    }
+
+    @Test
+    public void testCreateFunctionWithInputSpecsIsRegexPatternAlias() throws Exception {
+        assertFunctionInputSpecsRegexPattern("isRegexPattern");
+    }
+
+    private void assertFunctionInputSpecsRegexPattern(String property) throws Exception {
+        FunctionConfig config = createFunctionWith(
+                "--inputs", INPUT_TOPIC_NAME,
+                "--input-specs", "{\"%s\": {\"%s\": true}}".formatted(INPUT_TOPIC_NAME, property));
+        assertTrue(config.getInputSpecs().get(INPUT_TOPIC_NAME).isRegexPattern());
+    }
+
+    @Test
     public void testCreateFunctionWithSerDe() throws Exception {
         String topicsPattern = "persistent://sample/ns1/input-.*";
         FunctionConfig config = createFunctionWith(

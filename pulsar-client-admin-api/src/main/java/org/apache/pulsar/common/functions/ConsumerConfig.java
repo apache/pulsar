@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.common.functions;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.gson.annotations.SerializedName;
 import java.util.HashMap;
 import java.util.Map;
 import lombok.AllArgsConstructor;
@@ -38,6 +41,9 @@ import lombok.NoArgsConstructor;
 public class ConsumerConfig {
     private String schemaType;
     private String serdeClassName;
+    @JsonProperty("regexPattern")
+    @JsonAlias("isRegexPattern")
+    @SerializedName(value = "regexPattern", alternate = {"isRegexPattern"})
     private boolean isRegexPattern;
     @Builder.Default
     private Map<String, String> schemaProperties = new HashMap<>();

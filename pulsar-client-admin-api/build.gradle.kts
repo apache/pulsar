@@ -25,6 +25,8 @@ dependencies {
     implementation(libs.slog)
     api(project(":pulsar-client-api"))
     api(libs.jackson.annotations)
+    // Gson reads @SerializedName on model classes; the annotation ships with Gson at runtime
+    compileOnly(libs.gson)
     // @Schema names for the OpenAPI specification generator; the annotations aren't needed at runtime
     compileOnly(libs.swagger.annotations)
 }
