@@ -37,13 +37,17 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Lists;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.ListTopicsOptions;
@@ -52,7 +56,10 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Schemas;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.LedgerInfo;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
@@ -91,6 +98,27 @@ public class TestCmdTopics {
         cmdTopics = spy(new CmdTopics(() -> pulsarAdmin));
         partitionedLookup = spy(cmdTopics.getPartitionedLookup());
         deleteCmd = spy(cmdTopics.getDeleteCmd());
+    }
+
+    @Test
+    public void testPrintMessagesContinuesAfterNullValue() {
+        var tombstone = new MessageImpl<>("topic", "1:2:0", Map.of(), new byte[0], Schema.BYTES,
+                new MessageMetadata().setNullValue(true));
+        var next = new MessageImpl<>("topic", "1:2:1", Map.of(), new byte[]{65}, Schema.BYTES, new MessageMetadata());
+        PrintStream original = System.out;
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (PrintStream output = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
+            System.setOut(output);
+            CmdTopics.printMessages(List.of(tombstone, next), false, null);
+        } finally {
+            System.setOut(original);
+            tombstone.release();
+            next.release();
+        }
+        String text = bytes.toString(StandardCharsets.UTF_8);
+        assertTrue(text.contains("Null value"));
+        assertTrue(text.indexOf("Batch Message ID: 1:2:1") > text.indexOf("Null value"));
+        assertTrue(text.contains("41"));
     }
 
     @Test
