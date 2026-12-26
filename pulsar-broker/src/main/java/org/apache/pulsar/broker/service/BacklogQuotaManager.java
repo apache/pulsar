@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import lombok.CustomLog;
 import lombok.Getter;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -183,6 +185,19 @@ public class BacklogQuotaManager {
                 break;
             }
 
+            if (PersistentTopic.isDedupCursorName(slowestConsumer.getName())) {
+                beforeBacklogQuotaCursorMutation(persistentTopic);
+                if (shouldStopEvictionOnTopicClose(persistentTopic)) {
+                    return previousSlowestConsumer != null;
+                }
+                if (!advanceDedupCursor(persistentTopic)) {
+                    break;
+                }
+                backlogSize = mLedger.getEstimatedBacklogSize();
+                previousSlowestConsumer = slowestConsumer;
+                continue;
+            }
+
             // Calculate number of messages to be skipped using the current backlog and the skip factor.
             long entriesInBacklog = slowestConsumer.getNumberOfEntriesInBacklog(false);
 
@@ -262,6 +277,19 @@ public class BacklogQuotaManager {
                     ManagedCursor slowestConsumer = mLedger.getSlowestConsumer();
                     if (slowestConsumer == null) {
                         break;
+                    }
+                    if (PersistentTopic.isDedupCursorName(slowestConsumer.getName())) {
+                        beforeBacklogQuotaCursorMutation(persistentTopic);
+                        if (shouldStopEvictionOnTopicClose(persistentTopic)) {
+                            return cursorAdvanced;
+                        }
+                        Position markDeleteBeforeSnapshot = slowestConsumer.getMarkDeletedPosition();
+                        if (!advanceDedupCursor(persistentTopic)
+                                || slowestConsumer.getMarkDeletedPosition().equals(markDeleteBeforeSnapshot)) {
+                            break;
+                        }
+                        cursorAdvanced = true;
+                        continue;
                     }
                     Position oldestPosition = slowestConsumer.getMarkDeletedPosition();
                     log.debug()
@@ -366,6 +394,34 @@ public class BacklogQuotaManager {
 
         // We may need to check other system cursors here : replicator, compaction
         return false;
+    }
+
+    /**
+     * Advances the deduplication cursor by storing a snapshot of the persisted sequence IDs at the last confirmed
+     * entry, ignoring the periodic snapshot interval. Moving the cursor without the snapshot would lose the sequence
+     * IDs that are only stored in the entries behind it.
+     *
+     * @param persistentTopic Persistent topic
+     * @return true if the deduplication cursor was advanced
+     */
+    private boolean advanceDedupCursor(PersistentTopic persistentTopic) {
+        try {
+            return persistentTopic.getMessageDeduplication().takeSnapshotForCursorAdvance()
+                    .get(30, SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error()
+                    .attr("topic", persistentTopic.getName())
+                    .exception(e)
+                    .log("Interrupted while taking a deduplication snapshot for backlog eviction");
+            return false;
+        } catch (ExecutionException | TimeoutException e) {
+            log.error()
+                    .attr("topic", persistentTopic.getName())
+                    .exception(e)
+                    .log("Error taking a deduplication snapshot for backlog eviction");
+            return false;
+        }
     }
 
     /**

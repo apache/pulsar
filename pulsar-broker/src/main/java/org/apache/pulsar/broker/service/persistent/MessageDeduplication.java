@@ -148,8 +148,8 @@ public class MessageDeduplication {
 
     private final String replicatorPrefix;
 
-
-    private final AtomicBoolean snapshotTaking = new AtomicBoolean(false);
+    private final Object snapshotLock = new Object();
+    private CompletableFuture<Void> currentSnapshot;
 
     public MessageDeduplication(PulsarService pulsar, PersistentTopic topic, ManagedLedger managedLedger) {
         this.pulsar = pulsar;
@@ -640,40 +640,99 @@ public class MessageDeduplication {
 
     private CompletableFuture<Void> takeSnapshot(Position position) {
         log.debug("Taking snapshot of sequence ids map");
-
-        if (!snapshotTaking.compareAndSet(false, true)) {
+        CompletableFuture<Void> future = startSnapshot(position);
+        if (future == null) {
             log.warn()
                     .attr("position", position)
                     .log("There is a pending snapshot when taking snapshot for");
             return CompletableFuture.completedFuture(null);
+        }
+        return future;
+    }
+
+    private CompletableFuture<Void> startSnapshot(Position position) {
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        synchronized (snapshotLock) {
+            if (currentSnapshot != null) {
+                return null;
+            }
+            currentSnapshot = completion;
         }
 
         Map<String, Long> snapshot = snapshotPersistedSequenceIds();
 
         final var cursor = managedCursor;
         if (cursor == null) {
-            snapshotTaking.set(false);
             log.warn()
                     .attr("position", position)
                     .log("Cursor is null when taking snapshot for");
-            return CompletableFuture.completedFuture(null);
+            finishSnapshot(completion, null);
+            return completion;
         }
-        final var future = markDelete(cursor, position, snapshot).thenRun(() -> {
-            log.debug()
-                    .attr("position", position)
-                    .log("Stored new deduplication snapshot at");
-            lastSnapshotTimestamp = System.currentTimeMillis();
-            snapshotTaking.set(false);
+        markDelete(cursor, position, snapshot).whenComplete((__, e) -> {
+            if (e != null) {
+                log.warn()
+                        .attr("position", position)
+                        .exception(e)
+                        .log("Failed to store new deduplication snapshot at");
+            } else {
+                log.debug()
+                        .attr("position", position)
+                        .log("Stored new deduplication snapshot at");
+                lastSnapshotTimestamp = System.currentTimeMillis();
+            }
+            finishSnapshot(completion, e);
         });
-        future.exceptionally(e -> {
-            log.warn()
-                    .attr("position", position)
-                    .exception(e)
-                    .log("Failed to store new deduplication snapshot at");
-            snapshotTaking.set(false);
-            return null;
-        });
-        return future;
+        return completion;
+    }
+
+    private void finishSnapshot(CompletableFuture<Void> completion, Throwable error) {
+        synchronized (snapshotLock) {
+            currentSnapshot = null;
+        }
+        if (error == null) {
+            completion.complete(null);
+        } else {
+            completion.completeExceptionally(error);
+        }
+    }
+
+    /**
+     * Stores a snapshot of the persisted sequence IDs at the last confirmed entry, ignoring the periodic snapshot
+     * interval, so that the deduplication cursor can be advanced without losing its state. If a snapshot is already
+     * in progress, waits for it before storing this one, because it may not cover the current last confirmed entry.
+     *
+     * @return a future completed with {@code true} when the snapshot was stored or the cursor already covers the last
+     *         confirmed entry, or {@code false} if deduplication is disabled, a non-marker write is still pending, or
+     *         the snapshot could not be stored
+     */
+    public CompletableFuture<Boolean> takeSnapshotForCursorAdvance() {
+        if (!isEnabled() || topic.getPendingNonMarkerWriteOps().get() > 0) {
+            return CompletableFuture.completedFuture(false);
+        }
+        Position position = managedLedger.getLastConfirmedEntry();
+        ManagedCursor cursor = managedCursor;
+        if (position == null || cursor == null) {
+            return CompletableFuture.completedFuture(false);
+        }
+        Position markDeletedPosition = cursor.getMarkDeletedPosition();
+        if (markDeletedPosition != null && position.compareTo(markDeletedPosition) <= 0) {
+            return CompletableFuture.completedFuture(true);
+        }
+        CompletableFuture<Void> future = startSnapshot(position);
+        if (future == null) {
+            CompletableFuture<Void> active;
+            synchronized (snapshotLock) {
+                active = currentSnapshot;
+            }
+            if (active == null) {
+                return CompletableFuture.completedFuture(null)
+                        .thenCompose(__ -> takeSnapshotForCursorAdvance());
+            }
+            return active.handle((__, e) -> null)
+                    .thenCompose(__ -> takeSnapshotForCursorAdvance());
+        }
+        return future.handle((__, e) -> e == null);
     }
 
     /**

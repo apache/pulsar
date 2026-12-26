@@ -5778,7 +5778,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public CompletableFuture<Void> truncate() {
-        return ledger.asyncTruncate();
+        if (!messageDeduplication.isEnabled()) {
+            return ledger.asyncTruncate();
+        }
+        return messageDeduplication.takeSnapshotForCursorAdvance().thenCompose(snapshotStored -> {
+            if (!snapshotStored) {
+                return FutureUtil.failedFuture(new TopicBusyException(
+                        "Cannot truncate the topic without storing the deduplication snapshot"));
+            }
+            return ledger.asyncTruncate();
+        });
     }
 
     public long getDelayedDeliveryTickTimeMillis() {
