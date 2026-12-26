@@ -18,8 +18,18 @@
  */
 package org.apache.pulsar.client.cli;
 
+import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -27,6 +37,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.BrokerTestBase;
+import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.pulsar.websocket.WebSocketService;
+import org.apache.pulsar.websocket.service.ProxyServer;
+import org.apache.pulsar.websocket.service.WebSocketProxyConfiguration;
+import org.apache.pulsar.websocket.service.WebSocketServiceStarter;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -35,16 +53,35 @@ import org.testng.annotations.Test;
 
 public class PulsarClientToolWsTest extends BrokerTestBase {
 
-    // The tests share a broker: each one uses a topic of its own
+    private ProxyServer proxyServer;
+    private WebSocketService service;
+
+    // The tests share a broker and a WebSocket proxy: each one uses a topic of its own
     @BeforeClass
     @Override
     protected void setup() throws Exception {
         super.baseSetup();
+
+        WebSocketProxyConfiguration config = new WebSocketProxyConfiguration();
+        config.setWebServicePort(Optional.of(0));
+        config.setClusterName("test");
+        config.setConfigurationMetadataStoreUrl(GLOBAL_DUMMY_VALUE);
+        service = spyWithClassAndConstructorArgs(WebSocketService.class, config);
+        doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeperGlobal))).when(service)
+                .createConfigMetadataStore(anyString(), anyInt(), anyBoolean());
+        proxyServer = new ProxyServer(config);
+        WebSocketServiceStarter.start(proxyServer, service);
     }
 
     @AfterClass(alwaysRun = true)
     @Override
     protected void cleanup() throws Exception {
+        if (service != null) {
+            service.close();
+        }
+        if (proxyServer != null) {
+            proxyServer.stop();
+        }
         super.internalCleanup();
     }
 
@@ -191,5 +228,101 @@ public class PulsarClientToolWsTest extends BrokerTestBase {
                 .ignoreExceptions().untilAsserted(() -> {
             Assert.assertEquals(admin.topics().getSubscriptions(topicName).size(), 0);
         });
+    }
+
+    private Properties webSocketProperties() {
+        Properties properties = new Properties();
+        properties.setProperty("serviceUrl",
+                "ws://localhost:" + proxyServer.getListenPortHTTP().get() + "/");
+        properties.setProperty("useTls", "false");
+        return properties;
+    }
+
+    private static String runCapturingStdout(Properties properties, String... args) {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrintStream originalOut = System.out;
+        System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
+        try {
+            Assert.assertEquals(new PulsarClientTool(properties).run(args), 0);
+        } finally {
+            System.setOut(originalOut);
+        }
+        return output.toString(StandardCharsets.UTF_8);
+    }
+
+    @Test(timeOut = 30000)
+    public void testWebSocketConsumeNumMessagesDoesNotConsumeExtraBacklog() throws Exception {
+        final String topicName = "persistent://my-property/my-ns/ws-consume-n-" + UUID.randomUUID();
+        final String subscription = "my-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+
+        final int numberOfMessages = 100;
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < numberOfMessages; i++) {
+            producer.send("message-" + i);
+        }
+
+        String output = runCapturingStdout(webSocketProperties(),
+                "consume", "-s", subscription, "-n", "1", topicName);
+        Assert.assertTrue(output.contains("message-0") || output.contains(
+                Base64.getEncoder().encodeToString("message-0".getBytes(StandardCharsets.UTF_8))), output);
+
+        Awaitility.await().untilAsserted(() -> Assert.assertEquals(
+                admin.topics().getStats(topicName).getSubscriptions().get(subscription).getMsgBacklog(),
+                numberOfMessages - 1));
+    }
+
+    @Test(timeOut = 30000)
+    public void testWebSocketConsumeRateAndNumMessagesBoundBacklog() throws Exception {
+        final String topicName = "persistent://my-property/my-ns/ws-consume-r-" + UUID.randomUUID();
+        final String subscription = "my-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+
+        final int numberOfMessages = 100;
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < numberOfMessages; i++) {
+            producer.send("message-" + i);
+        }
+
+        runCapturingStdout(webSocketProperties(),
+                "consume", "-s", subscription, "-n", "2", "-r", "2", topicName);
+
+        Awaitility.await().untilAsserted(() -> Assert.assertEquals(
+                admin.topics().getStats(topicName).getSubscriptions().get(subscription).getMsgBacklog(),
+                numberOfMessages - 2));
+    }
+
+    @Test(timeOut = 30000)
+    public void testWebSocketReaderReadsOnlyRequestedMessages() throws Exception {
+        final String topicName = "persistent://my-property/my-ns/ws-read-n-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < 5; i++) {
+            producer.send("ws-read-" + i);
+        }
+
+        String output = runCapturingStdout(webSocketProperties(),
+                "read", "-m", "earliest", "-n", "2", topicName);
+        for (int i = 0; i < 2; i++) {
+            String encoded = Base64.getEncoder().encodeToString(("ws-read-" + i).getBytes(StandardCharsets.UTF_8));
+            Assert.assertTrue(output.contains(encoded), output);
+        }
+        String third = Base64.getEncoder().encodeToString("ws-read-2".getBytes(StandardCharsets.UTF_8));
+        Assert.assertFalse(output.contains(third), output);
     }
 }
