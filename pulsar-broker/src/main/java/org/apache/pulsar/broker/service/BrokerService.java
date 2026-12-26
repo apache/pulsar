@@ -3535,9 +3535,12 @@ public class BrokerService implements Closeable {
         return FutureUtil.supplySafely(() -> {
             // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
-                getBacklogQuotaManager().handleExceededBacklogQuota(topic,
+                var quotaManager = getBacklogQuotaManager();
+                quotaManager.handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return topic.updateOldPositionInfo();
+                if (!quotaManager.shouldCheckAgeAfterSizeEviction(topic)) {
+                    return topic.updateOldPositionInfo();
+                }
             }
             var timeQuotaExceeded = topic.updateOldPositionInfo()
                     .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));

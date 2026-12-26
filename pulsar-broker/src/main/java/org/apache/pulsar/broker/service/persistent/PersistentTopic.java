@@ -2831,11 +2831,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return compactionThreshold != null && compactionThreshold > 0;
     }
 
+    private boolean canStartAutomaticCompaction() {
+        return isCompactionEnabled() && currentCompaction.isDone();
+    }
+
+    public void checkCompactionForBacklogQuota() {
+        if (canStartAutomaticCompaction()) {
+            triggerCompactionWithCheckHasMoreMessages();
+        }
+    }
+
     public void checkCompaction() {
         TopicName name = TopicName.get(topic);
         try {
             long compactionThreshold = topicPolicies.getCompactionThreshold().get();
-            if (isCompactionEnabled() && currentCompaction.isDone()) {
+            if (canStartAutomaticCompaction()) {
 
                 long backlogEstimate = 0;
 
