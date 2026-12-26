@@ -500,7 +500,8 @@ public class Namespaces extends NamespacesBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Operation successful"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
-            @ApiResponse(responseCode = "404", description = "Tenant or namespace doesn't exist") })
+            @ApiResponse(responseCode = "404",
+                    description = "Tenant or namespace doesn't exist, or the subscription has no permissions") })
     public void revokePermissionOnSubscription(@Suspended AsyncResponse asyncResponse,
                                                @PathParam("tenant") String tenant,
             @PathParam("namespace") String namespace, @PathParam("subscription") String subscription,
