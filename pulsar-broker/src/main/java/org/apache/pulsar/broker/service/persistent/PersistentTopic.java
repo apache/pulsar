@@ -817,17 +817,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         if (!isMarkerMessage) {
             pendingNonMarkerWriteOps.decrementAndGet();
         }
-        if (pending == 0 && isFenced && !isClosingOrDeleting) {
-            synchronized (this) {
-                if (isFenced && !isClosingOrDeleting) {
-                    messageDeduplication.resetHighestSequenceIdPushed();
-                    log.info("Un-fencing topic...");
-                    // signal to managed ledger that we are ready to resume by creating a new ledger
-                    ledger.readyToCreateNewLedger();
+        if (pending == 0 && !isClosingOrDeleting) {
+            if (isFenced) {
+                synchronized (this) {
+                    if (isFenced && !isClosingOrDeleting) {
+                        messageDeduplication.resetHighestSequenceIdPushed();
+                        log.info("Un-fencing topic...");
+                        // signal to managed ledger that we are ready to resume by creating a new ledger
+                        ledger.readyToCreateNewLedger();
 
-                    unfence();
+                        unfence();
+                    }
                 }
-
+            } else {
+                // A failed transaction marker does not fence the topic, so its deferred recovery may end here.
+                ledger.readyToCreateNewLedger();
             }
         }
     }
