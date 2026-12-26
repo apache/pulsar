@@ -417,23 +417,24 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenCompose(__ -> validateTopicOwnershipAsync(topicName, authoritative))
            .thenCompose(__ -> validateNamespaceOperationAsync(topicName.getNamespaceObject(),
                    NamespaceOperation.CREATE_TOPIC))
-           .thenCompose(__ -> getPartitionedTopicMetadataAsync(topicName, false, false))
-           .thenAccept(partitionMetadata -> {
-               if (partitionMetadata.partitions > 0) {
-                   log.warn()
-                           .attr("exists", topicName)
-                           .log("Partitioned topic with the same name already exists");
-                   throw new RestException(Status.CONFLICT, "This topic already exists");
-               }
-           })
-           .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(topicName.toString()))
-           .thenCompose(existedTopic -> {
-               if (existedTopic.isPresent()) {
-                   log.warn().attr("topic", topicName).log("Topic already exists");
-                   throw new RestException(Status.CONFLICT, "This topic already exists");
-               }
-               return pulsar().getBrokerService().getTopic(topicName.toString(), true, properties);
-           })
+           .thenCompose(__ -> runWithScalableTopicCreationLock(topicName, () ->
+                   getPartitionedTopicMetadataAsync(topicName, false, false)
+                           .thenAccept(partitionMetadata -> {
+                               if (partitionMetadata.partitions > 0) {
+                                   log.warn()
+                                           .attr("exists", topicName)
+                                           .log("Partitioned topic with the same name already exists");
+                                   throw new RestException(Status.CONFLICT, "This topic already exists");
+                               }
+                           })
+                           .thenCompose(___ -> pulsar().getBrokerService().getTopicIfExists(topicName.toString()))
+                           .thenCompose(existedTopic -> {
+                               if (existedTopic.isPresent()) {
+                                   log.warn().attr("topic", topicName).log("Topic already exists");
+                                   throw new RestException(Status.CONFLICT, "This topic already exists");
+                               }
+                               return pulsar().getBrokerService().getTopic(topicName.toString(), true, properties);
+                           })))
            .thenAccept(__ -> log.info()
                    .attr("topic", topicName)
                    .log("Successfully created non-partitioned topic"));
