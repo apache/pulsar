@@ -137,7 +137,7 @@ public class RuntimeUtilsTest {
 
         List<String> commands = RuntimeUtils.getGoInstanceCmd(instanceConfig, authConfig, "config",
                 "pulsar://localhost:6650", "bk://localhost:4181",
-                "http://localhost:8080", k8sRuntime);
+                "http://localhost:8080", 30L, k8sRuntime);
         if (k8sRuntime) {
             goInstanceConfig = new ObjectMapper().readValue(commands.get(2).replaceAll("^\'|\'$", ""), HashMap.class);
         } else {
@@ -179,7 +179,7 @@ public class RuntimeUtilsTest {
         Assert.assertEquals(goInstanceConfig.get("timeoutMs"), 500);
         Assert.assertEquals(goInstanceConfig.get("subscriptionName"), "go-func-sub");
         Assert.assertEquals(goInstanceConfig.get("name"), "go-func");
-        Assert.assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), 0);
+        Assert.assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), 30);
         Assert.assertEquals(goInstanceConfig.get("deadLetterTopic"), "go-func-deadletter");
         Assert.assertEquals(goInstanceConfig.get("userConfig"), userConfig.toString());
         Assert.assertEquals(goInstanceConfig.get("metricsPort"), 60000);
