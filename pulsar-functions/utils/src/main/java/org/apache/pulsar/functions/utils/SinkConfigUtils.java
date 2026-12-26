@@ -651,10 +651,8 @@ public class SinkConfigUtils {
         }
 
         if (newConfig.getInputs() != null) {
-            newConfig.getInputs().forEach((topicName -> {
-                newConfig.getInputSpecs().putIfAbsent(topicName,
-                        ConsumerConfig.builder().isRegexPattern(false).build());
-            }));
+            newConfig.getInputs().forEach(topic -> newConfig.getInputSpecs().computeIfAbsent(topic,
+                    key -> literalInputSpec(null, mergedConfig, key)));
         }
         String pattern = newConfig.getTopicsPattern();
         if (!isEmpty(pattern)) {
@@ -712,7 +710,10 @@ public class SinkConfigUtils {
         if (newConfig.getParallelism() != null) {
             mergedConfig.setParallelism(newConfig.getParallelism());
         }
-        if (newConfig.getRetainOrdering() != null && !newConfig.getRetainOrdering()
+        // An effectively-once sink always uses a failover subscription, whatever retainOrdering is set to, and
+        // convertFromDetails always reports true for it. Another value changes nothing, so keep the existing one.
+        if (existingConfig.getProcessingGuarantees() != FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE
+                && newConfig.getRetainOrdering() != null && !newConfig.getRetainOrdering()
                 .equals(existingConfig.getRetainOrdering())) {
             throw new IllegalArgumentException("Retain Ordering cannot be altered");
         }
