@@ -434,8 +434,12 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                 });
             }
 
+            String newBuiltin = getFunctionCodeBuiltin(functionDetails, componentType);
+            boolean builtinChanged = isNotBlank(newBuiltin)
+                    && !newBuiltin.equals(getFunctionCodeBuiltin(
+                            existingComponent.getFunctionDetails(), componentType));
             PackageLocationMetaData packageLocationMetaData;
-            if (hasNewPackage) {
+            if (hasNewPackage || builtinChanged) {
                 FunctionMetaData metaData = FunctionMetaDataUtils.incrMetadataVersion(functionMetaDataObj,
                         functionMetaDataObj);
                 try {

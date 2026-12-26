@@ -373,6 +373,65 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(url);
     }
 
+    @DataProvider
+    public Object[][] existingFunctionPackagePaths() {
+        return new Object[][] {
+                {TENANT + "/" + NAMESPACE + "/" + FUNCTION + "/old.nar"},
+                {getPulsarApiExamplesJar().toURI().toString()}
+        };
+    }
+
+    @Test(dataProvider = "existingFunctionPackagePaths")
+    public void testUpdateFunctionToBuiltinRecomputesPackageLocation(String existingPackagePath) throws IOException {
+        registerBuiltinFunction("exclamation", getPulsarApiExamplesNar());
+
+        FunctionMetaData existing = new FunctionMetaData();
+        existing.setFunctionDetails().copyFrom(createDefaultFunctionDetails());
+        existing.setPackageLocation().setPackagePath(existingPackagePath);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(FUNCTION))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(FUNCTION))).thenReturn(existing);
+
+        FunctionConfig update = new FunctionConfig();
+        update.setJar("builtin://exclamation");
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertThat(metadata.getValue().getFunctionDetails().getBuiltin()).isEqualTo("exclamation");
+        assertThat(metadata.getValue().getPackageLocation().getPackagePath()).isEqualTo("builtin://exclamation");
+    }
+
+    @DataProvider
+    public Object[][] functionRuntimeManagers() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "functionRuntimeManagers")
+    public void testUpdateBuiltinFunctionToAnotherBuiltinRecomputesPackageLocation(boolean externallyManaged)
+            throws IOException {
+        registerBuiltinFunction("exclamation", getPulsarApiExamplesNar());
+        registerBuiltinFunction("other", getPulsarApiExamplesNar());
+        mockedWorkerService.getWorkerConfig().setUploadBuiltinSinksSources(false);
+        when(mockedRuntimeFactory.externallyManaged()).thenReturn(externallyManaged);
+
+        FunctionConfig registration = createDefaultFunctionConfig();
+        registration.setJar("builtin://exclamation");
+        FunctionMetaData existing = new FunctionMetaData();
+        existing.setFunctionDetails().copyFrom(FunctionConfigUtils.convert(registration));
+        existing.setPackageLocation().setPackagePath("builtin://exclamation");
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(FUNCTION))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(FUNCTION))).thenReturn(existing);
+
+        FunctionConfig update = new FunctionConfig();
+        update.setJar("builtin://other");
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertThat(metadata.getValue().getFunctionDetails().getBuiltin()).isEqualTo("other");
+        assertThat(metadata.getValue().getPackageLocation().getPackagePath()).isEqualTo("builtin://other");
+    }
+
     private FunctionMetaData updateBuiltinFunction(FunctionConfig update, InputStream upload, String packageUrl) {
         registerBuiltinFunction("exclamation", getPulsarApiExamplesNar());
         FunctionConfig registration = createDefaultFunctionConfig();

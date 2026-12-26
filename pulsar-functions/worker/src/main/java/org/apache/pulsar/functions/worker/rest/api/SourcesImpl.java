@@ -413,8 +413,12 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
                 });
             }
 
+            String newBuiltin = getFunctionCodeBuiltin(functionDetails, componentType);
+            boolean builtinChanged = isNotBlank(newBuiltin)
+                    && !newBuiltin.equals(getFunctionCodeBuiltin(
+                            existingComponent.getFunctionDetails(), componentType));
             PackageLocationMetaData packageLocationMetaData;
-            if (isNotBlank(sourcePkgUrl) || uploadedInputStream != null) {
+            if (isNotBlank(sourcePkgUrl) || uploadedInputStream != null || builtinChanged) {
                 FunctionMetaData metaData = FunctionMetaDataUtils.incrMetadataVersion(functionMetaDataObj,
                         functionMetaDataObj);
                 try {
