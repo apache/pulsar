@@ -2658,11 +2658,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private CompletableFuture<Void> checkShadowReplication() {
+        final var configuredShadowTopics = CollectionUtils.emptyIfNull(shadowTopics);
         if (!brokerService.pulsar().getConfiguration().isEnableShadowTopics()
-                || CollectionUtils.isEmpty(shadowTopics)) {
+                || (configuredShadowTopics.isEmpty() && shadowReplicators.isEmpty())) {
             return CompletableFuture.completedFuture(null);
         }
-        List<String> configuredShadowTopics = shadowTopics;
         int newMessageTTLInSeconds = topicPolicies.getMessageTTLInSeconds().get();
 
         log.debug()
@@ -3684,7 +3684,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         CompletableFuture<PersistentTopicInternalStats> statFuture = new CompletableFuture<>();
 
         ledger.getManagedLedgerInternalStats(includeLedgerMetadata)
-            .thenCombine(getCompactedTopicContextAsync(), (ledgerInternalStats, compactedTopicContext) -> {
+            .thenCombine(getCompactedTopicContextAsync().exceptionally(ex -> {
+                log.warn().exception(ex).log("Skipping unavailable compacted ledger in internal stats");
+                return null;
+            }), (ledgerInternalStats, compactedTopicContext) -> {
                 PersistentTopicInternalStats stats = new PersistentTopicInternalStats();
                 stats.replicators = new TreeMap<>();
                 forEachConfiguredReplicationTarget(cluster -> stats.replicators.put(cluster, null));
@@ -5446,6 +5449,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private synchronized void checkReplicatedSubscriptionControllerState(boolean shouldBeEnabled) {
+        if (shadowSourceTopic != null) {
+            // A shadow ledger only accepts entries with a source position. Local snapshot markers have none.
+            return;
+        }
         if (shouldBeEnabled && TopicName.get(topic).isSegment()) {
             // The segment DAG of a scalable topic is independent per cluster, so no remote cluster can answer a
             // snapshot request for a segment. Replicated subscriptions of scalable topics need a mechanism of their
@@ -5477,6 +5484,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     void receivedReplicatedSubscriptionMarker(Position position, int markerType, ByteBuf payload) {
+        if (shadowSourceTopic != null) {
+            // Markers read from the shared ledger belong to the source topic.
+            return;
+        }
         ReplicatedSubscriptionsController ctrl = replicatedSubscriptionsController.orElse(null);
         if (ctrl == null) {
             // Force to start the replication controller
@@ -5815,7 +5826,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // The component "EntryFilters" is update in the method "updateTopicPolicy(data)".
         //   see more detail: https://github.com/apache/pulsar/pull/19364.
         updateTopicPolicy(policies);
-        shadowTopics = policies.getShadowTopics();
+        if (!policies.isGlobalPolicies()) {
+            shadowTopics = policies.getShadowTopics();
+        }
         checkReplicatedSubscriptionControllerState();
 
         // Apply policies for components(not contains the specified policies which only defined in namespace policies).
@@ -5846,7 +5859,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private boolean checkMaxSubscriptionsPerTopicExceed(String subscriptionName) {
-        if (isSystemTopic()) {
+        if (isSystemTopic() || isCompactionSubscription(subscriptionName)) {
             return false;
         }
         //Existing subscriptions are not affected
@@ -5857,7 +5870,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         Integer maxSubsPerTopic  = topicPolicies.getMaxSubscriptionsPerTopic().get();
 
         if (maxSubsPerTopic != null && maxSubsPerTopic > 0) {
-            return subscriptions != null && subscriptions.size() >= maxSubsPerTopic;
+            int compactionSubscriptionCount = subscriptions.containsKey(COMPACTION_SUBSCRIPTION) ? 1 : 0;
+            return subscriptions.size() - compactionSubscriptionCount >= maxSubsPerTopic;
         }
 
         return false;

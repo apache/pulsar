@@ -18,8 +18,10 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -116,6 +118,35 @@ public class ProducerCloseTest extends SharedPulsarBaseTest {
         producer.getClientCnx().handleSuccess(commandSuccess);
         Thread.sleep(3000);
         Assert.assertEquals(completableFuture.isDone(), true);
+    }
+
+    @Test
+    public void testCloseTimeoutFailsPendingSends() throws Exception {
+        try (PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder().serviceUrl(getBrokerServiceUrl())
+                .operationTimeout(2, TimeUnit.SECONDS).build();
+             ProducerImpl<byte[]> producer = (ProducerImpl<byte[]>) client.newProducer().topic(newTopicName())
+                     .enableBatching(false).sendTimeout(3, TimeUnit.SECONDS).create()) {
+            // Withhold both send receipts and the close response without disconnecting.
+            ClientCnx cnx = producer.getClientCnx();
+            var channel = cnx.channel();
+            channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
+            List<CompletableFuture<MessageId>> sends = List.of(producer.sendAsync(new byte[1]),
+                    producer.sendAsync(new byte[1]));
+            assertThat(producer.getPendingQueueSize()).isEqualTo(2);
+            assertThat(client.getMemoryLimitController().currentUsage()).isPositive();
+
+            assertThat(producer.closeAsync()).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.TimeoutException.class);
+            assertThat(cnx.channel().isActive()).isTrue();
+            assertThat(sends).allSatisfy(send -> assertThat(send).failsWithin(Duration.ZERO)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class));
+            assertThat(producer.getState()).isEqualTo(HandlerState.State.Closed);
+            assertThat(client.producersCount()).isZero();
+            assertThat(client.getMemoryLimitController().currentUsage()).isZero();
+            producer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test(timeOut = 10_000)

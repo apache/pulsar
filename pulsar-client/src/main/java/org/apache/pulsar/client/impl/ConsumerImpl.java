@@ -150,6 +150,7 @@ import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.LongArrayAckSets;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.common.util.collections.ConcurrentBitSet;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -620,12 +621,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public int minReceiverQueueSize() {
-        int size = Math.min(INITIAL_RECEIVER_QUEUE_SIZE, maxReceiverQueueSize);
+        int size = INITIAL_RECEIVER_QUEUE_SIZE;
         if (batchReceivePolicy.getMaxNumMessages() > 0) {
             // consumerImpl may store (half-1) permits locally.
             size = Math.max(size, 2 * batchReceivePolicy.getMaxNumMessages() - 2);
         }
-        return size;
+        return Math.min(size, maxReceiverQueueSize);
     }
 
     @Override
@@ -722,6 +723,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 expectMoreIncomingMessages();
                 OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
                 pendingBatchReceives.add(opBatchReceive);
+                flushBatchReceivePermits();
                 triggerBatchReceiveTimeoutTask();
                 cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
             }
@@ -1872,10 +1874,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         DecryptResult decryptResult = decryptPayloadIfNeeded(messageId, redeliveryCount, msgMetadata, headersAndPayload,
-                cnx);
+                cnx, ackSet);
 
         if (decryptResult.shouldDiscard()) {
-            // Message was discarded or CryptoKeyReader isn't implemented
+            // DISCARD already returns permits in discardMessage. FAIL leaves the message unacknowledged.
+            if (conf.getCryptoFailureAction() == ConsumerCryptoFailureAction.FAIL) {
+                increaseAvailablePermits(cnx, ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages);
+            }
             return;
         }
 
@@ -1973,12 +1978,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             }
 
-            // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
-                // We need to discard entries that were prior to startMessageId
-                log.debug().attr("startMessageId", startMessageId)
-                        .log("Ignoring message from before the startMessageId");
-
+            final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
+            if (isEntryBeforeStart(msgId)) {
                 uncompressedPayload.release();
                 // This message is dropped instead of being delivered to the application, so its
                 // outstanding flow-control permit is never returned via messageProcessed(). Refund
@@ -1986,7 +1987,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // permit per message, minus the batch indexes it reports as already acked via ackSet (set
                 // bits are the still-unacked indexes). An undecryptable batch can also reach this block;
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
-                final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
                 increaseAvailablePermits(cnx, chargedPermits);
                 return;
             }
@@ -2015,10 +2015,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         message.release();
                         // The message is skipped due to reaching the max redelivery count,
                         // so we need to increase the available permits
-                        increaseAvailablePermits(cnx);
+                        increaseAvailablePermits(cnx, chargedPermits);
                         return;
                     }
                 }
+            }
+            if (chargedPermits > 1) {
+                // An undecryptable batch is delivered as one message, so normal processing returns one permit.
+                increaseAvailablePermits(cnx, chargedPermits - 1);
             }
             executeNotifyCallback(message);
         } else {
@@ -2444,6 +2448,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Whether an entry that is delivered as a single message has to be discarded because it is prior to
+     * {@link #startMessageId}.
+     */
+    boolean isEntryBeforeStart(MessageIdImpl messageId) {
+        // If the topic is non-persistent, we should not ignore any messages.
+        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
+            log.debug().attr("startMessageId", startMessageId)
+                    .log("Ignoring message from before the startMessageId");
+            return true;
+        }
+        return false;
+    }
+
     private boolean isPriorEntryIndex(long idx) {
         return resetIncludeHead ? idx < startMessageId.getEntryId() : idx <= startMessageId.getEntryId();
     }
@@ -2467,7 +2485,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     protected synchronized void messageProcessed(Message<?> msg) {
         ClientCnx currentCnx = cnx();
         ClientCnx msgCnx = ((MessageImpl<?>) msg).getCnx();
-        lastDequeuedMessageId = msg.getMessageId();
+        int encryptedBatchSize = msg.getEncryptionCtx().filter(EncryptionContext::isEncrypted)
+                .flatMap(EncryptionContext::getBatchSize).orElse(0);
+        if (encryptedBatchSize > 1) {
+            // An undecryptable batch is delivered as one message, covering the last index reported by the broker.
+            MessageIdAdv id = (MessageIdAdv) msg.getMessageId();
+            lastDequeuedMessageId = new BatchMessageIdImpl(id.getLedgerId(), id.getEntryId(),
+                    id.getPartitionIndex(), encryptedBatchSize - 1);
+        } else {
+            lastDequeuedMessageId = msg.getMessageId();
+        }
 
         messagesPrefetchedGauge.decrement();
         messagesReceivedCounter.increment();
@@ -2542,9 +2569,32 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
     }
 
+    @Override
+    protected void completePendingBatchReceive(CompletableFuture<Messages<T>> future, Messages<T> messages) {
+        flushBatchReceivePermits();
+        super.completePendingBatchReceive(future, messages);
+    }
+
+    private void flushBatchReceivePermits() {
+        if (batchReceiveNeedsPermits(getAvailablePermits())) {
+            synchronized (this) {
+                if (isConnected()) {
+                    flushAvailablePermitsToBroker(cnx());
+                }
+            }
+        }
+    }
+
+    private boolean batchReceiveNeedsPermits(int available) {
+        // A capped queue may not fit a full batch while we hold back permits below the usual threshold.
+        return available > 0 && conf.isAutoScaledReceiverQueueSizeEnabled()
+                && batchReceivePolicy.getMaxNumMessages() > maxReceiverQueueSize - available
+                && !drainingBatch && hasPendingBatchReceive();
+    }
+
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
         int available = addAvailablePermits(delta);
-        while (available >= getCurrentReceiverQueueSize() / 2 && !paused) {
+        while (!paused && (available >= getCurrentReceiverQueueSize() / 2 || batchReceiveNeedsPermits(available))) {
             if (AVAILABLE_PERMITS_UPDATER.compareAndSet(this, available, 0)) {
                 log.debug().attr("available", available)
                         .log("Sending permit-cmd to broker with available permits =");
@@ -2666,7 +2716,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @SuppressWarnings({"unchecked", "rawtypes"})
     private DecryptResult decryptPayloadIfNeeded(MessageIdData messageId, int redeliveryCount,
                                                  MessageMetadata msgMetadata,
-                                                 ByteBuf payload, ClientCnx currentCnx) {
+                                                 ByteBuf payload, ClientCnx currentCnx, long[] ackSet) {
 
         if (msgMetadata.getEncryptionKeysCount() == 0) {
             return DecryptResult.success(payload.retain());
@@ -2674,7 +2724,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         int batchSize = msgMetadata.getNumMessagesInBatch();
         // If KeyReader is not configured throw exception based on config param
         if (conf.getCryptoKeyReader() == null) {
-            return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, true);
+            return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, ackSet, true);
         }
 
         int maxDecryptedSize = msgCrypto.getMaxOutputSize(payload.readableBytes());
@@ -2688,11 +2738,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         decryptedData.release();
 
-        return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, false);
+        return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, ackSet, false);
     }
 
     private DecryptResult handleCryptoFailure(ByteBuf payload, MessageIdData messageId, ClientCnx currentCnx,
-            int redeliveryCount, int batchSize, boolean cryptoReaderNotExist) {
+            int redeliveryCount, int batchSize, long[] ackSet, boolean cryptoReaderNotExist) {
 
         if (conf.getDecryptFailListener() != null) {
             return DecryptResult.failure(payload.retain());
@@ -2720,7 +2770,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         .attr("batchIndex", messageId.getBatchIndex())
                         .log("[--] Discarding message since decryption failed " + "and config is set to discard");
             }
-            discardMessage(messageId, currentCnx, ValidationError.DecryptionError, batchSize);
+            int chargedPermits = ackSet.length > 0 ? LongArrayAckSets.cardinality(ackSet) : batchSize;
+            discardMessage(messageId, currentCnx, ValidationError.DecryptionError, chargedPermits);
             return DecryptResult.discard();
         case FAIL:
             if (cryptoReaderNotExist) {

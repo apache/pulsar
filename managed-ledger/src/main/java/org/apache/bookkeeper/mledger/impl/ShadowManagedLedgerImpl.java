@@ -216,8 +216,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
             } else if (li.getLedgerId() != currentLedger.getId()) {
-                //do not remove the last empty ledger.
                 iterator.remove();
+            } else {
+                // Recovery sets a close time, but the empty current ledger is still open in the source.
+                li.setTimestamp(0);
             }
         }
 
@@ -399,7 +401,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                         mbean.endDataLedgerOpenOp();
                         log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened new source ledger");
                         if (rc == BKException.Code.OK) {
-                            switchToSourceLedger(lh);
+                            switchToSourceLedger(lastLedgerId, lh, newLedgerInfos);
                         } else if (isNoSuchLedgerExistsException(rc)) {
                             log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
                             ledgers.remove(lastLedgerId);
@@ -438,19 +440,29 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
      * Makes the new last ledger of the source the current ledger, unless this managed ledger was closed or fenced
      * while the ledger was being opened. Nothing else would close the handle then, so close it here.
      */
-    private synchronized void switchToSourceLedger(LedgerHandle lh) {
+    private synchronized void switchToSourceLedger(long lastLedgerId, LedgerHandle lh,
+                                                   Map<Long, LedgerInfo> newLedgerInfos) {
         if (state == State.Closed || state.isFenced()) {
-            log.debug().attr("ledgerId", lh.getId()).attr("state", state)
+            log.debug().attr("ledgerId", lastLedgerId).attr("state", state)
                     .log("Source ledger opened after the managed ledger was closed or fenced, closing its handle");
             lh.closeAsync();
             return;
         }
+        long entries = lh.getLastAddConfirmed() + 1;
         LedgerInfo info = new LedgerInfo()
-                .setLedgerId(lh.getId())
-                .setEntries(lh.getLastAddConfirmed() + 1)
+                .setLedgerId(lastLedgerId)
+                .setEntries(entries)
                 .setSize(lh.getLength())
-                .setTimestamp(clock.millis());
-        ledgers.put(lh.getId(), info);
+                .setTimestamp(entries == 0 ? 0 : clock.millis());
+        ledgers.put(lastLedgerId, info);
+        // A source reload can replace an empty ledger without closing it in the metadata.
+        if (currentLedger != null) {
+            long previousId = currentLedger.getId();
+            if (previousId < lastLedgerId && !newLedgerInfos.containsKey(previousId)) {
+                ledgers.computeIfPresent(previousId,
+                        (id, old) -> old.getEntries() == 0 ? null : old);
+            }
+        }
         currentLedger = lh;
         currentLedgerEntries = 0;
         currentLedgerSize = 0;
