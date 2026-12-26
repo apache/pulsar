@@ -1635,8 +1635,8 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
         }
     }
 
-    private String getFunctionCodeBuiltin(FunctionDetails functionDetails,
-                                          FunctionDetails.ComponentType componentType) {
+    protected String getFunctionCodeBuiltin(FunctionDetails functionDetails,
+                                            FunctionDetails.ComponentType componentType) {
         if (componentType == FunctionDetails.ComponentType.SOURCE && functionDetails.hasSource()) {
             SourceSpec sourceSpec = functionDetails.getSource();
             if (!isEmpty(sourceSpec.getBuiltin())) {

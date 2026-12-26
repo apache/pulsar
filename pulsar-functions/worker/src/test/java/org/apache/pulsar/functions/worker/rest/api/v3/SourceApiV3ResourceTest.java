@@ -59,8 +59,10 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SourcesImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -765,6 +767,66 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     null,
                     updateOptions);
         }
+    }
+
+    @DataProvider
+    public Object[][] existingSourcePackagePaths() {
+        return new Object[][] {
+                {TENANT + "/" + NAMESPACE + "/" + source + "/old.nar"},
+                {getPulsarIODataGenNar().toURI().toString()}
+        };
+    }
+
+    @Test(dataProvider = "existingSourcePackagePaths")
+    public void testUpdateSourceToBuiltinRecomputesPackageLocation(String existingPackagePath) throws Exception {
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+
+        FunctionMetaData existing = new FunctionMetaData();
+        existing.setFunctionDetails().copyFrom(createDefaultFunctionDetails());
+        existing.setPackageLocation().setPackagePath(existingPackagePath);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(existing);
+
+        SourceConfig update = new SourceConfig();
+        update.setArchive("builtin://data-generator");
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertEquals(metadata.getValue().getFunctionDetails().getSource().getBuiltin(), "data-generator");
+        assertEquals(metadata.getValue().getPackageLocation().getPackagePath(), "builtin://data-generator");
+    }
+
+    @DataProvider
+    public Object[][] sourceRuntimeManagers() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "sourceRuntimeManagers")
+    public void testUpdateBuiltinSourceToAnotherBuiltinRecomputesPackageLocation(boolean externallyManaged)
+            throws Exception {
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+        registerBuiltinConnector("other", getPulsarIODataGenNar());
+        mockedWorkerService.getWorkerConfig().setUploadBuiltinSinksSources(false);
+        when(mockedRuntimeFactory.externallyManaged()).thenReturn(externallyManaged);
+
+        SourceConfig registration = createDefaultSourceConfig();
+        registration.setArchive("builtin://data-generator");
+        FunctionMetaData existing = new FunctionMetaData();
+        existing.setFunctionDetails().copyFrom(SourceConfigUtils.convert(registration,
+                new SourceConfigUtils.ExtractedSourceDetails(null, null)));
+        existing.setPackageLocation().setPackagePath("builtin://data-generator");
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(existing);
+
+        SourceConfig update = new SourceConfig();
+        update.setArchive("builtin://other");
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertEquals(metadata.getValue().getFunctionDetails().getSource().getBuiltin(), "other");
+        assertEquals(metadata.getValue().getPackageLocation().getPackagePath(), "builtin://other");
     }
 
     @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Source parallelism must be a "

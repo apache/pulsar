@@ -432,8 +432,12 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                 });
             }
 
+            String newBuiltin = getFunctionCodeBuiltin(functionDetails, componentType);
+            boolean builtinChanged = isNotBlank(newBuiltin)
+                    && !newBuiltin.equals(getFunctionCodeBuiltin(
+                            existingComponent.getFunctionDetails(), componentType));
             PackageLocationMetaData packageLocationMetaData;
-            if (isNotBlank(sinkPkgUrl) || uploadedInputStream != null) {
+            if (isNotBlank(sinkPkgUrl) || uploadedInputStream != null || builtinChanged) {
                 FunctionMetaData metaData = FunctionMetaDataUtils.incrMetadataVersion(functionMetaDataObj,
                         functionMetaDataObj);
                 try {

@@ -896,6 +896,65 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     }
 
     @DataProvider
+    public Object[][] existingSinkPackagePaths() {
+        return new Object[][] {
+                {TENANT + "/" + NAMESPACE + "/" + sink + "/old.nar"},
+                {getPulsarIODataGenNar().toURI().toString()}
+        };
+    }
+
+    @Test(dataProvider = "existingSinkPackagePaths")
+    public void testUpdateSinkToBuiltinRecomputesPackageLocation(String existingPackagePath) throws Exception {
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+
+        FunctionMetaData existing = createFunctionMetaDataFromDetails();
+        existing.setPackageLocation().setPackagePath(existingPackagePath);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(existing);
+
+        SinkConfig update = new SinkConfig();
+        update.setArchive("builtin://data-generator");
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertEquals(metadata.getValue().getFunctionDetails().getSink().getBuiltin(), "data-generator");
+        assertEquals(metadata.getValue().getPackageLocation().getPackagePath(), "builtin://data-generator");
+    }
+
+    @DataProvider
+    public Object[][] sinkRuntimeManagers() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "sinkRuntimeManagers")
+    public void testUpdateBuiltinSinkToAnotherBuiltinRecomputesPackageLocation(boolean externallyManaged)
+            throws Exception {
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+        registerBuiltinConnector("other", getPulsarIODataGenNar());
+        mockedWorkerService.getWorkerConfig().setUploadBuiltinSinksSources(false);
+        when(mockedRuntimeFactory.externallyManaged()).thenReturn(externallyManaged);
+
+        SinkConfig registration = createDefaultSinkConfig();
+        registration.setArchive("builtin://data-generator");
+        FunctionMetaData existing = new FunctionMetaData();
+        existing.setFunctionDetails().copyFrom(SinkConfigUtils.convert(registration,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null)));
+        existing.setPackageLocation().setPackagePath("builtin://data-generator");
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(existing);
+
+        SinkConfig update = new SinkConfig();
+        update.setArchive("builtin://other");
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertEquals(metadata.getValue().getFunctionDetails().getSink().getBuiltin(), "other");
+        assertEquals(metadata.getValue().getPackageLocation().getPackagePath(), "builtin://other");
+    }
+
+    @DataProvider
     public Object[][] topicEncodings() {
         return new Object[][] {{DEFAULT_SERDE}, {"STRING"}};
     }
