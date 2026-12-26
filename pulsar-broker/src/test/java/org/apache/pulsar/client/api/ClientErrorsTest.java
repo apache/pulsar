@@ -24,9 +24,15 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.channel.ChannelHandlerContext;
+import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -36,10 +42,13 @@ import org.apache.bookkeeper.common.util.JsonUtil;
 import org.apache.pulsar.client.impl.ConsumerBase;
 import org.apache.pulsar.client.impl.PartitionedProducerImpl;
 import org.apache.pulsar.client.impl.ProducerBase;
+import org.apache.pulsar.client.impl.ProducerImpl;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse.LookupType;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.Metadata;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
@@ -983,5 +992,196 @@ public class ClientErrorsTest {
             assertEquals(map.get("errorMsg"), "");
         }
         mockBrokerService.resetHandleProducer();
+    }
+
+    @DataProvider
+    public Object[][] pendingCreations() {
+        // The number of requests that wait for the broker: a partitioned producer starts with its first partition
+        return new Object[][] {
+                {"producer", 0, 1}, {"producer", 2, 1},
+                {"consumer", 0, 1}, {"consumer", 2, 2},
+                {"multi-topics consumer", 0, 2}, {"multi-topics consumer", 2, 4},
+                {"reader", 0, 1}, {"reader", 2, 2},
+        };
+    }
+
+    @Test(dataProvider = "pendingCreations", timeOut = 60_000)
+    public void testClientCloseFailsPendingCreation(String kind, int partitions, int requests) throws Exception {
+        CountDownLatch pendingRequests = new CountDownLatch(requests);
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(partitions, request.getRequestId())));
+        mockBrokerService.setHandleProducer((ctx, producer) -> {
+            // The producer has to wait until the current exclusive producer is gone
+            ctx.writeAndFlush(Commands.newProducerSuccess(producer.getRequestId(), "default-producer", -1,
+                    SchemaVersion.Empty, Optional.empty(), false));
+            pendingRequests.countDown();
+        });
+        // The broker doesn't answer
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> pendingRequests.countDown());
+        try {
+            @Cleanup
+            PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                    .serviceUrl(mockBrokerService.getBrokerAddress()).listenerThreads(1).build();
+            keepListenerThreadBusy(client);
+            CompletableFuture<?> creation = createAsync(client, kind);
+            assertThat(pendingRequests.await(10, TimeUnit.SECONDS)).as("requests reached the broker").isTrue();
+            assertThat(creation).as("creation while the broker has not completed it").isNotDone();
+
+            client.close();
+
+            assertThat(creation).as("creation after the client was closed").failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        } finally {
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleProducer();
+            mockBrokerService.resetHandleSubscribe();
+        }
+    }
+
+    // The thread that runs the message listeners can be busy until the client interrupts it
+    private static void keepListenerThreadBusy(PulsarClientImpl client) {
+        client.externalExecutorProvider().getExecutor().execute(() -> {
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private static CompletableFuture<?> createAsync(PulsarClient client, String kind) {
+        String topic = "persistent://prop/ns/close-t1";
+        return switch (kind) {
+            case "producer" -> client.newProducer().topic(topic)
+                    .accessMode(ProducerAccessMode.WaitForExclusive).createAsync();
+            case "consumer" -> client.newConsumer().topic(topic).subscriptionName("sub1").subscribeAsync();
+            case "multi-topics consumer" -> client.newConsumer().topic(topic, "persistent://prop/ns/close-t2")
+                    .subscriptionName("sub1").subscribeAsync();
+            case "reader" -> client.newReader().topic(topic).startMessageId(MessageId.earliest).createAsync();
+            default -> throw new IllegalArgumentException(kind);
+        };
+    }
+
+    // The client uses one connection to the broker, so it has handled everything that the broker sent before the answer
+    private static void awaitAnswersHandled(PulsarClient client) throws Exception {
+        client.getPartitionsForTopic("persistent://prop/ns/close-t1").get(10, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public Object[][] rejectedSubscribes() {
+        return new Object[][] {{"consumer", 2, 2}, {"multi-topics consumer", 0, 2}, {"reader", 2, 2}};
+    }
+
+    // The subscribe has failed already when the client closes, but its cleanup still waits for the listener thread
+    @Test(dataProvider = "rejectedSubscribes", timeOut = 60_000)
+    public void testClientCloseCompletesRejectedSubscribe(String kind, int partitions, int requests) throws Exception {
+        CountDownLatch rejectedRequests = new CountDownLatch(requests);
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(partitions, request.getRequestId())));
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> {
+            ctx.writeAndFlush(Commands.newError(subscribe.getRequestId(), ServerError.AuthorizationError, "msg"));
+            rejectedRequests.countDown();
+        });
+        try {
+            @Cleanup
+            PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                    .serviceUrl(mockBrokerService.getBrokerAddress()).listenerThreads(1).build();
+            keepListenerThreadBusy(client);
+            CompletableFuture<?> creation = createAsync(client, kind);
+            assertThat(rejectedRequests.await(10, TimeUnit.SECONDS)).as("requests reached the broker").isTrue();
+            awaitAnswersHandled(client);
+            assertThat(creation).as("creation while the listener thread is busy").isNotDone();
+
+            client.close();
+
+            assertThat(creation).as("creation after the client was closed").failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.AuthorizationException.class);
+        } finally {
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleSubscribe();
+        }
+    }
+
+    // The close fails the creation of a new partition's producer that the partition update still waits for
+    @Test(timeOut = 120_000)
+    public void testCloseProducerDuringPartitionUpdate() throws Exception {
+        AtomicInteger partitions = new AtomicInteger(2);
+        CountDownLatch pendingRequest = new CountDownLatch(1);
+        Map<Long, String> topics = new ConcurrentHashMap<>();
+        List<Runnable> closesOfNewProducers = new CopyOnWriteArrayList<>();
+        mockBrokerService.setHandlePartitionLookup((ctx, request) ->
+                ctx.writeAndFlush(Commands.newPartitionMetadataResponse(partitions.get(), request.getRequestId())));
+        mockBrokerService.setHandleProducer((ctx, producer) -> {
+            topics.put(producer.getProducerId(), producer.getTopic());
+            if (producer.getTopic().endsWith("-partition-2")) {
+                // The broker doesn't answer
+                pendingRequest.countDown();
+            } else {
+                ctx.writeAndFlush(Commands.newProducerSuccess(producer.getRequestId(), "default-producer",
+                        SchemaVersion.Empty));
+            }
+        });
+        mockBrokerService.setHandleCloseProducer((ctx, closeProducer) -> {
+            long requestId = closeProducer.getRequestId();
+            Runnable answer = () -> ctx.writeAndFlush(Commands.newSuccess(requestId));
+            if (TopicName.getPartitionIndex(topics.get(closeProducer.getProducerId())) < 2) {
+                answer.run();
+            } else {
+                closesOfNewProducers.add(answer);
+            }
+        });
+        try {
+            @Cleanup
+            PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
+            PartitionedProducerImpl<byte[]> producer = (PartitionedProducerImpl<byte[]>) client.newProducer()
+                    .topic("persistent://prop/ns/close-t1")
+                    .autoUpdatePartitionsInterval(1, TimeUnit.SECONDS).create();
+            partitions.set(6);
+            assertThat(pendingRequest.await(10, TimeUnit.SECONDS)).as("request reached the broker").isTrue();
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(producer.getProducers()).filteredOn(ProducerImpl::isConnected).hasSize(5));
+
+            CompletableFuture<Void> close = producer.closeAsync();
+
+            Awaitility.await().untilAsserted(() -> assertThat(closesOfNewProducers).hasSize(3));
+            awaitAnswersHandled(client);
+            assertThat(close).as("close while the broker has not closed the new producers").isNotDone();
+            closesOfNewProducers.forEach(Runnable::run);
+            assertThat(close).succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            mockBrokerService.resetHandlePartitionLookup();
+            mockBrokerService.resetHandleProducer();
+            mockBrokerService.resetHandleCloseProducer();
+        }
+    }
+
+    // When the subscribe of a partition fails, the consumers of the topic's other partitions are closed
+    @Test(timeOut = 30_000)
+    public void testSubscribeErrorIsNotHiddenByPendingSubscribe() throws Exception {
+        String topic = "persistent://prop/ns/close-t1";
+        CountDownLatch pendingRequest = new CountDownLatch(1);
+        mockBrokerService.setHandleSubscribe((ctx, subscribe) -> {
+            if (subscribe.getTopic().endsWith("-partition-0")) {
+                // The broker doesn't answer
+                pendingRequest.countDown();
+            } else {
+                ctx.writeAndFlush(Commands.newError(subscribe.getRequestId(), ServerError.AuthorizationError, "msg"));
+            }
+        });
+        try {
+            @Cleanup
+            PulsarClient client = PulsarClient.builder().serviceUrl(mockBrokerService.getBrokerAddress()).build();
+            CompletableFuture<Consumer<byte[]>> creation = client.newConsumer()
+                    .topic(topic + "-partition-0", topic + "-partition-1").subscriptionName("sub1").subscribeAsync();
+
+            assertThat(creation).failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.AuthorizationException.class);
+            assertThat(pendingRequest.getCount()).as("subscribe requests of partition 0 to come").isZero();
+        } finally {
+            mockBrokerService.resetHandleSubscribe();
+        }
     }
 }

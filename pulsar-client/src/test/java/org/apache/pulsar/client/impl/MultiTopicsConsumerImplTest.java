@@ -53,6 +53,7 @@ import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -319,6 +320,28 @@ public class MultiTopicsConsumerImplTest {
         expectThrows(ExecutionException.class, () -> subscription.get(5, TimeUnit.SECONDS));
         assertEquals(parent.getState(), HandlerState.State.Failed);
         verify(interceptor).close();
+    }
+
+    // The client can shut down completely while the constructor of the consumer still runs
+    @Test(timeOut = 30_000)
+    public void testFailedPartitionedSubscribeCompletesAfterExecutorShutdown() throws Exception {
+        String topic = "persistent://public/default/failed-subscribe-after-shutdown";
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        client.getConfiguration().setStatsIntervalSeconds(0);
+        when(client.getConnection(eq(topic + "-partition-0"), anyInt())).thenReturn(CompletableFuture.failedFuture(
+                new PulsarClientException.AuthorizationException("lookup denied")));
+        executorProvider.shutdownNow();
+
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.getTopicNames().add(topic);
+        conf.setSubscriptionName("subscription");
+        CompletableFuture<Consumer<byte[]>> subscription = new CompletableFuture<>();
+        MultiTopicsConsumerImpl.createPartitionedConsumer(
+                client, conf, executorProvider, subscription, 1, Schema.BYTES, null);
+
+        assertThat(subscription).failsWithin(Duration.ofSeconds(10))
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AuthorizationException.class);
     }
 
     @Test
