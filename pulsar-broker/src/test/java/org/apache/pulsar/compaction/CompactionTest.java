@@ -2814,6 +2814,440 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 readCompacted + " " + String.join(",", keyValues.toArray(new String[0])));
     }
 
+    @DataProvider(name = "terminateBeforeReading")
+    public Object[][] terminateBeforeReading() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "terminateBeforeReading")
+    public void testReaderReachesEndOfTopicWhenLastMessageIsCompactedOut(boolean terminateBeforeReading)
+            throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/reader-last-message-compacted-out");
+        publishWithLastMessageCompactedOut(topic);
+        if (terminateBeforeReading) {
+            admin.topics().terminateTopic(topic);
+        }
+
+        final var subName = "reader-sub";
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName(subName)
+                .readCompacted(true).startMessageId(MessageId.earliest).create();
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "key-1");
+        assertFalse(reader.hasMessageAvailable());
+        final var persistentTopic =
+                (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(
+                persistentTopic.getSubscription(subName).getNumberOfEntriesInBacklog(true), 0));
+
+        if (!terminateBeforeReading) {
+            assertFalse(reader.hasReachedEndOfTopic());
+            admin.topics().terminateTopic(topic);
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testReaderReachesEndOfTopicWhenAllMessagesAreCompactedOut() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/reader-all-messages-compacted-out");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        producer.newMessage().key("key-0").value("value-0").send();
+        producer.newMessage().key("key-0").value(null).send();
+        triggerAndWaitCompaction(topic);
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .startMessageId(MessageId.earliest).create();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+        assertFalse(reader.hasMessageAvailable());
+    }
+
+    @Test(timeOut = 30000)
+    public void testConsumerReachesEndOfTopicOnlyAfterAcknowledgingWhenLastMessageIsCompactedOut()
+            throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/consumer-last-message-compacted-out");
+        publishWithLastMessageCompactedOut(topic);
+        admin.topics().terminateTopic(topic);
+
+        final var subName = "sub";
+        @Cleanup final var consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true).subscribe();
+        final var message = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(message.getKey(), "key-1");
+        final var cursor = ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow())
+                .getSubscription(subName).getCursor();
+        final var lastPosition = cursor.getManagedLedger().getLastConfirmedEntry();
+        // The cursor has moved past the message that compaction dropped, but "key-1" is not acknowledged yet
+        Awaitility.await().untilAsserted(() -> assertTrue(cursor.getReadPosition().compareTo(lastPosition) > 0));
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 3);
+
+        // The redelivery rewinds the cursor, and it moves past the dropped message again
+        consumer.redeliverUnacknowledgedMessages();
+        final var redelivered = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(redelivered.getMessageId(), message.getMessageId());
+        Awaitility.await().untilAsserted(() -> assertTrue(cursor.getReadPosition().compareTo(lastPosition) > 0));
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 3);
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        consumer.acknowledgeCumulative(redelivered);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testNoRedeliveryAfterReconnectionWhenLastMessageIsCompactedOut() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/reconnect-last-message-compacted-out");
+        publishWithLastMessageCompactedOut(topic);
+        final var subName = "sub";
+        final var consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true);
+        final var ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic)
+                .orElseThrow()).getManagedLedger();
+        try (var consumer = consumerBuilder.subscribe()) {
+            final var message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getKey(), "key-1");
+            // The message that compaction dropped is the last one of a closed ledger
+            ml.getConfig().setMaxEntriesPerLedger(1);
+            ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            ml.rollCurrentLedgerIfFull();
+            Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+            consumer.acknowledgeCumulativeAsync(message).get(10, TimeUnit.SECONDS);
+            final var cursor = ml.openCursor(subName);
+            final var ackedPosition = PositionFactory.create(((MessageIdAdv) message.getMessageId()).getLedgerId(),
+                    ((MessageIdAdv) message.getMessageId()).getEntryId());
+            Awaitility.await().untilAsserted(() -> assertTrue(
+                    cursor.getMarkDeletedPosition().compareTo(ackedPosition) >= 0));
+        }
+
+        // The new consumer is told that the topic has ended, and doesn't get the acknowledged message again
+        @Cleanup final var consumer = consumerBuilder.subscribe();
+        assertFalse(consumer.hasReachedEndOfTopic());
+        admin.topics().terminateTopic(topic);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+        assertNull(consumer.receive(500, TimeUnit.MILLISECONDS));
+    }
+
+    @Test(timeOut = 30000)
+    public void testNoEarlyEndOfTopicWhenLastCompactedMessageIsInTrimmedLedger() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/last-compacted-message-trimmed");
+        final var ml = publishWithLastMessageCompactedOutInNextLedger(topic);
+        trimConsumedLedgers(ml);
+        admin.topics().terminateTopic(topic);
+
+        // The cursor starts after the trimmed ledger, but the reader still gets the message from the compacted data
+        final var subName = "reader-sub";
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName(subName)
+                .readCompacted(true).startMessageId(MessageId.earliest).create();
+        final var cursor = ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow())
+                .getSubscription(subName).getCursor();
+        Awaitility.await().untilAsserted(() -> assertTrue(
+                cursor.getReadPosition().compareTo(ml.getLastConfirmedEntry()) > 0));
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertFalse(reader.hasReachedEndOfTopic()));
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "key-1");
+    }
+
+    @Test(timeOut = 30000)
+    public void testNoEarlyEndOfTopicAfterRedeliveryWhenLastCompactedMessageIsInTrimmedLedger() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/redeliver-last-compacted-message-trimmed");
+        trimConsumedLedgers(publishWithLastMessageCompactedOutInNextLedger(topic));
+        admin.topics().terminateTopic(topic);
+
+        // The cursor starts after the trimmed ledger, and the redelivery rewinds it to that position
+        final var consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true);
+        try (var consumer = consumerBuilder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getKey(), "key-1");
+            consumer.redeliverUnacknowledgedMessages();
+            Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertFalse(consumer.hasReachedEndOfTopic()));
+        }
+
+        // The message is still not acknowledged
+        @Cleanup final var consumer = consumerBuilder.subscribe();
+        assertEquals(consumer.receive(10, TimeUnit.SECONDS).getKey(), "key-1");
+    }
+
+    @DataProvider(name = "withStandby")
+    public Object[][] withStandby() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "withStandby")
+    public void testNoEarlyEndOfTopicAfterResetWhenLastCompactedMessageIsInTrimmedLedger(boolean withStandby)
+            throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/reset-last-compacted-message-trimmed");
+        final var ml = publishWithLastMessageCompactedOutInNextLedger(topic);
+        final var subName = "sub";
+        final var consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Failover)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true);
+        @Cleanup final var consumer = consumerBuilder.subscribe();
+        acknowledgeFirstLedger(consumer, ml, subName);
+        trimConsumedLedgers(ml);
+
+        // The cursor is reset to the start of the retained ledger. This is the position that it had before, but now the
+        // compacted message is not acknowledged. A standby consumer can stay connected during the reset.
+        @Cleanup final var standby = withStandby ? consumerBuilder.clone().priorityLevel(1).subscribe() : null;
+        consumer.seek(MessageId.earliest);
+        admin.topics().terminateTopic(topic);
+        if (!withStandby) {
+            // Without a consumer that stays connected, the broker reads the compacted data from the start again
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getKey(), "key-1");
+        }
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertFalse(consumer.hasReachedEndOfTopic());
+            assertFalse(standby != null && standby.hasReachedEndOfTopic());
+        });
+    }
+
+    @DataProvider(name = "redeliverAfterTrim")
+    public Object[][] redeliverAfterTrim() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "redeliverAfterTrim")
+    public void testConsumerReachesEndOfTopicWhenAcknowledgedLedgerIsTrimmed(boolean redeliverAfterTrim)
+            throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/consumer-acknowledged-ledger-trimmed");
+        final var ml = publishWithLastMessageCompactedOutInNextLedger(topic);
+        final var subName = "sub";
+        @Cleanup final var consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true).subscribe();
+        acknowledgeFirstLedger(consumer, ml, subName);
+        trimConsumedLedgers(ml);
+        if (redeliverAfterTrim) {
+            // The cursor moves past the dropped message again, and the acknowledged message is not sent again
+            consumer.redeliverUnacknowledgedMessages();
+            assertNull(consumer.receive(1, TimeUnit.SECONDS));
+        }
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        admin.topics().terminateTopic(topic);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000, dataProvider = "terminateBeforeReading")
+    public void testReaderCreatedAfterTrimReachesEndOfTopicWhenLastMessageIsCompactedOut(
+            boolean terminateBeforeReading) throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/reader-after-trim-last-message-compacted-out");
+        trimConsumedLedgers(publishWithLastMessageCompactedOutInNextLedger(topic));
+        if (terminateBeforeReading) {
+            admin.topics().terminateTopic(topic);
+        }
+
+        // The cursor starts after the trimmed ledger, so the acknowledgment of "key-1" doesn't move it
+        final var subName = "reader-sub";
+        @Cleanup final var reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName(subName)
+                .readCompacted(true).startMessageId(MessageId.earliest).create();
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "key-1");
+        final var persistentTopic =
+                (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(
+                persistentTopic.getSubscription(subName).getNumberOfEntriesInBacklog(true), 0));
+
+        if (!terminateBeforeReading) {
+            assertFalse(reader.hasReachedEndOfTopic());
+            admin.topics().terminateTopic(topic);
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+    }
+
+    // With a receiver queue of 0 the broker only reads for a receive call, so the message is acknowledged before the
+    // broker finds that nothing follows it
+    @DataProvider(name = "receiverQueueSize")
+    public Object[][] receiverQueueSize() {
+        return new Object[][]{{1000}, {0}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "receiverQueueSize")
+    public void testConsumerSubscribedAfterTrimReachesEndOfTopicWhenLastMessageIsCompactedOut(int receiverQueueSize)
+            throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/consumer-after-trim-last-message-compacted-out");
+        trimConsumedLedgers(publishWithLastMessageCompactedOutInNextLedger(topic));
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true)
+                .receiverQueueSize(receiverQueueSize).acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
+        final var message = consumer.receiveAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(message.getKey(), "key-1");
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        consumer.acknowledgeCumulative(message);
+        consumer.receiveAsync();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testNoEarlyEndOfTopicForPartlyAcknowledgedBatchInTrimmedLedger() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/partly-acknowledged-batch-trimmed");
+        admin.namespaces().setRetention("my-tenant/my-ns", new RetentionPolicies(-1, -1));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(true)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        final var ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic)
+                .orElseThrow()).getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        producer.newMessage().key("key-0").value("value-0").sendAsync();
+        producer.flush();
+        producer.newMessage().key("key-1").value("value-1").sendAsync();
+        producer.newMessage().key("key-2").value("value-2").sendAsync();
+        producer.flush();
+        // The tombstone is in the second ledger
+        producer.newMessage().key("key-0").value(null).sendAsync();
+        producer.flush();
+        assertEquals(ml.getLedgersInfo().size(), 2);
+        triggerAndWaitCompaction(topic);
+        trimConsumedLedgers(ml);
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true)
+                .enableBatchIndexAcknowledgment(true).acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
+        final var first = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(first.getKey(), "key-1");
+        final var second = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(second.getKey(), "key-2");
+
+        consumer.acknowledgeCumulative(first);
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertFalse(consumer.hasReachedEndOfTopic()));
+
+        consumer.acknowledgeCumulative(second);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testConsumerWithoutReadCompactedGetsLastMessageThatIsCompactedOut() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/last-message-compacted-out-not-compacted");
+        publishWithLastMessageCompactedOut(topic);
+        final var subName = "sub";
+        final var consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+        try (var compactedConsumer = consumerBuilder.clone().readCompacted(true).subscribe()) {
+            compactedConsumer.acknowledgeCumulative(compactedConsumer.receive(10, TimeUnit.SECONDS));
+            final var cursor = ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow())
+                    .getSubscription(subName).getCursor();
+            final var lastPosition = cursor.getManagedLedger().getLastConfirmedEntry();
+            Awaitility.await().untilAsserted(() -> {
+                assertTrue(cursor.getReadPosition().compareTo(lastPosition) > 0);
+                assertEquals(cursor.getNumberOfEntriesInBacklog(true), 1);
+            });
+        }
+
+        // The broker doesn't read for this consumer until it calls receive
+        @Cleanup final var consumer = consumerBuilder.receiverQueueSize(0).subscribe();
+        admin.topics().terminateTopic(topic);
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertFalse(consumer.hasReachedEndOfTopic()));
+        final var message = consumer.receiveAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(message.getKey(), "key-0");
+        assertNull(message.getValue());
+        assertFalse(consumer.hasReachedEndOfTopic());
+        consumer.acknowledge(message);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @DataProvider(name = "skipLastMessage")
+    public Object[][] skipLastMessage() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "skipLastMessage")
+    public void testEndOfTopicIsReportedByReadRetryWhenLastMessageIsCompactedOut(boolean skipLastMessage)
+            throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/read-retry-last-message-compacted-out");
+        publishWithLastMessageCompactedOut(topic);
+        admin.topics().terminateTopic(topic);
+        final var config = pulsar.getConfiguration();
+        final var readFailureBackoffMs = config.getDispatcherReadFailureBackoffInitialTimeInMs();
+        config.setDispatcherReadFailureBackoffInitialTimeInMs(100);
+        try {
+            final var subName = "sub";
+            final var consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
+                    .subscriptionType(SubscriptionType.Failover)
+                    .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+            @Cleanup final var consumer = consumerBuilder.clone().readCompacted(true).subscribe();
+            final var message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getKey(), "key-1");
+            assertFalse(consumer.hasReachedEndOfTopic());
+            if (skipLastMessage) {
+                // Without an acknowledgment
+                admin.topics().skipMessages(topic, subName, 2);
+            } else {
+                consumer.acknowledgeCumulative(message);
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+
+            // The standby consumers join after the end was reported. The one that doesn't read compacted data would
+            // still get the dropped message.
+            @Cleanup final var notCompactedStandby = consumerBuilder.clone().priorityLevel(1).subscribe();
+            @Cleanup final var standby = consumerBuilder.clone().readCompacted(true).priorityLevel(1).subscribe();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(standby.hasReachedEndOfTopic()));
+            assertFalse(notCompactedStandby.hasReachedEndOfTopic());
+        } finally {
+            config.setDispatcherReadFailureBackoffInitialTimeInMs(readFailureBackoffMs);
+        }
+    }
+
+    private void acknowledgeFirstLedger(Consumer<String> consumer, ManagedLedgerImpl ml, String subName)
+            throws Exception {
+        final var message = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(message.getKey(), "key-1");
+        consumer.acknowledgeCumulative(message);
+        final var cursor = ml.openCursor(subName);
+        final var startOfNextLedger = PositionFactory.create(ml.getLedgersInfo().lastKey(), -1);
+        Awaitility.await().untilAsserted(() -> assertEquals(cursor.getMarkDeletedPosition(), startOfNextLedger));
+    }
+
+    // Compaction keeps only the second message, which is the last one of the first ledger
+    private ManagedLedgerImpl publishWithLastMessageCompactedOutInNextLedger(String topic) throws Exception {
+        admin.namespaces().setRetention("my-tenant/my-ns", new RetentionPolicies(-1, -1));
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic)
+                .orElseThrow()).getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        producer.newMessage().key("key-0").value("value-0").send();
+        producer.newMessage().key("key-1").value("value-1").send();
+        // The tombstone is in the second ledger
+        producer.newMessage().key("key-0").value(null).send();
+        assertEquals(ml.getLedgersInfo().size(), 2);
+        triggerAndWaitCompaction(topic);
+        return ml;
+    }
+
+    private void trimConsumedLedgers(ManagedLedgerImpl ml) throws Exception {
+        ml.getConfig().setRetentionTime(0, TimeUnit.SECONDS);
+        ml.getConfig().setRetentionSizeInMB(0);
+        final var trimFuture = new CompletableFuture<Void>();
+        ml.trimConsumedLedgersInBackground(trimFuture);
+        trimFuture.get(10, TimeUnit.SECONDS);
+        assertEquals(ml.getLedgersInfo().size(), 1);
+    }
+
+    // Compaction keeps only the second message
+    private void publishWithLastMessageCompactedOut(String topic) throws Exception {
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create()) {
+            producer.newMessage().key("key-0").value("value-0").send();
+            producer.newMessage().key("key-1").value("value-1").send();
+            producer.newMessage().key("key-0").value(null).send();
+        }
+        triggerAndWaitCompaction(topic);
+    }
+
     private void triggerAndWaitCompaction(String topic) throws Exception {
         admin.topics().triggerCompaction(topic);
         Awaitility.await().untilAsserted(() -> assertEquals(

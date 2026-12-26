@@ -34,14 +34,17 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import lombok.Getter;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallbackException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -87,6 +90,20 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private ScheduledFuture<?> readOnActiveConsumerTask = null;
 
     private final RedeliveryTracker redeliveryTracker;
+
+    // The positions at the end of the compacted snapshot that compaction dropped
+    private record CompactedOutTail(Position firstPosition, Position lastPosition) {
+    }
+
+    // The last tail that was read, or null. Acknowledgments use it without the monitor of the dispatcher.
+    private final AtomicReference<CompactedOutTail> compactedOutTail = new AtomicReference<>();
+    // The mark-delete position of a cursor that may have been opened or reset after a trim, or null. It is at the start
+    // of the first retained ledger. Until it moves, it doesn't tell whether the compacted messages of the trimmed
+    // ledgers are acknowledged.
+    private volatile Position initialMarkDeletePosition;
+    // The highest position that was acknowledged cumulatively since the last cursor reset, or null. Unlike the
+    // mark-delete position, it also covers an acknowledgment of a position that the cursor is already past.
+    private final AtomicReference<Position> cumulativeAckPosition = new AtomicReference<>();
 
     public PersistentDispatcherSingleActiveConsumer(ManagedCursor cursor, SubType subscriptionType, int partitionIndex,
                                                     PersistentTopic topic, Subscription subscription) {
@@ -170,12 +187,13 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                           long readOpEpoch, Position originalLedgerReadPosition) {
         readEntriesComplete(entries, readConsumer, epoch, readOpEpoch, getActiveConsumerGeneration(),
-                originalLedgerReadPosition);
+                originalLedgerReadPosition, null);
     }
 
     private synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                                   long readOpEpoch, long readConsumerGeneration,
-                                                  Position originalLedgerReadPosition) {
+                                                  Position originalLedgerReadPosition,
+                                                  CompactedOutTail newCompactedOutTail) {
         if (readOpEpoch != this.readOpEpoch) {
             // Stale completion: this read was disowned by a redeliver-driven cursor rewind + re-arm
             // (internalRedeliverUnacknowledgedMessages) that already issued a newer read. Clearing
@@ -196,6 +214,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .log("Got messages");
 
         havePendingRead = false;
+        if (isFirstRead && newCompactedOutTail != null) {
+            // Compaction kept no message for the consumer, so there is none to acknowledge before the tail
+            initialMarkDeletePosition = null;
+        }
         isFirstRead = false;
         if (originalLedgerReadPosition != null) {
             this.originalLedgerReadPosition = originalLedgerReadPosition;
@@ -238,6 +260,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 readMoreEntries(currentConsumer);
             }
         } else {
+            if (newCompactedOutTail != null) {
+                compactedOutTail.set(newCompactedOutTail);
+                // The consumer may have acknowledged all the messages before the tail already
+                handleCompactedOutTail();
+            }
             if (isKeyHashRangeFiltered) {
                 dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
             }
@@ -263,6 +290,84 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             readFailureBackoff.reduceToHalf();
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
         }
+    }
+
+    /**
+     * Handles the messages at the end of the compacted snapshot that compaction dropped, such as tombstones, once all
+     * the messages before them are acknowledged. No consumer receives them, so no consumer acknowledges them, and they
+     * stay in the backlog. Without this, the consumers are never told that a terminated topic has ended.
+     */
+    void handleCompactedOutTail() {
+        CompactedOutTail tail = compactedOutTail.get();
+        Consumer activeConsumer = getActiveConsumer();
+        if (tail == null || activeConsumer == null || !activeConsumer.readCompacted()) {
+            // A consumer that doesn't read compacted data gets the messages of the tail from the original ledger
+            return;
+        }
+        Position markDeletePosition = cursor.getMarkDeletedPosition();
+        Position ackPosition = cumulativeAckPosition.get();
+        boolean markDeleted = markDeletePosition.getNext().compareTo(tail.firstPosition()) >= 0
+                && !markDeletePosition.equals(initialMarkDeletePosition);
+        boolean acknowledged = ackPosition != null && ackPosition.getNext().compareTo(tail.firstPosition()) >= 0;
+        if (!markDeleted && !acknowledged) {
+            // Some of the messages before the tail are not acknowledged, or it isn't known whether they are. Don't
+            // report the end of the topic too early.
+            return;
+        }
+        if (!cursor.isDurable()) {
+            if (compactedOutTail.compareAndSet(tail, null)) {
+                subscription.acknowledgeMessageAsync(Collections.singletonList(tail.lastPosition()),
+                        AckType.Cumulative, Collections.emptyMap());
+            }
+            return;
+        }
+        // Don't move a durable cursor. At the end of a ledger, its mark-delete position would become the start of the
+        // next ledger, and the consumer would get all the compacted messages again after a reconnection.
+        ManagedLedger ledger = cursor.getManagedLedger();
+        if (ledger.isTerminated()) {
+            // The last confirmed entry has no entry ID when the topic was terminated with an empty ledger at the end
+            Position lastMessagePosition = ledger.getPreviousPosition(ledger.getLastConfirmedEntry().getNext());
+            if (tail.lastPosition().compareTo(lastMessagePosition) >= 0) {
+                // Only the tail is left in the backlog. Keep it, to notify the consumers that join later.
+                checkAndApplyReachedEndOfTopicOrTopicMigration(
+                        consumers.stream().filter(Consumer::readCompacted).toList());
+            }
+        }
+    }
+
+    private void updateInitialMarkDeletePosition() {
+        Position markDeletePosition = cursor.getMarkDeletedPosition();
+        Position initialPosition = null;
+        if (markDeletePosition != null && markDeletePosition.getEntryId() == -1) {
+            Position firstPosition = cursor.getManagedLedger().getFirstPosition();
+            if (firstPosition == null || markDeletePosition.compareTo(firstPosition) <= 0) {
+                initialPosition = markDeletePosition;
+            }
+        }
+        initialMarkDeletePosition = initialPosition;
+    }
+
+    void recordCumulativeAck(Position position) {
+        // An acknowledgment of a part of a batch doesn't cover its entry
+        if (!AckSetStateUtil.hasAckSet(position)) {
+            cumulativeAckPosition.accumulateAndGet(position,
+                    (previous, next) -> previous == null || previous.compareTo(next) < 0 ? next : previous);
+        }
+    }
+
+    @Override
+    public void cursorIsReset() {
+        cumulativeAckPosition.set(null);
+        updateInitialMarkDeletePosition();
+    }
+
+    private static CompactedOutTail newCompactedOutTail(ManagedLedger ledger, Position firstPosition,
+                                                        Position nextPosition) {
+        Position lastPosition = ledger.getPreviousPosition(nextPosition);
+        // The compaction horizon can be past the last message, at the start of a ledger. Then there may be no messages
+        // between the two positions.
+        return lastPosition.getEntryId() < 0 || lastPosition.compareTo(firstPosition) < 0 ? null
+                : new CompactedOutTail(firstPosition, lastPosition);
     }
 
     /**
@@ -476,13 +581,22 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final var epoch = consumer.readCompacted() ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
+                final AtomicReference<CompactedOutTail> compactedOutTailRead = new AtomicReference<>();
+                if (isFirstRead) {
+                    updateInitialMarkDeletePosition();
+                }
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
                             || hasValidMarkDeletePosition(cursor));
+                    // Only the compactor moves the cursor of the compaction subscription, to the compaction horizon
+                    BiConsumer<Position, Position> onCompactedOutTail =
+                            Compactor.COMPACTION_SUBSCRIPTION.equals(cursor.getName()) ? null
+                                    : (position, nextPosition) -> compactedOutTailRead.set(
+                                    newCompactedOutTail(cursor.getManagedLedger(), position, nextPosition));
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
-                            originalLedgerReadPosition, originalLedgerRead::set);
+                            originalLedgerReadPosition, originalLedgerRead::set, onCompactedOutTail);
                 } else {
                     // The continuation below dispatches to our executor. With inline read completion enabled,
                     // cache hits skip the managed-ledger executor handoff and its unrelated publishing work.
@@ -492,7 +606,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 entriesFuture.whenCompleteAsync((entries, e) -> {
                     if (e == null) {
                         readEntriesComplete(entries, consumer, epoch, readOpEpoch, readConsumerGeneration,
-                                originalLedgerRead.get());
+                                originalLedgerRead.get(), compactedOutTailRead.get());
                     } else {
                         readEntriesFailed(e, consumer, readOpEpoch, readConsumerGeneration);
                     }
@@ -623,6 +737,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+            } else {
+                // The backlog may only have messages that compaction dropped
+                handleCompactedOutTail();
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
                 || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {

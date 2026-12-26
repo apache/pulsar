@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -162,6 +163,44 @@ public class CompactedTopicUtilsTest {
         CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000, PositionFactory.LATEST, false,
                 false, null, reported::set).get();
         Assert.assertEquals(reported.get(), lastCompactedPosition.getNext());
+    }
+
+    @Test
+    public void testCompactedOutTailIsReported() throws Exception {
+        TopicCompactionService service = mockService(PositionFactory.create(1, 100));
+        Position readPosition = PositionFactory.create(1, 80);
+        ManagedCursorImpl cursor = mockCursor(readPosition, PositionFactory.create(1, -1));
+        List<Position> reported = new ArrayList<>();
+        BiConsumer<Position, Position> onCompactedOutTail = (position, nextPosition) -> {
+            reported.add(position);
+            reported.add(nextPosition);
+        };
+
+        // No surviving entry left before the horizon
+        Mockito.doReturn(CompletableFuture.completedFuture(Collections.emptyList()))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+        CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000, PositionFactory.LATEST, false,
+                false, null, null, onCompactedOutTail).get();
+        Assert.assertEquals(reported, List.of(readPosition, PositionFactory.create(1, 101)));
+
+        // The only surviving entry is one that the reader already read from the original ledger
+        reported.clear();
+        Position originalLedgerReadPosition = PositionFactory.create(1, 91);
+        Entry after = mockEntry(PositionFactory.create(1, 95));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(after))))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+        CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000, PositionFactory.LATEST, false,
+                false, originalLedgerReadPosition, null, onCompactedOutTail).get();
+        Assert.assertEquals(reported, List.of(readPosition, originalLedgerReadPosition));
+
+        // The read finds an entry, although it is acknowledged individually
+        reported.clear();
+        Mockito.doReturn(PositionFactory.create(1, 79)).when(cursor).getMarkDeletedPosition();
+        Mockito.doReturn(true).when(cursor).isMessageDeleted(PositionFactory.create(1, 95));
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, null, null, onCompactedOutTail).get();
+        Assert.assertEquals(entries, List.of());
+        Assert.assertEquals(reported, List.of());
     }
 
     @Test
