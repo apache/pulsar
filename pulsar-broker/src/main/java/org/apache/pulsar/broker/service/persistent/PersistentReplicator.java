@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Disconnected;
+import static org.apache.pulsar.broker.service.AbstractReplicator.State.Disconnecting;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Started;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Starting;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Terminated;
@@ -815,6 +816,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
             }
         }
         if (state != Started) {
+            if (state == Disconnected || state == Disconnecting) {
+                // The waiting read failed after the producer was disconnected due to inactivity.
+                // Restarting the producer triggers the next read when it connects, and retries startup on failure.
+                startProducer();
+            }
             return;
         }
         if (exception instanceof CursorAlreadyClosedException) {
