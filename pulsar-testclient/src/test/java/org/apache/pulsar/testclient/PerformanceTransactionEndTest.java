@@ -19,6 +19,10 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+import com.google.common.util.concurrent.RateLimiter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -87,6 +91,61 @@ public class PerformanceTransactionEndTest {
         assertThat(workers.getTransactionsOpenedSuccessfully())
                 .as("transactions the summary reports as opened")
                 .isEqualTo(3);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 60000)
+    public void acquiresPermitBeforeOpeningEachTransaction() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTransactions = 2;
+        workers.arguments.openTxnRate = 5;
+        List<Integer> openedAtAcquire = new ArrayList<>();
+        RateLimiter limiter = mock(RateLimiter.class);
+        when(limiter.tryAcquire()).thenAnswer(invocation -> {
+            openedAtAcquire.add(workers.opened.size());
+            return true;
+        });
+        try (var factory = mockStatic(RateLimiter.class)) {
+            factory.when(() -> RateLimiter.create(5)).thenReturn(limiter);
+            workers.run();
+        }
+
+        assertThat(openedAtAcquire).containsExactly(0, 1);
+        assertThat(workers.ended).containsExactly(1, 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void finishesAllTransactionsWhenPermitWaitsExceedTheTransactionTimeout() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTestThreads = 8;
+        workers.arguments.numTransactions = 6;
+        workers.arguments.openTxnRate = 2;
+        workers.arguments.transactionTimeout = 1;
+
+        workers.run();
+
+        assertThat(workers.opened).hasSize(6);
+        assertThat(workers.ended).containsExactlyInAnyOrderElementsOf(workers.opened);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 30000)
+    public void stopsWaitingForPermitsAtTheTestDeadline() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTestThreads = 8;
+        workers.arguments.testTime = 1;
+        workers.arguments.openTxnRate = 1;
+        workers.arguments.transactionTimeout = 3;
+
+        long start = System.nanoTime();
+        workers.run();
+
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(4));
+        assertThat(workers.opened).hasSize(1);
+        assertThat(workers.ended).containsExactlyElementsOf(workers.opened);
         assertThat(exitCodes).containsExactly(0);
     }
 
