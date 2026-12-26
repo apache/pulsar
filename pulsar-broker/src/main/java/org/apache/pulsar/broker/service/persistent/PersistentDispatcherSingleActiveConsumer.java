@@ -42,6 +42,9 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
+import org.apache.bookkeeper.mledger.util.PositionAckSetUtil;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -54,12 +57,16 @@ import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.compaction.CompactedTopicUtils;
 import org.apache.pulsar.compaction.Compactor;
+import org.apache.pulsar.compaction.TopicCompactionService;
 
 public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcherSingleActiveConsumer
         implements Dispatcher {
@@ -81,6 +88,16 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+    // The position that the pending read of a consumer that reads compacted data started from. Guarded by "this".
+    private Position pendingCompactedReadPosition;
+    // The last entry sent to the active non-durable consumer that is only left in the compacted ledger, until all its
+    // messages are acknowledged. The ack set lists the ones that are not, if it is a batch that was acknowledged in
+    // parts. The backlog of the cursor doesn't include the entries of trimmed ledgers.
+    private final AtomicReference<Position> unackedTrimmedEntry = new AtomicReference<>();
+    // The last cumulative acknowledgment of a non-durable subscription since the last reset of the cursor. The cursor
+    // ignores it if the ledger was trimmed, and can send the entries again after a redelivery or a change of the active
+    // consumer. The client then drops what it had acknowledged, without acknowledging it again.
+    private final AtomicReference<Position> lastCumulativeAck = new AtomicReference<>();
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -119,7 +136,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (subscriptionType != SubType.Failover || serviceConfig.getActiveConsumerFailoverDelayTimeMillis() <= 0) {
             log.debug("Rewind cursor and read more entries without delay");
             Consumer activeConsumer = getActiveConsumer();
-            cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+            rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
 
             notifyActiveConsumerChanged(activeConsumer);
             readMoreEntries(activeConsumer);
@@ -141,7 +158,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                         .log("Rewind cursor and read more entries after ms delay");
                 Consumer activeConsumer = getActiveConsumer();
                 try {
-                    cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+                    rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
                 } finally {
                     // Keep the handoff marker set until the cursor has been rewound. This prevents a concurrent
                     // FLOW callback from issuing a read from the old cursor position between marker cleanup and
@@ -153,6 +170,17 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
         }, serviceConfig.getActiveConsumerFailoverDelayTimeMillis(), TimeUnit.MILLISECONDS);
 
+    }
+
+    private void rewindCursor(boolean readCompacted) {
+        // The entries that are sent again after the rewind are tracked again
+        unackedTrimmedEntry.set(null);
+        cursor.rewind(readCompacted);
+    }
+
+    @Override
+    public void cursorIsReset() {
+        lastCumulativeAck.set(null);
     }
 
     @Override
@@ -232,7 +260,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 log.debug("rewind because topic is transferring");
             }
             entries.forEach(Entry::release);
-            cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
+            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
             if (currentConsumer != null) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
@@ -261,6 +289,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
             // Filter failures retry with the same backoff as read failures.
             readFailureBackoff.reduceToHalf();
+            if (currentConsumer.readCompacted() && !cursor.isDurable()) {
+                trackUnackedTrimmedEntry(currentConsumer, entries, batchIndexesAcks);
+            }
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
         }
     }
@@ -396,7 +427,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
-        cursor.rewind(consumer.readCompacted());
+        rewindCursor(consumer.readCompacted());
         log.debug()
                 .attr("consumer", consumer)
                 .log("Cursor rewound, redelivering unacknowledged messages.");
@@ -477,9 +508,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
                 if (consumer.readCompacted()) {
-                    boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
-                            && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                            || hasValidMarkDeletePosition(cursor));
+                    boolean readFromEarliest = isReadFromEarliest(consumer);
+                    pendingCompactedReadPosition =
+                            readFromEarliest ? PositionFactory.EARLIEST : cursor.getReadPosition();
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
                             originalLedgerReadPosition, originalLedgerRead::set);
@@ -501,6 +532,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         } else {
             log.debug().attr("consumer", consumer).log("Consumer buffer is full, pause reading");
         }
+    }
+
+    private boolean isReadFromEarliest(Consumer consumer) {
+        return isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
+                && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
+                || hasValidMarkDeletePosition(cursor));
     }
 
     private boolean hasValidMarkDeletePosition(ManagedCursor cursor) {
@@ -619,7 +656,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         long waitTimeMillis = readFailureBackoff.next().toMillis();
 
         if (exception instanceof NoMoreEntriesToReadException) {
-            if (!cursor.hasBacklog(false)) {
+            if (!cursor.hasBacklog(false) && !hasUnackedTrimmedEntry()) {
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
@@ -651,6 +688,173 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         readBatchSize = serviceConfig.getDispatcherMinReadBatchSize();
 
         scheduleReadEntriesWithDelay(consumer, waitTimeMillis);
+    }
+
+    /**
+     * Notify the consumers that they reached the end of the terminated topic. This is called when the cursor has no
+     * backlog. The backlog doesn't include the entries that are only left in the compacted ledger, so a consumer that
+     * still has to read or acknowledge some of them is not notified yet: the read that finds no more entries, or the
+     * acknowledgment of the last one, checks again.
+     */
+    void notifyReachedEndOfTopic() {
+        Consumer activeConsumer = getActiveConsumer();
+        if (activeConsumer == null || !activeConsumer.readCompacted()) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+            return;
+        }
+        executor.execute(this::notifyReachedEndOfTopicIfCompactedEntriesAreConsumed);
+    }
+
+    private synchronized void notifyReachedEndOfTopicIfCompactedEntriesAreConsumed() {
+        Consumer consumer = getActiveConsumer();
+        if (consumer == null || hasUnackedTrimmedEntry()) {
+            return;
+        }
+        Position readPosition = getNextCompactedReadPosition(consumer);
+        // Unlike a read of the original ledger, which can wait for new entries, a pending read of the compacted ledger
+        // always completes. Either the acknowledgment of its entries or the next read then checks again.
+        boolean compactedReadPending = havePendingRead && originalLedgerReadPosition == null;
+        hasCompactedEntries(readPosition, compactedReadPending).thenAcceptAsync(hasEntriesToRead -> {
+            synchronized (this) {
+                // Check the state again, the cursor may have been rewound in the meantime
+                if (!hasEntriesToRead && consumer == getActiveConsumer() && !cursor.hasBacklog(false)
+                        && !hasUnackedTrimmedEntry()
+                        && getNextCompactedReadPosition(consumer).compareTo(readPosition) >= 0) {
+                    checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+                }
+            }
+        }, executor).exceptionally(e -> {
+            // Without the compacted ledger, the consumer can't read all the messages
+            log.debug().exception(e).log("Failed to check whether the compacted entries are consumed");
+            return null;
+        });
+    }
+
+    private Position getNextCompactedReadPosition(Consumer consumer) {
+        // A pending read can already have moved the read position of the cursor while its entries are not sent yet
+        if (havePendingRead && pendingCompactedReadPosition != null) {
+            return pendingCompactedReadPosition;
+        }
+        return isReadFromEarliest(consumer) ? PositionFactory.EARLIEST : cursor.getReadPosition();
+    }
+
+    private CompletableFuture<Boolean> hasCompactedEntries(Position startPosition, boolean compactedReadPending) {
+        TopicCompactionService compactionService = topic.getTopicCompactionService();
+        return compactionService.getLastCompactedPosition().thenCompose(lastCompactedPosition -> {
+            if (lastCompactedPosition == null || startPosition.compareTo(lastCompactedPosition) > 0) {
+                return CompletableFuture.completedFuture(false);
+            }
+            if (compactedReadPending) {
+                return CompletableFuture.completedFuture(true);
+            }
+            // There may be no entries up to the last compacted position, if compaction dropped the last messages
+            return compactionService.readCompactedEntries(startPosition, 1).thenApply(entries -> {
+                if (entries == null) {
+                    return false;
+                }
+                entries.forEach(Entry::release);
+                return !entries.isEmpty();
+            });
+        });
+    }
+
+    /**
+     * Remember the last of the entries whose ledger was trimmed, to know when the consumer has consumed them all.
+     * This doesn't work for durable cursors: after a reconnection, the broker can send the compacted entries again, and
+     * the client drops the ones it had acknowledged cumulatively without acknowledging them again.
+     */
+    private void trackUnackedTrimmedEntry(Consumer consumer, List<Entry> entries,
+                                          EntryBatchIndexesAcks batchIndexesAcks) {
+        MessageIdAdv startMessageId = (MessageIdAdv) consumer.getStartMessageId();
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            Entry entry = entries.get(i);
+            if (entry == null || cursor.getManagedLedger().getOptionalLedgerInfo(entry.getLedgerId()).isPresent()) {
+                continue;
+            }
+            // Don't wait for an acknowledgment that may never come. The client doesn't acknowledge the entry that it
+            // starts from if it has nothing left to consume there, and it may not acknowledge a batch completely if
+            // some of its messages were compacted out. If the client starts in the middle of a batch, it still has to
+            // consume the rest, but individual acknowledgments never complete the batch without the skipped messages.
+            if (entry.getPosition().compareTo(startMessageId.getLedgerId(), startMessageId.getEntryId()) <= 0) {
+                return;
+            }
+            if (hasAllMessages(entry)) {
+                unackedTrimmedEntry.set(AckSetStateUtil.createPositionWithAckSet(entry.getLedgerId(),
+                        entry.getEntryId(), batchIndexesAcks.getAckSet(i)));
+                return;
+            }
+        }
+    }
+
+    /**
+     * Check that compaction didn't drop any message of the entry, or other chunks of its message. If this isn't known,
+     * for example because the batch was compacted before 4.1.0 and its metadata doesn't list the kept messages, this
+     * returns false.
+     */
+    private boolean hasAllMessages(Entry entry) {
+        MessageMetadata metadata = Commands.peekMessageMetadata(entry.getDataBuffer(), getSubscriptionName(), -1);
+        if (metadata == null) {
+            return false;
+        }
+        if (metadata.hasNumChunksFromMsg() && metadata.getNumChunksFromMsg() > 1 && metadata.hasPartitionKey()) {
+            // All the chunks have the same key, so compaction only keeps one, which the client can't use
+            return false;
+        }
+        int batchSize = metadata.getNumMessagesInBatch();
+        // Compaction keeps or drops encrypted batches as a whole
+        return batchSize <= 1 || metadata.getEncryptionKeysCount() > 0
+                || metadata.getCompactedBatchIndexesCount() == batchSize;
+    }
+
+    private boolean hasUnackedTrimmedEntry() {
+        Position unackedEntry = unackedTrimmedEntry.get();
+        Position cumulativeAck = lastCumulativeAck.get();
+        if (unackedEntry == null || cumulativeAck == null) {
+            return unackedEntry != null;
+        }
+        int order = unackedEntry.compareTo(cumulativeAck);
+        return order > 0 || (order == 0 && removeAcknowledgedMessages(unackedEntry, cumulativeAck) != null);
+    }
+
+    /**
+     * Remove the messages of an acknowledgment from the unacknowledged messages of the same entry.
+     *
+     * @return the entry with the messages that are left, or null if there are none
+     */
+    private static Position removeAcknowledgedMessages(Position unackedEntry, Position ack) {
+        long[] ackSet = AckSetStateUtil.getAckSetArrayOrNull(ack);
+        if (ackSet == null) {
+            return null;
+        }
+        long[] unackedMessages = AckSetStateUtil.getAckSetArrayOrNull(unackedEntry);
+        if (unackedMessages != null) {
+            ackSet = PositionAckSetUtil.andAckSet(unackedMessages, ackSet);
+        }
+        return PositionAckSetUtil.isAckSetEmpty(ackSet) ? null
+                : AckSetStateUtil.createPositionWithAckSet(ack.getLedgerId(), ack.getEntryId(), ackSet);
+    }
+
+    /**
+     * Called for all the acknowledgments of the subscription, also those of trimmed entries that the cursor ignores.
+     */
+    void entriesAcknowledged(List<Position> positions, AckType ackType) {
+        if (cursor.isDurable()) {
+            return;
+        }
+        Consumer activeConsumer = getActiveConsumer();
+        if (activeConsumer == null || !activeConsumer.readCompacted()) {
+            return;
+        }
+        for (Position position : positions) {
+            if (ackType == AckType.Cumulative) {
+                lastCumulativeAck.accumulateAndGet(position, (current, next) -> current == null
+                        || PositionAckSetUtil.compareToWithAckSet(current, next) < 0 ? next : current);
+            } else {
+                unackedTrimmedEntry.updateAndGet(unackedEntry ->
+                        unackedEntry != null && unackedEntry.compareTo(position) == 0
+                                ? removeAcknowledgedMessages(unackedEntry, position) : unackedEntry);
+            }
+        }
     }
 
     @VisibleForTesting
