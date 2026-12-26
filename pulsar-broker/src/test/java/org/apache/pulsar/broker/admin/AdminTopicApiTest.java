@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -50,6 +51,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.v2.PersistentTopics;
+import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
@@ -66,6 +68,7 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
+import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.ErrorData;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
@@ -73,6 +76,7 @@ import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyClosedException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
@@ -122,6 +126,74 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
                 .isEqualTo(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
         assertThat(((ErrorData) response.getEntity()).reason).as("partitioned topic creation error")
                 .contains(alreadyClosedException.getMessage());
+    }
+
+    @Test
+    public void testRejectedPartitionedTopicDeletionKeepsPermissions() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        admin.topics().grantPermission(topic, "test-role", Set.of(AuthAction.produce, AuthAction.consume));
+        Map<String, Set<AuthAction>> permissions = admin.topics().getPermissions(topic);
+        assertThat(permissions).containsKey("test-role");
+
+        // Only partition 1 has a client, so the deletion without force is rejected.
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(TopicName.get(topic).getPartition(1).toString())
+                .create();
+        assertThatThrownBy(() -> admin.topics().deletePartitionedTopic(topic, false))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class);
+        assertThat(admin.topics().getPartitionedTopicMetadata(topic).partitions).isEqualTo(2);
+        assertThat(admin.topics().getPermissions(topic)).isEqualTo(permissions);
+
+        // The permissions are removed once the topic can be deleted.
+        producer.close();
+        admin.topics().deletePartitionedTopic(topic, false);
+        assertThat(admin.namespaces().getPolicies(getNamespace()).auth_policies.getTopicAuthentication())
+                .doesNotContainKey(topic);
+    }
+
+    @Test
+    public void testRetryPartitionedTopicDeletionAfterFailedPermissionsRemoval() throws Exception {
+        TopicName topicName = TopicName.get(newTopicName());
+        String topic = topicName.toString();
+        admin.topics().createPartitionedTopic(topic, 2);
+        admin.topics().grantPermission(topic, "test-role", Set.of(AuthAction.produce));
+
+        AuthorizationService authorizationService = mock(AuthorizationService.class,
+                delegatesTo(getPulsar().getBrokerService().getAuthorizationService()));
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("Failed to remove permissions")))
+                .when(authorizationService).removePermissionsAsync(topicName);
+        PersistentTopics persistentTopics = new PersistentTopics() {
+            @Override
+            protected AuthorizationService getAuthorizationService() {
+                return authorizationService;
+            }
+
+            @Override
+            protected String domain() {
+                return TopicDomain.persistent.value();
+            }
+        };
+        persistentTopics.setPulsar(getPulsar());
+        persistentTopics.setHttpRequest(mock(HttpServletRequest.class));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        persistentTopics.deletePartitionedTopic(asyncResponse, topicName.getTenant(),
+                topicName.getNamespacePortion(), topicName.getEncodedLocalName(), false, true);
+
+        ArgumentCaptor<RestException> argumentCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000)).resume(argumentCaptor.capture());
+        assertThat(argumentCaptor.getValue().getResponse().getStatus())
+                .isEqualTo(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
+        // The topic isn't left marked as deleted, and the deletion can be repeated.
+        assertThat(getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
+                .isPartitionedTopicBeingDeletedAsync(topicName).get()).isFalse();
+        assertThat(admin.topics().getPermissions(topic)).containsKey("test-role");
+
+        admin.topics().deletePartitionedTopic(topic, false);
+        assertThat(admin.topics().getPartitionedTopicList(getNamespace())).doesNotContain(topic);
+        assertThat(admin.namespaces().getPolicies(getNamespace()).auth_policies.getTopicAuthentication())
+                .doesNotContainKey(topic);
     }
 
     @Test
