@@ -1547,8 +1547,9 @@ public class BrokerService implements Closeable {
      * leading to access errors if not properly handled.
      *
      * @param topicName The topic name to validate
-     * @return CompletableFuture that completes normally if validation passes, or
-     * completes exceptionally with NotAllowedException if validation fails
+     * @return CompletableFuture that completes normally if validation passes, or completes exceptionally with
+     * NotFoundException when the parent partitioned topic metadata is missing, or NotAllowedException if
+     * validation fails
      */
     private CompletableFuture<Void> validateTopicConsistency(TopicName topicName) {
         if (NamespaceService.isHeartbeatNamespace(topicName.getNamespaceObject())) {
@@ -1577,7 +1578,7 @@ public class BrokerService implements Closeable {
                             // 2. Uses the base topic name and then rely on auto-creation the partitioned topic if
                             // enabled.
                             return FutureUtil.failedFuture(
-                                    new BrokerServiceException.NotAllowedException(
+                                    new MetadataStoreException.NotFoundException(
                                             "Partition metadata not found for the partitioned topic: " + topicName));
                         }
                         if (topicName.getPartitionIndex() >= metadata.partitions) {

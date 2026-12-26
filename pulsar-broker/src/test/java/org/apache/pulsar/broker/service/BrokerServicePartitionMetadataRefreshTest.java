@@ -37,6 +37,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.testng.annotations.DataProvider;
@@ -153,7 +154,7 @@ public class BrokerServicePartitionMetadataRefreshTest extends SharedPulsarBaseT
             TopicName partition = topic.getPartition(0);
 
             assertThatThrownBy(() -> getTopic(partition.toString(), true).get(10, SECONDS))
-                    .hasRootCauseInstanceOf(BrokerServiceException.NotAllowedException.class)
+                    .hasRootCauseInstanceOf(MetadataStoreException.NotFoundException.class)
                     .hasRootCauseMessage("Partition metadata not found for the partitioned topic: " + partition);
             assertThat(getTopicReference(partition.toString())).isEmpty();
         }
