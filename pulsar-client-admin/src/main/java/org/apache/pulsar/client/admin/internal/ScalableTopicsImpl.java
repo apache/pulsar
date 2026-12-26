@@ -521,9 +521,19 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> createSegmentSubscriptionAsync(String segmentTopic, String subscription,
                                                                    Map<String, String> subscriptionProperties) {
+        return createSegmentSubscriptionAsync(segmentTopic, subscription, subscriptionProperties, false);
+    }
+
+    @Override
+    public CompletableFuture<Void> createSegmentSubscriptionAsync(String segmentTopic, String subscription,
+                                                                   Map<String, String> subscriptionProperties,
+                                                                   boolean skipMaxSubscriptionsPerTopicCheck) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = TopicName.get(segmentTopic);
             WebTarget path = segmentSubscriptionPath(tn, subscription);
+            if (skipMaxSubscriptionsPerTopicCheck) {
+                path = path.queryParam("skipMaxSubscriptionsPerTopicCheck", true);
+            }
             Entity<?> entity = (subscriptionProperties != null && !subscriptionProperties.isEmpty())
                     ? Entity.entity(subscriptionProperties, MediaType.APPLICATION_JSON)
                     : Entity.entity("", MediaType.APPLICATION_JSON);

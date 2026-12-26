@@ -1152,7 +1152,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             CompletableFuture<? extends Subscription> subscriptionFuture = isDurable
                     ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
-                    replicatedSubscriptionState, subscriptionProperties, false)
+                    replicatedSubscriptionState, subscriptionProperties, false, false)
                     : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
                     startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
 
@@ -1290,9 +1290,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                                    long startMessageRollbackDurationSec,
                                                                    Boolean replicated,
                                                                    Map<String, String> subscriptionProperties,
-                                                                   boolean failIfExists) {
+                                                                   boolean failIfExists,
+                                                                   boolean skipMaxSubscriptionsPerTopicCheck) {
         CompletableFuture<Subscription> subscriptionFuture = new CompletableFuture<>();
-        if (checkMaxSubscriptionsPerTopicExceed(subscriptionName)) {
+        if (!skipMaxSubscriptionsPerTopicCheck && checkMaxSubscriptionsPerTopicExceed(subscriptionName)) {
             subscriptionFuture.completeExceptionally(new NotAllowedException(
                     "Exceed the maximum number of subscriptions of the topic: " + topic));
             return subscriptionFuture;
@@ -1499,8 +1500,22 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     public CompletableFuture<Subscription> createSubscription(String subscriptionName, InitialPosition initialPosition,
                                                               boolean replicateSubscriptionState,
                                                               Map<String, String> subscriptionProperties) {
+        return createSubscription(subscriptionName, initialPosition, replicateSubscriptionState,
+                subscriptionProperties, false);
+    }
+
+    /**
+     * As {@link #createSubscription(String, InitialPosition, boolean, Map)}, optionally skipping the
+     * {@code maxSubscriptionsPerTopic} check. Layout transitions copy existing subscriptions to successor
+     * segments and use this so copied subscriptions do not count as new ones.
+     */
+    public CompletableFuture<Subscription> createSubscription(String subscriptionName, InitialPosition initialPosition,
+                                                              boolean replicateSubscriptionState,
+                                                              Map<String, String> subscriptionProperties,
+                                                              boolean skipMaxSubscriptionsPerTopicCheck) {
         return getDurableSubscription(subscriptionName, initialPosition,
-                0 /*avoid reseting cursor*/, replicateSubscriptionState, subscriptionProperties, false);
+                0 /*avoid reseting cursor*/, replicateSubscriptionState, subscriptionProperties, false,
+                skipMaxSubscriptionsPerTopicCheck);
     }
 
     /**
@@ -1513,7 +1528,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                                  boolean replicateSubscriptionState,
                                                                  Map<String, String> subscriptionProperties) {
         return getDurableSubscription(subscriptionName, initialPosition,
-                0 /*avoid reseting cursor*/, replicateSubscriptionState, subscriptionProperties, true);
+                0 /*avoid reseting cursor*/, replicateSubscriptionState, subscriptionProperties, true, false);
     }
 
     /**

@@ -23,10 +23,14 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -110,5 +114,35 @@ public class V5SegmentSplitTest extends V5ClientBaseTest {
         // No duplicates, no losses, across the split.
         assertEquals(received.size(), total, "expected " + total + " distinct messages");
         assertEquals(received, sent, "received set must equal sent set across the split");
+    }
+
+    @Test
+    public void testSplitAtMaxSubscriptionsPerTopicCopiesSubscriptionsWithProperties() throws Exception {
+        String topic = newScalableTopic(2);
+        ScalableTopics scalableTopics = admin.scalableTopics();
+        for (long segmentId = 0; segmentId < 2; segmentId++) {
+            String segment = scalableTopics.getStats(topic).getLayout().getSegments().get(segmentId).getName();
+            scalableTopics.createSegmentSubscriptionAsync(segment, "a", Map.of("k", "v")).get();
+        }
+        scalableTopics.createSubscription(topic, "a", ScalableSubscriptionType.QUEUE);
+        scalableTopics.createSubscription(topic, "b", ScalableSubscriptionType.QUEUE);
+        admin.namespaces().setMaxSubscriptionsPerTopic(getNamespace(), 1);
+
+        scalableTopics.splitSegment(topic, 0);
+
+        int active = 0;
+        for (var entry : scalableTopics.getStats(topic).getLayout().getSegments().entrySet()) {
+            if (!entry.getValue().isActive()) {
+                continue;
+            }
+            active++;
+            var stats = scalableTopics.getSegmentStats(topic, entry.getKey());
+            assertNotNull(stats.getSubscriptions().get("a"));
+            assertNotNull(stats.getSubscriptions().get("b"));
+            PersistentTopic persistentTopic = (PersistentTopic) getPulsar().getBrokerService()
+                    .getTopicIfExists(entry.getValue().getName()).get().orElseThrow();
+            assertEquals(persistentTopic.getSubscription("a").getSubscriptionProperties(), Map.of("k", "v"));
+        }
+        assertEquals(active, 3);
     }
 }

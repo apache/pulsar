@@ -234,7 +234,7 @@ public class ScalableTopicControllerTest {
                     ? CompletableFuture.failedFuture(failure)
                     : CompletableFuture.completedFuture(properties);
         });
-        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString(), anyMap()))
+        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString(), anyMap(), anyBoolean()))
                 .thenReturn(CompletableFuture.completedFuture(null));
 
         metrics = mock(ScalableTopicControllerMetrics.class);
@@ -1142,7 +1142,7 @@ public class ScalableTopicControllerTest {
 
         verify(scalableTopics, times(2)).createSegmentAsync(anyString(), eq(List.of("plain-sub")));
         verify(scalableTopics, times(2)).createSegmentSubscriptionAsync(anyString(), eq("queue-sub"),
-                eq(Map.of("filter", "a")));
+                eq(Map.of("filter", "a")), eq(true));
     }
 
     /**
@@ -1162,8 +1162,10 @@ public class ScalableTopicControllerTest {
         controller.mergeSegments(0, 1).get();
 
         verify(scalableTopics).createSegmentAsync(anyString(), eq(List.of()));
-        verify(scalableTopics).createSegmentSubscriptionAsync(anyString(), eq("differing"), eq(Map.of("a", "0")));
-        verify(scalableTopics).createSegmentSubscriptionAsync(anyString(), eq("only-in-1"), eq(Map.of("c", "1")));
+        verify(scalableTopics).createSegmentSubscriptionAsync(anyString(), eq("differing"), eq(Map.of("a", "0")),
+                eq(true));
+        verify(scalableTopics).createSegmentSubscriptionAsync(anyString(), eq("only-in-1"), eq(Map.of("c", "1")),
+                eq(true));
     }
 
     /** A split whose parent's subscription properties can't be read is given up before sealing the parent. */
@@ -1198,8 +1200,9 @@ public class ScalableTopicControllerTest {
 
         verify(scalableTopics, times(2)).createSegmentAsync(anyString(), eq(List.of("delayed-sub")));
         verify(scalableTopics, times(2)).createSegmentSubscriptionAsync(anyString(), eq("queue-sub"),
-                eq(Map.of("filter", "a")));
-        verify(scalableTopics, never()).createSegmentSubscriptionAsync(anyString(), eq("delayed-sub"), anyMap());
+                eq(Map.of("filter", "a")), eq(true));
+        verify(scalableTopics, never()).createSegmentSubscriptionAsync(anyString(), eq("delayed-sub"), anyMap(),
+                anyBoolean());
     }
 
     /**
@@ -1219,7 +1222,8 @@ public class ScalableTopicControllerTest {
 
         assertThrows(ExecutionException.class, () -> controller.splitSegment(0).get());
         verify(scalableTopics).createSegmentAsync(anyString(), eq(List.of()));
-        verify(scalableTopics, never()).createSegmentSubscriptionAsync(anyString(), anyString(), anyMap());
+        verify(scalableTopics, never()).createSegmentSubscriptionAsync(anyString(), anyString(), anyMap(),
+                anyBoolean());
     }
 
     /**
