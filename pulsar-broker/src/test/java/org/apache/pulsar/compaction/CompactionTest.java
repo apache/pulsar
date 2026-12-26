@@ -3557,6 +3557,15 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertRedeliveredKeys(consumer, "key-1");
         consumer.acknowledge(messages.get(1));
         assertRedeliveredKeys(consumer);
+
+        var cursor = ((PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow())
+                .getSubscription("sub").getCursor();
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 0L);
+        producer.newMessage().key("new").value("value").send();
+        Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(message.getKey(), "new");
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 1L);
     }
 
     private void assertRedeliveredKeys(Consumer<String> consumer, String... keys) throws Exception {

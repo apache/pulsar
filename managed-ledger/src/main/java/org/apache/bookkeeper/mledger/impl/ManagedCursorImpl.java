@@ -2589,6 +2589,17 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     protected long getNumberOfEntries(Range<Position> range) {
         long allEntries = ledger.getNumberOfEntries(range);
+        Position lower = range.lowerEndpoint();
+        if (isTrimmedCompactedPosition(lower)) {
+            if (allEntries == 0) {
+                return 0;
+            }
+            // Retain old acknowledgments for redelivery filtering without counting them against retained entries.
+            Position firstRetained = ledger.getFirstPosition();
+            if (firstRetained != null && firstRetained.compareTo(lower) > 0) {
+                lower = firstRetained;
+            }
+        }
 
         log.debug().attr("range", range).attr("allEntries", allEntries).log("getNumberOfEntries");
 
@@ -2597,7 +2608,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         lock.readLock().lock();
         try {
             deletedEntriesCount = individualDeletedMessages.cardinality(
-                    range.lowerEndpoint().getLedgerId(), range.lowerEndpoint().getEntryId(),
+                    lower.getLedgerId(), lower.getEntryId(),
                     range.upperEndpoint().getLedgerId(), range.upperEndpoint().getEntryId());
         } finally {
             lock.readLock().unlock();
