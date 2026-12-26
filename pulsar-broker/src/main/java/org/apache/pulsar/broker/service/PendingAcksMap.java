@@ -488,27 +488,28 @@ public class PendingAcksMap {
                     }
                     continue;
                 }
-                // One entry at a time, the callbacks before its removal, as an iterator would. The callbacks may add
-                // and remove entries: the next entry is the first one after the removed one, so an entry added before
-                // it isn't removed, as with the tree map's iterator before, and the removal ends
+                // The entry callback may add or remove entries. Resume strictly after the current entry so the
+                // traversal makes progress even if the callback adds an earlier entry.
                 long entryId = ledgerMap.hasEntriesUpTo(maxEntryId) ? ledgerMap.firstEntryId()
                         : PendingAcksLedgerMap.NO_ENTRY;
                 while (entryId != PendingAcksLedgerMap.NO_ENTRY && entryId <= maxEntryId) {
-                    long packedValue = ledgerMap.get(entryId);
-                    int batchSize = PendingAckValues.remainingUnacked(packedValue);
-                    int stickyKeyHash = PendingAckValues.stickyKeyHash(packedValue);
-                    if (pendingAcksRemoveHandler != null) {
-                        if (!batchStarted) {
-                            pendingAcksRemoveHandler.startBatch();
-                            batchStarted = true;
-                        }
-                        pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId, stickyKeyHash, closed);
+                    if (pendingAcksRemoveHandler != null && !batchStarted) {
+                        pendingAcksRemoveHandler.startBatch();
+                        batchStarted = true;
                     }
                     if (removedEntryCallback != null) {
-                        removedEntryCallback.accept(ledgerId, entryId, batchSize, stickyKeyHash);
+                        long packedValue = ledgerMap.get(entryId);
+                        removedEntryCallback.accept(ledgerId, entryId, PendingAckValues.remainingUnacked(packedValue),
+                                PendingAckValues.stickyKeyHash(packedValue));
                     }
-                    if (!PendingAckValues.isNotFound(ledgerMap.remove(entryId))) {
+                    // A reentrant remove has already notified the handler for this entry.
+                    long removedEntry = ledgerMap.remove(entryId);
+                    if (!PendingAckValues.isNotFound(removedEntry)) {
                         size--;
+                        if (pendingAcksRemoveHandler != null) {
+                            pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId,
+                                    PendingAckValues.stickyKeyHash(removedEntry), closed);
+                        }
                     }
                     entryId = ledgerMap.higherEntryId(entryId);
                 }

@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.BrokerTestUtil.createMockConsumer;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -29,6 +30,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
@@ -395,6 +397,48 @@ public class PendingAcksMapTest {
         verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, false);
         verify(removeHandler).handleRemoving(consumer, 1L, 2L, 124, false);
         verify(removeHandler, never()).handleRemoving(consumer, 2L, 1L, 125, false);
+    }
+
+    @Test
+    public void removeAllUpTo_NotifiesOnceWhenTheCallbackRemovesTheCurrentEntry() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksRemoveHandler removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 2L, 1, 124);
+
+        pendingAcksMap.removeAllUpTo(1L, 2L, (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+            if (entryId == 1L) {
+                assertTrue(pendingAcksMap.remove(ledgerId, entryId));
+            }
+        });
+
+        assertEquals(pendingAcksMap.size(), 0L);
+        var order = inOrder(removeHandler);
+        order.verify(removeHandler).startBatch();
+        order.verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, false);
+        order.verify(removeHandler).handleRemoving(consumer, 1L, 2L, 124, false);
+        order.verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
+    }
+
+    @Test
+    public void removeAllUpTo_DoesNotNotifyForAnEntryRetainedAfterCallbackFailure() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksRemoveHandler removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+
+        assertThrows(IllegalStateException.class, () -> pendingAcksMap.removeAllUpTo(1L, 1L,
+                (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+                    throw new IllegalStateException("failing callback");
+                }));
+
+        assertEquals(pendingAcksMap.size(), 1L);
+        assertTrue(pendingAcksMap.contains(1L, 1L));
+        verify(removeHandler).startBatch();
+        verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
     }
 
     @Test
