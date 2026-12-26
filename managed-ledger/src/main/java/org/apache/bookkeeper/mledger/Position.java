@@ -42,6 +42,11 @@ public interface Position extends Comparable<Position> {
      */
     long getEntryId();
 
+    /** Whether this mark-delete position represents progress past a consumed ledger. */
+    default boolean isAcknowledgedLedgerBoundary() {
+        return false;
+    }
+
     /**
      * Compare this position with another position.
      * The comparison is first based on the ledger id, and then on the entry id.
