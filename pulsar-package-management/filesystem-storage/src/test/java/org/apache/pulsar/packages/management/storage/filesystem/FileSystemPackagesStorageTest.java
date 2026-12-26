@@ -44,6 +44,7 @@ import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageProvider;
 import org.apache.pulsar.packages.management.core.common.PackageMetadata;
 import org.apache.pulsar.packages.management.core.common.PackageName;
+import org.apache.pulsar.packages.management.core.common.PackageType;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
 import org.apache.pulsar.packages.management.core.impl.PackagesManagementImpl;
 import org.testng.annotations.AfterMethod;
@@ -204,6 +205,79 @@ public class FileSystemPackagesStorageTest {
                 MoreFiles.deleteRecursively(typeDirectory, RecursiveDeleteOption.ALLOW_INSECURE);
             }
         }
+    }
+
+    @Test(timeOut = 60000)
+    public void testListPackageVersionsAfterDelete() throws IOException {
+        PackagesManagement packages = new PackagesManagementImpl();
+        packages.initialize(storage);
+        PackageName packageVersion = PackageName.get("function://example-tenant/example-namespace/example-package@v1");
+        try {
+            byte[] data = "test-data".getBytes(StandardCharsets.UTF_8);
+            packages.upload(packageVersion, PackageMetadata.builder().build(), new ByteArrayInputStream(data)).join();
+            assertThat(packages.list(packageVersion).join()).containsExactly("v1");
+            assertThat(packages.list(PackageType.FUNCTION, "example-tenant", "example-namespace").join())
+                    .containsExactly("example-package");
+
+            packages.delete(packageVersion).join();
+
+            assertThat(packages.list(packageVersion).join()).isEmpty();
+            assertThat(packages.list(PackageType.FUNCTION, "example-tenant", "example-namespace").join()).isEmpty();
+            assertThat(storagePath.resolve("function")).doesNotExist();
+            assertThat(storagePath).exists();
+        } finally {
+            Path typeDirectory = storagePath.resolve("function");
+            if (Files.exists(typeDirectory)) {
+                MoreFiles.deleteRecursively(typeDirectory, RecursiveDeleteOption.ALLOW_INSECURE);
+            }
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testDeleteKeepsNonEmptyParentDirectoriesAndStorageRoot() throws Exception {
+        String testPath = "function/tenant/namespace/package/v1/meta";
+        storage.writeAsync(testPath, new ByteArrayInputStream("meta".getBytes(StandardCharsets.UTF_8))).get();
+        String otherPath = "function/tenant/namespace/package/v1/data";
+        storage.writeAsync(otherPath, new ByteArrayInputStream("data".getBytes(StandardCharsets.UTF_8))).get();
+
+        storage.deleteAsync(testPath).get();
+
+        assertThat(storagePath.resolve("function/tenant/namespace/package/v1")).isDirectory();
+        assertThat(storage.listAsync("function/tenant/namespace/package/v1").get()).containsExactly("data");
+
+        storage.deleteAsync(otherPath).get();
+
+        assertThat(storagePath.resolve("function")).doesNotExist();
+        assertThat(storagePath).exists();
+
+        String rootFile = "root-file";
+        storage.writeAsync(rootFile, new ByteArrayInputStream("data".getBytes(StandardCharsets.UTF_8))).get();
+        storage.deleteAsync(rootFile).get();
+
+        assertThat(storagePath.resolve(rootFile)).doesNotExist();
+        assertThat(storagePath).exists();
+    }
+
+    @Test(timeOut = 60000)
+    public void testDeleteOneVersionKeepsOtherVersions() throws Exception {
+        PackagesManagement packages = new PackagesManagementImpl();
+        packages.initialize(storage);
+        PackageName version1 = PackageName.get("function://example-tenant/example-namespace/example-package@v1");
+        PackageName version2 = PackageName.get("function://example-tenant/example-namespace/example-package@v2");
+        byte[] data = "test-data".getBytes(StandardCharsets.UTF_8);
+        packages.upload(version1, PackageMetadata.builder().build(), new ByteArrayInputStream(data)).join();
+        packages.upload(version2, PackageMetadata.builder().build(), new ByteArrayInputStream(data)).join();
+
+        packages.delete(version1).join();
+
+        assertThat(packages.list(version1).join()).containsExactly("v2");
+        assertThat(packages.list(PackageType.FUNCTION, "example-tenant", "example-namespace").join())
+                .containsExactly("example-package");
+
+        packages.delete(version2).join();
+
+        assertThat(packages.list(version1).join()).isEmpty();
+        assertThat(packages.list(PackageType.FUNCTION, "example-tenant", "example-namespace").join()).isEmpty();
     }
 
     @Test(timeOut = 60000)
