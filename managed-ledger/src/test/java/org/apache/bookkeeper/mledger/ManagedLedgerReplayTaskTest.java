@@ -19,11 +19,16 @@
 package org.apache.bookkeeper.mledger;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -31,14 +36,22 @@ import io.netty.buffer.ByteBuf;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlreadyClosedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
+import org.apache.bookkeeper.mledger.ManagedLedgerReplayTask.SkippedEntriesListener;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedLedgerReplayTaskTest extends MockedBookKeeperTestCase {
@@ -155,6 +168,105 @@ public class ManagedLedgerReplayTaskTest extends MockedBookKeeperTestCase {
             assertTrue(e.getCause() instanceof RuntimeException);
             assertEquals(e.getCause().getMessage(), "failed hasMoreEntries 2");
         }
+    }
+
+    @DataProvider(name = "unreadableLedgers")
+    public Object[][] unreadableLedgers() {
+        // The index of the ledger, the first of its entries that can't be read, and the values of the other entries
+        return new Object[][] {
+                {0, 0, List.of("msg-4", "msg-5", "msg-6", "msg-7", "msg-8", "msg-9")},
+                {1, 2, List.of("msg-0", "msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "msg-8", "msg-9")},
+                {2, 0, List.of("msg-0", "msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "msg-6", "msg-7")},
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unreadableLedgers")
+    public void testSkipUnreadableEntriesWithForceRecovery(int ledgerIndex, int firstUnreadableEntry,
+                                                           List<String> readableValues) throws Exception {
+        final var name = "testSkipUnreadableEntriesWithForceRecovery-" + ledgerIndex;
+        final var config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(4);
+        config.setLedgerForceRecovery(true);
+        var ml = factory.open(name, config);
+        ml.openCursor("cursor");
+        final var positions = new ArrayList<Position>();
+        for (int i = 0; i < 10; i++) {
+            positions.add(ml.addEntry(("msg-" + i).getBytes(StandardCharsets.UTF_8)));
+        }
+        // Read the entries from the ledgers rather than from the cache
+        ml.close();
+        ml = factory.open(name, config);
+        final var cursor = ml.openCursor("cursor");
+        final var firstUnreadable = positions.get(ledgerIndex * 4 + firstUnreadableEntry);
+        final var lastUnreadable = positions.get(Math.min(ledgerIndex * 4 + 3, 9));
+        failReads(firstUnreadable);
+
+        final var replayTask = new ManagedLedgerReplayTask(name, Runnable::run, 2);
+        final var values = new ArrayList<String>();
+        final var skipped = new ArrayList<Position>();
+        try {
+            // Without a listener, no entries are skipped
+            assertThatThrownBy(() -> replayTask.replay(cursor, (__, buffer) -> { }).get())
+                    .hasCauseInstanceOf(ManagedLedgerException.class);
+
+            cursor.rewind();
+            final var lastProcessed = replayTask.replay(cursor, (__, buffer) -> values.add(bufferToString(buffer)),
+                    (first, last, error) -> {
+                        skipped.add(first);
+                        skipped.add(last);
+                    }).get();
+
+            assertThat(values).isEqualTo(readableValues);
+            assertThat(skipped).containsExactly(firstUnreadable, lastUnreadable);
+            assertThat(lastProcessed).hasValue(ledgerIndex == 2 ? positions.get(7) : positions.get(9));
+            assertThat(replayTask.getNumEntriesProcessed()).isEqualTo(readableValues.size());
+            assertThat(cursor.hasMoreEntries()).isFalse();
+        } finally {
+            bkc.setReadHandleInterceptor(null);
+            ml.close();
+        }
+    }
+
+    private void failReads(Position firstUnreadable) {
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (ledgerId == firstUnreadable.getLedgerId() && lastEntry >= firstUnreadable.getEntryId()) {
+                entries.close();
+                return CompletableFuture.failedFuture(new BKException.BKBookieHandleNotAvailableException());
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+    }
+
+    @DataProvider(name = "failuresNotSkipped")
+    public Object[][] failuresNotSkipped() {
+        return new Object[][] {
+                {false, new ManagedLedgerException("read failed")},
+                {true, new ManagedLedgerFencedException()},
+                {true, new ManagedLedgerAlreadyClosedException("closed")},
+                {true, new CursorAlreadyClosedException("closed")},
+                {true, new TooManyRequestsException("throttled")},
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "failuresNotSkipped")
+    public void testReadFailureNotSkipped(boolean forceRecovery, ManagedLedgerException failure) {
+        final var config = new ManagedLedgerConfig();
+        config.setLedgerForceRecovery(forceRecovery);
+        final var ml = mock(ManagedLedger.class);
+        when(ml.getConfig()).thenReturn(config);
+        final var cursor = mock(ManagedCursor.class);
+        when(cursor.getManagedLedger()).thenReturn(ml);
+        when(cursor.hasMoreEntries()).thenReturn(true);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ReadEntriesCallback>getArgument(2).readEntriesFailed(failure, null);
+            return null;
+        }).when(cursor).asyncReadEntries(anyInt(), anyLong(), any(), any(), any());
+        final var listener = mock(SkippedEntriesListener.class);
+
+        final var replayTask = new ManagedLedgerReplayTask("testReadFailureNotSkipped", Runnable::run, 10);
+        assertThatThrownBy(() -> replayTask.replay(cursor, (__, ___) -> { }, listener).get())
+                .hasCause(failure);
+        verify(cursor, never()).seek(any());
+        verify(listener, never()).entriesSkipped(any(), any(), any());
     }
 
     static class TestEntryProcessor implements EntryProcessor {

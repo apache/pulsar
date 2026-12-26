@@ -306,7 +306,7 @@ public class MessageDeduplication {
             highestSequencedPushed.put(producerName, sequenceId);
             setHighestSequencedPersisted(producerName, sequenceId);
             producerRemoved(producerName);
-        }).thenCompose(optPosition -> {
+        }, this::logSkippedEntries).thenCompose(optPosition -> {
             if (optPosition.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
             }
@@ -321,6 +321,15 @@ public class MessageDeduplication {
             status = Status.Enabled;
             log.info().attr("cost ms", System.currentTimeMillis() - startTimeReplayDedup).log("Enabled deduplication");
         });
+    }
+
+    private void logSkippedEntries(Position first, Position last, Throwable error) {
+        log.error()
+                .attr("firstPosition", first)
+                .attr("lastPosition", last)
+                .exception(error)
+                .log("Failed to read the entries to replay for deduplication, skipping them because force recovery is"
+                        + " enabled. Messages that were sent in these entries may be accepted again");
     }
 
     public boolean isEnabled() {
