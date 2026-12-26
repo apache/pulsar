@@ -29,6 +29,8 @@ import static org.apache.pulsar.functions.utils.FunctionCommon.convertFromFuncti
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.io.File;
 import java.lang.reflect.Type;
@@ -81,6 +83,9 @@ public class FunctionConfigUtils {
     static final Boolean FORWARD_SOURCE_MESSAGE_PROPERTY_DEFAULT = Boolean.TRUE;
 
     private static final ObjectMapper OBJECT_MAPPER = ObjectMapperFactory.create();
+    private static final Gson GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
 
     public static FunctionDetails convert(FunctionConfig functionConfig) {
         return convert(functionConfig, (ValidatableFunctionPackage) null);
@@ -340,10 +345,10 @@ public class FunctionConfigUtils {
             }
         }
         if (!configs.isEmpty()) {
-            functionDetails.setUserConfig(new Gson().toJson(configs));
+            functionDetails.setUserConfig(GSON.toJson(configs));
         }
         if (functionConfig.getSecrets() != null && !functionConfig.getSecrets().isEmpty()) {
-            functionDetails.setSecretsMap(new Gson().toJson(functionConfig.getSecrets()));
+            functionDetails.setSecretsMap(GSON.toJson(functionConfig.getSecrets()));
         }
 
         if (functionConfig.getAutoAck() != null) {
@@ -521,13 +526,13 @@ public class FunctionConfigUtils {
         if (!isEmpty(functionDetails.getUserConfig())) {
             Type type = new TypeToken<Map<String, Object>>() {
             }.getType();
-            userConfig = new Gson().fromJson(functionDetails.getUserConfig(), type);
+            userConfig = GSON.fromJson(functionDetails.getUserConfig(), type);
         } else {
             userConfig = new HashMap<>();
         }
         if (userConfig.containsKey(WindowConfig.WINDOW_CONFIG_KEY)) {
-            WindowConfig windowConfig = new Gson().fromJson(
-                    (new Gson().toJson(userConfig.get(WindowConfig.WINDOW_CONFIG_KEY))),
+            WindowConfig windowConfig = GSON.fromJson(
+                    (GSON.toJson(userConfig.get(WindowConfig.WINDOW_CONFIG_KEY))),
                     WindowConfig.class);
             userConfig.remove(WindowConfig.WINDOW_CONFIG_KEY);
             if (windowConfig.getProcessingGuarantees() != null) {
@@ -544,7 +549,7 @@ public class FunctionConfigUtils {
         if (!isEmpty(functionDetails.getSecretsMap())) {
             Type type = new TypeToken<Map<String, Object>>() {
             }.getType();
-            Map<String, Object> secretsMap = new Gson().fromJson(functionDetails.getSecretsMap(), type);
+            Map<String, Object> secretsMap = GSON.fromJson(functionDetails.getSecretsMap(), type);
             functionConfig.setSecrets(secretsMap);
         }
 

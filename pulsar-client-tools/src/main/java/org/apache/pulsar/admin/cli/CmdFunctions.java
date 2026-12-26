@@ -25,6 +25,7 @@ import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.io.File;
 import java.lang.reflect.Field;
@@ -67,6 +68,10 @@ public class CmdFunctions extends CmdBase {
     static final String CLIENT_API_DESCRIPTION = "Pulsar client API that the Java runtime uses for the "
             + "component's topics: ${COMPLETION-CANDIDATES}. Defaults to V5 when the topics are topic:// (scalable) "
             + "topics and to V4 otherwise. Use V5 to drive persistent:// topics with the V5 client #Java";
+
+    private static final Gson GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
 
     private final LocalRunner localRunner;
     private final CreateFunction creater;
@@ -588,7 +593,7 @@ public class CmdFunctions extends CmdBase {
 
             if (null != userConfigString) {
                 Type type = new TypeToken<Map<String, Object>>() {}.getType();
-                Map<String, Object> userConfigMap = new Gson().fromJson(userConfigString, type);
+                Map<String, Object> userConfigMap = GSON.fromJson(userConfigString, type);
                 if (userConfigMap == null) {
                     userConfigMap = new HashMap<>();
                 }
@@ -629,7 +634,7 @@ public class CmdFunctions extends CmdBase {
 
             if (secretsString != null) {
                 Type type = new TypeToken<Map<String, Object>>() {}.getType();
-                Map<String, Object> secretsMap = new Gson().fromJson(secretsString, type);
+                Map<String, Object> secretsMap = GSON.fromJson(secretsString, type);
                 if (secretsMap == null) {
                     secretsMap = Collections.emptyMap();
                 }

@@ -30,6 +30,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
+import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -1001,5 +1002,36 @@ public class SinkConfigUtilsTest {
         SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(sinkConfig,
                 createUpdatedSinkConfig("clientApi", FunctionConfig.ClientApi.V5));
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testUpdatePreservesIntegerConfigsAndSecrets() throws IOException {
+        SinkConfig sinkConfig = createSinkConfig();
+        Map<String, Object> configs = new HashMap<>(sinkConfig.getConfigs());
+        configs.put("big", 1234567890123456789L);
+        configs.put("n", 5);
+        sinkConfig.setConfigs(configs);
+        Map<String, Object> secret = new HashMap<>();
+        secret.put("path", "p");
+        secret.put("key", 7);
+        sinkConfig.setSecrets(Collections.singletonMap("s", secret));
+
+        SinkConfig existingConfig = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null)));
+        SinkConfig update = new SinkConfig();
+        update.setTenant(existingConfig.getTenant());
+        update.setNamespace(existingConfig.getNamespace());
+        update.setName(existingConfig.getName());
+        update.setParallelism(2);
+        FunctionDetails updatedDetails = SinkConfigUtils.convert(
+                SinkConfigUtils.validateUpdate(existingConfig, update),
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+
+        assertEquals(JsonParser.parseString(updatedDetails.getSink().getConfigs()).getAsJsonObject()
+                .get("big").getAsString(), "1234567890123456789");
+        assertEquals(JsonParser.parseString(updatedDetails.getSink().getConfigs()).getAsJsonObject()
+                .get("n").getAsString(), "5");
+        assertEquals(JsonParser.parseString(updatedDetails.getSecretsMap()).getAsJsonObject()
+                .getAsJsonObject("s").get("key").getAsString(), "7");
     }
 }

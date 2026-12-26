@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.pulsar.client.admin.Functions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -144,5 +145,21 @@ public class CmdFunctionsTest {
         ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
         verify(functions).updateFunction(configCaptor.capture(), isNull(), any());
         assertEquals(configCaptor.getValue().getResources(), new Resources(2.0, null, null));
+    }
+
+    @Test
+    public void testUserConfigAndSecretsPreserveIntegers() throws Exception {
+        boolean result = cmdFunctions.run(new String[] {"update", "--name", "test-function",
+                "--user-config", "{\"big\":1234567890123456789,\"n\":5}",
+                "--secrets", "{\"s\":{\"path\":\"p\",\"key\":7}}"});
+        assertTrue(result, "pulsar-admin functions update should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).updateFunction(configCaptor.capture(), isNull(), any());
+        FunctionConfig submitted = configCaptor.getValue();
+        assertEquals(submitted.getUserConfig().get("big"), 1234567890123456789L);
+        assertEquals(submitted.getUserConfig().get("n"), 5L);
+        Map<?, ?> secret = (Map<?, ?>) submitted.getSecrets().get("s");
+        assertEquals(secret.get("key"), 7L);
     }
 }

@@ -25,7 +25,9 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.gson.Gson;
+import com.google.gson.JsonParser;
 import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -580,5 +582,36 @@ public class SourceConfigUtilsTest {
         SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig,
                 createUpdatedSourceConfig("clientApi", FunctionConfig.ClientApi.V5));
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testUpdatePreservesIntegerConfigsAndSecrets() {
+        SourceConfig sourceConfig = createSourceConfig();
+        Map<String, Object> configs = new HashMap<>(sourceConfig.getConfigs());
+        configs.put("big", 1234567890123456789L);
+        configs.put("n", 5);
+        sourceConfig.setConfigs(configs);
+        Map<String, Object> secret = new HashMap<>();
+        secret.put("path", "p");
+        secret.put("key", 7);
+        sourceConfig.setSecrets(Collections.singletonMap("s", secret));
+
+        SourceConfig existingConfig = SourceConfigUtils.convertFromDetails(SourceConfigUtils.convert(sourceConfig,
+                new SourceConfigUtils.ExtractedSourceDetails(null, null)));
+        SourceConfig update = new SourceConfig();
+        update.setTenant(existingConfig.getTenant());
+        update.setNamespace(existingConfig.getNamespace());
+        update.setName(existingConfig.getName());
+        update.setParallelism(2);
+        FunctionDetails updatedDetails = SourceConfigUtils.convert(
+                SourceConfigUtils.validateUpdate(existingConfig, update),
+                new SourceConfigUtils.ExtractedSourceDetails(null, null));
+
+        assertEquals(JsonParser.parseString(updatedDetails.getSource().getConfigs()).getAsJsonObject()
+                .get("big").getAsString(), "1234567890123456789");
+        assertEquals(JsonParser.parseString(updatedDetails.getSource().getConfigs()).getAsJsonObject()
+                .get("n").getAsString(), "5");
+        assertEquals(JsonParser.parseString(updatedDetails.getSecretsMap()).getAsJsonObject()
+                .getAsJsonObject("s").get("key").getAsString(), "7");
     }
 }
