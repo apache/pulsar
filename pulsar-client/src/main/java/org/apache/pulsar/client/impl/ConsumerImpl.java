@@ -96,6 +96,8 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -1777,7 +1779,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
             chargedPermits = entryContext.getUnackedMessageCount();
             final BitSet sharedAckSet = entryContext.getAckSetInMessageId();
-            conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
+            invokePayloadProcessor(payload, entryContext, messageId, schema, message -> {
                 if (message != null) {
                     MessageImpl<T> msgImpl = (MessageImpl<T>) message;
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
@@ -1824,6 +1826,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         tryTriggerListener();
+    }
+
+    /**
+     * Run the payload processor on an entry and pass the messages it emits to {@code messageConsumer}.
+     */
+    protected void invokePayloadProcessor(MessagePayload payload, MessagePayloadContext context,
+                                          MessageIdImpl messageId, Schema<T> schema,
+                                          java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+        conf.getPayloadProcessor().process(payload, context, schema, messageConsumer);
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {

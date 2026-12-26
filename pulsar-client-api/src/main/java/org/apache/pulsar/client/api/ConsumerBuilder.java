@@ -890,6 +890,13 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *       <li>The payload processor will process messages normally</li>
      *     </ul>
      *   </li>
+     *   <li>For entries that are not marked as a batch in the metadata, but from which the payload processor creates
+     *   <b>more than one message</b> (for example, a batch in a custom format):
+     *     <ul>
+     *       <li>None of the messages will be delivered</li>
+     *       <li>The consumer will close itself and pending operations will fail, as for batch messages</li>
+     *     </ul>
+     *   </li>
      * </ul>
      *
      *
