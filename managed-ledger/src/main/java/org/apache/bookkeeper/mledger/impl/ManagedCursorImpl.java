@@ -97,6 +97,7 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.Position;
@@ -553,6 +554,8 @@ public class ManagedCursorImpl implements ManagedCursor {
     protected static final AtomicReferenceFieldUpdater<ManagedCursorImpl, State> STATE_UPDATER =
         AtomicReferenceFieldUpdater.newUpdater(ManagedCursorImpl.class, State.class, "state");
     protected volatile State state = State.Uninitialized;
+    // Whether initialize found an existing cursor in the metadata store and recovered it instead of creating a new one.
+    private volatile boolean recoveredFromExistingCursor;
 
     protected final ManagedCursorMXBean mbean;
 
@@ -1375,6 +1378,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     void initialize(Position position, Map<String, Long> properties, Map<String, String> cursorProperties,
                     final VoidCallback callback) {
+        boolean newCursor = cursorLedgerStat == null;
         recoveredCursor(position, properties, cursorProperties, null);
         log.debug()
                 .attr("messagesConsumedCounter", messagesConsumedCounter)
@@ -1390,9 +1394,46 @@ public class ManagedCursorImpl implements ManagedCursor {
                     }
                     @Override
                     public void operationFailed(MetaStoreException e) {
-                        callback.operationFailed(e);
+                        if (newCursor && e instanceof MetaStoreException.BadVersionException) {
+                            // The cursor exists in the metadata store, for example because another owner created it
+                            // after this ledger loaded its cursors. Recover it instead of replacing it.
+                            recoverExistingCursor(callback);
+                        } else {
+                            callback.operationFailed(e);
+                        }
                     }
         }, false);
+    }
+
+    boolean isRecoveredFromExistingCursor() {
+        return recoveredFromExistingCursor;
+    }
+
+    private void recoverExistingCursor(final VoidCallback callback) {
+        if (ledger.mlOwnershipChecker == null) {
+            recoverExistingCursorIfOpen(callback);
+            return;
+        }
+        FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
+            if (error != null) {
+                callback.operationFailed(ManagedLedgerException.getManagedLedgerException(
+                        FutureUtil.unwrapCompletionException(error)));
+            } else if (Boolean.TRUE.equals(owned)) {
+                recoverExistingCursorIfOpen(callback);
+            } else {
+                callback.operationFailed(new ManagedLedgerFencedException(
+                        "Managed ledger " + ledger.getName() + " is not owned by this broker"));
+            }
+        });
+    }
+
+    private void recoverExistingCursorIfOpen(VoidCallback callback) {
+        if (state.isClosed()) {
+            callback.operationFailed(new CursorAlreadyClosedException(name + " cursor already closed"));
+            return;
+        }
+        recoveredFromExistingCursor = true;
+        recover(callback);
     }
 
     @Override
