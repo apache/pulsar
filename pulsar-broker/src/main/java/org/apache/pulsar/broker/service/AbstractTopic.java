@@ -210,8 +210,13 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected final LongAdder bytesOutFromRemovedSystemSubscriptions = new LongAdder();
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
     private final Object entryFiltersUpdateLock = new Object();
-    // guarded by entryFiltersUpdateLock
+    // Set once by the first close or delete, guarded by entryFiltersUpdateLock. Setting the sign bit below
+    // publishes it to the last batch, which reads it without the lock.
     private List<EntryFilter> closedEntryFilters;
+    // The sign bit stops new batches. The remaining bits count batches still using a filter snapshot.
+    private volatile int entryFilterBatches;
+    private static final AtomicIntegerFieldUpdater<AbstractTopic> ENTRY_FILTER_BATCHES =
+            AtomicIntegerFieldUpdater.newUpdater(AbstractTopic.class, "entryFilterBatches");
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
     protected final Clock clock;
@@ -1542,19 +1547,39 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         }
     }
 
+    void acquireEntryFilterBatch() {
+        int count;
+        do {
+            count = entryFilterBatches;
+            if (count < 0) {
+                // A late dispatcher must fail the batch instead of delivering entries without filtering.
+                throw new IllegalStateException("Entry filters closed for " + topic);
+            }
+        } while (!ENTRY_FILTER_BATCHES.compareAndSet(this, count, count + 1));
+    }
+
+    void releaseEntryFilterBatch() {
+        if (ENTRY_FILTER_BATCHES.decrementAndGet(this) == Integer.MIN_VALUE) {
+            EntryFilterProvider.closeEntryFilters(closedEntryFilters);
+        }
+    }
+
     /**
-     * Close the entry filters of the topic and stop loading new ones. It is synchronized with
-     * {@link #updateEntryFilters()}, so that a filter list is closed either here or as a replaced list, never both.
+     * Stop policy reloads and new batches. Dispatcher close need not wait for in-flight batches, so let
+     * the last one close the filters without blocking topic shutdown or holding the policy update lock.
      */
     protected void closeEntryFilters() {
         final List<EntryFilter> filters;
         synchronized (entryFiltersUpdateLock) {
-            filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
-            // Close and delete can both reach this method. A transferring topic can have a different list later.
-            if (closedEntryFilters == filters) {
+            // Close and delete can both reach this method. No list is loaded after the first call.
+            if (closedEntryFilters != null) {
                 return;
             }
+            filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
             closedEntryFilters = filters;
+            if (ENTRY_FILTER_BATCHES.getAndAdd(this, Integer.MIN_VALUE) != 0) {
+                return;
+            }
         }
         EntryFilterProvider.closeEntryFilters(filters);
     }

@@ -76,7 +76,6 @@ public class EntryFilterSupportTest {
         final EntryFilterSupport support = new EntryFilterSupport(subscription);
         // The construction resolved the topic entry filters.
         assertSame(support.entryFilters, topicFilters);
-        assertTrue(support.hasFilter);
 
         final Thread refreshA = new Thread(support::refreshEntryFilters);
         refreshA.start();
@@ -97,6 +96,5 @@ public class EntryFilterSupportTest {
 
         assertSame(support.entryFilters, brokerFilters);
         assertEquals(support.entryFilters.size(), 1);
-        assertTrue(support.hasFilter);
     }
 }

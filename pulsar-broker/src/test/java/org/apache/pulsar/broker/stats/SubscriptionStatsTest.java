@@ -221,11 +221,8 @@ public class SubscriptionStatsTest extends SharedPulsarBaseTest {
         if (setFilter) {
             Field field = EntryFilterSupport.class.getDeclaredField("entryFilters");
             field.setAccessible(true);
-            Field hasFilterField = EntryFilterSupport.class.getDeclaredField("hasFilter");
-            hasFilterField.setAccessible(true);
             EntryFilter filter1 = new EntryFilterTest();
             field.set(dispatcher, List.of(filter1));
-            hasFilterField.set(dispatcher, true);
         }
 
         int rejectedCount = 100;

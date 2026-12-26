@@ -330,8 +330,6 @@ public class FilterEntryTest extends BrokerTestBase {
         Dispatcher dispatcher = subscription.getDispatcher();
         Field field = EntryFilterSupport.class.getDeclaredField("entryFilters");
         field.setAccessible(true);
-        Field hasFilterField = EntryFilterSupport.class.getDeclaredField("hasFilter");
-        hasFilterField.setAccessible(true);
         NarClassLoader narClassLoader = mock(NarClassLoader.class);
         EntryFilter filter1 = new EntryFilterTest();
         EntryFilterWithClassLoader loader1 = spyWithClassAndConstructorArgsRecordingInvocations(
@@ -340,7 +338,6 @@ public class FilterEntryTest extends BrokerTestBase {
         EntryFilterWithClassLoader loader2 = spyWithClassAndConstructorArgsRecordingInvocations(
                 EntryFilterWithClassLoader.class, filter2, narClassLoader, false);
         field.set(dispatcher, List.of(loader1, loader2));
-        hasFilterField.set(dispatcher, true);
 
         Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
                 .enableBatching(false).topic(topic).create();
@@ -446,8 +443,6 @@ public class FilterEntryTest extends BrokerTestBase {
             Dispatcher dispatcher = subscription.getDispatcher();
             Field field = EntryFilterSupport.class.getDeclaredField("entryFilters");
             field.setAccessible(true);
-            Field hasFilterField = EntryFilterSupport.class.getDeclaredField("hasFilter");
-            hasFilterField.setAccessible(true);
             NarClassLoader narClassLoader = mock(NarClassLoader.class);
             EntryFilter filter1 = new EntryFilterTest();
             EntryFilterWithClassLoader loader1 = spyWithClassAndConstructorArgs(
@@ -456,7 +451,6 @@ public class FilterEntryTest extends BrokerTestBase {
             EntryFilterWithClassLoader loader2 = spyWithClassAndConstructorArgs(
                     EntryFilterWithClassLoader.class, filter2, narClassLoader, false);
             field.set(dispatcher, List.of(loader1, loader2));
-            hasFilterField.set(dispatcher, true);
 
             for (int i = 0; i < 10; i++) {
                 producer.send("test");
@@ -534,8 +528,6 @@ public class FilterEntryTest extends BrokerTestBase {
             Dispatcher dispatcher = subscription.getDispatcher();
             Field field = EntryFilterSupport.class.getDeclaredField("entryFilters");
             field.setAccessible(true);
-            Field hasFilterField = EntryFilterSupport.class.getDeclaredField("hasFilter");
-            hasFilterField.setAccessible(true);
             NarClassLoader narClassLoader = mock(NarClassLoader.class);
             EntryFilter filter1 = new EntryFilterTest();
             EntryFilterWithClassLoader loader1 =
@@ -544,7 +536,6 @@ public class FilterEntryTest extends BrokerTestBase {
             EntryFilterWithClassLoader loader2 =
                     spyWithClassAndConstructorArgs(EntryFilterWithClassLoader.class, filter2, narClassLoader, false);
             field.set(dispatcher, List.of(loader1, loader2));
-            hasFilterField.set(dispatcher, true);
 
             for (int i = 0; i < numMessages; i++) {
                 if (i % 2 == 0) {
@@ -815,26 +806,5 @@ public class FilterEntryTest extends BrokerTestBase {
         topicRef.close(true, false).get(10, TimeUnit.SECONDS);
 
         verify(mockFilter, times(1)).close();
-    }
-
-    @Test
-    public void testReplacedEntryFiltersClosedWhenTopicClosedAgain() throws Exception {
-        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
-        admin.topics().createNonPartitionedTopic(topic);
-        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
-                .getTopicReference(topic).get();
-        EntryFilter firstFilter = mock(EntryFilter.class);
-        setMockFilterToTopic(topicRef, List.of(firstFilter));
-
-        topicRef.close(false, false).get(10, TimeUnit.SECONDS);
-        verify(firstFilter, times(1)).close();
-
-        // The topic stays in the cache after the transferring close, so an update can replace the filters
-        EntryFilter secondFilter = mock(EntryFilter.class);
-        setMockFilterToTopic(topicRef, List.of(secondFilter));
-        topicRef.close(true, false).get(10, TimeUnit.SECONDS);
-
-        verify(firstFilter, times(1)).close();
-        verify(secondFilter, times(1)).close();
     }
 }

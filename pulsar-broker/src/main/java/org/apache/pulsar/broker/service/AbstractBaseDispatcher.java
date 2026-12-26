@@ -192,6 +192,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         final boolean hasFilter = CollectionUtils.isNotEmpty(filters);
         List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
         List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
+        AbstractTopic filterTopic = hasFilter ? acquireEntryFilterBatch() : null;
         try {
         for (int i = 0, entriesSize = entries.size(); i < entriesSize; i++) {
             final Entry entry = entries.get(i);
@@ -373,6 +374,9 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
             }
         }
         } finally {
+            if (filterTopic != null) {
+                filterTopic.releaseEntryFilterBatch();
+            }
             settleFilteredEntries(entriesToFiltered, entriesToRedeliver, consumer);
         }
 
