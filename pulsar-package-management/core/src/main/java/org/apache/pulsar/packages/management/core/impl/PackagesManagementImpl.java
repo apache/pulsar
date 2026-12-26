@@ -18,14 +18,18 @@
  */
 package org.apache.pulsar.packages.management.core.impl;
 
+import com.google.common.net.UrlEscapers;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.packages.management.core.PackagesManagement;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
@@ -188,7 +192,8 @@ public class PackagesManagementImpl implements PackagesManagement {
 
     @Override
     public CompletableFuture<List<String>> list(PackageName packageName) {
-        return storage.listAsync(packageWithoutVersionPath(packageName));
+        return storage.listAsync(packageWithoutVersionPath(packageName))
+            .thenApply(PackagesManagementImpl::unescapePathSegments);
     }
 
     @Override
@@ -198,7 +203,9 @@ public class PackagesManagementImpl implements PackagesManagement {
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(e);
         }
-        return storage.listAsync(String.format("%s/%s/%s", type, tenant, namespace));
+        var escaper = UrlEscapers.urlPathSegmentEscaper();
+        String path = String.format("%s/%s/%s", type, escaper.escape(tenant), escaper.escape(namespace));
+        return storage.listAsync(path).thenApply(PackagesManagementImpl::unescapePathSegments);
     }
 
     private CompletableFuture<Void> checkMetadataNotExistsAndThrowException(PackageName packageName) {
@@ -298,10 +305,16 @@ public class PackagesManagementImpl implements PackagesManagement {
     }
 
     private String packageWithoutVersionPath(PackageName packageName) {
-        return String.format("%s/%s/%s/%s",
-            packageName.getPkgType().toString(),
-            packageName.getTenant(),
-            packageName.getNamespace(),
-            packageName.getName());
+        String restPath = packageName.toRestPath();
+        return restPath.substring(0, restPath.lastIndexOf('/'));
+    }
+
+    private static List<String> unescapePathSegments(List<String> segments) {
+        return segments.stream().map(PackagesManagementImpl::unescapePathSegment).collect(Collectors.toList());
+    }
+
+    private static String unescapePathSegment(String segment) {
+        // URLDecoder treats '+' as a space, but the path segment escaper leaves '+' unchanged.
+        return URLDecoder.decode(segment.replace("+", "%2B"), StandardCharsets.UTF_8);
     }
 }
