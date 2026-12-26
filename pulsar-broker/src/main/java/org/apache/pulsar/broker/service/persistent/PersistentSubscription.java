@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursor
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -1984,7 +1985,9 @@ public class PersistentSubscription extends AbstractSubscription {
 
     void topicTerminated() {
         Dispatcher currentDispatcher = dispatcher;
-        if (currentDispatcher != null && !cursor.hasBacklog(true)) {
+        // A compacted reader can still have unread snapshot entries after the original ledger was trimmed.
+        boolean preciseBacklog = !(cursor instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted());
+        if (currentDispatcher != null && !cursor.hasBacklog(preciseBacklog)) {
             checkAndApplyReachedEndOfTopicOrTopicMigration(topic, currentDispatcher.getConsumers());
         }
     }

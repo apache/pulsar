@@ -62,6 +62,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainerImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
@@ -159,6 +160,27 @@ public class PersistentSubscriptionTest {
             pulsarTestContext.close();
             pulsarTestContext = null;
         }
+    }
+
+    @Test
+    public void testTerminationWaitsForUnreadCompactedBacklog() {
+        var compactedCursor = mock(NonDurableCursorImpl.class);
+        doReturn(subName).when(compactedCursor).getName();
+        doReturn(ledgerMock).when(compactedCursor).getManagedLedger();
+        doReturn(PositionFactory.create(1, 50)).when(compactedCursor).getMarkDeletedPosition();
+        doReturn(true).when(compactedCursor).isReadCompacted();
+        // The precise count sees only retained ledgers. The snapshot still has unread entries.
+        doReturn(true, false).when(compactedCursor).hasBacklog(false);
+        var subscription = new PersistentSubscription(topic, subName, compactedCursor, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(List.of(consumerMock)).when(subscription.dispatcher).getConsumers();
+
+        subscription.topicTerminated();
+        verify(consumerMock, never()).reachedEndOfTopic();
+
+        doReturn(true).when(ledgerMock).isTerminated();
+        subscription.checkEndOfTopic();
+        verify(consumerMock).reachedEndOfTopic();
     }
 
     @Test
