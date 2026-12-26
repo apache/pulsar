@@ -32,6 +32,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -4121,6 +4122,104 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertEquals(length, 0);
     }
 
+    private ManagedLedgerFactoryImpl createFactoryWithMockableLedger() throws Exception {
+        return new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                // Construct the ledger in place so that its entry cache uses the same instance as the cursor.
+                return mock(ManagedLedgerImpl.class, Mockito.withSettings()
+                        .useConstructor(this, bk, store, config, scheduledExecutor, name, ownershipChecker)
+                        .defaultAnswer(Mockito.CALLS_REAL_METHODS));
+            }
+        };
+    }
+
+    @DataProvider
+    public Object[][] rolloverAckGaps() {
+        return new Object[][] {
+                {"whole-entry", null},
+                {"partial-batch", new long[]{0b1010L}},
+                {"only-index-64", new long[]{0L, 1L}}
+        };
+    }
+
+    @Test(dataProvider = "rolloverAckGaps", timeOut = 30000)
+    public void testIndividualAckPreservesGapAcrossLedgerRollover(String scenario, long[] remaining) throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = createFactoryWithMockableLedger();
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
+                .setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        String name = "individual-ack-during-rollover-" + scenario;
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open(name, config);
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry(new byte[] {0});
+        Position second = ledger.addEntry(new byte[] {1});
+        Position lastAcked = ledger.addEntry(new byte[] {2});
+        Position gap = ledger.addEntry(new byte[] {3});
+        Position individualAck = ledger.addEntry(new byte[] {4});
+        List<Entry> delivered = cursor.readEntries(5);
+        try {
+            assertThat(delivered).extracting(Entry::getPosition)
+                    .containsExactly(first, second, lastAcked, gap, individualAck);
+        } finally {
+            delivered.forEach(Entry::release);
+        }
+
+        // Leave the mark-delete position at the end of the previous ledger, with one outstanding entry
+        // before the individual ACK in the open ledger.
+        cursor.delete(List.of(first, second, lastAcked));
+        CompletableFuture<Void> trimmed = new CompletableFuture<>();
+        ledger.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get(10, TimeUnit.SECONDS);
+        assertThat(ledger.ledgerExists(lastAcked.getLedgerId())).isFalse();
+        if (remaining != null) {
+            Position partial = AckSetStateUtil.createPositionWithAckSet(gap.getLedgerId(), gap.getEntryId(),
+                    remaining);
+            cursor.delete(List.of(partial, partial));
+            assertThat(cursor.getBatchPositionAckSet(gap)).isEqualTo(remaining);
+        }
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(lastAcked);
+        assertThat(ledger.getLastConfirmedEntry()).isEqualTo(individualAck);
+
+        // Roll over after the gap count has read the open ledger's metadata, while it compares the
+        // end of the gap with the LAC. Only the closed ledger's metadata has its final entry count.
+        doAnswer(invocation -> {
+            assertThat(ledger.addEntry(new byte[] {5})).isEqualTo(individualAck.getNext());
+            assertThat(ledger.addEntry(new byte[] {6}).getLedgerId()).isGreaterThan(individualAck.getLedgerId());
+            return invocation.callRealMethod();
+        }).doCallRealMethod().when(ledger).comparePositions(eq(gap), any());
+
+        cursor.delete(individualAck);
+        assertThat(ledger.getLastConfirmedEntry().getLedgerId()).isGreaterThan(individualAck.getLedgerId());
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(lastAcked);
+        assertThat(cursor.isMessageDeleted(gap)).isFalse();
+        assertThat(cursor.isMessageDeleted(individualAck)).isTrue();
+        Position successor = ledger.getLastConfirmedEntry();
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+        ledger.close();
+
+        @Cleanup
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
+        ManagedCursor recovered = reopened.openCursor("cursor");
+        assertThat(recovered.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+        List<Entry> entries = recovered.readEntries(3);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(gap, individualAck.getNext(), successor);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        if (remaining != null) {
+            assertThat(recovered.getBatchPositionAckSet(gap)).isEqualTo(remaining);
+            // Index zero was already acknowledged, so this complementary ACK completes the batch.
+            recovered.delete(AckSetStateUtil.createPositionWithAckSet(gap.getLedgerId(), gap.getEntryId(),
+                    new long[]{1L}));
+            assertThat(recovered.getBatchPositionAckSet(gap)).isNull();
+            assertThat(recovered.getMarkDeletedPosition()).isEqualTo(individualAck);
+            assertThat(recovered.getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+        }
+    }
+
     @Test
     public void testEstimatedBacklogSize() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testEstimatedBacklogSize",
@@ -4176,6 +4275,149 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             assertEquals(ledger.getNextValidPosition(PositionFactory.create(p3.getLedgerId() + 1, p3.getEntryId() + 1)),
                     PositionFactory.create(p3.getLedgerId() + 1, 0));
         });
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadPositionAndConfirmedEntryAcrossRollover() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("read-position-and-confirmed-entry",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2)
+                        .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        Position beforeFirst = ledger.getLastConfirmedEntry();
+        Position first = beforeFirst.getNext();
+        assertThat(ledger.isValidReadPosition(beforeFirst)).isFalse();
+        assertThat(ledger.isConfirmedEntry(beforeFirst)).isFalse();
+        assertThat(ledger.isValidReadPosition(first)).isTrue();
+        assertThat(ledger.isValidPosition(first)).isTrue();
+        assertThat(ledger.isConfirmedEntry(first)).isFalse();
+        assertThat(ledger.isValidReadPosition(first.getNext())).isFalse();
+
+        assertThat(ledger.addEntry(new byte[] {1})).isEqualTo(first);
+        assertThat(ledger.isConfirmedEntry(first)).isTrue();
+        Position tail = first.getNext();
+        assertThat(ledger.isValidReadPosition(tail)).isTrue();
+        assertThat(ledger.isConfirmedEntry(tail)).isFalse();
+
+        appendTailAndRollOver(ledger, tail);
+        Position next = ledger.getNextValidPosition(tail);
+        assertThat(next.getLedgerId()).isGreaterThan(tail.getLedgerId());
+        assertThat(ledger.isValidReadPosition(next)).isTrue();
+        assertThat(ledger.isConfirmedEntry(next)).isFalse();
+        assertThat(ledger.addEntry(new byte[] {3})).isEqualTo(next);
+        assertThat(ledger.isConfirmedEntry(next)).isTrue();
+        assertThat(ledger.isConfirmedEntry(tail)).isTrue();
+        assertThat(ledger.isValidReadPosition(tail.getNext())).isFalse();
+        assertThat(ledger.isConfirmedEntry(tail.getNext())).isFalse();
+    }
+
+    @Test(timeOut = 30000)
+    public void testRewindDoesNotSkipTailDuringRollover() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("rewind-during-rollover",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = spy(ledger.addEntry(new byte[] {1}));
+        cursor.markDelete(first);
+
+        // Roll over while rewind validates the position immediately after the mark-delete position.
+        Position tail = first.getNext();
+        Position candidate = spy(tail);
+        doReturn(candidate).when(first).getPositionAfterEntries(1);
+        doAnswer(invocation -> {
+            appendTailAndRollOver(ledger, tail);
+            return invocation.callRealMethod();
+        }).doCallRealMethod().when(candidate).getLedgerId();
+
+        cursor.rewind();
+        assertThat(cursor.getReadPosition()).isEqualByComparingTo(tail);
+        assertThat(ledger.getLastConfirmedEntry()).isEqualTo(tail);
+        assertThat(ledger.isValidPosition(tail.getNext())).isFalse();
+
+        Position next = ledger.addEntry(new byte[] {3});
+        List<Entry> entries = cursor.readEntries(2);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(tail, next);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
+    @DataProvider
+    public Object[][] rolloverReadBounds() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "rolloverReadBounds", timeOut = 30000)
+    public void testReadDoesNotSkipTailDuringRollover(boolean limitAtTail) throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl localFactory = createFactoryWithMockableLedger();
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open("read-during-rollover",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry(new byte[] {1});
+        cursor.readEntries(1).forEach(Entry::release);
+        Position tail = first.getNext();
+        assertThat(cursor.getReadPosition()).isEqualTo(tail);
+
+        // The read first checks its starting position against the limit, then applies the limit to the
+        // captured last confirmed entry. Roll over at the latter point, before it decides to skip the ledger.
+        Position limit = spy(limitAtTail ? tail : tail.getNext());
+        doCallRealMethod().doAnswer(invocation -> {
+            appendTailAndRollOver(ledger, tail);
+            return invocation.callRealMethod();
+        }).doCallRealMethod().when(limit).getEntryId();
+
+        // The stale limit can require one retry at the tail. By then the ledger is sealed and its
+        // tail is confirmed, so another retry there would be a continuation without progress.
+        AtomicInteger attempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            OpReadEntry op = invocation.getArgument(0);
+            if (tail.equals(op.readPosition) && attempts.incrementAndGet() > 2) {
+                op.readEntriesFailed(new ManagedLedgerException("Repeated read at " + tail), op.ctx);
+                return null;
+            }
+            return invocation.callRealMethod();
+        }).when(ledger).asyncReadEntries(any(OpReadEntry.class));
+
+        RecordingReadEntriesCallback recording = spy(new RecordingReadEntriesCallback());
+        try {
+            cursor.asyncReadEntries(1, recording, null, limit);
+            assertThat(recording.await()).isTrue();
+            assertThat(recording.failure.get()).isNull();
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(tail);
+            // With an inclusive limit at the tail, the stale read can complete empty. Retry at the
+            // same limit without a rewind. The old tail must still be available exactly once.
+            if (limitAtTail && recording.entries.isEmpty()) {
+                List<Entry> retry = ManagedLedgerUtils.readEntries(cursor, 1, tail).get(5, TimeUnit.SECONDS);
+                try {
+                    assertThat(retry).extracting(Entry::getPosition).containsExactly(tail);
+                } finally {
+                    retry.forEach(Entry::release);
+                }
+            } else {
+                assertThat(recording.entries).extracting(Entry::getPosition).containsExactly(tail);
+            }
+            assertThat(attempts.get()).as("read attempts at the old tail").isBetween(1, 2);
+        } finally {
+            recording.entries.forEach(Entry::release);
+        }
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        Position next = ledger.addEntry(new byte[] {3});
+        List<Entry> entries = cursor.readEntries(1);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(next);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        verify(recording).readEntriesComplete(any(), any());
+        verify(recording, never()).readEntriesFailed(any(), any());
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    private static void appendTailAndRollOver(ManagedLedgerImpl ledger, Position tail) throws Exception {
+        assertThat(ledger.addEntry(new byte[] {2})).isEqualTo(tail);
+        Awaitility.await().until(() -> ledger.getCurrentLedger().getId() != tail.getLedgerId());
     }
 
     /**

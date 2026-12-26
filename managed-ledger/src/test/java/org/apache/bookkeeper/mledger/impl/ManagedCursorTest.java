@@ -132,6 +132,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
@@ -4457,6 +4458,496 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider
+    public Object[][] rolloverSequences() {
+        return new Object[][]{{0xC0FFEE42L, true}, {0xBACC10CL, false}};
+    }
+
+    @Test(dataProvider = "rolloverSequences", timeOut = 60000)
+    public void testConcurrentRolloverAgainstEntryModel(long seed, boolean persistAsLongArray) throws Exception {
+        Random random = new Random(seed);
+        int rounds = 32;
+        int entriesPerLedger = 3 + random.nextInt(6);
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(entriesPerLedger)
+                .setPersistIndividualAckAsLongArray(persistAsLongArray)
+                .setMaxUnackedRangesToPersistInMetadataStore(0);
+        String name = "cursor-rollover-" + seed;
+        EntryModel model = new EntryModel();
+        ManagedLedger ledger = factory.open(name, config);
+        int step = 0;
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            for (; step < rounds; step++) {
+                // Each round starts with a partially filled ledger and ends one entry into the next.
+                int start = step * entriesPerLedger;
+                int prefix = 2 + random.nextInt(entriesPerLedger - 2);
+                appendEntries(ledger, model, start + prefix - model.size());
+                List<Position> delivered = readPositions(cursor, prefix);
+                assertThat(delivered).isEqualTo(model.positions.subList(start, start + prefix));
+                Collections.shuffle(delivered, random);
+                boolean ackAll = random.nextBoolean();
+                int count = ackAll ? prefix : 1 + random.nextInt(prefix - 1);
+                List<Position> acks = delivered.subList(0, count);
+                for (Position ack : acks) {
+                    model.acknowledged.set(model.positions.indexOf(ack), true);
+                }
+                if (ackAll) {
+                    cursor.delete(acks);
+                }
+
+                boolean rewind = !ackAll || random.nextBoolean();
+                int batch = 1 + random.nextInt(entriesPerLedger);
+                CyclicBarrier barrier = new CyclicBarrier(2);
+                Future<List<Position>> read = cachedExecutor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    if (!ackAll) {
+                        cursor.delete(acks);
+                    }
+                    if (rewind) {
+                        cursor.rewind();
+                    }
+                    return readPositions(cursor, batch);
+                });
+                barrier.await(5, TimeUnit.SECONDS);
+                appendEntries(ledger, model, entriesPerLedger - prefix + 1);
+
+                // The racing read may be empty. Drain without rewinding so a skipped tail cannot be hidden.
+                List<Position> actual = read.get(10, TimeUnit.SECONDS);
+                actual.addAll(readPositions(cursor, entriesPerLedger + 1));
+                List<Position> expected = IntStream.range(start, model.size())
+                        .filter(i -> !model.acknowledged.get(i)).mapToObj(model.positions::get).toList();
+                assertThat(actual).as("ACKs %s, rewind %s, batch %s", acks, rewind, batch).isEqualTo(expected);
+                assertStateAndReadAll(cursor, model, random, cursorStateContext(seed, step));
+                if (step + 1 < rounds) {
+                    // Leave the first entry of the next ledger for the next round. In the last round,
+                    // keep the outstanding entries for the recovery check.
+                    cursor.delete(model.positions.subList(start, start + entriesPerLedger));
+                    model.reset(start + entriesPerLedger);
+                    cursor.rewind();
+                }
+            }
+        } catch (Exception | AssertionError error) {
+            throw new AssertionError(cursorStateContext(seed, step), error);
+        } finally {
+            ledger.close();
+        }
+        @Cleanup
+        ManagedLedger reopened = factory.open(name, config);
+        assertStateAndReadAll((ManagedCursorImpl) reopened.openCursor("cursor"), model, random,
+                cursorStateContext(seed, step));
+    }
+
+    @DataProvider
+    public Object[][] failedRolloverSequences() {
+        return new Object[][] {{0xC0FFEEL, 1}, {0xACCE55L, 2}, {0x5EEDL, 5}, {0xBADADD1L, 8}};
+    }
+
+    @Test(dataProvider = "failedRolloverSequences", timeOut = 60000)
+    public void testNavigationAfterFailedWritesAndTermination(long seed, int entriesPerLedger) throws Exception {
+        Random random = new Random(seed);
+        String name = "failed-rollover-" + seed;
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(entriesPerLedger)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        EntryModel model = new EntryModel();
+        ManagedLedgerImpl writer = (ManagedLedgerImpl) factory.open(name, config);
+        try {
+            for (int round = 0; round < 8; round++) {
+                int count = 1 + random.nextInt(entriesPerLedger + 1);
+                // A failed first write discards an empty ledger. A later failure closes a partial ledger.
+                bkc.addEntryFailAfter(random.nextInt(count), BKException.Code.BookieHandleNotAvailableException);
+                appendEntries(writer, model, count);
+            }
+            assertRetainedNavigation(writer, model.positions, seed);
+            Position last = model.positions.get(model.size() - 1);
+            Position terminal = writer.terminate();
+            // A rollover can publish an empty successor before termination closes the write handle.
+            if (terminal.getEntryId() == -1) {
+                assertThat(writer.getLedgersInfo().higherKey(last.getLedgerId())).isEqualTo(terminal.getLedgerId());
+                assertThat(writer.getPreviousPosition(terminal)).isEqualTo(last);
+            } else {
+                assertThat(terminal).isEqualTo(last);
+            }
+        } finally {
+            writer.close();
+        }
+
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        assertRetainedNavigation(ledger, model.positions, seed);
+        ManagedCursor cursor = ledger.openCursor("cursor", CommandSubscribe.InitialPosition.Earliest);
+        for (int end = 0; end < model.size(); end++) {
+            Position tail = model.positions.get(end);
+            if (end + 1 < model.size() && tail.getLedgerId() == model.positions.get(end + 1).getLedgerId()) {
+                continue;
+            }
+            int start = random.nextInt(end + 1);
+            int count = end - start + 1;
+            String context = cursorStateContext(seed, end) + ", start=" + start + ", tail=" + tail;
+            // A former wait position can be below the new LAC without ever having become an entry.
+            Position upper = tail.getNext();
+            assertThat(ledger.isConfirmedEntry(upper)).as(context).isFalse();
+            Position first = model.positions.get(start);
+            assertThat(ledger.getPositionAfterN(first, count, PositionBound.startIncluded))
+                    .as(context).isEqualTo(tail);
+            assertThat(ledger.getPositionAfterN(first, count - 1, PositionBound.startExcluded))
+                    .as(context).isEqualTo(tail);
+            assertThat(ledger.getPositionAfterN(first, Long.MAX_VALUE, PositionBound.startIncluded))
+                    .as(context).isEqualTo(model.positions.get(model.size() - 1));
+            // A correct result alone could hide reads past the bound or visits to an entry twice.
+            List<Position> visited = new ArrayList<>();
+            Position match = ledger.getLastDispatchablePosition(entry -> {
+                visited.add(entry.getPosition());
+                return entry.getPosition().compareTo(first) <= 0;
+            }, upper).get(5, TimeUnit.SECONDS);
+            assertThat(match).as(context).isEqualTo(first);
+            assertThat(visited).as(context).isEqualTo(model.positions.subList(start, end + 1).reversed());
+
+            cursor.resetCursor(first);
+            @Cleanup("release") Entry nth = cursor.getNthEntry(count, IndividualDeletedEntries.Exclude);
+            assertThat(nth).as(context).isNotNull();
+            assertThat(nth.getPosition()).as(context).isEqualTo(tail);
+            List<Position> bounded = ManagedLedgerUtils.readEntries(cursor, count + 1, tail)
+                    .thenApply(ManagedCursorTest::positionsAndRelease).get(5, TimeUnit.SECONDS);
+            assertThat(bounded).as(context).isEqualTo(model.positions.subList(start, end + 1));
+
+            cursor.skipEntries(count, IndividualDeletedEntries.Exclude);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).as(context).isEqualTo(model.size() - end - 1);
+            cursor.rewind();
+            List<Position> next = model.positions.subList(end + 1, Math.min(end + 2, model.size()));
+            assertThat(readPositions(cursor, 1)).as(context).isEqualTo(next);
+            // A non-durable cursor resumes exclusively after the supplied position.
+            @Cleanup ManagedCursor reader = ledger.newNonDurableCursor(tail);
+            assertThat(reader.getNumberOfEntriesInBacklog(true)).as(context).isEqualTo(model.size() - end - 1);
+            assertThat(readPositions(reader, 1)).as(context).isEqualTo(next);
+        }
+
+        Position last = model.positions.get(model.size() - 1);
+        cursor.resetCursor(last.getPositionAfterEntries(2 + random.nextInt(entriesPerLedger)));
+        assertThat(cursor.getReadPosition()).isGreaterThan(last);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isBetween(last, ledger.getLastConfirmedEntry());
+        assertThat(cursor.hasMoreEntries()).isFalse();
+        assertThat(readPositions(cursor, 1)).isEmpty();
+    }
+
+    private static void assertRetainedNavigation(ManagedLedgerImpl ledger, List<Position> written, long seed) {
+        for (int i = 0; i < written.size(); i++) {
+            Position entry = written.get(i);
+            String context = cursorStateContext(seed, i) + ", entry=" + entry;
+            assertThat(ledger.isConfirmedEntry(entry)).as(context).isTrue();
+            assertThat(ledger.isValidReadPosition(entry)).as(context).isTrue();
+            if (i == 0) {
+                continue;
+            }
+            Position previous = written.get(i - 1);
+            assertThat(ledger.getPreviousPosition(entry)).as(context).isEqualTo(previous);
+            assertThat(ledger.getNextValidPosition(previous)).as(context).isEqualTo(entry);
+            if (previous.getLedgerId() != entry.getLedgerId()) {
+                // Once the successor has a confirmed entry, the old wait position is no longer readable.
+                Position wait = previous.getNext();
+                assertThat(ledger.isValidReadPosition(wait)).as(context).isFalse();
+                assertThat(ledger.isConfirmedEntry(wait)).as(context).isFalse();
+                assertThat(ledger.getNextValidPosition(wait)).as(context).isEqualTo(entry);
+                Position boundary = PositionFactory.create(entry.getLedgerId(), -1);
+                assertThat(ledger.isConfirmedEntry(boundary)).as(context).isFalse();
+                assertThat(ledger.getPreviousPosition(boundary)).as(context).isEqualTo(previous);
+                assertThat(ledger.getNextValidPosition(boundary)).as(context).isEqualTo(entry);
+            }
+        }
+    }
+
+    @Test(dataProvider = "failedRolloverSequences", timeOut = 60000)
+    public void testRolloverRetainsUnacknowledgedTailForOtherCursor(long seed, int capacity) throws Exception {
+        Random random = new Random(seed);
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(capacity);
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("two-cursors-" + seed, config);
+        ManagedCursor[] cursors = {ledger.openCursor("one"), ledger.openCursor("two")};
+        EntryModel model = new EntryModel();
+        for (int round = 0; round < 6; round++) {
+            ManagedCursor slow = cursors[round % 2];
+            ManagedCursor fast = cursors[(round + 1) % 2];
+            String context = cursorStateContext(seed, round) + ", slow=" + slow.getName();
+            int start = model.size();
+            // Leave the reader waiting for the entry that will close this ledger.
+            if (capacity > 1) {
+                appendEntries(ledger, model, capacity - 1);
+                assertThat(readPositions(slow, capacity)).as(context)
+                        .isEqualTo(model.positions.subList(start, model.size()));
+                slow.markDelete(model.positions.get(model.size() - 1));
+            }
+            int gap = model.size();
+            appendEntries(ledger, model, 1);
+            Position tail = model.positions.get(gap);
+            // Each cursor should be the slow reader for both a normal rollover and a failed first write.
+            if (round % 3 != 0) {
+                bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+            }
+            appendEntries(ledger, model, capacity);
+            List<Position> successor = model.positions.subList(gap + 1, model.size());
+            Position last = successor.get(capacity - 1);
+            Awaitility.await().pollDelay(Duration.ZERO)
+                    .until(() -> ledger.getCurrentLedger().getId() > last.getLedgerId());
+
+            // Reset the other cursor at a former wait position, then consume the entire successor.
+            fast.resetCursor(tail.getNext());
+            assertThat(readPositions(fast, capacity + 1)).as(context).isEqualTo(successor);
+            fast.markDelete(last);
+            trimConsumedLedgers(ledger);
+            assertThat(ledger.isConfirmedEntry(tail)).as(context).isTrue();
+            // Read without rewinding first. A rewind could hide a skipped tail.
+            assertThat(readPositions(slow, capacity + 1)).as(context)
+                    .isEqualTo(model.positions.subList(gap, model.size()));
+
+            List<Position> outstanding = new ArrayList<>(model.positions.subList(gap, model.size()));
+            if (capacity > 1) {
+                // Keep a gap in the successor as well, so filling the old gap cannot release both ledgers.
+                List<Position> shuffled = new ArrayList<>(successor);
+                Collections.shuffle(shuffled, random);
+                List<Position> acks = shuffled.subList(0, 1 + random.nextInt(capacity - 1));
+                slow.delete(acks);
+                outstanding.removeAll(acks);
+            }
+            slow.rewind();
+            assertThat(readPositions(slow, capacity + 1)).as(context).isEqualTo(outstanding);
+            assertThat(fast.getNumberOfEntriesInBacklog(true)).as(context).isZero();
+
+            slow.delete(tail);
+            trimConsumedLedgers(ledger);
+            Awaitility.await().pollDelay(Duration.ZERO).until(() -> !ledger.ledgerExists(tail.getLedgerId()));
+            assertThat(ledger.isConfirmedEntry(tail)).as(context).isFalse();
+            assertThat(ledger.getNextValidPosition(tail)).as(context).isEqualTo(successor.get(0));
+            slow.rewind();
+            assertThat(readPositions(slow, capacity)).as(context)
+                    .isEqualTo(outstanding.subList(1, outstanding.size()));
+            slow.markDelete(last);
+        }
+    }
+
+    private static void trimConsumedLedgers(ManagedLedgerImpl ledger) throws Exception {
+        CompletableFuture<Void> trimmed = new CompletableFuture<>();
+        ledger.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test(dataProvider = "failedRolloverSequences", timeOut = 60000)
+    public void testSkipAcrossTrimmedLedgerWithAckGaps(long seed, int capacity) throws Exception {
+        Random random = new Random(seed);
+        String name = "trim-and-skip-" + seed;
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(capacity)
+                .setMaxUnackedRangesToPersistInMetadataStore(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        EntryModel model = new EntryModel();
+        List<Position> acks = new ArrayList<>();
+        try {
+            ManagedCursor include = ledger.openCursor("include");
+            ManagedCursor exclude = ledger.openCursor("exclude");
+            appendEntries(ledger, model, capacity);
+            Position oldTail = model.positions.get(capacity - 1);
+            bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+            appendEntries(ledger, model, 4 * capacity + 3);
+            Position retained = model.positions.get(capacity);
+            assertThat(retained.getLedgerId()).isGreaterThan(oldTail.getLedgerId() + 1);
+            include.markDelete(oldTail);
+            assertThat(ledger.isConfirmedEntry(oldTail)).as("second cursor still needs the tail").isTrue();
+            exclude.markDelete(oldTail);
+            trimConsumedLedgers(ledger);
+            Awaitility.await().until(() -> !ledger.ledgerExists(oldTail.getLedgerId()));
+            assertThat(ledger.isConfirmedEntry(oldTail)).isFalse();
+            assertThat(ledger.getNextValidPosition(oldTail)).isEqualTo(retained);
+            assertThat(ledger.getLastDispatchablePosition(entry -> {
+                throw new IllegalStateException("A trimmed upper bound cannot visit a later entry");
+            }, oldTail).get(5, TimeUnit.SECONDS)).isEqualTo(oldTail);
+
+            // Keep the first retained entry outstanding and acknowledge entries across ledger boundaries.
+            for (int i = capacity + 1; i < model.size() - 1; i++) {
+                if (i == capacity + 1 || i == 2 * capacity || random.nextBoolean()) {
+                    acks.add(model.positions.get(i));
+                }
+            }
+            Collections.shuffle(acks, random);
+            include.delete(acks);
+            exclude.delete(acks);
+        } finally {
+            ledger.close();
+        }
+
+        @Cleanup ManagedLedger reopened = factory.open(name, config);
+        for (IndividualDeletedEntries mode : IndividualDeletedEntries.values()) {
+            String cursorName = mode == IndividualDeletedEntries.Include ? "include" : "exclude";
+            ManagedCursor cursor = reopened.openCursor(cursorName);
+            List<Position> retained = model.positions.subList(capacity, model.size());
+            int skip = capacity + 1;
+            List<Position> expected = retained.stream()
+                    .filter(p -> mode == IndividualDeletedEntries.Include || !acks.contains(p))
+                    .skip(skip).filter(p -> !acks.contains(p)).toList();
+            String context = "seed=" + seed + ", mode=" + mode + ", ACKs=" + acks;
+            cursor.skipEntries(skip, mode);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).as(context).isEqualTo(expected.size());
+            assertThat(readPositions(cursor, model.size())).as(context).isEqualTo(expected);
+            cursor.rewind();
+            assertThat(readPositions(cursor, model.size())).as(context).isEqualTo(expected);
+            cursor.skipEntries(Integer.MAX_VALUE, mode);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).as(context).isZero();
+            cursor.rewind();
+            assertThat(readPositions(cursor, 1)).as(context).isEmpty();
+        }
+    }
+
+    @DataProvider
+    public Object[][] boundedReadSequences() {
+        return IntStream.range(0, 3).mapToObj(i -> new Object[] {0xBD0000L + i * 104729L}).toArray(Object[][]::new);
+    }
+
+    @Test(dataProvider = "boundedReadSequences", timeOut = 30000)
+    public void testRandomizedBoundedReadsWithAckGaps(long seed) throws Exception {
+        Random random = new Random(seed);
+        int capacity = List.of(1, 3, 7, 2, 5, 11).get((int) (seed % 6));
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(capacity)
+                .setReadEntriesCallbackInline((seed / 6 & 1) == 0)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        @Cleanup ManagedLedger ledger = factory.open("bounded-reads-" + seed, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        EntryModel model = new EntryModel();
+        appendEntries(ledger, model, capacity);
+        // Discard the first empty successor and also fail a write at a random offset further on.
+        bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        appendEntries(ledger, model, 2 * capacity);
+        bkc.addEntryFailAfter(random.nextInt(capacity), BKException.Code.BookieHandleNotAvailableException);
+        appendEntries(ledger, model, 8 * capacity + 9);
+        List<Position> written = model.positions;
+        assertThat(written.get(capacity).getLedgerId()).isGreaterThan(written.getFirst().getLedgerId() + 1);
+        assertThat(readPositions(cursor, written.size())).containsExactlyElementsOf(written);
+
+        // Keep the first entry outstanding. ACK a whole ledger, a random suffix and scattered entries.
+        List<Position> acks = new ArrayList<>();
+        List<Position> expected = new ArrayList<>();
+        List<Position> bounds = new ArrayList<>();
+        int density = 10 + random.nextInt(81);
+        int suffix = written.size() - random.nextInt(capacity + 1);
+        for (int i = 0; i < written.size(); i++) {
+            Position position = written.get(i);
+            boolean wholeLedger = position.getLedgerId() == written.get(capacity).getLedgerId();
+            if (i > 0 && (wholeLedger || i >= suffix || random.nextInt(100) < density)) {
+                acks.add(position);
+            } else {
+                expected.add(position);
+            }
+            if (i > 0 && position.getLedgerId() != written.get(i - 1).getLedgerId()) {
+                Position tail = written.get(i - 1);
+                Position boundary = PositionFactory.create(position.getLedgerId(), -1);
+                bounds.add(List.of(tail, tail.getNext(), boundary, position).get(random.nextInt(4)));
+            }
+        }
+        Collections.shuffle(acks, random);
+        cursor.delete(acks);
+        cursor.rewind();
+        bounds.add(acks.getFirst());
+        bounds.add(written.get(capacity - 1).getNext());
+        bounds.add(written.get(capacity));
+        bounds.add(written.getLast());
+        bounds.add(PositionFactory.LATEST);
+        Collections.sort(bounds);
+
+        // Do not rewind again. Drain each inclusive limit, then widen it without losing the next entry.
+        List<Position> actual = new ArrayList<>();
+        for (Position limit : bounds) {
+            int end = (int) expected.stream().filter(p -> p.compareTo(limit) <= 0).count();
+            String context = "seed=" + seed + ", limit=" + limit + ", offset=" + actual.size() + ", ACKs=" + acks;
+            for (int attempt = 0; attempt <= written.size(); attempt++) {
+                int count = 1 + random.nextInt(capacity + 3);
+                List<Position> batch = ManagedLedgerUtils.readEntries(cursor, count, limit)
+                        .thenApply(ManagedCursorTest::positionsAndRelease).get(5, TimeUnit.SECONDS);
+                assertThat(cursor.getPendingReadOpsCount()).as(context).isZero();
+                assertThat(batch).as(context).hasSizeLessThanOrEqualTo(count);
+                if (batch.isEmpty()) {
+                    break;
+                }
+                actual.addAll(batch);
+                assertThat(actual.size()).as(context).isLessThanOrEqualTo(end);
+            }
+            assertThat(actual).as(context).isEqualTo(expected.subList(0, end));
+            if (end < expected.size()) {
+                assertThat(cursor.getReadPosition()).as(context).isLessThanOrEqualTo(expected.get(end));
+            }
+        }
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(expected.size());
+        Position appended = ledger.addEntry(payload(written.size()));
+        assertThat(readPositions(cursor, 2)).as("seed=%s after draining", seed).containsExactly(appended);
+    }
+
+    @Test(dataProvider = "failedRolloverSequences", timeOut = 60000)
+    public void testWaitingReadsAcrossFailedRollovers(long seed, int capacity) throws Exception {
+        Random random = new Random(seed);
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(capacity)
+                .setReadEntriesCallbackInline(capacity % 2 == 0);
+        config.setNewEntriesCheckDelayInMillis(capacity <= 2 ? 0 : 1);
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("waiting-" + seed, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        EntryModel model = new EntryModel();
+        // Exercise the same failure points with and without an inclusive read limit.
+        int partial = capacity == 1 ? 0 : 1 + random.nextInt(capacity - 1);
+        List<CompletableFuture<List<Position>>> cancelledReads = new ArrayList<>();
+        for (int round = 0; round < 4; round++) {
+            int first = model.size();
+            long failedLedger = ledger.getCurrentLedger().getId();
+            int failAt = round % 2 == 0 ? 0 : partial;
+            bkc.addEntryFailAfter(failAt, BKException.Code.BookieHandleNotAvailableException);
+            for (int i = 0; i < capacity + failAt; i++) {
+                String context = cursorStateContext(seed, model.size()) + ", failAt=" + failAt;
+                if (i == failAt || random.nextBoolean()) {
+                    cancelledReads.add(registerWaitingRead(cursor, PositionFactory.LATEST));
+                    assertThat(cursor.cancelPendingReadRequest()).as(context).isTrue();
+                }
+                // Bound half of the failed writes at the old wait position. Only widening the bound
+                // should expose the entry retried on the replacement ledger.
+                boolean bounded = round >= 2 && i == failAt;
+                Position limit = bounded ? cursor.getReadPosition() : PositionFactory.LATEST;
+                CompletableFuture<List<Position>> waiting = registerWaitingRead(cursor, limit);
+                assertThat(cursor.hasPendingReadRequest()).as(context).isTrue();
+                appendEntries(ledger, model, 1);
+                Position written = model.positions.get(first + i);
+                if (i == failAt) {
+                    assertThat(written.getLedgerId()).as(context).isGreaterThan(failedLedger);
+                    assertThat(written.getEntryId()).as(context).isZero();
+                }
+                if (bounded) {
+                    assertThat(limit.compareTo(written)).as(context).isNegative();
+                    assertThat(waiting.get(5, TimeUnit.SECONDS)).as(context).isEmpty();
+                    assertThat(cursor.hasPendingReadRequest()).as(context).isFalse();
+                    assertThat(cursor.getPendingReadOpsCount()).as(context).isZero();
+                    assertThat(cursor.hasMoreEntries()).as(context).isTrue();
+                    assertThat(cursor.getNumberOfEntriesInBacklog(true)).as(context).isEqualTo(i + 1);
+                    waiting = registerWaitingRead(cursor, PositionFactory.LATEST);
+                }
+                assertThat(waiting.get(5, TimeUnit.SECONDS)).as(context).containsExactly(written);
+                assertThat(cursor.hasPendingReadRequest()).as(context).isFalse();
+                assertThat(cursor.getPendingReadOpsCount()).as(context).isZero();
+            }
+            Position tail = model.positions.get(model.size() - 1);
+            Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > tail.getLedgerId());
+            assertThat(tail.getEntryId()).isEqualTo(capacity - 1);
+            cursor.markDelete(tail);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+        }
+        // Also check for late notifications after another wait has reused the cursor.
+        assertThat(cancelledReads).as("seed=%s", seed).allSatisfy(read -> assertThat(read).isNotDone());
+    }
+
+    private static CompletableFuture<List<Position>> registerWaitingRead(ManagedCursor cursor, Position limit) {
+        return ManagedLedgerUtils.readEntriesWithSkipOrWait(cursor, 2, Long.MAX_VALUE, limit, null)
+                .thenApply(ManagedCursorTest::positionsAndRelease);
+    }
+
+    private static List<Position> readPositions(ManagedCursor cursor, int count) throws Exception {
+        return positionsAndRelease(cursor.readEntries(count));
+    }
+
+    private static List<Position> positionsAndRelease(List<Entry> entries) {
+        try {
+            return entries.stream().map(Entry::getPosition).collect(Collectors.toCollection(ArrayList::new));
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
     private static void appendEntries(ManagedLedger ledger, EntryModel model, int count) throws Exception {
         for (int i = 0; i < count; i++) {
             Position position = ledger.addEntry(payload(model.size()));
@@ -4508,6 +4999,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
                                              String context) throws Exception {
+        // Compare the prefix of actual entries. The old tail and the start of its successor can
+        // represent the same mark-delete boundary.
+        Position markDelete = cursor.getMarkDeletedPosition();
+        long covered = model.positions.stream().filter(p -> p.compareTo(markDelete) <= 0).count();
+        assertThat(covered).as("%s: mark-delete %s", context, markDelete).isEqualTo(model.acknowledgedPrefix());
         List<Position> expected = new ArrayList<>();
         for (int i = 0; i < model.size(); i++) {
             Position position = model.positions.get(i);
@@ -8319,55 +8815,44 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         entries.forEach(Entry::release);
     }
 
-    @Test
+    @Test(timeOut = 30000)
     public void testReadEntriesOrWaitWithMaxPosition() throws Exception {
-        int readMaxNumber = 10;
-        int sendNumber = 20;
-        ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxPosition",
-                initManagedLedgerConfig(defaultConfig()));
-        ManagedCursor c = ledger.openCursor("c");
-        Position position = PositionFactory.EARLIEST;
-        Position maxCanReadPosition = PositionFactory.EARLIEST;
-        for (int i = 0; i < sendNumber; i++) {
-            if (i == readMaxNumber - 1) {
-                position = ledger.addEntry(new byte[1024]);
-            } else if (i == sendNumber - 1) {
-                maxCanReadPosition = ledger.addEntry(new byte[1024]);
-            } else {
-                ledger.addEntry(new byte[1024]);
-            }
-
+        int capacity = 7;
+        @Cleanup ManagedLedger ledger = factory.open("testReadEntriesOrWaitWithMaxPosition",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(capacity));
+        ManagedCursor cursor = ledger.openCursor("c");
+        List<Position> written = new ArrayList<>();
+        for (int i = 0; i < capacity + 4; i++) {
+            written.add(ledger.addEntry(new byte[1024]));
         }
-        CompletableFuture<Integer> completableFuture = new CompletableFuture<>();
-        c.asyncReadEntriesOrWait(sendNumber, new ReadEntriesCallback() {
+        Position tail = written.get(capacity - 1);
+        Position successor = written.get(capacity);
+        assertThat(successor.getLedgerId()).isGreaterThan(tail.getLedgerId());
+        // Widen the limit without rewinding between reads. A former wait position is not an entry.
+        for (Position limit : List.of(written.get(capacity - 2), tail, tail.getNext(), successor)) {
+            cursor.rewind();
+            int split = (int) written.stream().filter(p -> p.compareTo(limit) <= 0).count();
+            assertThat(readUpTo(cursor, written.size(), limit)).as("limit=%s", limit)
+                    .isEqualTo(written.subList(0, split));
+            assertThat(readUpTo(cursor, written.size(), written.getLast())).as("after limit=%s", limit)
+                    .isEqualTo(written.subList(split, written.size()));
+        }
+    }
+
+    private static List<Position> readUpTo(ManagedCursor cursor, int count, Position limit) throws Exception {
+        CompletableFuture<List<Entry>> result = new CompletableFuture<>();
+        cursor.asyncReadEntriesOrWait(count, new ReadEntriesCallback() {
             @Override
             public void readEntriesComplete(List<Entry> entries, Object ctx) {
-                completableFuture.complete(entries.size());
+                result.complete(entries);
             }
 
             @Override
             public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-                completableFuture.completeExceptionally(exception);
+                result.completeExceptionally(exception);
             }
-        }, null, position);
-
-        int number = completableFuture.get();
-        assertEquals(number, readMaxNumber);
-
-        c.asyncReadEntriesOrWait(sendNumber, new ReadEntriesCallback() {
-            @Override
-            public void readEntriesComplete(List<Entry> entries, Object ctx) {
-                completableFuture.complete(entries.size());
-            }
-
-            @Override
-            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-                completableFuture.completeExceptionally(exception);
-            }
-        }, null, maxCanReadPosition);
-
-        assertEquals(number, sendNumber - readMaxNumber);
-
+        }, null, limit);
+        return result.thenApply(ManagedCursorTest::positionsAndRelease).get(5, TimeUnit.SECONDS);
     }
 
     @Test

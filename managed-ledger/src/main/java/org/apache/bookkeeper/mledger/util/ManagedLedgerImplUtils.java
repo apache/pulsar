@@ -31,13 +31,15 @@ import org.apache.pulsar.common.classification.InterfaceStability;
 public class ManagedLedgerImplUtils {
 
     /**
-     * Reverse find last valid position one-entry by one-entry.
+     * Scan backwards from the inclusive upper bound, which may be a cursor waiting for the next entry.
      */
     public static CompletableFuture<Position> asyncGetLastValidPosition(final ManagedLedgerImpl ledger,
                                                                         final Predicate<Entry> predicate,
                                                                         final Position startPosition) {
         CompletableFuture<Position> future = new CompletableFuture<>();
-        internalAsyncReverseFindPositionOneByOne(ledger, predicate, startPosition, future);
+        Position lac = ledger.getLastConfirmedEntry();
+        Position start = startPosition.compareTo(lac) > 0 ? lac : startPosition;
+        internalAsyncReverseFindPositionOneByOne(ledger, predicate, start, future);
         return future;
     }
 
@@ -45,11 +47,21 @@ public class ManagedLedgerImplUtils {
                                                                  final Predicate<Entry> predicate,
                                                                  final Position position,
                                                                  final CompletableFuture<Position> future) {
-        if (!ledger.isValidPosition(position)) {
-            future.complete(position);
-            return;
+        Position candidate = position;
+        if (!ledger.isConfirmedEntry(candidate)) {
+            // A rollover can leave a former wait position one past the end of a closed ledger.
+            // Only step back across that boundary. Preserve the existing stop position for trimmed ledgers.
+            if (position.getEntryId() <= 0) {
+                future.complete(position);
+                return;
+            }
+            candidate = ledger.getPreviousPosition(position);
+            if (!ledger.isConfirmedEntry(candidate)) {
+                future.complete(position);
+                return;
+            }
         }
-        ledger.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
+        ledger.asyncReadEntry(candidate, new AsyncCallbacks.ReadEntryCallback() {
             @Override
             public void readEntryComplete(Entry entry, Object ctx) {
                 final Position position = entry.getPosition();
