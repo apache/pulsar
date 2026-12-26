@@ -1899,7 +1899,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        if (conf.getPayloadProcessor() != null) {
+        // A chunked message goes to the processor below, once its chunks are assembled and decompressed. That is not
+        // possible for chunks that could not be decrypted, because each of them was encrypted on its own.
+        if (conf.getPayloadProcessor() != null && (!isChunkedMessage || isMessageUndecryptable)) {
             // uncompressedPayload is released in this method so we don't need to call release() again
             processPayloadByProcessor(brokerEntryMetadata, msgMetadata,
                     uncompressedPayload, msgId, schema, redeliveryCount, longArrayToList(ackSet), consumerEpoch);
@@ -1994,6 +1996,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (chunkedMessageIds != null) {
                 // Only register messages that pass filtering and can be acknowledged by the application.
                 unAckedChunkedMessageIdSequenceMap.put(msgId, chunkedMessageIds);
+
+                if (conf.getPayloadProcessor() != null) {
+                    // uncompressedPayload is released in this method so we don't need to call release() again
+                    processPayloadByProcessor(brokerEntryMetadata, msgMetadata, uncompressedPayload, msgId, schema,
+                            redeliveryCount, longArrayToList(ackSet), consumerEpoch);
+                    return;
+                }
             }
 
             final MessageImpl<T> message =
@@ -3008,7 +3017,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Discarding corrupted message");
             if (emptyAfterClear) {
                 unAckedMessageTracker.remove(messageId);
-                sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
+                sendDiscardAck(messageId, currentCnx, validationError);
             } else if (pendingAckSet != null) {
                 sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), pendingAckSet,
                         currentCnx, validationError);
@@ -3028,7 +3037,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                          ValidationError validationError, int permits) {
         log.error().attr("messageId", messageId)
                 .log("Discarding corrupted message");
-        sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
+        sendDiscardAck(messageId, currentCnx, validationError);
         if (permits > 0) {
             increaseAvailablePermits(currentCnx, permits);
         }
@@ -3054,6 +3063,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             increaseAvailablePermits(currentCnx, batchMessages);
         }
         stats.incrementNumReceiveFailed();
+    }
+
+    /**
+     * Discards the whole message. The id of a chunked message only has the position of its last chunk, so all its
+     * chunks are discarded here.
+     */
+    private void sendDiscardAck(MessageIdImpl messageId, ClientCnx currentCnx, ValidationError validationError) {
+        MessageIdImpl[] chunkedMessageIds = unAckedChunkedMessageIdSequenceMap.remove(messageId);
+        for (MessageIdImpl id : chunkedMessageIds != null ? chunkedMessageIds : new MessageIdImpl[] {messageId}) {
+            sendDiscardAck(id.getLedgerId(), id.getEntryId(), null, currentCnx, validationError);
+        }
     }
 
     private void sendDiscardAck(long ledgerId, long entryId, BitSetRecyclable ackSet,

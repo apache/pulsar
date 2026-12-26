@@ -2123,6 +2123,89 @@ public class ConsumerImplTest {
     }
 
     /**
+     * When the payload processor fails on a chunked message, the message is discarded with all its chunks. Otherwise
+     * the chunks before the last one would stay in the subscription, although the message can't be assembled again.
+     */
+    @Test(timeOut = 30000)
+    public void testFailingPayloadProcessorDiscardsAllChunks() {
+        List<byte[]> processedPayloads = new ArrayList<>();
+        consumerConf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                processedPayloads.add(payload.copiedBuffer());
+                throw new IllegalArgumentException("unknown format");
+            }
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+
+        byte[] original = new byte[4096];
+        new Random(3).nextBytes(original);
+        byte[] compressed = zlibCompress(original);
+        int split = compressed.length / 2;
+        byte[] chunk0 = Arrays.copyOfRange(compressed, 0, split);
+        byte[] chunk1 = Arrays.copyOfRange(compressed, split, compressed.length);
+
+        deliverChunk(cnx, "uuid-processor", 0, 2, compressed.length, CompressionType.ZLIB, original.length, chunk0);
+        deliverChunk(cnx, "uuid-processor", 1, 2, compressed.length, CompressionType.ZLIB, original.length, chunk1);
+
+        assertThat(processedPayloads).as("payloads passed to the processor").containsExactly(original);
+        assertThat(writtenCommands).as("acknowledged entries")
+                .extracting(command -> command.getAck().getMessageIdAt(0).getEntryId())
+                .containsExactly(0L, 1L);
+        assertThat(consumer.getAvailablePermits()).as("one permit returned for each chunk").isEqualTo(2);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("chunk mappings").isEmpty();
+        assertThat(consumer.numMessagesInQueue()).as("delivered messages").isZero();
+        assertNoPendingChunkedMessages(consumer);
+    }
+
+    /**
+     * The chunks are also all discarded when the application has already acknowledged the messages that the processor
+     * delivered before it failed. That acknowledgment only covers the last chunk.
+     */
+    @Test(timeOut = 30000)
+    public void testPayloadProcessorFailingAfterAckDiscardsAllChunks() {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setAcknowledgementsGroupTimeMicros(0);
+        conf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                messageConsumer.accept(context.getMessageAt(0, 2, payload, false, schema));
+                throw new IllegalArgumentException("unknown format");
+            }
+        });
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, conf);
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        int initialPermits = consumer.getAvailablePermits();
+        // The executors are direct, so the message is acknowledged before the processor fails
+        CompletableFuture<Void> acknowledged =
+                consumer.receiveAsync().thenCompose(message -> consumer.acknowledgeAsync(message));
+
+        byte[] payload = "payload".getBytes(StandardCharsets.UTF_8);
+        byte[] chunk0 = Arrays.copyOfRange(payload, 0, 3);
+        byte[] chunk1 = Arrays.copyOfRange(payload, 3, payload.length);
+        deliverChunk(cnx, "uuid-processor-ack", 0, 2, payload.length, CompressionType.NONE, payload.length, chunk0);
+        deliverChunk(cnx, "uuid-processor-ack", 1, 2, payload.length, CompressionType.NONE, payload.length, chunk1);
+
+        assertThat(acknowledged).as("acknowledgment of the delivered message").isCompleted();
+        assertThat(writtenCommands).filteredOn(command -> command.getAck().hasValidationError())
+                .as("discarded entries")
+                .extracting(command -> command.getAck().getMessageIdAt(0).getEntryId())
+                .containsExactly(0L, 1L);
+        assertThat(consumer.getAvailablePermits() - initialPermits).as("one permit returned for each chunk")
+                .isEqualTo(2);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("chunk mappings").isEmpty();
+        assertNoPendingChunkedMessages(consumer);
+    }
+
+    /**
      * Acks decided under {@code chunkedMessageLock} are issued after it is released. The persistent acknowledgments
      * grouping tracker runs the consumer's acknowledgment interceptors inline, so while the expiry thread is held in
      * an application interceptor, a chunk arriving on the IO thread must still be processed rather than block on the
