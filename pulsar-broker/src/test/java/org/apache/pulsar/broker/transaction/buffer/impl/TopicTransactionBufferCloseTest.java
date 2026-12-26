@@ -312,6 +312,82 @@ public class TopicTransactionBufferCloseTest {
         }
     }
 
+    @Test(timeOut = 10_000)
+    public void testFirstSnapshotFailureRejectsLaterPublishes() throws Exception {
+        CompletableFuture<Position> recoveryFuture = new CompletableFuture<>();
+        try (TestContext context = new TestContext(recoveryFuture, PositionFactory.EARLIEST)) {
+            recoveryFuture.complete(null);
+            context.transactionBuffer.checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> firstSnapshot = new CompletableFuture<>();
+            when(context.processor.takeAbortedTxnsSnapshot(any())).thenReturn(firstSnapshot);
+
+            ByteBuf txnEntry = Unpooled.copiedBuffer("txn".getBytes());
+            CompletableFuture<Position> txnAppend =
+                    context.transactionBuffer.appendBufferToTxn(new TxnID(1, 1), 0, txnEntry);
+            txnEntry.release();
+            ByteBuf plainEntry = Unpooled.copiedBuffer("plain".getBytes());
+            CompletableFuture<Position> plainAdd = addPlainEntry(context, plainEntry);
+            plainEntry.release();
+            assertThat(txnAppend.isDone()).isFalse();
+            assertThat(plainAdd.isDone()).isFalse();
+
+            firstSnapshot.completeExceptionally(new RuntimeException("snapshot failed"));
+            assertThat(txnAppend.isCompletedExceptionally()).isTrue();
+            assertThat(plainAdd.isCompletedExceptionally()).isTrue();
+            assertThat(txnEntry.refCnt()).isZero();
+            assertThat(plainEntry.refCnt()).isZero();
+            verify(context.managedLedger, never()).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+
+            // The failed generation must not store a later plain or transactional entry until the topic is fenced.
+            ByteBuf laterPlainEntry = Unpooled.copiedBuffer("later-plain".getBytes());
+            CompletableFuture<Position> laterPlainAdd = addPlainEntry(context, laterPlainEntry);
+            assertThat(laterPlainAdd.isCompletedExceptionally()).isTrue();
+            assertThat(laterPlainEntry.refCnt()).isOne();
+            laterPlainEntry.release();
+            ByteBuf laterTxnEntry = Unpooled.copiedBuffer("later-txn".getBytes());
+            CompletableFuture<Position> laterTxnAppend =
+                    context.transactionBuffer.appendBufferToTxn(new TxnID(1, 2), 1, laterTxnEntry);
+            laterTxnEntry.release();
+            assertThat(laterTxnAppend.isCompletedExceptionally()).isTrue();
+            verify(context.managedLedger, never()).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+        }
+    }
+
+    @Test(timeOut = 10_000)
+    public void testRecoveryFailureRejectsLaterPublishes() throws Exception {
+        CompletableFuture<Position> recoveryFuture = new CompletableFuture<>();
+        try (TestContext context = new TestContext(recoveryFuture, PositionFactory.EARLIEST)) {
+            context.awaitExecutorsIdle();
+            ByteBuf txnEntry = Unpooled.copiedBuffer("txn".getBytes());
+            CompletableFuture<Position> txnAppend =
+                    context.transactionBuffer.appendBufferToTxn(new TxnID(1, 1), 0, txnEntry);
+            txnEntry.release();
+            ByteBuf plainEntry = Unpooled.copiedBuffer("plain".getBytes());
+            CompletableFuture<Position> plainAdd = addPlainEntry(context, plainEntry);
+            plainEntry.release();
+
+            recoveryFuture.completeExceptionally(new RuntimeException("recovery failed"));
+            context.awaitExecutorsIdle();
+            assertThat(txnAppend.isCompletedExceptionally()).isTrue();
+            assertThat(plainAdd.isCompletedExceptionally()).isTrue();
+            assertThat(txnEntry.refCnt()).isZero();
+            assertThat(plainEntry.refCnt()).isZero();
+            verify(context.managedLedger, never()).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+
+            ByteBuf laterPlainEntry = Unpooled.copiedBuffer("later-plain".getBytes());
+            CompletableFuture<Position> laterPlainAdd = addPlainEntry(context, laterPlainEntry);
+            assertThat(laterPlainAdd.isCompletedExceptionally()).isTrue();
+            assertThat(laterPlainEntry.refCnt()).isOne();
+            laterPlainEntry.release();
+            ByteBuf laterTxnEntry = Unpooled.copiedBuffer("later-txn".getBytes());
+            CompletableFuture<Position> laterTxnAppend =
+                    context.transactionBuffer.appendBufferToTxn(new TxnID(1, 2), 1, laterTxnEntry);
+            laterTxnEntry.release();
+            assertThat(laterTxnAppend.isCompletedExceptionally()).isTrue();
+            verify(context.managedLedger, never()).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+        }
+    }
+
     /** Add a non-transactional entry through the buffer, as a publish on the topic does. */
     private static CompletableFuture<Position> addPlainEntry(TestContext context, ByteBuf entry) {
         CompletableFuture<Position> added = new CompletableFuture<>();
