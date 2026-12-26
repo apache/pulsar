@@ -386,6 +386,59 @@ public class ProducerImplTest {
         }
     }
 
+    @Test(dataProvider = "duplicateBatchBuilders")
+    public void testNonBatchedSendFailsWhenPreviousBatchBuildFails(BatcherBuilder builder) throws Exception {
+        AtomicInteger batchBuilds = new AtomicInteger();
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatcherBuilder(builder);
+        conf.setProducerName("failed-batch-before-non-batched-test");
+        conf.setMaxPendingMessages(10);
+        PulsarClientImpl client = mockedPulsarClient();
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        // Fail the first batch build, which runs after the non-batched message is serialized.
+        doAnswer(invocation -> {
+            if (batchBuilds.incrementAndGet() == 1) {
+                throw new RuntimeException("injected batch build failure");
+            }
+            return invocation.callRealMethod();
+        }).when(producer).sendMessage(anyLong(), anyLong(), anyLong(), anyInt(), any(), any());
+        try {
+            CompletableFuture<MessageId> first = producer.newMessage().key("key-1").value(new byte[16]).sendAsync();
+            CompletableFuture<MessageId> second = producer.newMessage().key("key-1").value(new byte[16]).sendAsync();
+            CompletableFuture<MessageId> delayed = producer.newMessage().key("key-1").value(new byte[16])
+                    .deliverAfter(1, TimeUnit.SECONDS).sendAsync();
+            assertThat(batchBuilds).hasValue(1);
+            assertThat(delayed).failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.class);
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(8);
+
+            // The retained batch is retried on its own and keeps its lower sequence IDs.
+            producer.flushAsync();
+            assertThat(batchBuilds).hasValue(2);
+            OpSendMsg op = producer.pendingMessages.peek();
+            assertThat(op).isNotNull();
+            assertThat(op.msgs).hasSize(2);
+            MessageMetadata metadata = metadataOf(op);
+            assertThat(metadata.getNumMessagesInBatch()).isEqualTo(2);
+            assertThat(metadata.getSequenceId()).isLessThanOrEqualTo(1L);
+            assertThat(metadata.getHighestSequenceId()).isEqualTo(1L);
+            producer.ackReceived(null, op.sequenceId, op.highestSequenceId, 1L, 0L);
+            assertThat(first).isCompleted();
+            assertThat(second).isCompleted();
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(memory.currentUsage()).isZero();
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(10);
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
     @DataProvider
     public Object[][] multiBatchBuilders() {
         return new Object[][] {
