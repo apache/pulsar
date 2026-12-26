@@ -44,6 +44,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -100,6 +101,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // of the first retained ledger. Until it moves, it doesn't tell whether the compacted messages of the trimmed
     // ledgers are acknowledged.
     private volatile Position initialMarkDeletePosition;
+    // The highest position that was acknowledged cumulatively since the last cursor reset, or null. Unlike the
+    // mark-delete position, it also covers an acknowledgment of a position that the cursor is already past.
+    private final AtomicReference<Position> cumulativeAckPosition = new AtomicReference<>();
 
     public PersistentDispatcherSingleActiveConsumer(ManagedCursor cursor, SubType subscriptionType, int partitionIndex,
                                                     PersistentTopic topic, Subscription subscription) {
@@ -301,8 +305,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             return;
         }
         Position markDeletePosition = cursor.getMarkDeletedPosition();
-        if (markDeletePosition.getNext().compareTo(tail.firstPosition()) < 0
-                || markDeletePosition.equals(initialMarkDeletePosition)) {
+        Position ackPosition = cumulativeAckPosition.get();
+        boolean markDeleted = markDeletePosition.getNext().compareTo(tail.firstPosition()) >= 0
+                && !markDeletePosition.equals(initialMarkDeletePosition);
+        boolean acknowledged = ackPosition != null && ackPosition.getNext().compareTo(tail.firstPosition()) >= 0;
+        if (!markDeleted && !acknowledged) {
             // Some of the messages before the tail are not acknowledged, or it isn't known whether they are. Don't
             // report the end of the topic too early.
             return;
@@ -340,8 +347,17 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         initialMarkDeletePosition = initialPosition;
     }
 
+    void recordCumulativeAck(Position position) {
+        // An acknowledgment of a part of a batch doesn't cover its entry
+        if (!AckSetStateUtil.hasAckSet(position)) {
+            cumulativeAckPosition.accumulateAndGet(position,
+                    (previous, next) -> previous == null || previous.compareTo(next) < 0 ? next : previous);
+        }
+    }
+
     @Override
     public void cursorIsReset() {
+        cumulativeAckPosition.set(null);
         updateInitialMarkDeletePosition();
     }
 
