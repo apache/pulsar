@@ -129,13 +129,19 @@ public class ScalableTopics extends AdminResource {
         validateNamespaceName(tenant, namespace);
         Map<String, String> propertyFilters = parseKeyValuePairs(properties);
         validateNamespaceOperationAsync(namespaceName, NamespaceOperation.GET_TOPICS)
-                .thenCompose(__ -> TopicListResponseMemoryLimiter.listTopics(pulsar().getBrokerService(),
-                        asyncResponse,
-                        TopicListing.scalableTopics(namespaceName.toString()), propertyFilters,
-                        () -> propertyFilters.isEmpty()
-                                ? resources().listScalableTopicsAsync(namespaceName)
-                                : resources().findScalableTopicsByPropertiesAsync(
-                                        namespaceName, propertyFilters)))
+                .thenCompose(__ -> namespaceResources().namespaceExistsAsync(namespaceName))
+                .thenCompose(exists -> {
+                    if (!exists) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                    }
+                    return TopicListResponseMemoryLimiter.listTopics(pulsar().getBrokerService(),
+                            asyncResponse,
+                            TopicListing.scalableTopics(namespaceName.toString()), propertyFilters,
+                            () -> propertyFilters.isEmpty()
+                                    ? resources().listScalableTopicsAsync(namespaceName)
+                                    : resources().findScalableTopicsByPropertiesAsync(
+                                            namespaceName, propertyFilters));
+                })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     if (!isTopicListLimitRejection(ex) && isNot307And4xxException(ex)) {
