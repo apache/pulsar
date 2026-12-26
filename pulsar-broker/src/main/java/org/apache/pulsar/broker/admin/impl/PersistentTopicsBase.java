@@ -1847,7 +1847,14 @@ public class PersistentTopicsBase extends AdminResource {
                         .isServiceUnitOwnedAsync(partition)
                         .thenCompose(owned -> {
                             if (owned) {
-                                return getTopicReferenceAsync(partition)
+                                // Not getTopicReferenceAsync: to explain why a partition is missing, it lists the
+                                // topics of the namespace, which the caller may not be allowed to do.
+                                return pulsar().getBrokerService().getTopicIfExists(partition.toString())
+                                        .thenCompose(topic -> topic
+                                                .map(CompletableFuture::completedFuture)
+                                                .orElseGet(() -> FutureUtil.failedFuture(
+                                                        new RestException(Status.NOT_FOUND,
+                                                                getTopicNotFoundErrorMessage(partition.toString())))))
                                         .thenCompose(ref -> ref.asyncGetStats(getStatsOptions))
                                         .thenApply(s -> (TopicStats) s);
                             } else {
@@ -1863,6 +1870,10 @@ public class PersistentTopicsBase extends AdminResource {
             }
 
             return FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                if (failure.isPresent()) {
+                    throw FutureUtil.wrapToCompletionException(failure.get());
+                }
                 CompletableFuture<TopicStats> statFuture = null;
                 for (int i = 0; i < topicStatsFutureList.size(); i++) {
                     statFuture = topicStatsFutureList.get(i);
@@ -1904,6 +1915,25 @@ public class PersistentTopicsBase extends AdminResource {
             resumeAsyncResponseExceptionally(asyncResponse, ex);
             return null;
         });
+    }
+
+    /**
+     * Finds the failure to answer with when no partition returned its stats. A 404 only means that the partition has
+     * not been created yet, so it is not such a failure.
+     *
+     * @param partitionStats the completed requests for the stats of every partition
+     * @return the first failure other than a 404, or empty if a partition returned its stats or all answered 404
+     */
+    protected static Optional<Throwable> getFailureOfAllPartitionStats(
+            List<CompletableFuture<TopicStats>> partitionStats) {
+        if (partitionStats.stream().anyMatch(stats -> !stats.isCompletedExceptionally())) {
+            return Optional.empty();
+        }
+        // A partition owned by this broker fails with a RestException, any other one with a PulsarAdminException.
+        return partitionStats.stream()
+                .flatMap(stats -> FutureUtil.getException(stats).stream())
+                .filter(ex -> !isNotFoundException(ex) && !(ex instanceof NotFoundException))
+                .findFirst();
     }
 
     protected void internalGetPartitionedStatsInternal(AsyncResponse asyncResponse, boolean authoritative) {
