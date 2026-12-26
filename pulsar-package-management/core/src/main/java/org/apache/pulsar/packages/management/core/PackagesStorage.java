@@ -60,6 +60,15 @@ public interface PackagesStorage {
     CompletableFuture<Void> deleteAsync(String path);
 
     /**
+     * Delete a file, returning false if it did not exist. Storage failures complete the future exceptionally.
+     */
+    default CompletableFuture<Boolean> deleteIfExistsAsync(String path) {
+        return existAsync(path).thenCompose(exists -> exists
+                ? deleteAsync(path).thenApply(ignored -> true)
+                : CompletableFuture.completedFuture(false));
+    }
+
+    /**
      * List all the file under a path.
      *
      * @param path
