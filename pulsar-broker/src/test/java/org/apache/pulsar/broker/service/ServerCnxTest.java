@@ -2711,6 +2711,32 @@ public class ServerCnxTest {
     }
 
     @Test(timeOut = 30000)
+    public void testDisconnectRemovesProducerOnConnectionThread() throws Exception {
+        resetChannel();
+        setChannelConnected();
+        setConnectionVersion(ProtocolVersion.v5.getValue());
+        serverCnx.cancelKeepAliveTask();
+
+        ByteBuf createProducer = Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "my-producer", Collections.emptyMap(), false);
+        channel.writeInbound(createProducer);
+        assertThat(getResponse()).isInstanceOf(CommandProducerSuccess.class);
+        Producer producer = serverCnx.getProducers().get(1).get();
+        assertNotNull(producer);
+
+        producer.disconnect();
+        // Runs before the disconnect task finishes writing the close command, which flushes pending tasks.
+        AtomicReference<Boolean> producerStillPresent = new AtomicReference<>();
+        serverCnx.execute(() -> producerStillPresent.set(serverCnx.getProducers().containsKey(1)));
+        channel.runPendingTasks();
+
+        assertThat(producerStillPresent.get()).as("producer was not removed synchronously on the connection thread")
+                .isFalse();
+        assertThat(producer.isClosed()).as("producer was marked closed").isTrue();
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
     public void testBrokerClosedProducerClientRecreatesProducerThenSendCommand() throws Exception {
         resetChannel();
         setChannelConnected();
