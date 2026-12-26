@@ -21,6 +21,7 @@ package org.apache.pulsar.common.util.collections;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.BoundType;
 import com.google.common.collect.Range;
@@ -29,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPair;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPairConsumer;
@@ -638,6 +640,93 @@ public class OpenLongPairRangeSetTest {
     public void testAddRangeWithEqualValuesOfDifferentKeys(LongPairRangeSet<LongPair> set) {
         set.addOpenClosed(1, 5, 2, 5);
         assertOnlyRange(set, Range.openClosed(new LongPair(2, -1), new LongPair(2, 5)));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testContainsAndRangeContainingWithLargeValues(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(3, -1, 3, 10);
+        assertFalse(set.contains(3, (1L << 32) + 3));
+        assertFalse(set.contains(3, Long.MAX_VALUE));
+        assertNull(set.rangeContaining(3, (1L << 32) + 3));
+        assertNull(set.rangeContaining(3, Long.MAX_VALUE));
+        assertTrue(set.contains(3, 10));
+        assertEquals(set.rangeContaining(3, 3), Range.closed(new LongPair(3, 0), new LongPair(3, 10)));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testRemoveAtMostWithLargeValues(LongPairRangeSet<LongPair> set) {
+        for (long bound : new long[]{(1L << 32) + 3, Long.MAX_VALUE}) {
+            set.clear();
+            set.addOpenClosed(3, -1, 3, 10);
+            set.removeAtMost(3, bound);
+            assertTrue(set.isEmpty(), "bound=" + bound + ", set=" + set);
+            assertEquals(set.size(), 0);
+        }
+    }
+
+    @Test
+    public void testOpenRemoveRangeWithLargeValues() {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        assertRemoveRangeWithLargeValues(set, set::remove);
+    }
+
+    @Test
+    public void testConcurrentRemoveRangeWithLargeValues() {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        assertRemoveRangeWithLargeValues(set, set::remove);
+    }
+
+    private static void assertRemoveRangeWithLargeValues(LongPairRangeSet<LongPair> set,
+                                                         Consumer<Range<LongPair>> remover) {
+        set.addOpenClosed(3, -1, 3, 10);
+        remover.accept(Range.closed(new LongPair(3, (1L << 32) + 3), new LongPair(3, (1L << 32) + 5)));
+        assertEquals(set.toString(), "[(3:-1..3:10]]");
+        remover.accept(Range.closed(new LongPair(3, 0), new LongPair(3, Long.MAX_VALUE)));
+        assertTrue(set.isEmpty());
+
+        set.addOpenClosed(1, -1, 1, 10);
+        set.addOpenClosed(2, -1, 2, 5);
+        set.addOpenClosed(3, -1, 3, 5);
+        remover.accept(Range.closed(new LongPair(1, (1L << 32) + 3), new LongPair(3, 2)));
+        assertEquals(set.toString(), "[(1:-1..1:10],(3:2..3:5]]");
+        remover.accept(Range.closed(new LongPair(1, (1L << 32) + 3), new LongPair(3, (1L << 32) + 5)));
+        assertEquals(set.toString(), "[(1:-1..1:10]]");
+    }
+
+    @Test
+    public void testOpenAddRejectsValuesAboveIntRange() {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        assertAddRejectsValuesAboveIntRange(set, set::add);
+    }
+
+    @Test
+    public void testConcurrentAddRejectsValuesAboveIntRange() {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        assertAddRejectsValuesAboveIntRange(set, set::add);
+    }
+
+    private static void assertAddRejectsValuesAboveIntRange(LongPairRangeSet<LongPair> set,
+                                                            Consumer<Range<LongPair>> adder) {
+        for (long value : new long[]{(1L << 31) + 3, (1L << 32) + 3, Long.MAX_VALUE}) {
+            assertThrows(IllegalArgumentException.class, () -> set.addOpenClosed(5, 0, 5, value));
+            assertTrue(set.isEmpty());
+            assertThrows(IllegalArgumentException.class, () -> set.addOpenClosed(5, value, 6, 10));
+            assertTrue(set.isEmpty());
+            assertThrows(IllegalArgumentException.class,
+                    () -> adder.accept(Range.closed(new LongPair(5, 1), new LongPair(5, value))));
+            assertTrue(set.isEmpty());
+        }
+        set.addOpenClosed(5, 0, 5, 10);
+        assertEquals(set.toString(), "[(5:0..5:10]]");
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testCardinalityWithLargeBounds(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(3, -1, 3, 10);
+        assertEquals(set.cardinality(3, (1L << 32) + 3, 3, (1L << 32) + 5), 0);
+        assertEquals(set.cardinality(3, 0, 3, Long.MAX_VALUE), 11);
+        assertEquals(set.cardinality(3, (1L << 32) + 3, 3, 10), 0);
+        assertEquals(set.cardinality(3, Long.MAX_VALUE, 3, Long.MAX_VALUE), 0);
     }
 
     private static void assertOnlyRange(LongPairRangeSet<LongPair> set, Range<LongPair> expected) {

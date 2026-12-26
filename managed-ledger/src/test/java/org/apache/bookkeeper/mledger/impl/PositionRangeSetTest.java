@@ -21,6 +21,7 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.BoundType;
 import com.google.common.collect.Range;
@@ -804,6 +805,73 @@ public class PositionRangeSetTest {
         assertEquals(ledgerCount.intValue(), 1);
     }
 
+
+    @Test
+    public void testContainsAndRangeContainingWithLargeValues() {
+        PositionRangeSet set = newSet();
+        set.addOpenClosed(3, -1, 3, 10);
+        assertFalse(set.contains(3, (1L << 32) + 3));
+        assertFalse(set.contains(3, Long.MAX_VALUE));
+        assertNull(set.rangeContaining(3, (1L << 32) + 3));
+        assertNull(set.rangeContaining(3, Long.MAX_VALUE));
+        assertTrue(set.contains(3, 10));
+        assertEquals(set.rangeContaining(3, 3), Range.closed(pos(3, 0), pos(3, 10)));
+    }
+
+    @Test
+    public void testRemoveAtMostWithLargeValues() {
+        for (long bound : new long[]{(1L << 32) + 3, Long.MAX_VALUE}) {
+            PositionRangeSet set = newSet();
+            set.addOpenClosed(3, -1, 3, 10);
+            set.removeAtMost(3, bound);
+            assertTrue(set.isEmpty(), "bound=" + bound + ", set=" + set);
+            assertEquals(set.size(), 0);
+        }
+    }
+
+    @Test
+    public void testRemoveRangeWithLargeValues() {
+        PositionRangeSet set = newSet();
+        set.addOpenClosed(3, -1, 3, 10);
+        set.remove(Range.closed(pos(3, (1L << 32) + 3), pos(3, (1L << 32) + 5)));
+        assertEquals(set.toString(), "[(3:-1..3:10]]");
+        set.remove(Range.closed(pos(3, 0), pos(3, Long.MAX_VALUE)));
+        assertTrue(set.isEmpty());
+
+        set.addOpenClosed(1, -1, 1, 10);
+        set.addOpenClosed(2, -1, 2, 5);
+        set.addOpenClosed(3, -1, 3, 5);
+        set.remove(Range.closed(pos(1, (1L << 32) + 3), pos(3, 2)));
+        assertEquals(set.toString(), "[(1:-1..1:10],(3:2..3:5]]");
+        set.remove(Range.closed(pos(1, (1L << 32) + 3), pos(3, (1L << 32) + 5)));
+        assertEquals(set.toString(), "[(1:-1..1:10]]");
+    }
+
+    @Test
+    public void testAddRejectsValuesAboveIntRange() {
+        PositionRangeSet set = newSet();
+        for (long value : new long[]{(1L << 31) + 3, (1L << 32) + 3, Long.MAX_VALUE}) {
+            assertThrows(IllegalArgumentException.class, () -> set.addOpenClosed(5, 0, 5, value));
+            assertTrue(set.isEmpty());
+            assertThrows(IllegalArgumentException.class, () -> set.addOpenClosed(5, 0, 6, value));
+            assertTrue(set.isEmpty());
+            assertFalse(set.isDirtyLedgers(6));
+            assertThrows(IllegalArgumentException.class, () -> set.addOpenClosed(5, value, 6, 10));
+            assertTrue(set.isEmpty());
+            assertThrows(IllegalArgumentException.class,
+                    () -> set.add(Range.closed(pos(5, 1), pos(5, value))));
+            assertTrue(set.isEmpty());
+            assertThrows(IllegalArgumentException.class, () -> set.addIfAbsent(5, value));
+            assertTrue(set.isEmpty());
+        }
+        set.addOpenClosed(5, 0, 5, 10);
+        assertEquals(set.toString(), "[(5:0..5:10]]");
+
+        PositionRangeSet boundary = newSet();
+        boundary.addOpenClosed(1, Integer.MAX_VALUE - 1L, 1, Integer.MAX_VALUE);
+        assertFalse(boundary.contains(1, Integer.MAX_VALUE - 1L));
+        assertTrue(boundary.contains(1, Integer.MAX_VALUE));
+    }
 
     private List<Range<Position>> getConnectedRange(Set<Range<Position>> gRanges) {
         List<Range<Position>> gRangeConnected = new ArrayList<>();

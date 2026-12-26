@@ -80,6 +80,8 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
      */
     @Override
     public void addOpenClosed(long lowerKey, long lowerValueOpen, long upperKey, long upperValue) {
+        checkEntry(lowerValueOpen);
+        checkEntry(upperValue);
         long lowerValue = lowerValueOpen + 1;
         if (lowerKey != upperKey) {
             // (1) set lower to last in lowerRange.getKey()
@@ -123,8 +125,8 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
     public boolean contains(long key, long value) {
 
         BitSet rangeBitSet = rangeBitSetMap.get(key);
-        if (rangeBitSet != null && value >= 0) {
-            return rangeBitSet.get(getSafeEntry(value));
+        if (rangeBitSet != null && value >= 0 && value <= Integer.MAX_VALUE) {
+            return rangeBitSet.get((int) value);
         }
         return false;
     }
@@ -132,15 +134,16 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
     @Override
     public Range<T> rangeContaining(long key, long value) {
         BitSet rangeBitSet = rangeBitSetMap.get(key);
-        if (rangeBitSet != null && value >= 0) {
-            if (!rangeBitSet.get(getSafeEntry(value))) {
+        if (rangeBitSet != null && value >= 0 && value <= Integer.MAX_VALUE) {
+            int entry = (int) value;
+            if (!rangeBitSet.get(entry)) {
                 // if position is not part of any range then return null
                 return null;
             }
-            int lowerValue = rangeBitSet.previousClearBit(getSafeEntry(value)) + 1;
+            int lowerValue = rangeBitSet.previousClearBit(entry) + 1;
             final T lower = consumer.apply(key, lowerValue);
             final T upper = consumer.apply(key,
-                    Math.max(rangeBitSet.nextClearBit(getSafeEntry(value)) - 1, lowerValue));
+                    Math.max(rangeBitSet.nextClearBit(entry) - 1, lowerValue));
             return Range.closed(lower, upper);
         }
         return null;
@@ -309,11 +312,22 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
                 BitSet temp = (BitSet) bitset.clone();
                 // Trim the bitset index which < lowerValue
                 if (key == lowerKey) {
-                    temp.clear(0, (int) Math.max(0, lowerValue));
+                    if (lowerValue > Integer.MAX_VALUE) {
+                        temp.clear();
+                    } else if (lowerValue > 0) {
+                        temp.clear(0, (int) lowerValue);
+                    }
                 }
                 // Trim the bitset index which > upperValue
                 if (key == upperKey) {
-                    temp.clear((int) Math.min(upperValue + 1, temp.length()), temp.length());
+                    if (upperValue < 0) {
+                        temp.clear();
+                    } else if (upperValue < Integer.MAX_VALUE) {
+                        int fromIndex = (int) upperValue + 1;
+                        if (fromIndex < temp.length()) {
+                            temp.clear(fromIndex, temp.length());
+                        }
+                    }
                 }
                 v.add(temp.cardinality());
             } else {
@@ -375,17 +389,28 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
     public void add(Range<LongPair> range) {
         LongPair lowerEndpoint = range.hasLowerBound() ? range.lowerEndpoint() : LongPair.earliest;
         LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
+        if (range.hasLowerBound()) {
+            checkEntry(lowerEndpoint.getValue());
+        }
+        if (range.hasUpperBound()) {
+            checkEntry(upperEndpoint.getValue());
+        }
 
         long lowerValueOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
                 ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
                 : getSafeEntry(lowerEndpoint);
-        long upperValueClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) + 1;
+        long upperValueClosed;
+        if (!range.hasUpperBound()) {
+            upperValueClosed = Integer.MAX_VALUE;
+        } else if (range.upperBoundType().equals(BoundType.CLOSED)) {
+            upperValueClosed = getSafeEntry(upperEndpoint);
+        } else {
+            upperValueClosed = incrementEntry(getSafeEntry(upperEndpoint));
+        }
 
         // #addOpenClosed doesn't create bitSet for lower-key because it avoids setting up values for non-exist items
         // into the key-ledger. so, create bitSet and initialize so, it can't be ignored at #addOpenClosed
-        if (range.hasLowerBound()) {
+        if (range.hasLowerBound() && lowerValueOpen < Integer.MAX_VALUE) {
             rangeBitSetMap.computeIfAbsent(lowerEndpoint.getKey(), (key) -> createNewBitSet())
                     .set((int) lowerValueOpen + 1);
         }
@@ -403,7 +428,7 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
 
         long lower = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(lowerEndpoint)
-                : getSafeEntry(lowerEndpoint) + 1;
+                : incrementEntry(getSafeEntry(lowerEndpoint));
         long upper = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) - 1;
@@ -431,15 +456,18 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
         // remove all the keys between two endpoint keys
         rangeBitSetMap.forEach((key, set) -> {
             if (lowerEndpoint.getKey() == upperEndpoint.getKey() && key == upperEndpoint.getKey()) {
-                set.clear((int) lower, (int) upper + 1);
+                clearRange(set, lower, upper);
             } else {
                 // eg: remove-range: [(3,5) - (5,5)] -> Delete all items from 3,6->3,N,4.*,5,0->5,5
                 if (key == lowerEndpoint.getKey()) {
                     // remove all entries from given position to last position
-                    set.clear((int) lower, set.previousSetBit(set.size()));
+                    int lastValue = set.previousSetBit(set.size());
+                    if (lastValue >= 0 && lower <= lastValue) {
+                        set.clear((int) Math.max(lower, 0), lastValue);
+                    }
                 } else if (key == upperEndpoint.getKey()) {
                     // remove all entries from 0 to given position
-                    set.clear(0, (int) upper + 1);
+                    clearRange(set, 0, upper);
                 } else if (key > lowerEndpoint.getKey() && key < upperEndpoint.getKey()) {
                     rangeBitSetMap.remove(key);
                 }
@@ -454,12 +482,40 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
         updatedAfterCachedForToString = true;
     }
 
-    private int getSafeEntry(LongPair position) {
-        return (int) Math.max(position.getValue(), -1);
+    private long getSafeEntry(LongPair position) {
+        return getSafeEntry(position.getValue());
     }
 
-    private int getSafeEntry(long value) {
-        return (int) Math.max(value, -1);
+    private long getSafeEntry(long value) {
+        return Math.max(value, -1);
+    }
+
+    private static long incrementEntry(long value) {
+        return value == Long.MAX_VALUE ? Long.MAX_VALUE : value + 1;
+    }
+
+    private static void checkEntry(long value) {
+        if (value < -1 || value > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "Entry value out of range [-1, " + Integer.MAX_VALUE + "]: " + value);
+        }
+    }
+
+    private static void clearRange(BitSet set, long lower, long upper) {
+        if (lower > upper || upper < 0 || lower > Integer.MAX_VALUE) {
+            return;
+        }
+        int fromIndex = (int) Math.max(lower, 0);
+        if (upper >= Integer.MAX_VALUE) {
+            if (fromIndex == 0) {
+                set.clear();
+            } else {
+                set.clear(fromIndex, Integer.MAX_VALUE);
+                set.clear(Integer.MAX_VALUE);
+            }
+        } else {
+            set.clear(fromIndex, (int) upper + 1);
+        }
     }
 
     private BitSet createNewBitSet() {
