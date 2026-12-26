@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.extensions.channel;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Set;
@@ -117,45 +118,46 @@ public class ServiceUnitStateTableViewImpl extends ServiceUnitStateTableViewBase
         start(pulsar, tailItemListener, existingItemListener, itemOutdatedListeners);
     }
 
-    private boolean isValidState() {
-        if (tableview == null || producer == null) {
-            return false;
-        }
-        return true;
+    @VisibleForTesting
+    void setTestState(TableView<ServiceUnitStateData> tableview, Producer<ServiceUnitStateData> producer) {
+        this.tableview = tableview;
+        this.producer = producer;
     }
-
 
     @Override
     public void close() throws IOException {
-
-        if (tableview != null) {
-            tableview.close();
-            tableview = null;
+        var view = this.tableview;
+        if (view != null) {
+            view.close();
+            this.tableview = null;
             log.info("Successfully closed the channel tableview.");
         }
 
-        if (producer != null) {
-            producer.close();
-            producer = null;
+        var prod = this.producer;
+        if (prod != null) {
+            prod.close();
+            this.producer = null;
             log.info("Successfully closed the channel producer.");
         }
     }
 
     @Override
     public ServiceUnitStateData get(String key) {
-        if (!isValidState()) {
+        var view = this.tableview;
+        if (view == null || this.producer == null) {
             throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
-        return tableview.get(key);
+        return view.get(key);
     }
 
     @Override
     public CompletableFuture<Void> put(String key, ServiceUnitStateData value) {
-        if (!isValidState()) {
+        var prod = this.producer;
+        if (this.tableview == null || prod == null) {
             return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
         }
         CompletableFuture<Void> future = new CompletableFuture<>();
-        producer.newMessage()
+        prod.newMessage()
                 .key(key)
                 .value(value)
                 .sendAsync()
@@ -180,17 +182,19 @@ public class ServiceUnitStateTableViewImpl extends ServiceUnitStateTableViewBase
 
     @Override
     public void flush(long waitDurationInMillis) throws InterruptedException, TimeoutException, ExecutionException {
-        if (!isValidState()) {
+        var view = this.tableview;
+        var prod = this.producer;
+        if (view == null || prod == null) {
             throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
         final var deadline = System.currentTimeMillis() + waitDurationInMillis;
         var waitTimeMs = waitDurationInMillis;
-        producer.flushAsync().get(waitTimeMs, MILLISECONDS);
+        prod.flushAsync().get(waitTimeMs, MILLISECONDS);
         waitTimeMs = deadline - System.currentTimeMillis();
         if (waitTimeMs < 0) {
             waitTimeMs = 0;
         }
-        tableview.refreshAsync().get(waitTimeMs, MILLISECONDS);
+        view.refreshAsync().get(waitTimeMs, MILLISECONDS);
     }
 
     @Override
@@ -205,9 +209,10 @@ public class ServiceUnitStateTableViewImpl extends ServiceUnitStateTableViewBase
 
     @Override
     public Set<Map.Entry<String, ServiceUnitStateData>> entrySet() {
-        if (!isValidState()) {
+        var view = this.tableview;
+        if (view == null || this.producer == null) {
             throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
-        return tableview.entrySet();
+        return view.entrySet();
     }
 }
