@@ -45,14 +45,17 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
@@ -541,6 +544,26 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(result.isIsRegexPattern()).isTrue();
         assertThat(result.isPoolMessages()).isTrue();
         assertThat(result.getReceiverQueueSize().getValue()).isEqualTo(expectedSize);
+    }
+
+    @Test
+    public void testUpdateFunctionBatchingConfigKeepsOmittedFields() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
+                .setMaxPendingMessages(100);
+        mockedFunctionMetadata.getFunctionDetails().getSink().getProducerSpec().setBatchingSpec()
+                .setEnabled(false)
+                .setBatchingMaxPublishDelayMs(50)
+                .setBatchingMaxMessages(40);
+
+        FunctionConfig update = new FunctionConfig();
+        update.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder().batchingMaxMessages(500).build())
+                .build());
+        ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxPublishDelayMs()).isEqualTo(50);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(500);
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
     }
 
     @Test

@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.common.functions;
 
+import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import lombok.Getter;
 import lombok.NoArgsConstructor;
+import lombok.Setter;
 
 @Data
 @Builder
@@ -30,12 +33,27 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 @EqualsAndHashCode
 public class BatchingConfig {
-    @Builder.Default
-    private boolean enabled = true;
-    @Builder.Default
-    private Integer batchingMaxPublishDelayMs = 10;
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private Boolean enabled;
+    private Integer batchingMaxPublishDelayMs;
     private Integer roundRobinRouterBatchingPartitionSwitchFrequency;
     private Integer batchingMaxMessages;
     private Integer batchingMaxBytes;
     private String batchBuilder;
+
+    public Boolean getEnabled() {
+        return enabled;
+    }
+
+    public void setEnabled(Boolean enabled) {
+        this.enabled = enabled;
+    }
+
+    /**
+     * Whether batching is enabled. An update or registration that omits the field uses the default, which is enabled.
+     */
+    public boolean isEnabled() {
+        return enabled == null || enabled;
+    }
 }

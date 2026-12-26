@@ -133,6 +133,7 @@ public abstract class PulsarFunctionsJavaTest extends PulsarFunctionsTest {
         ProducerConfig producerConfig = new ProducerConfig();
         producerConfig.setBatchingConfig(BatchingConfig.builder()
                 .enabled(false)
+                .batchingMaxPublishDelayMs(10)
                 .build());
         testExclamationFunction(Runtime.JAVA, false, false, false, false, null,
                 producerConfig, commandGenerator -> {
