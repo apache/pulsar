@@ -133,6 +133,7 @@ public class PendingReadsManagerTest  {
                 any(), any(), any(), anyBoolean());
 
         lh = mock(ReadHandle.class);
+        when(lh.getId()).thenReturn(LEDGER_ID);
         ml = mock(ManagedLedgerImpl.class);
         when(ml.getExecutor()).thenReturn(orderedExecutor);
         when(rangeEntryCache.getManagedLedger()).thenReturn(ml);
@@ -150,10 +151,26 @@ public class PendingReadsManagerTest  {
 
         @Override
         public synchronized void readEntriesComplete(List<Entry> entries, Object ctx) {
-            this.entries = entries.stream().map(Entry::getPosition).collect(Collectors.toList());
-            this.ctx = ctx;
-            this.error = null;
-            this.complete(null);
+            try {
+                this.entries = capturePositions(entries);
+                this.ctx = ctx;
+                this.error = null;
+                complete(null);
+            } catch (Throwable t) {
+                completeExceptionally(t);
+            }
+        }
+
+        private static List<Position> capturePositions(List<Entry> entries) {
+            try {
+                return entries.stream().map(Entry::getPosition).collect(Collectors.toList());
+            } finally {
+                for (Entry entry : entries) {
+                    if (entry != null) {
+                        entry.release();
+                    }
+                }
+            }
         }
 
         @Override
@@ -178,10 +195,11 @@ public class PendingReadsManagerTest  {
 
 
     private void verifyRange(List<Position> entries, long firstEntry, long endEntry) {
-        int pos = 0;
-        log.info().attr("numEntries", entries.size()).log("verifyRange");
-        for (long entry = firstEntry; entry <= endEntry; entry++) {
-            assertEquals(entries.get(pos++).getEntryId(), entry);
+        assertEquals(entries.size(), endEntry - firstEntry + 1, "Entries in [" + firstEntry + ", " + endEntry + "]");
+        for (int i = 0; i < entries.size(); i++) {
+            Position position = entries.get(i);
+            assertEquals(position.getLedgerId(), LEDGER_ID, "Ledger at index " + i);
+            assertEquals(position.getEntryId(), firstEntry + i, "Entry at index " + i);
         }
     }
 
@@ -243,7 +261,7 @@ public class PendingReadsManagerTest  {
         read1.storageReadCompleted();
 
         // wait for the callback to complete
-        callback.get();
+        callback.get(10, TimeUnit.SECONDS);
         assertSame(callback.getCtx(), CTX);
 
         // verify
@@ -273,14 +291,15 @@ public class PendingReadsManagerTest  {
         // only one read completes 2 callbacks
         read1.storageReadCompleted();
 
-        callback.get();
-        callback2.get();
+        callback.get(10, TimeUnit.SECONDS);
+        callback2.get(10, TimeUnit.SECONDS);
 
         assertSame(callback.getCtx(), CTX);
         assertSame(callback2.getCtx(), CTX2);
 
         verifyRange(callback.entries, firstEntry, endEntry);
         verifyRange(callback2.entries, firstEntry, endEntry);
+        assertEquals(entryRangeReadCount.get(Pair.of(firstEntry, endEntry)).get(), 1);
 
         int pos = 0;
         for (long entry = firstEntry; entry <= endEntry; entry++) {
@@ -312,7 +331,7 @@ public class PendingReadsManagerTest  {
         single2.storageReadCompleted();
 
         for (CapturingReadEntriesCallback callback : List.of(rangeCallback, included, separate1, separate2)) {
-            callback.get();
+            callback.get(10, TimeUnit.SECONDS);
         }
         verifyRange(rangeCallback.entries, 100, 199);
         // the included single entry came from the range read
@@ -349,8 +368,8 @@ public class PendingReadsManagerTest  {
         // only one read completes 2 callbacks
         read1.storageReadCompleted();
 
-        callback.get();
-        callback2.get();
+        callback.get(10, TimeUnit.SECONDS);
+        callback2.get(10, TimeUnit.SECONDS);
 
         assertSame(callback.getCtx(), CTX);
         assertSame(callback2.getCtx(), CTX2);
@@ -397,10 +416,10 @@ public class PendingReadsManagerTest  {
         // complete the read from BK
         read1.storageReadCompleted();
         // the first read can move forward
-        callback.get();
+        callback.get(10, TimeUnit.SECONDS);
 
         readForLeft.storageReadCompleted();
-        callback2.get();
+        callback2.get(10, TimeUnit.SECONDS);
 
         assertSame(callback.getCtx(), CTX);
         assertSame(callback2.getCtx(), CTX2);
@@ -495,10 +514,10 @@ public class PendingReadsManagerTest  {
         // complete the read from BK
         read1.storageReadCompleted();
         // the first read can move forward
-        callback.get();
+        callback.get(10, TimeUnit.SECONDS);
 
         readForRight.storageReadCompleted();
-        callback2.get();
+        callback2.get(10, TimeUnit.SECONDS);
 
         assertSame(callback.getCtx(), CTX);
         assertSame(callback2.getCtx(), CTX2);
@@ -539,11 +558,11 @@ public class PendingReadsManagerTest  {
         // complete the read from BK
         read1.storageReadCompleted();
         // the first read can move forward
-        callback.get();
+        callback.get(10, TimeUnit.SECONDS);
 
         readForLeft.storageReadCompleted();
         readForRight.storageReadCompleted();
-        callback2.get();
+        callback2.get(10, TimeUnit.SECONDS);
 
         assertSame(callback.getCtx(), CTX);
         assertSame(callback2.getCtx(), CTX2);
@@ -580,10 +599,10 @@ public class PendingReadsManagerTest  {
                 expectedReadCount, callback2, CTX2);
 
         read1.storageReadCompleted();
-        callback.get();
+        callback.get(10, TimeUnit.SECONDS);
 
         read2.storageReadCompleted();
-        callback2.get();
+        callback2.get(10, TimeUnit.SECONDS);
 
         assertSame(callback.getCtx(), CTX);
         assertSame(callback2.getCtx(), CTX2);
@@ -613,15 +632,15 @@ public class PendingReadsManagerTest  {
 
         read1.storageReadCompleted();
         readFutures.get(1).get(1, TimeUnit.SECONDS);
-        assertEquals(readFutures.get(1).getEntries().size(), 21);
+        verifyRange(readFutures.get(1).getEntries(), 80, 100);
 
         read0.storageReadCompleted();
         readFutures.get(0).get(1, TimeUnit.SECONDS);
-        assertEquals(readFutures.get(0).getEntries().size(), 61);
+        verifyRange(readFutures.get(0).getEntries(), 10, 70);
 
         read2.storageReadCompleted();
         readFutures.get(2).get(1, TimeUnit.SECONDS);
-        assertEquals(readFutures.get(2).getEntries().size(), 91);
+        verifyRange(readFutures.get(2).getEntries(), 10, 100);
 
         log.info().attr("entryRangeReadCount", entryRangeReadCount).log("Entry range read counts");
         final var keys = Set.of(Pair.of(10L, 70L), Pair.of(71L, 79L),
