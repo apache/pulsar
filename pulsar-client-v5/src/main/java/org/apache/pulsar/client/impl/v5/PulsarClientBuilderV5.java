@@ -25,6 +25,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.KeyStoreParams;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -397,7 +398,8 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
                     + BackoffPolicy.DEFAULT_JITTER_PERCENT
                     + "%); custom multiplier and jitter are not yet carried to the client");
         }
-        conf.setInitialBackoffIntervalNanos(backoff.initialInterval().toNanos());
+        conf.setInitialBackoffIntervalNanos(
+                Math.max(TimeUnit.MILLISECONDS.toNanos(1), backoff.initialInterval().toNanos()));
         conf.setMaxBackoffIntervalNanos(backoff.maxInterval().toNanos());
     }
 

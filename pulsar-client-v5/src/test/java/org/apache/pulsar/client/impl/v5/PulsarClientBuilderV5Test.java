@@ -161,6 +161,71 @@ public class PulsarClientBuilderV5Test {
     }
 
     @Test
+    public void connectionPolicyRejectsInvalidConnectionTimeout() {
+        for (Duration invalid : new Duration[]{
+                Duration.ofMillis(-1),
+                Duration.ofDays(30),
+                Duration.ofDays(50),
+                Duration.ofMillis(Integer.MAX_VALUE + 1L)}) {
+            IllegalArgumentException e = assertThrowsIAE(() ->
+                    ConnectionPolicy.builder().connectionTimeout(invalid).build());
+            assertTrue(e.getMessage().contains("connectionTimeout"),
+                    "error must name the offending field: " + e.getMessage());
+        }
+
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ofMillis(Integer.MAX_VALUE))
+                .build());
+        assertThat(builder.getConfForTesting().getConnectionTimeoutMs()).isEqualTo(Integer.MAX_VALUE);
+
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ofNanos(500_000))
+                .build());
+        assertThat(builder.getConfForTesting().getConnectionTimeoutMs()).isEqualTo(1);
+
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ZERO)
+                .build());
+        assertThat(builder.getConfForTesting().getConnectionTimeoutMs()).isZero();
+    }
+
+    @Test
+    public void connectionBackoffRejectsNonPositiveInitialInterval() {
+        for (Duration invalid : new Duration[]{
+                Duration.ZERO,
+                Duration.ofMillis(-1),
+                Duration.ofNanos(-1)}) {
+            IllegalArgumentException e = assertThrowsIAE(() ->
+                    BackoffPolicy.exponential(invalid, Duration.ofSeconds(1)));
+            assertTrue(e.getMessage().contains("initialInterval"),
+                    "error must name the offending field: " + e.getMessage());
+            assertThrowsIAE(() -> BackoffPolicy.fixed(invalid, Duration.ofSeconds(1)));
+            assertThrowsIAE(() -> BackoffPolicy.builder()
+                    .initialInterval(invalid)
+                    .maxInterval(Duration.ofSeconds(1))
+                    .build());
+        }
+    }
+
+    @Test
+    public void connectionBackoffRoundsPositiveSubMillisecondInitialIntervalUpToOneMillisecond() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionBackoff(BackoffPolicy.exponential(Duration.ofNanos(500_000), Duration.ofSeconds(1)))
+                .build());
+        assertThat(builder.getConfForTesting().getInitialBackoffIntervalNanos())
+                .isEqualTo(Duration.ofMillis(1).toNanos());
+
+        Duration oneAndAHalfMilliseconds = Duration.ofMillis(1).plusNanos(500_000);
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionBackoff(BackoffPolicy.exponential(oneAndAHalfMilliseconds, Duration.ofSeconds(1)))
+                .build());
+        assertThat(builder.getConfForTesting().getInitialBackoffIntervalNanos())
+                .isEqualTo(oneAndAHalfMilliseconds.toNanos());
+    }
+
+    @Test
     public void connectionBackoffRejectsMultiplierAndJitterTheClientCannotApply() {
         PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
         ConnectionPolicy fixed = ConnectionPolicy.builder()
