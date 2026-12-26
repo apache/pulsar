@@ -3169,10 +3169,41 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
-    public void skipNonRecoverableLedger(long ledgerId){
+    public void skipNonRecoverableLedger(long ledgerId) {
         for (ManagedCursor managedCursor : cursors) {
             managedCursor.skipNonRecoverableLedger(ledgerId);
         }
+        recordSkippedLedger(ledgerId);
+    }
+
+    boolean skipNonRecoverableLedger(long ledgerId, OpReadEntry op, Position next) {
+        // Snapshot every destination BEFORE authorizing the source read. An intervening reset
+        // or replacement must not be picked up as a fresh destination partway through the loop.
+        record Target(ManagedCursorImpl cursor, ManagedCursorImpl.ReadGeneration generation) {
+        }
+        List<Target> targets = new ArrayList<>();
+        for (ManagedCursor managedCursor : cursors) {
+            if (managedCursor instanceof ManagedCursorImpl target) {
+                targets.add(new Target(target, target.readGeneration));
+            }
+        }
+        if (!op.updateReadPosition(next)) {
+            return false;
+        }
+        for (Target target : targets) {
+            if (op.isStale()) {
+                return false;
+            }
+            ManagedCursorImpl cursor = target.cursor();
+            if (cursors.get(cursor.getName()) == cursor) {
+                cursor.skipNonRecoverableLedger(ledgerId, target.generation());
+            }
+        }
+        recordSkippedLedger(ledgerId);
+        return true;
+    }
+
+    private void recordSkippedLedger(long ledgerId) {
         if (config.getNonRecoverableDataMetricsCallback() != null) {
             config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(ledgerId);
         }
@@ -3318,6 +3349,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     void asyncReadEntries(OpReadEntry opReadEntry) {
         try {
+            if (opReadEntry.isStale()) {
+                opReadEntry.checkReadCompletion();
+                return;
+            }
             opReadEntry.notifyReadStarted();
             asyncReadEntriesInternal(opReadEntry);
         } catch (Throwable t) {
@@ -3783,7 +3818,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private void internalReadFromLedger(ReadHandle ledger, OpReadEntry opReadEntry) {
 
-        if (opReadEntry.readPosition.compareTo(opReadEntry.maxPosition) > 0) {
+        if (opReadEntry.isStale() || opReadEntry.readPosition.compareTo(opReadEntry.maxPosition) > 0) {
             opReadEntry.checkReadCompletion();
             return;
         }
@@ -4458,7 +4493,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long nextLastEntry = min(nextEntry + (lastEntry - firstEntry), lastVisibleEntry);
         long maxSizeBytes = opReadEntry.maxSizeBytes;
         Position readAheadPosition = PositionFactory.create(ledger.getId(), nextEntry);
+        var generation = opReadEntry.generation;
         return () -> {
+            // The pooled operation may have been recycled by the inline completion.
+            if (!cursor.isCurrentRead(generation)) {
+                return;
+            }
             // The entries read ahead are expected to be read by the cursors at their position or before it, which
             // includes the cursors between this cursor and them
             IntSupplier expectedReadCount = cacheEvictionByExpectedReadCount
@@ -4861,8 +4901,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (waitingCursor == null) {
                 break;
             }
-            waitingCursor.notifyWaitingCursorDequeued();
-            executor.execute(waitingCursor::notifyEntriesAvailable);
+            var registration = waitingCursor.notifyWaitingCursorDequeued();
+            if (registration != null && registration != ManagedCursorImpl.WAITING_READ_FOR_CLOSED_CURSOR) {
+                try {
+                    executor.execute(() -> waitingCursor.notifyEntriesAvailable(registration));
+                } catch (RejectedExecutionException rejected) {
+                    waitingCursor.failWaitingRead(registration,
+                            ManagedLedgerException.getManagedLedgerException(rejected));
+                }
+            }
         }
     }
 

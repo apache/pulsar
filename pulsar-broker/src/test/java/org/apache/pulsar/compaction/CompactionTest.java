@@ -24,6 +24,7 @@ import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -80,6 +81,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.impl.MetaStore;
@@ -2537,7 +2539,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join().get();
         ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
         ManagedCursor compactionCursor = ml.openCursor(COMPACTION_SUBSCRIPTION);
-        ManagedCursor spyCompactionCursor = spy(compactionCursor);
+        ManagedCursorImpl spyCompactionCursor = spy((ManagedCursorImpl) compactionCursor);
         CountDownLatch delayReadSignal = new CountDownLatch(1);
         Answer answer = new Answer() {
             @Override
@@ -2550,8 +2552,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 any(AsyncCallbacks.ReadEntriesCallback.class), any(), any(Position.class));
         doAnswer(answer).when(spyCompactionCursor).asyncReadEntries(anyInt(), anyLong(),
                 any(AsyncCallbacks.ReadEntriesCallback.class), any(), any(Position.class));
-        doAnswer(answer).when(spyCompactionCursor).asyncReadEntriesOrWait(anyInt(), anyLong(),
-                any(AsyncCallbacks.ReadEntriesCallback.class), any(), any(Position.class));
+        doAnswer(answer).when(spyCompactionCursor).readEntriesIfCurrent(
+                any(), anyInt(), anyLong(), any(Position.class), anyBoolean());
         ml.getCursors().removeCursor(COMPACTION_SUBSCRIPTION);
         ml.getCursors().add(spyCompactionCursor, ml.getLastConfirmedEntry());
 

@@ -29,7 +29,6 @@ import static org.apache.bookkeeper.mledger.util.Errors.isNoSuchLedgerExistsExce
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
-import com.google.common.collect.Collections2;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import com.google.common.util.concurrent.RateLimiter;
@@ -164,6 +163,29 @@ public class ManagedCursorImpl implements ManagedCursor {
     protected static final AtomicReferenceFieldUpdater<ManagedCursorImpl, Position> READ_POSITION_UPDATER =
             AtomicReferenceFieldUpdater.newUpdater(ManagedCursorImpl.class, Position.class, "readPosition");
     protected volatile Position readPosition;
+
+    // A generation lasts until an explicit reposition or close, including a seek to the same coordinates.
+    // Publish it AFTER the new position under the cursor write lock. Readers sample it first and validate
+    // it again under that same lock at every position commit. No per-read allocation is needed.
+    static final class ReadGeneration {
+        final AtomicBoolean reading = new AtomicBoolean();
+    }
+
+    volatile ReadGeneration readGeneration = new ReadGeneration();
+    private final Predicate<Position> skipDeleted = this::isMessageDeleted;
+    // ACKs do not invalidate an entire batch. Recheck accumulated entries if an ACK raced with delivery.
+    volatile long ackVersion;
+
+    /** Opaque identity for a broker read spanning more than one asynchronous step. */
+    public Object getReadGeneration() {
+        return readGeneration;
+    }
+
+    boolean isCurrentRead(Object generation) {
+        ReadGeneration current = readGeneration;
+        return generation == current && !isClosed();
+    }
+
     // keeps sample of last read-position for validation and monitoring if read-position is not moving forward.
     protected volatile Position statsLastReadPosition;
 
@@ -294,6 +316,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         final PositionInfo positionInfo = new PositionInfo();
         // Captured at submission, when the reset temporarily replaces lastMarkDeleteEntry.
         MarkDeleteEntry previousCheckpoint;
+        WaitingRead displaced;
 
         ResetAckStateSnapshot(Map<Position, BitSet> batchDeletedIndexes) {
             this.batchDeletedIndexes = batchDeletedIndexes;
@@ -1446,39 +1469,74 @@ public class ManagedCursorImpl implements ManagedCursor {
     @Override
     public void asyncReadEntriesWithSkip(int numberOfEntriesToRead, long maxSizeBytes, ReadEntriesCallback callback,
                                  Object ctx, Position maxPosition, Predicate<Position> skipCondition) {
-        checkArgument(numberOfEntriesToRead > 0);
-        if (isClosed()) {
-            callback.readEntriesFailed(new ManagedLedgerException
-                    .CursorAlreadyClosedException("Cursor was already closed"), ctx);
-            return;
-        }
-
-        int numOfEntriesToRead = applyMaxSizeCap(numberOfEntriesToRead, maxSizeBytes);
-        readEntriesWithSkip(numOfEntriesToRead, maxSizeBytes, callback, ctx, maxPosition, skipCondition);
+        startRead(readGeneration, numberOfEntriesToRead, maxSizeBytes, callback, ctx, maxPosition,
+                skipCondition, false);
     }
 
-    /**
-     * Reads {@code numOfEntriesToRead} entries, a count that the caller already capped with {@code maxSizeBytes}, the
-     * size limit the read carries along to bound its storage requests.
-     */
-    private void readEntriesWithSkip(int numOfEntriesToRead, long maxSizeBytes, ReadEntriesCallback callback,
-                                     Object ctx, Position maxPosition, Predicate<Position> skipCondition) {
-        readOperationStarted();
-        // Skip deleted entries.
-        boolean skipOnlyMessageDeleted = skipCondition == null;
-        OpReadEntry op;
+    /** Continue an asynchronous broker operation only if its original cursor generation is still current. */
+    public CompletableFuture<List<Entry>> readEntriesIfCurrent(Object generation, int count, long bytes,
+                                                               Position max, boolean wait) {
+        CompletableFuture<List<Entry>> future = new CompletableFuture<>();
         try {
-            skipCondition = skipCondition == null ? this::isMessageDeleted
-                    : skipCondition.or(this::isMessageDeleted);
-            op = OpReadEntry.create(this, readPosition, numOfEntriesToRead, maxSizeBytes, callback, ctx,
-                    maxPosition, skipCondition, true);
-        } catch (Throwable t) {
-            readOperationCompleted();
-            callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(t), ctx);
+            startRead(generation, count, bytes, new ReadEntriesCallback() {
+                @Override
+                public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                    if (!future.complete(entries)) {
+                        EntryImpl.releaseDiscarded(entries);
+                    }
+                }
+
+                @Override
+                public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                    future.completeExceptionally(exception);
+                }
+            }, null, max, null, wait);
+        } catch (Throwable error) {
+            future.completeExceptionally(error);
+        }
+        return future;
+    }
+
+    private void startRead(Object expectedGeneration, int count, long maxSizeBytes, ReadEntriesCallback callback,
+                           Object ctx, Position maxPosition, Predicate<Position> skipCondition, boolean wait) {
+        checkArgument(count > 0);
+        ReadGeneration generation = readGeneration;
+        if (isClosed()) {
+            callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"), ctx);
             return;
         }
-        op.skipOnlyMessageDeleted = skipOnlyMessageDeleted;
-        ledger.asyncReadEntries(op);
+        if (generation != expectedGeneration) {
+            callback.readEntriesComplete(Collections.emptyList(), ctx);
+            return;
+        }
+
+        int limit = applyMaxSizeCap(count, maxSizeBytes);
+        boolean defer = wait && (!hasMoreEntries()
+                || (maxPosition != null && maxPosition.compareTo(readPosition) < 0));
+        if (!defer && !generation.reading.compareAndSet(false, true)) {
+            callback.readEntriesFailed(new ManagedLedgerException.ConcurrentWaitCallbackException(), ctx);
+            return;
+        }
+        OpReadEntry op;
+        try {
+            Predicate<Position> skip = skipCondition == null ? skipDeleted : skipCondition.or(skipDeleted);
+            op = OpReadEntry.create(this, readPosition, limit, maxSizeBytes, callback, ctx, maxPosition, skip, true);
+            op.generation = generation;
+            op.skipOnlyMessageDeleted = skipCondition == null;
+        } catch (Throwable t) {
+            if (!defer) {
+                generation.reading.setRelease(false);
+            }
+            callback.readEntriesFailed(getManagedLedgerException(t), ctx);
+            return;
+        }
+        if (defer) {
+            registerWaitingRead(op, callback, ctx);
+        } else {
+            op.ownsRead = true;
+            readOperationStarted();
+            ledger.asyncReadEntries(op);
+        }
     }
 
     @Override
@@ -1618,53 +1676,65 @@ public class ManagedCursorImpl implements ManagedCursor {
     public void asyncReadEntriesWithSkipOrWait(int maxEntries, long maxSizeBytes, ReadEntriesCallback callback,
                                                Object ctx, Position maxPosition,
                                                Predicate<Position> skipCondition) {
-        checkArgument(maxEntries > 0);
-        if (isClosed()) {
-            callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"), ctx);
+        startRead(readGeneration, maxEntries, maxSizeBytes, callback, ctx, maxPosition, skipCondition, true);
+    }
+
+    public void asyncReadEntriesIfCurrent(Object generation, int count, long bytes, ReadEntriesCallback callback,
+                                          Object ctx, Position max, Predicate<Position> skip) {
+        startRead(generation, count, bytes, callback, ctx, max, skip, true);
+    }
+
+    private void registerWaitingRead(OpReadEntry op, ReadEntriesCallback callback, Object ctx) {
+        WaitingRead waitingRead = new WaitingRead(op);
+        boolean current;
+        boolean registered;
+        lock.readLock().lock();
+        try {
+            current = isCurrentRead(op.generation);
+            op.ownsRead = current && op.generation.reading.compareAndSet(false, true);
+            registered = op.ownsRead && WAITING_READ_OP_UPDATER.compareAndSet(this, null, waitingRead);
+        } finally {
+            lock.readLock().unlock();
+        }
+        if (!registered) {
+            op.recycle();
+            if (isClosed()) {
+                callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"), ctx);
+            } else if (!current) {
+                callback.readEntriesComplete(Collections.emptyList(), ctx);
+            } else {
+                callback.readEntriesFailed(new ManagedLedgerException.ConcurrentWaitCallbackException(), ctx);
+            }
             return;
         }
-
-        int numberOfEntriesToRead = applyMaxSizeCap(maxEntries, maxSizeBytes);
-
-        if (hasMoreEntries() && maxPosition.compareTo(readPosition) >= 0) {
-            // If we have available entries, we can read them immediately
-            log.debug("Read entries immediately");
-            readEntriesWithSkip(numberOfEntriesToRead, maxSizeBytes, callback, ctx, maxPosition, skipCondition);
-        } else {
-            // Skip deleted entries.
-            boolean skipOnlyMessageDeleted = skipCondition == null;
-            OpReadEntry op;
+        int delay = getConfig().getNewEntriesCheckDelayInMillis();
+        if (delay > 0) {
             try {
-                skipCondition = skipCondition == null ? this::isMessageDeleted
-                        : skipCondition.or(this::isMessageDeleted);
-                op = OpReadEntry.create(this, readPosition, numberOfEntriesToRead, maxSizeBytes, callback,
-                        ctx, maxPosition, skipCondition, true);
-            } catch (Throwable t) {
-                // No read was counted as pending and none was issued: failing through the callback is
-                // the only cleanup needed.
-                callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(t), ctx);
-                return;
-            }
-            op.skipOnlyMessageDeleted = skipOnlyMessageDeleted;
-            Position waitPosition = op.readPosition;
-            WaitingRead waitingRead = new WaitingRead(op);
-            if (!WAITING_READ_OP_UPDATER.compareAndSet(this, null, waitingRead)) {
-                op.recycle();
-                callback.readEntriesFailed(new ManagedLedgerException.ConcurrentWaitCallbackException(), ctx);
-                return;
-            }
-
-            log.debug().attr("readPosition", waitPosition).log("Deferring retry of read at position");
-
-            // Check again for new entries after the configured time, then if still no entries are available register
-            // to be notified
-            if (getConfig().getNewEntriesCheckDelayInMillis() > 0) {
                 ledger.getScheduledExecutor().schedule(() -> checkForNewEntries(waitingRead, callback, ctx),
-                        getConfig().getNewEntriesCheckDelayInMillis(), TimeUnit.MILLISECONDS);
-            } else {
-                // If there's no delay, check directly from the same thread
-                checkForNewEntries(waitingRead, callback, ctx);
+                        delay, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException rejected) {
+                failWaitingRead(waitingRead, getManagedLedgerException(rejected));
             }
+        } else {
+            checkForNewEntries(waitingRead, callback, ctx);
+        }
+    }
+
+    // Both the delayed check and the notification path refresh the physical start after claiming a wait.
+    private void dispatchWaitingRead(OpReadEntry op) {
+        if (isClosed()) {
+            op.failWaitingRead(new CursorAlreadyClosedException("Cursor is closing"));
+        } else if (op.generation != readGeneration) {
+            op.completeWaitingRead();
+        } else {
+            try {
+                op.startAt(readPosition);
+            } catch (Throwable error) {
+                op.failWaitingRead(getManagedLedgerException(error));
+                return;
+            }
+            readOperationStarted();
+            ledger.asyncReadEntries(op);
         }
     }
 
@@ -1672,6 +1742,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     // hand the same instance to a later registration. Its fields can only be accessed after this check has claimed
     // its own registration by removing exactly this WaitingRead from waitingReadOp.
     private void checkForNewEntries(WaitingRead waitingRead, ReadEntriesCallback callback, Object ctx) {
+        if (waitingReadOp != waitingRead) {
+            return;
+        }
         int opReadId = waitingRead.opReadId;
         try {
             log.debug().attr("opReadId", opReadId).log("Re-trying the read for op id");
@@ -1696,12 +1769,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // Try to cancel the notification request. Only this registration can be claimed: a cancelled and
                 // replaced read installs a new WaitingRead, even when it reuses the same OpReadEntry instance.
                 if (WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
-                    OpReadEntry op = waitingRead.op;
-                    log.debug()
-                            .attr("readPosition", op.readPosition)
-                            .log("Cancelled notification and scheduled read at");
-                    readOperationStarted();
-                    ledger.asyncReadEntries(op);
+                    dispatchWaitingRead(waitingRead.op);
                 } else {
                     log.debug().attr("opReadId", opReadId).log("Notification was already cancelled for op id");
                 }
@@ -1710,12 +1778,15 @@ public class ManagedCursorImpl implements ManagedCursor {
                     if (!WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
                         return;
                     }
-                    // Remove this registration before another read can register the same cursor.
-                    ledger.removeWaitingCursor(this);
+                    // The wait owns no in-flight I/O. Release the read slot before unregistering,
+                    // so a replacement can claim it and then register after our removal.
+                    waitingRead.op.recycle();
+                    try {
+                        ledger.removeWaitingCursor(this);
+                    } catch (RuntimeException error) {
+                        log.warn().exception(error).log("Unable to unregister terminal cursor wait");
+                    }
                 }
-                // This wait-only read never incremented pendingReadOps. Release it directly,
-                // before a callback can reenter and reuse this OpReadEntry for a new registration.
-                waitingRead.op.recycle();
                 try {
                     callback.readEntriesFailed(new NoMoreEntriesToReadException("Topic was terminated"), ctx);
                 } catch (Throwable error) {
@@ -1728,7 +1799,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    private void failWaitingRead(WaitingRead waitingRead, ManagedLedgerException exception) {
+    void failWaitingRead(WaitingRead waitingRead, ManagedLedgerException exception) {
         // A cancellation, notification or close may already have claimed this registration.
         if (WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
             waitingRead.op.failWaitingRead(exception);
@@ -1994,23 +2065,26 @@ public class ManagedCursorImpl implements ManagedCursor {
     public CompletableFuture<ScanOutcome> scan(Optional<Position> position,
                                                Predicate<Entry> condition,
                                                int batchSize, long maxEntries, long timeOutMs) {
-        Position startPosition = position.orElseGet(
-                () -> ledger.getNextValidPosition(markDeletePosition));
-        CompletableFuture<ScanOutcome> future = new CompletableFuture<>();
-        OpScan op = new OpScan(this, batchSize, startPosition, condition, new ScanCallback() {
-            @Override
-            public void scanComplete(Position position, ScanOutcome scanOutcome, Object ctx) {
-                future.complete(scanOutcome);
-            }
+        return FutureUtil.supplySafely(() -> {
+            ReadGeneration generation = readGeneration;
+            Position startPosition = position.orElseGet(
+                    () -> ledger.getNextValidPosition(markDeletePosition));
+            CompletableFuture<ScanOutcome> future = new CompletableFuture<>();
+            OpScan op = new OpScan(this, generation, batchSize, startPosition, condition, new ScanCallback() {
+                @Override
+                public void scanComplete(Position position, ScanOutcome scanOutcome, Object ctx) {
+                    future.complete(scanOutcome);
+                }
 
-            @Override
-            public void scanFailed(ManagedLedgerException exception,
-                                   Optional<Position> failedReadPosition, Object ctx) {
-                future.completeExceptionally(exception);
-            }
-        }, null, maxEntries, timeOutMs);
-        op.find();
-        return future;
+                @Override
+                public void scanFailed(ManagedLedgerException exception,
+                                       Optional<Position> failedReadPosition, Object ctx) {
+                    future.completeExceptionally(exception);
+                }
+            }, null, maxEntries, timeOutMs);
+            op.find();
+            return future;
+        });
     }
 
     @Override
@@ -2226,7 +2300,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         .attr("oldReadPosition", oldReadPosition)
                         .log("Reset readPosition to, skipping from current readPosition");
             }
-            readPosition = newReadPosition;
+            snapshot.displaced = reposition(newReadPosition);
             persistentMarkDeletePosition = newMarkDeletePosition;
         };
 
@@ -2235,17 +2309,19 @@ public class ManagedCursorImpl implements ManagedCursor {
         internalAsyncMarkDelete(newMarkDeletePosition, null, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
-                lock.writeLock().lock();
-                try {
-                    if (compaction) {
-                        readPosition = newReadPosition;
+                if (compaction) {
+                    // Compaction seeks without replacing the subscription's ACK state.
+                    lock.writeLock().lock();
+                    try {
+                        snapshot.displaced = reposition(newReadPosition);
+                    } finally {
+                        lock.writeLock().unlock();
                     }
-                    ledger.onCursorReadPositionUpdated(ManagedCursorImpl.this, newReadPosition);
-                } finally {
-                    lock.writeLock().unlock();
                 }
+                notifyReadPositionUpdated(newReadPosition);
                 finishReset(snapshot);
                 updateLastActive();
+                completeDisplacedWait(snapshot.displaced);
                 callback.resetComplete(newReadPosition);
             }
 
@@ -2412,8 +2488,14 @@ public class ManagedCursorImpl implements ManagedCursor {
     @Override
     public Set<? extends Position> asyncReplayEntries(Set<? extends Position> positions,
             ReadEntriesCallback callback, Object ctx, boolean sortEntries) {
+        return asyncReplayEntriesIfCurrent(readGeneration, positions, callback, ctx, sortEntries);
+    }
+
+    /** Replay may run alongside a normal read, but may never advance a later generation. */
+    public Set<? extends Position> asyncReplayEntriesIfCurrent(Object generation, Set<? extends Position> positions,
+            ReadEntriesCallback callback, Object ctx, boolean sortEntries) {
         List<Entry> entries = Lists.newArrayListWithExpectedSize(positions.size());
-        if (positions.isEmpty()) {
+        if (positions.isEmpty() || !isCurrentRead(generation)) {
             callback.readEntriesComplete(entries, ctx);
             return Collections.emptySet();
         }
@@ -2434,40 +2516,45 @@ public class ManagedCursorImpl implements ManagedCursor {
             callback.readEntriesComplete(entries, ctx);
             return alreadyAcknowledgedPositions;
         }
-        final AtomicReference<ManagedLedgerException> exception = new AtomicReference<>();
         ReadEntryCallback cb = new ReadEntryCallback() {
-            int pendingCallbacks = totalValidPositions;
+            private int pendingCallbacks = totalValidPositions;
+            private ManagedLedgerException failure;
 
             @Override
-            public synchronized void readEntryComplete(Entry entry, Object ctx) {
-                if (exception.get() != null) {
-                    // if there is already a failure for a different position, we should release the entry straight away
-                    // and not add it to the list
-                    entry.release();
-                    if (--pendingCallbacks == 0) {
-                        callback.readEntriesFailed(exception.get(), ctx);
-                    }
-                } else {
-                    entries.add(entry);
-                    if (--pendingCallbacks == 0) {
-                        if (sortEntries) {
-                            entries.sort(ENTRY_COMPARATOR);
-                        }
-                        callback.readEntriesComplete(entries, ctx);
-                    }
-                }
+            public void readEntryComplete(Entry entry, Object ctx) {
+                finish(entry, null);
             }
 
             @Override
-            public synchronized void readEntryFailed(ManagedLedgerException mle, Object ctx) {
-                log.warn().exception(mle).log("Error while replaying entries");
-                if (exception.compareAndSet(null, mle)) {
-                    // release the entries just once, any further read success will release the entry straight away
-                    entries.forEach(Entry::release);
+            public void readEntryFailed(ManagedLedgerException mle, Object ctx) {
+                finish(null, mle);
+            }
+
+            private void finish(Entry entry, ManagedLedgerException error) {
+                synchronized (this) {
+                    if (error != null && failure == null) {
+                        failure = error;
+                    }
+                    if (entry != null) {
+                        entries.add(entry);
+                    }
+                    if (--pendingCallbacks != 0) {
+                        return;
+                    }
                 }
-                if (--pendingCallbacks == 0) {
-                    callback.readEntriesFailed(exception.get(), ctx);
+                if (failure != null) {
+                    EntryImpl.releaseDiscarded(entries);
+                    callback.readEntriesFailed(failure, ctx);
+                    return;
                 }
+                if (sortEntries) {
+                    entries.sort(ENTRY_COMPARATOR);
+                }
+                if (!isCurrentRead(generation)) {
+                    EntryImpl.releaseDiscarded(entries);
+                    entries.clear();
+                }
+                callback.readEntriesComplete(entries, ctx);
             }
 
             @Override
@@ -2479,19 +2566,20 @@ public class ManagedCursorImpl implements ManagedCursor {
         List<Position> validPositions = new ArrayList<>(totalValidPositions);
         try {
             positions.stream().filter(position -> !alreadyAcknowledgedPositions.contains(position))
-                    .forEach(p ->{
-                        // A normal read can complete concurrently and move the read position past p: only
-                        // move it from p to the next position atomically, so that it never goes backward
-                        // nor skips an entry
-                        Position currentReadPosition = this.readPosition;
-                        if (p.compareTo(currentReadPosition) == 0) {
-                            Position nextReadPosition = p.getNext();
-                            if (READ_POSITION_UPDATER.compareAndSet(this, currentReadPosition, nextReadPosition)) {
-                                ledger.onCursorReadPositionUpdated(this, nextReadPosition);
-                                log.warn()
-                                        .attr("replayPosition", p)
-                                        .attr("readPosition", nextReadPosition)
-                                        .log("Replay position equals read position, setting next readPosition");
+                    .forEach(p -> {
+                        Position current = readPosition;
+                        if (p.compareTo(current) == 0) {
+                            Position next = p.getNext();
+                            boolean advanced;
+                            lock.writeLock().lock();
+                            try {
+                                advanced = isCurrentRead(generation)
+                                        && READ_POSITION_UPDATER.compareAndSet(this, current, next);
+                            } finally {
+                                lock.writeLock().unlock();
+                            }
+                            if (advanced) {
+                                notifyReadPositionUpdated(next);
                             }
                         }
                         validPositions.add(p);
@@ -2503,6 +2591,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             positions.stream().filter(position -> !alreadyAcknowledgedPositions.contains(position))
                     .forEach(p -> cb.readEntryFailed(replayException, ctx));
             return alreadyAcknowledgedPositions;
+        }
+        if (!isCurrentRead(generation)) {
+            callback.readEntriesComplete(entries, ctx);
+            return Collections.emptySet();
         }
         readReplayPositions(validPositions, cb, ctx);
 
@@ -3053,6 +3145,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         // markDelete-position and clear out deletedMsgSet
         markDeletePosition = newMarkDeletePosition;
+        ackVersion++;
         individualDeletedMessages.removeAtMost(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
 
         MutableBoolean readPositionUpdated = new MutableBoolean(false);
@@ -3431,7 +3524,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         return last == null || coveredByReset(last) ? null : last;
     }
 
-    private boolean coveredByReset(MarkDeleteEntry entry) {
+    final boolean coveredByReset(MarkDeleteEntry entry) {
         return (entry.ctx instanceof AckContext ack && ack.generation() != resetGeneration)
                 || (entry.ctx instanceof FlushContext flush && flush.generation() != resetGeneration);
     }
@@ -3595,7 +3688,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         return null;
     }
 
-    private void notifyMarkDeletePositionUpdated(Position position) {
+    final void notifyMarkDeletePositionUpdated(Position position) {
         try {
             ledger.onCursorMarkDeletePositionUpdated(this, position);
         } catch (RejectedExecutionException rejected) {
@@ -3699,6 +3792,11 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void asyncDelete(Iterable<Position> positions, AsyncCallbacks.DeleteCallback callback, Object ctx) {
+        asyncDelete(positions, callback, ctx, null);
+    }
+
+    private void asyncDelete(Iterable<Position> positions, AsyncCallbacks.DeleteCallback callback, Object ctx,
+                             ReadGeneration generation) {
         if (isClosed()) {
             callback.deleteFailed(new ManagedLedgerException
                     .CursorAlreadyClosedException("Cursor was already closed"), ctx);
@@ -3708,6 +3806,12 @@ public class ManagedCursorImpl implements ManagedCursor {
         Position newMarkDeletePosition = null;
 
         lock.writeLock().lock();
+        // An automatic skip must still belong to the read that encountered the lost entries.
+        if (generation != null && !isCurrentRead(generation)) {
+            lock.writeLock().unlock();
+            callback.deleteComplete(ctx);
+            return;
+        }
         // Once the reset batch has been submitted, an individual ACK computed against the old
         // position cannot join it. Alignment replaces the reset entry under this same write lock.
         if (resetWriteInProgress()) {
@@ -3829,6 +3933,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             callback.deleteFailed(getManagedLedgerException(e), ctx);
             return;
         } finally {
+            ackVersion++;
             lock.writeLock().unlock();
             if (skipMarkDeleteBecauseAckedNothing) {
                 if (batchAckChanged) {
@@ -3907,50 +4012,100 @@ public class ManagedCursorImpl implements ManagedCursor {
      * @return a list of entries not containing deleted messages
      */
     List<Entry> filterReadEntries(List<Entry> entries) {
+        return filterReadEntries(entries, false);
+    }
+
+    List<Entry> filterReadEntries(List<Entry> entries, boolean checkCumulative) {
+        List<Entry> kept;
         lock.readLock().lock();
         try {
-            Entry firstEntry = entries.get(0);
-            Entry lastEntry = entries.get(entries.size() - 1);
-            long firstLedgerId = firstEntry.getLedgerId();
-            long firstEntryId = firstEntry.getEntryId();
-            long lastLedgerId = lastEntry.getLedgerId();
-            long lastEntryId = lastEntry.getEntryId();
-            log.debug()
-                    .attr("firstLedgerId", firstLedgerId)
-                    .attr("firstEntryId", firstEntryId)
-                    .attr("lastLedgerId", lastLedgerId)
-                    .attr("lastEntryId", lastEntryId)
-                    .attr("deletedMessages", individualDeletedMessages)
-                    .log("Filtering entries");
-            // Read batches are ordered and normally belong to one ledger. For an unexpected cross-ledger or
-            // descending batch, conservatively retain per-entry filtering.
-            boolean containsDeletedMessages = firstLedgerId != lastLedgerId
-                    || firstEntryId > lastEntryId
-                    || individualDeletedMessages.containsAny(firstLedgerId, firstEntryId, lastEntryId);
-            if (!containsDeletedMessages) {
-                // There are no individually deleted messages in this entry list, no need to perform filtering
-                log.debug()
-                        .attr("firstLedgerId", firstLedgerId)
-                        .attr("firstEntryId", firstEntryId)
-                        .attr("lastLedgerId", lastLedgerId)
-                        .attr("lastEntryId", lastEntryId)
-                        .log("No filtering needed for entries");
-                return entries;
-            } else {
-                // Remove from the entry list all the entries that were already marked for deletion
-                return Lists.newArrayList(Collections2.filter(entries, entry -> {
-                    boolean includeEntry = !individualDeletedMessages.contains(entry.getLedgerId(), entry.getEntryId());
-                    if (!includeEntry) {
-                        log.debug().attr("position", entry.getPosition()).log("Filtering entry, already deleted");
-
-                        entry.release();
-                    }
-                    return includeEntry;
-                }));
-            }
+            kept = filterReadEntriesLocked(entries, checkCumulative, null);
         } finally {
             lock.readLock().unlock();
         }
+        releaseFiltered(entries, kept);
+        return kept;
+    }
+
+    private List<Entry> filterReadEntriesLocked(List<Entry> entries, boolean checkCumulative, Position floor) {
+        if (entries.isEmpty()) {
+            return entries;
+        }
+        Entry first = entries.get(0);
+        Entry last = entries.get(entries.size() - 1);
+        long ledgerId = first.getLedgerId();
+        long firstId = first.getEntryId();
+        Position acknowledged = checkCumulative ? markDeletePosition : null;
+        if (ledgerId == last.getLedgerId() && firstId <= last.getEntryId()
+                && (floor == null || floor.compareTo(ledgerId, firstId) <= 0)
+                && (acknowledged == null || acknowledged.compareTo(ledgerId, firstId) < 0)
+                && !individualDeletedMessages.containsAny(ledgerId, firstId, last.getEntryId())) {
+            return entries;
+        }
+
+        List<Entry> kept = new ArrayList<>(entries.size());
+        for (Entry entry : entries) {
+            long id = entry.getLedgerId();
+            long offset = entry.getEntryId();
+            if ((floor != null && floor.compareTo(id, offset) > 0)
+                    || (acknowledged != null && acknowledged.compareTo(id, offset) >= 0)
+                    || individualDeletedMessages.contains(id, offset)) {
+                continue;
+            }
+            kept.add(entry);
+        }
+        return kept;
+    }
+
+    // The kept entries form an ordered subsequence. Release the rest outside the cursor lock,
+    // without allocating a second list for the discarded entries.
+    private static void releaseFiltered(List<Entry> batch, List<Entry> kept) {
+        if (batch == kept) {
+            return;
+        }
+        int index = 0;
+        for (Entry entry : batch) {
+            if (index < kept.size() && entry == kept.get(index)) {
+                index++;
+            } else {
+                entry.release();
+            }
+        }
+    }
+
+    // Combine filtering and the position commit in one critical section. A concurrent replay
+    // can reserve the first entry, and a cumulative ACK can overtake a storage read.
+    List<Entry> commitRead(OpReadEntry op, List<Entry> batch, Position last, boolean scanned, long bytes) {
+        Position updated = null;
+        List<Entry> kept;
+        lock.writeLock().lock();
+        try {
+            if (!isCurrentRead(op.generation)) {
+                return null;
+            }
+            kept = filterReadEntriesLocked(batch, true, readPosition);
+            Position next;
+            if (last == null) {
+                // A failed range read only owns its contiguous, deliverable prefix.
+                next = kept.isEmpty() ? readPosition
+                        : getNextAvailablePosition(kept.get(kept.size() - 1).getPosition());
+            } else {
+                next = scanned || batch.size() != kept.size() ? getNextAvailablePosition(last) : last.getNext();
+                updateReadStats(batch.size(), bytes);
+            }
+            if (next.compareTo(readPosition) > 0) {
+                readPosition = next;
+                updated = next;
+            }
+            op.nextReadPosition = readPosition;
+        } finally {
+            lock.writeLock().unlock();
+        }
+        releaseFiltered(batch, kept);
+        if (updated != null) {
+            notifyReadPositionUpdated(updated);
+        }
+        return kept;
     }
 
     @Override
@@ -4036,36 +4191,62 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void rewind(boolean readCompacted) {
+        WaitingRead displaced;
+        Position next;
         lock.writeLock().lock();
         try {
-            Position newReadPosition =
-                    readCompacted ? markDeletePosition.getNext() : ledger.getNextValidPosition(markDeletePosition);
-            Position oldReadPosition = readPosition;
-
-            log.info()
-                    .attr("oldReadPosition", oldReadPosition)
-                    .attr("readPosition", newReadPosition)
-                    .log("Rewind");
-
-            readPosition = newReadPosition;
-            ledger.onCursorReadPositionUpdated(ManagedCursorImpl.this, newReadPosition);
+            next = readCompacted ? markDeletePosition.getNext() : ledger.getNextValidPosition(markDeletePosition);
+            displaced = reposition(next);
         } finally {
             lock.writeLock().unlock();
         }
+        finishReposition(next, displaced);
     }
 
     @Override
-    public void seek(Position newReadPositionInt, boolean force) {
-        Position newReadPosition = newReadPositionInt;
-
+    public void seek(Position next, boolean force) {
+        WaitingRead displaced;
         lock.writeLock().lock();
         try {
-            if (!force && newReadPosition.compareTo(markDeletePosition) <= 0) {
-                // Make sure the newReadPosition comes after the mark delete position
-                newReadPosition = ledger.getNextValidPosition(markDeletePosition);
+            if (!force && markDeletePosition != null && next.compareTo(markDeletePosition) <= 0) {
+                next = ledger.getNextValidPosition(markDeletePosition);
             }
-            readPosition = newReadPosition;
-            ledger.onCursorReadPositionUpdated(ManagedCursorImpl.this, newReadPosition);
+            displaced = reposition(next);
+        } finally {
+            lock.writeLock().unlock();
+        }
+        finishReposition(next, displaced);
+    }
+
+    // Called under the write lock, including when a persisted reset is applied. A registration is
+    // detached exactly once, in competition with cancellation, notification and the delayed check.
+    final WaitingRead reposition(Position next) {
+        readPosition = next;
+        readGeneration = new ReadGeneration();
+        WaitingRead waiting = waitingReadOp;
+        return waiting != null && waiting != WAITING_READ_FOR_CLOSED_CURSOR
+                && WAITING_READ_OP_UPDATER.compareAndSet(this, waiting, null) ? waiting : null;
+    }
+
+    final void finishReposition(Position next, WaitingRead displaced) {
+        notifyReadPositionUpdated(next);
+        completeDisplacedWait(displaced);
+    }
+
+    private static void completeDisplacedWait(WaitingRead displaced) {
+        if (displaced != null) {
+            displaced.op.completeWaitingRead();
+        }
+    }
+
+    final State beginClose(State target) {
+        lock.writeLock().lock();
+        try {
+            State previous = changeStateIfNotClosed(target);
+            if (!previous.isClosed()) {
+                readGeneration = new ReadGeneration();
+            }
+            return previous;
         } finally {
             lock.writeLock().unlock();
         }
@@ -4519,7 +4700,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         boolean alreadyClosing;
         Futures.CloseFuture result;
         synchronized (pendingMarkDeleteOps) {
-            State previousState = changeStateIfNotClosed(State.Closing);
+            State previousState = beginClose(State.Closing);
             alreadyClosing = previousState.isClosed();
             if (!alreadyClosing) {
                 closeResult = new Futures.CloseFuture();
@@ -4604,16 +4785,61 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    /**
-     * Internal version of seek that doesn't do the validation check.
-     *
-     * @param newReadPositionInt
-     */
+    @VisibleForTesting
     void setReadPosition(Position newReadPositionInt) {
         if (this.markDeletePosition == null
                 || newReadPositionInt.compareTo(this.markDeletePosition) > 0) {
             this.readPosition = newReadPositionInt;
-            ledger.onCursorReadPositionUpdated(this, newReadPositionInt);
+            notifyReadPositionUpdated(newReadPositionInt);
+        }
+    }
+
+    // A concurrent ACK or replay can move the continuation farther forward.
+    Position advanceReadPosition(ReadGeneration generation, Position next) {
+        lock.writeLock().lock();
+        try {
+            if (!isCurrentRead(generation)) {
+                return null;
+            }
+            if (next.compareTo(readPosition) <= 0) {
+                return readPosition;
+            }
+            readPosition = next;
+        } finally {
+            lock.writeLock().unlock();
+        }
+        notifyReadPositionUpdated(next);
+        return next;
+    }
+
+    /** Commit a compaction-service read only if its input position still belongs to this cursor. */
+    public boolean tryAdvanceCompactedRead(Object generation, Position expectedReadPosition, Position next,
+                                           boolean force, int entries, long bytes) {
+        lock.writeLock().lock();
+        try {
+            if (!isCurrentRead(generation) || readGeneration.reading.get()
+                    || !readPosition.equals(expectedReadPosition)
+                    || (!force && next.compareTo(readPosition) < 0)) {
+                return false;
+            }
+            if (!force && markDeletePosition != null && next.compareTo(markDeletePosition) <= 0) {
+                next = ledger.getNextValidPosition(markDeletePosition);
+            }
+            readPosition = next;
+            updateReadStats(entries, bytes);
+        } finally {
+            lock.writeLock().unlock();
+        }
+        notifyReadPositionUpdated(next);
+        return true;
+    }
+
+    private void notifyReadPositionUpdated(Position position) {
+        try {
+            ledger.onCursorReadPositionUpdated(this, position);
+        } catch (RuntimeException error) {
+            // The position has moved. The entries must still reach the reader, including a partial batch.
+            log.warn().attr("readPosition", position).exception(error).log("Failed to update the cursor cache");
         }
     }
 
@@ -4626,7 +4852,11 @@ public class ManagedCursorImpl implements ManagedCursor {
      * - If there is a consumer ack request after this event, it will also work.
      */
     @Override
-    public void skipNonRecoverableLedger(final long ledgerId){
+    public void skipNonRecoverableLedger(long ledgerId) {
+        skipNonRecoverableLedger(ledgerId, readGeneration);
+    }
+
+    void skipNonRecoverableLedger(long ledgerId, ReadGeneration generation) {
         LedgerInfo ledgerInfo = ledger.getLedgersInfo().get(ledgerId);
         if (ledgerInfo == null) {
             return;
@@ -4648,7 +4878,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         // make sure the memory state is updated.
                         // If the broker crashed, the non-recoverable ledger will be detected again.
                     }
-                }, null);
+                }, null, generation);
     }
 
     /**
@@ -4659,7 +4889,11 @@ public class ManagedCursorImpl implements ManagedCursor {
      * - This method is valid regardless of the consumer ACK type.
      * - If there is a consumer ack request after this event, it will also work.
      */
-    public void skipNonRecoverableEntries(Position startPosition, Position endPosition){
+    public void skipNonRecoverableEntries(Position startPosition, Position endPosition) {
+        skipNonRecoverableEntries(startPosition, endPosition, readGeneration);
+    }
+
+    void skipNonRecoverableEntries(Position startPosition, Position endPosition, ReadGeneration generation) {
         long ledgerId = startPosition.getLedgerId();
         LedgerInfo ledgerInfo = ledger.getLedgersInfo().get(ledgerId);
         if (ledgerInfo == null) {
@@ -4699,7 +4933,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         // make sure the memory state is updated.
                         // If the broker crashed, the non-recoverable ledger will be detected again.
                     }
-                }, null);
+                }, null, generation);
         if (skippedEntries.get() > 0 && ledger.getConfig().getNonRecoverableDataMetricsCallback() != null) {
             ledger.getConfig().getNonRecoverableDataMetricsCallback()
                     .onSkipNonRecoverableEntries(skippedEntries.get());
@@ -4814,6 +5048,10 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void failPendingMarkDeletesOnDelete() {
+        WaitingRead waiting = waitingReadOp;
+        if (waiting != null && waiting != WAITING_READ_FOR_CLOSED_CURSOR) {
+            failWaitingRead(waiting, new CursorAlreadyClosedException("Cursor is being deleted"));
+        }
         // Unlike a graceful close, deletion does not wait for a ledger switch to persist queued writes.
         List<MarkDeleteEntry> entries;
         synchronized (pendingMarkDeleteOps) {
@@ -5490,51 +5728,30 @@ public class ManagedCursorImpl implements ManagedCursor {
         });
     }
 
-    /**
-     *
-     * @return Whether the cursor responded to the notification
-     */
+    @VisibleForTesting
     void notifyEntriesAvailable() {
-        log.debug("Received managed ledger notification");
+        notifyEntriesAvailable(waitingReadOp);
+    }
 
-        WaitingRead waitingRead = WAITING_READ_OP_UPDATER.getAndUpdate(this, current -> {
-            // if the waitingReadOp is WAITING_READ_FOR_CLOSED_CURSOR, keep it as is
-            if (current == WAITING_READ_FOR_CLOSED_CURSOR) {
-                return current;
-            } else {
-                // Otherwise, clear the waiting read operation
-                return null;
-            }
-        });
-
-        // ignore the notification if the cursor is already closed
-        if (waitingRead == WAITING_READ_FOR_CLOSED_CURSOR) {
+    void notifyEntriesAvailable(WaitingRead waitingRead) {
+        if (waitingRead == null || waitingRead == WAITING_READ_FOR_CLOSED_CURSOR || waitingReadOp != waitingRead) {
             return;
         }
-
-        if (waitingRead != null) {
-            OpReadEntry opReadEntry = waitingRead.op;
-            log.debug()
-                    .attr("readPosition", opReadEntry.readPosition)
-                    .attr("lastConfirmedEntry", ledger.lastConfirmedEntry)
-                    .log("Received notification of new messages persisted");
-            log.debug()
-                    .attr("messagesConsumedCounter", messagesConsumedCounter)
-                    .attr("markDeletePosition", markDeletePosition)
-                    .attr("readPosition", readPosition)
-                    .log("Cursor notification counters");
-            if (isClosed()) {
-                // If the cursor is closed, we should not read any more entries
-                log.debug("Cursor is already closed, ignoring notification");
-                opReadEntry.failWaitingRead(new CursorAlreadyClosedException("Cursor was already closed"));
-                return;
+        try {
+            // A publication may have woken a cursor whose old registration has since been replaced,
+            // or an ACK may already have passed the published entry. Re-arm before the second check.
+            if (!hasMoreEntries() && !ledger.isTerminated() && !isClosed()) {
+                ledger.addWaitingCursor(this);
+                if (!hasMoreEntries() && !ledger.isTerminated()) {
+                    return;
+                }
             }
-            readOperationStarted();
-            opReadEntry.readPosition = getReadPosition();
-            ledger.asyncReadEntries(opReadEntry);
-        } else {
-            // No one is waiting to be notified. Ignore
-            log.debug("Received notification but had no pending read operation");
+        } catch (Throwable error) {
+            failWaitingRead(waitingRead, getManagedLedgerException(error));
+            return;
+        }
+        if (WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
+            dispatchWaitingRead(waitingRead.op);
         }
     }
 
@@ -5768,13 +5985,17 @@ public class ManagedCursorImpl implements ManagedCursor {
      * @return The state before changing.
      */
     State changeStateToDeletingIfNotDeleted() {
-        return STATE_UPDATER.getAndUpdate(this, current -> {
-            // don't change the state if it's already deleted
-            if (current == State.Deleted) {
-                return current;
+        lock.writeLock().lock();
+        try {
+            State previous = STATE_UPDATER.getAndUpdate(this,
+                    current -> current == State.Deleted ? current : State.Deleting);
+            if (!previous.isClosed()) {
+                readGeneration = new ReadGeneration();
             }
-            return State.Deleting;
-        });
+            return previous;
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     /**
@@ -6225,9 +6446,10 @@ public class ManagedCursorImpl implements ManagedCursor {
     /**
      * Called by ManagedLedgerImpl to notify that the cursor has been dequeued from the waiting cursors list.
      */
-    void notifyWaitingCursorDequeued() {
+    WaitingRead notifyWaitingCursorDequeued() {
         synchronized (registerToWaitingCursorsLock) {
             registeredToWaitingCursors = false;
+            return waitingReadOp;
         }
     }
 

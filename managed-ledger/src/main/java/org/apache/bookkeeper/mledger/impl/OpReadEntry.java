@@ -89,6 +89,10 @@ class OpReadEntry implements ReadEntriesCallback {
      */
     int id;
     ManagedCursorImpl cursor;
+    ManagedCursorImpl.ReadGeneration generation;
+    boolean ownsRead;
+    private long ackVersion;
+    private boolean retriedEmptyBatch;
     Position readPosition;
     private int count;
     long maxSizeBytes;
@@ -98,7 +102,7 @@ class OpReadEntry implements ReadEntriesCallback {
 
     // Results
     private List<Entry> entries;
-    private Position nextReadPosition;
+    Position nextReadPosition;
     Position maxPosition;
 
     Predicate<Position> skipCondition;
@@ -121,13 +125,14 @@ class OpReadEntry implements ReadEntriesCallback {
                                      boolean skipOpenLedgerFullyAcked) {
         OpReadEntry op = RECYCLER.get();
         op.id = opReadIdGenerator.getAndIncrement();
-        op.readPosition = cursor.ledger.startReadOperationOnLedger(readPositionRef);
         op.cursor = cursor;
+        op.generation = cursor.readGeneration;
+        op.startAt(readPositionRef);
         op.count = count;
         op.maxSizeBytes = maxSizeBytes;
         op.callback = callback;
         op.startCallback = callback instanceof ReadEntriesWithStartCallback observer ? observer : null;
-        op.entries = new ArrayList<>();
+        op.entries = count == 1 ? new ArrayList<>(1) : new ArrayList<>();
         if (maxPosition == null) {
             maxPosition = PositionFactory.LATEST;
         }
@@ -136,8 +141,21 @@ class OpReadEntry implements ReadEntriesCallback {
         op.skipOpenLedgerFullyAcked = skipOpenLedgerFullyAcked;
         op.readUpToLastConfirmedEntry = false;
         op.ctx = ctx;
-        op.nextReadPosition = PositionFactory.create(op.readPosition);
         return op;
+    }
+
+    void startAt(Position position) {
+        ackVersion = cursor.ackVersion;
+        readPosition = cursor.ledger.startReadOperationOnLedger(position);
+        nextReadPosition = readPosition;
+    }
+
+    boolean isStale() {
+        return !cursor.isCurrentRead(generation);
+    }
+
+    void completeWaitingRead() {
+        complete(ctx);
     }
 
     void notifyReadStarted() {
@@ -153,9 +171,15 @@ class OpReadEntry implements ReadEntriesCallback {
             throws ManagedLedgerException {
         if (returnedEntries.isEmpty() && lastReadPosition == null) {
             log.warn().attr("op", this).log("Read no entries unexpectedly");
-            checkReadCompletion();
+            // Storage may transiently return an empty range for confirmed entries. Preserve the
+            // retry at the same position but do not spin indefinitely if storage makes no progress.
+            boolean retry = !retriedEmptyBatch;
+            retriedEmptyBatch = true;
+            nextReadPosition = readPosition;
+            checkReadCompletion(retry);
             return;
         }
+        retriedEmptyBatch = false;
         // The size loop below dereferences every slot. A null slot (e.g. a mixed range-cache
         // read whose storage leg answers short of the missing range leaves the slot unfilled)
         // would throw a bare NPE whose fallback path leaks the whole batch's buffers. Fail the
@@ -174,7 +198,6 @@ class OpReadEntry implements ReadEntriesCallback {
         for (int i = 0; i < entriesCount; i++) {
             entriesSize += returnedEntries.get(i).getLength();
         }
-        cursor.updateReadStats(entriesCount, entriesSize);
 
         log.debug()
                 .attr("managedLedger", cursor.ledger.getName())
@@ -187,13 +210,29 @@ class OpReadEntry implements ReadEntriesCallback {
         // Entries might be released after `filterReadEntries`, so retrieve the last position before that
         final var lastPosition = lastReadPosition != null ? lastReadPosition
                 : returnedEntries.get(entriesCount - 1).getPosition();
-        final var filteredEntries = cursor.filterReadEntries(returnedEntries);
-        entries.addAll(filteredEntries);
-
-        // if entries have been filtered out then try to skip reading of already deletedMessages in that range
-        final Position nexReadPosition = lastReadPosition != null || entriesCount != filteredEntries.size()
-                ? cursor.getNextAvailablePosition(lastPosition) : lastPosition.getNext();
-        updateReadPosition(nexReadPosition);
+        if (callback instanceof OpScan) {
+            List<Entry> filtered = cursor.filterReadEntries(returnedEntries);
+            entries.addAll(filtered);
+            nextReadPosition = lastReadPosition != null || entriesCount != filtered.size()
+                    ? cursor.getNextAvailablePosition(lastPosition) : lastPosition.getNext();
+        } else {
+            List<Entry> filtered;
+            try {
+                filtered = cursor.commitRead(this, returnedEntries, lastPosition,
+                        lastReadPosition != null, entriesSize);
+            } catch (Throwable error) {
+                EntryImpl.releaseDiscarded(returnedEntries);
+                throw error;
+            }
+            if (filtered == null) {
+                EntryImpl.releaseDiscarded(returnedEntries);
+            } else if (filtered.size() == 1) {
+                // ArrayList.addAll copies even a singleton into a temporary array.
+                entries.add(filtered.getFirst());
+            } else {
+                entries.addAll(filtered);
+            }
+        }
         checkReadCompletion();
     }
 
@@ -213,6 +252,14 @@ class OpReadEntry implements ReadEntriesCallback {
     }
 
     void internalReadEntriesFailed(Collection<Entry> ret, ManagedLedgerException exception, Object ctx) {
+        if (isStale()) {
+            EntryImpl.releaseDiscarded(ret);
+            EntryImpl.releaseDiscarded(entries);
+            entries.clear();
+            cursor.readOperationCompleted();
+            fail(exception, ctx);
+            return;
+        }
         if (CollectionUtils.isNotEmpty(ret)) {
             entries.addAll(ret);
         }
@@ -222,7 +269,7 @@ class OpReadEntry implements ReadEntriesCallback {
             complete(ctx);
             return;
         }
-        if (!cursor.isClosed() && cursor.getConfig().isAutoSkipNonRecoverableData()
+        if (cursor.getConfig().isAutoSkipNonRecoverableData()
                 && exception instanceof NonRecoverableLedgerException) {
             log.warn()
                     .attr("managedLedger", cursor.ledger.getName())
@@ -232,27 +279,29 @@ class OpReadEntry implements ReadEntriesCallback {
                     .log("Read failed from ledger");
             try {
                 final ManagedLedgerImpl ledger = (ManagedLedgerImpl) cursor.getManagedLedger();
-                Position nexReadPosition;
+                Position nextPosition;
                 Long lostLedger = null;
                 if (exception instanceof ManagedLedgerException.LedgerNotExistException) {
                     // try to find and move to next valid ledger
-                    nexReadPosition = cursor.getNextLedgerPosition(readPosition.getLedgerId());
+                    nextPosition = cursor.getNextLedgerPosition(readPosition.getLedgerId());
                     lostLedger = readPosition.getLedgerId();
                 } else {
                     // Skip this read operation
-                    nexReadPosition = ledger.getValidPositionAfterSkippedEntries(readPosition, count);
+                    nextPosition = ledger.getValidPositionAfterSkippedEntries(readPosition, count);
                 }
-                // fail callback if it couldn't find next valid ledger
-                if (nexReadPosition == null) {
+                // A scan can skip a lost range, but only its private continuation moves. It cannot
+                // acknowledge the skipped entries for this cursor or the other readers of a lost ledger.
+                boolean scan = callback instanceof OpScan;
+                boolean advanced = nextPosition != null && (scan || lostLedger == null
+                        ? updateReadPosition(nextPosition)
+                        : ledger.skipNonRecoverableLedger(lostLedger, this, nextPosition));
+                if (!advanced) {
                     cursor.readOperationCompleted();
                     fail(exception, ctx);
                     return;
                 }
-                updateReadPosition(nexReadPosition);
-                if (lostLedger != null) {
-                    cursor.getManagedLedger().skipNonRecoverableLedger(lostLedger);
-                } else {
-                    cursor.skipNonRecoverableEntries(readPosition, nexReadPosition);
+                if (!scan && lostLedger == null) {
+                    cursor.skipNonRecoverableEntries(readPosition, nextPosition, generation);
                 }
                 // The read continues on the next ledger and keeps the pending-read count: its terminal
                 // completion decrements it once, and the catch below does if the continuation fails.
@@ -306,18 +355,31 @@ class OpReadEntry implements ReadEntriesCallback {
      * settled. Must only be invoked without holding a batch callback's monitor.
      */
     void readEntriesFailedGuarded(List<Entry> prefix, ManagedLedgerException exception, Object ctx) {
+        List<Entry> filteredPrefix = prefix;
         try {
-            // Entries that were individually deleted while the range reads were in flight must not be
-            // delivered; filterReadEntries releases the entries it drops. Matches the sequential path,
-            // which filters every delivered batch in internalReadEntriesComplete.
-            List<Entry> filteredPrefix = prefix.isEmpty() ? prefix : cursor.filterReadEntries(prefix);
-            if (!filteredPrefix.isEmpty()) {
-                // Move the read position of the cursor to the next position of the last read entry,
-                // or the same entry would be delivered to the consumer more than once.
-                Entry entry = filteredPrefix.get(filteredPrefix.size() - 1);
-                Position nextReadPosition = cursor.getNextAvailablePosition(entry.getPosition());
-                updateReadPosition(nextReadPosition);
+            if (!prefix.isEmpty()) {
+                if (callback instanceof OpScan) {
+                    filteredPrefix = cursor.filterReadEntries(prefix);
+                    if (!filteredPrefix.isEmpty()) {
+                        Entry last = filteredPrefix.get(filteredPrefix.size() - 1);
+                        nextReadPosition = cursor.getNextAvailablePosition(last.getPosition());
+                    }
+                } else {
+                    filteredPrefix = cursor.commitRead(this, prefix, null, false, 0);
+                    if (filteredPrefix == null) {
+                        EntryImpl.releaseDiscarded(prefix);
+                        filteredPrefix = Collections.emptyList();
+                    }
+                }
             }
+        } catch (Throwable error) {
+            // The prefix has not been handed off. Discard it and use the ordinary failure path to
+            // settle the pending read once, so it cannot hold a queued cursor reset indefinitely.
+            EntryImpl.releaseDiscarded(filteredPrefix);
+            filteredPrefix = Collections.emptyList();
+            exception = ManagedLedgerException.getManagedLedgerException(error);
+        }
+        try {
             internalReadEntriesFailed(filteredPrefix, exception, ctx);
         } catch (Throwable throwable) {
             log.error().attr("op", this).exception(throwable)
@@ -330,25 +392,34 @@ class OpReadEntry implements ReadEntriesCallback {
         return nextReadPosition;
     }
 
-    void updateReadPosition(Position newReadPosition) {
-        nextReadPosition = newReadPosition;
-        cursor.setReadPosition(nextReadPosition);
+    boolean updateReadPosition(Position next) {
+        if (callback instanceof OpScan) {
+            nextReadPosition = next;
+        } else {
+            nextReadPosition = cursor.advanceReadPosition(generation, next);
+        }
+        return nextReadPosition != null;
     }
 
     void checkReadCompletion() {
-        // op readPosition is smaller or equals maxPosition then can read again. A read that returned entries up to
-        // the last confirmed entry completes with them, and the entries confirmed since then are left for the next read
-        if (entries.size() < count && !(readUpToLastConfirmedEntry && !entries.isEmpty())
-                && cursor.hasMoreEntries() && maxPosition.compareTo(readPosition) > 0) {
+        checkReadCompletion(false);
+    }
 
-            // The read continues on the next ledger: asyncReadEntries never fails synchronously, and
-            // the pending-read count is decremented at the continuation's terminal point.
+    private void checkReadCompletion(boolean retryEmpty) {
+        if (entries.size() < count && !(readUpToLastConfirmedEntry && !entries.isEmpty())
+                && !isStale() && (retryEmpty || nextReadPosition.compareTo(readPosition) > 0)
+                && nextReadPosition.compareTo(maxPosition) <= 0
+                && (callback instanceof OpScan ? cursor.hasMoreEntries(nextReadPosition) : cursor.hasMoreEntries())) {
             cursor.ledger.getExecutor().execute(() -> {
-                readPosition = cursor.ledger.startReadOperationOnLedger(nextReadPosition);
+                try {
+                    readPosition = cursor.ledger.startReadOperationOnLedger(nextReadPosition);
+                } catch (Throwable error) {
+                    readEntriesFailed(ManagedLedgerException.getManagedLedgerException(error), ctx);
+                    return;
+                }
                 cursor.ledger.asyncReadEntries(OpReadEntry.this);
             });
         } else {
-            // The reading was already completed, release resources and trigger callback
             try {
                 cursor.readOperationCompleted();
             } finally {
@@ -402,6 +473,9 @@ class OpReadEntry implements ReadEntriesCallback {
         id = -1;
         count = 0;
         maxSizeBytes = NO_MAX_SIZE_LIMIT;
+        // Cancellation and terminal waits recycle directly, without a normal completion.
+        releaseRead();
+        generation = null;
         cursor = null;
         readPosition = null;
         callback = null;
@@ -413,6 +487,7 @@ class OpReadEntry implements ReadEntriesCallback {
         skipCondition = null;
         skipOnlyMessageDeleted = false;
         skipOpenLedgerFullyAcked = false;
+        retriedEmptyBatch = false;
         readUpToLastConfirmedEntry = false;
         recyclerHandle.recycle(this);
     }
@@ -459,7 +534,7 @@ class OpReadEntry implements ReadEntriesCallback {
         // Read accounting has already completed, but ownership never reached the callback.
         for (Entry entry : entries) {
             try {
-                entry.release();
+                EntryImpl.releaseDiscarded(entry);
             } catch (Throwable t) {
                 log.error().exception(t).log("Failed to release entry after read-completion executor rejection");
             }
@@ -468,26 +543,44 @@ class OpReadEntry implements ReadEntriesCallback {
         fail(ManagedLedgerException.getManagedLedgerException(exception), ctx);
     }
 
+    // Drop ownership before user code can re-enter. An old read only releases its own generation.
+    private void releaseRead() {
+        if (ownsRead) {
+            // The next admission acquires this slot with compareAndSet.
+            generation.reading.setRelease(false);
+            ownsRead = false;
+        }
+    }
+
     private void completeNow(Object ctx) {
+        if (ackVersion != cursor.ackVersion && !entries.isEmpty() && !(callback instanceof OpScan)
+                && !isStale()) {
+            entries = cursor.filterReadEntries(entries, true);
+        }
+        if (isStale()) {
+            EntryImpl.releaseDiscarded(entries);
+            entries.clear();
+        }
+        releaseRead();
         try {
             callback.readEntriesComplete(entries, ctx);
-            recycle();
         } catch (Throwable throwable) {
-            log.error().attr("op", this)
-                    .attr("lastPosition", lastEntryPosition())
-                    .exception(throwable)
-                    .log("readEntriesComplete failed");
+            log.error().attr("op", this).exception(throwable).log("readEntriesComplete failed");
+        } finally {
+            recycle();
         }
     }
 
     private void fail(ManagedLedgerException e, Object ctx) {
+        releaseRead();
         try {
             callback.readEntriesFailed(e, ctx);
             cursor.ledger.mbean.recordReadEntriesError();
-            recycle();
         } catch (Throwable throwable) {
             log.error().attr("op", this).exception(throwable).exceptionMessage(e)
                     .log("readEntriesFailed failed");
+        } finally {
+            recycle();
         }
     }
 
@@ -505,15 +598,6 @@ class OpReadEntry implements ReadEntriesCallback {
                     + (nextReadPosition != null ? nextReadPosition : "(null)") + ", maxPosition: "
                     + (maxPosition != null ? maxPosition : "(null)") + ", entries count: "
                     + (entries != null ? entries.size() : "(null)") + ", count: " + count + " }";
-        } else {
-            return "(null)";
-        }
-    }
-
-    private String lastEntryPosition() {
-        final var entries = this.entries;
-        if (entries != null) {
-            return entries.isEmpty() ? "(empty)" : entries.get(entries.size() - 1).getPosition().toString();
         } else {
             return "(null)";
         }

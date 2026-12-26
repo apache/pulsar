@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.persistent;
 
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -41,6 +42,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
@@ -256,11 +258,14 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
         topic = new PersistentTopic(TOPIC, ledger, brokerService);
         // Open the cursor AFTER topic construction so the topic does not auto-create a second
         // subscription sharing this cursor.
-        cursor = ownMock(spy((ManagedCursorImpl) ledger.openCursor("sub")));
+        ManagedCursorImpl registered = (ManagedCursorImpl) ledger.openCursor("sub");
+        // Only delayed handoffs intercept cursor calls. A spy would copy the registered cursor's
+        // generation and metadata version, leaving two independent owners to persist on close.
+        cursor = failoverDelayMillis > 0 ? ownMock(mock(ManagedCursorImpl.class, delegatesTo(registered))) : registered;
         // A real subscription that adopts the spied dispatcher through the production test seam, so
         // addConsumer/removeConsumer drive the real consumer lifecycle. The returned reference must be
         // qualified: the inherited PersistentSubscription.dispatcher field would otherwise shadow ours.
-        subscription = new PersistentSubscription(topic, "sub", cursor, false) {
+        subscription = new PersistentSubscription(topic, "sub", registered, false) {
             @Override
             protected Dispatcher reuseOrCreateDispatcher(Dispatcher existingDispatcher, Consumer newConsumer) {
                 return PersistentDispatcherSingleActiveConsumerStuckReadTest.this.dispatcher;
@@ -856,7 +861,8 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
             rewindStarted.countDown();
             Assert.assertTrue(allowRewind.await(BOARD_WAIT_SECONDS, TimeUnit.SECONDS),
                     "handoff rewind did not receive release");
-            return invocation.callRealMethod();
+            subscription.getCursor().rewind(invocation.getArgument(0));
+            return null;
         }).when(cursor).rewind(anyBoolean());
 
         FutureTask<Void> handoffTask = new FutureTask<>(() -> {
@@ -944,6 +950,124 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
         failoverHandoffTasks.remove(0).run();
         Assert.assertTrue(pumpUntilDelivered(replacement, unacked),
                 "replacement active did not receive the unacknowledged message after handoff");
+    }
+
+    private Runnable holdRedelivery(int permits, boolean fail) throws Exception {
+        doReturn(permits).when(consumer).getAvailablePermits();
+        AtomicBoolean intercepted = new AtomicBoolean();
+        if (fail) {
+            factory.getEntryCacheManager().getEntryCache(ledger).clear();
+            bkc.setReadHandleInterceptor((ledgerId, first, last, entries) -> {
+                intercepted.set(true);
+                entries.close();
+                return CompletableFuture.failedFuture(BKException.create(BKException.Code.ReadException));
+            });
+        }
+        try {
+            dispatcher.redeliverUnacknowledgedMessages(consumer, 1L);
+            Assert.assertTrue(dispatcherExecutor.runOne());
+            awaitBoardHasAtLeast(1);
+            Assert.assertEquals(intercepted.get(), fail);
+            Assert.assertTrue(dispatcher.havePendingRead);
+            Assert.assertEquals(dispatcherExecutor.size(), 1);
+            return dispatcherExecutor.takeAll().get(0);
+        } finally {
+            bkc.setReadHandleInterceptor(null);
+        }
+    }
+
+    @DataProvider
+    public Object[][] redeliveryPermits() {
+        return new Object[][] {{1}, {0}};
+    }
+
+    @Test(groups = "broker", dataProvider = "redeliveryPermits", timeOut = 60000)
+    public void testLateReadCannotSkipUnacknowledgedEntriesAfterRedelivery(int permits) throws Exception {
+        buildFixture("cursor-epoch-" + permits);
+        doReturn(1).when(consumer).getAvailablePermits();
+        Position first = publish();
+        connect(consumer);
+        awaitBoardHasAtLeast(1);
+        Assert.assertTrue(dispatcherExecutor.runOne());
+        Assert.assertEquals(countDeliveries("c1", first), 1L);
+        // Stall the next read at BookKeeper until the dispatcher has rewound, with or without a new FLOW.
+        Position second = publish();
+        factory.getEntryCacheManager().getEntryCache(ledger).clear();
+        CompletableFuture<Void> started = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        bkc.setReadHandleInterceptor((id, from, to, entries) -> {
+            started.complete(null);
+            return release.thenApply(ignored -> entries);
+        });
+        try {
+            Assert.assertTrue(dispatcherExecutor.runOne());
+            started.get(BOARD_WAIT_SECONDS, TimeUnit.SECONDS);
+            Assert.assertEquals(cursor.getPendingReadOpsCount(), 1);
+            bkc.setReadHandleInterceptor(null);
+            doReturn(permits).when(consumer).getAvailablePermits();
+            dispatcher.redeliverUnacknowledgedMessages(consumer, 1L);
+            awaitBoardHasAtLeast(1);
+            Assert.assertTrue(dispatcherExecutor.runOne());
+            if (permits > 0) {
+                awaitBoardHasAtLeast(1);
+            }
+            Position rewound = cursor.getReadPosition();
+            Assert.assertEquals(rewound, permits > 0 ? second : first);
+            release.complete(null);
+            awaitBoardHasAtLeast(permits > 0 ? 2 : 1);
+            Position after = cursor.getReadPosition();
+            if (permits == 0) {
+                Assert.assertTrue(dispatcherExecutor.runOne());
+                Mockito.verify(consumer).sendMessages(any(), any(), any(), anyInt(), anyLong(), anyLong(), any(),
+                        anyLong());
+                doReturn(1).when(consumer).getAvailablePermits();
+                dispatcher.consumerFlow(consumer, 1);
+            }
+            Position third = publish();
+            Assert.assertTrue(pumpUntilDelivered(consumer, third), "did not reach third: " + deliveries);
+            Assert.assertEquals(after, rewound, "the held read must not move the rewound position");
+            Assert.assertEquals(deliveries, List.of(Delivery.of("c1", first), Delivery.of("c1", first),
+                    Delivery.of("c1", second), Delivery.of("c1", third)));
+        } finally {
+            bkc.setReadHandleInterceptor(null);
+            release.complete(null);
+        }
+    }
+
+    @Test(groups = "broker", timeOut = 60000)
+    public void testSeekWhileCompletionQueuedDiscardsOldBatch() throws Exception {
+        buildFixture("sac-seek-before-dispatch");
+        doReturn(1).when(consumer).getAvailablePermits();
+        publish();
+        connect(consumer);
+        awaitBoardHasAtLeast(1);
+        // The cursor advanced and handed off the batch, but its dispatcher callback has not run.
+        Position next = publish();
+        cursor.seek(next);
+        Assert.assertTrue(dispatcherExecutor.runOne());
+        Assert.assertTrue(deliveries.isEmpty());
+        Assert.assertTrue(pumpUntilDelivered(consumer, next));
+        Assert.assertEquals(deliveries, List.of(Delivery.of("c1", next)));
+    }
+
+    @Test(groups = "broker", timeOut = 60000)
+    public void testSeekWhileFailureQueuedResumesWithoutBackoff() throws Exception {
+        buildFixture("sac-seek-before-failure", 60_000);
+        Position first = publish();
+        connect(consumer);
+        Assert.assertTrue(pumpUntilDelivered(consumer, first));
+        Runnable failedRead = holdRedelivery(1, true);
+        int batchSize = dispatcher.readBatchSize;
+
+        // Only the cursor changes. The failed read still owns the dispatcher's pending slot.
+        Position next = publish();
+        cursor.seek(next);
+        failedRead.run();
+        Mockito.verify(dispatcher, Mockito.never()).scheduleReadEntriesWithDelay(any(), anyLong());
+        Assert.assertEquals(dispatcher.readBatchSize, batchSize);
+        Assert.assertTrue(dispatcher.havePendingRead);
+        Assert.assertTrue(pumpUntilDelivered(consumer, next));
+        Assert.assertEquals(deliveries, List.of(Delivery.of("c1", first), Delivery.of("c1", next)));
     }
 
     @DataProvider(name = "abaInFlightReadOutcome")

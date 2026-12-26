@@ -1,0 +1,452 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.bookkeeper.mledger.impl;
+
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.EntryReadCountHandler;
+import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallbackException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
+import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
+    private ManagedLedgerImpl ledger;
+    private ManagedCursorImpl cursor;
+    private Position first;
+    private Position second;
+    private Position third;
+    private Position fourth;
+    private CompletableFuture<Void> started;
+    private CompletableFuture<Void> release;
+
+    @Override
+    protected void setUpTestCase() throws Exception {
+        started = new CompletableFuture<>();
+        release = new CompletableFuture<>();
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig())
+                .setMaxEntriesPerLedger(3).setThrottleMarkDelete(0);
+        config.setReadAheadEnabled(false);
+        config.setNewEntriesCheckDelayInMillis(0);
+        ledger = (ManagedLedgerImpl) factory.open("read-generation", config);
+        cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        cursor.setInactive(); // Ensure initial reads go through BookKeeper.
+        first = ledger.addEntry(new byte[] {1});
+        second = ledger.addEntry(new byte[] {2});
+        third = ledger.addEntry(new byte[] {3});
+        fourth = ledger.addEntry(new byte[] {4});
+    }
+
+    @Override
+    protected void cleanUpTestCase() {
+        bkc.setReadHandleInterceptor(null);
+        release.complete(null);
+    }
+
+    // Hold just the requested storage read. Later reads can finish before it, even at the same position.
+    private void holdReadAt(Position position) {
+        bkc.setReadHandleInterceptor((id, from, to, entries) -> {
+            if (id != position.getLedgerId() || from != position.getEntryId() || !started.complete(null)) {
+                return CompletableFuture.completedFuture(entries);
+            }
+            return release.whenComplete((ignored, error) -> {
+                if (error != null) {
+                    entries.close();
+                }
+            }).thenApply(ignored -> entries);
+        });
+    }
+
+    private static List<Position> positionsAndRelease(List<Entry> entries) {
+        try {
+            return entries.stream().map(Entry::getPosition).toList();
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
+    private static CompletableFuture<List<Position>> read(ManagedCursor cursor, int count) {
+        return ManagedLedgerUtils.readEntries(cursor, count, PositionFactory.LATEST)
+                .thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+    }
+
+    @Test(timeOut = 30000)
+    public void testDeliveryAfterSeekAndCumulativeAck() throws Exception {
+        cursor.seek(second);
+        holdReadAt(second);
+        var old = read(cursor, 1);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(first);
+        release.complete(null);
+        var stale = old.get(5, TimeUnit.SECONDS);
+        var delivered = read(cursor, 1).get(5, TimeUnit.SECONDS);
+        cursor.markDelete(delivered.getFirst());
+        // Reopening verifies the persisted cumulative ACK, including the first delivery after recovery.
+        var config = ledger.getConfig();
+        ledger.close();
+        ledger = (ManagedLedgerImpl) factory.open("read-generation", config);
+        cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        var resumed = read(cursor, 1).get(5, TimeUnit.SECONDS);
+        assertThat(List.of(stale, delivered, resumed)).as("old callback, next delivery, first delivery after reopening")
+                .containsExactly(List.of(), List.of(first), List.of(second));
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetReleasesPendingWaitAndReadsFromResetPosition() throws Exception {
+        cursor.seek(fourth.getNext());
+        var waiting = waitForEntries();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+        cursor.resetCursor(second);
+        assertThat(waiting.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.hasPendingReadRequest()).isFalse();
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+    }
+
+    @DataProvider
+    public Object[][] seekTargets() {
+        return new Object[][] {{0}, {1}, {3}};
+    }
+
+    @Test(dataProvider = "seekTargets", timeOut = 30000)
+    public void testSeekInvalidatesReadEvenAtSamePosition(int targetIndex) throws Exception {
+        Position target = List.of(first, second, third, fourth).get(targetIndex);
+        cursor.seek(second);
+        holdReadAt(second);
+        var old = read(cursor, 1);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(target);
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(target);
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(target);
+    }
+
+    @Test(timeOut = 30000)
+    public void testDelayedReadCannotStartAfterSeek() throws Exception {
+        Object generation = cursor.getReadGeneration();
+        cursor.seek(second);
+        var delayed = cursor.readEntriesIfCurrent(generation, 1, ManagedLedgerUtils.NO_MAX_SIZE_LIMIT,
+                PositionFactory.LATEST, true).thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+        assertThat(delayed.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getReadPosition()).isEqualTo(second);
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentReadInSameGenerationDoesNotDisturbInFlightRead() throws Exception {
+        holdReadAt(first);
+        var inFlight = read(cursor, 1);
+        started.get(5, TimeUnit.SECONDS);
+        assertThatThrownBy(() -> read(cursor, 1).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ConcurrentWaitCallbackException.class);
+        assertThat(cursor.getPendingReadOpsCount()).isEqualTo(1);
+        release.complete(null);
+        assertThat(inFlight.get(5, TimeUnit.SECONDS)).containsExactly(first);
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+    }
+
+    @DataProvider
+    public Object[][] compacted() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "compacted", timeOut = 30000)
+    public void testReadAfterRewindCanFinishBeforeOldRead(boolean compacted) throws Exception {
+        ManagedCursorImpl reader = compacted ? (ManagedCursorImpl) ledger.newNonDurableCursor(
+                PositionFactory.EARLIEST, "compacted", InitialPosition.Earliest, true) : cursor;
+        reader.setInactive();
+        reader.seek(second);
+        holdReadAt(second);
+        var old = read(reader, 1);
+        started.get(5, TimeUnit.SECONDS);
+        assertThat(reader.cancelPendingReadRequest()).isFalse();
+        reader.rewind();
+        assertThat(read(reader, 1).get(5, TimeUnit.SECONDS)).containsExactly(first);
+        // The position equals the old read's starting position again.
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(reader.getPendingReadOpsCount()).isZero();
+        assertThat(reader.getReadPosition()).isEqualTo(second);
+        assertThat(read(reader, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+    }
+
+    @Test(timeOut = 30000)
+    public void testRewindDiscardsPrefixFromPreviousLedger() throws Exception {
+        assertThat(fourth.getLedgerId()).isNotEqualTo(third.getLedgerId());
+        holdReadAt(fourth);
+        var old = read(cursor, 4);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.rewind();
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(read(cursor, 4).get(5, TimeUnit.SECONDS)).containsExactly(first, second, third, fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekDiscardsBufferedPrefixWhenNextLedgerReadFails() throws Exception {
+        assertThat(fourth.getLedgerId()).isNotEqualTo(third.getLedgerId());
+        holdReadAt(fourth);
+        var old = read(cursor, 4);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(second);
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+
+        // A failed continuation normally returns the buffered prefix. It now belongs to an obsolete read.
+        release.completeExceptionally(BKException.create(BKException.Code.TooManyRequestsException));
+        assertThatThrownBy(() -> old.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TooManyRequestsException.class);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(third);
+        assertThat(read(cursor, 2).get(5, TimeUnit.SECONDS)).containsExactly(third, fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testStaleMissingLedgerDoesNotAutoAcknowledgeAnyCursor() throws Exception {
+        ledger.getConfig().setAutoSkipNonRecoverableData(true);
+        ManagedCursor other = ledger.openCursor("other", InitialPosition.Earliest);
+        Position before = cursor.getMarkDeletedPosition();
+        Position otherBefore = other.getMarkDeletedPosition();
+        holdReadAt(first);
+        var old = read(cursor, 1);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(second);
+        release.completeExceptionally(BKException.create(BKException.Code.NoSuchLedgerExistsException));
+        assertThatThrownBy(() -> old.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(NonRecoverableLedgerException.class);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(second);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(before);
+        assertThat(other.getMarkDeletedPosition()).isEqualTo(otherBefore);
+        assertThat(other.isMessageDeleted(first)).isFalse();
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentAckFiltersOnlyAcknowledgedEntries() throws Exception {
+        holdReadAt(first);
+        var read = ManagedLedgerUtils.readEntries(cursor, 2, second)
+                .thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+        started.get(5, TimeUnit.SECONDS);
+        var ack = ManagedLedgerUtils.markDelete(cursor, first, null);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
+        release.complete(null);
+        assertThat(read.get(5, TimeUnit.SECONDS)).containsExactly(second);
+        ack.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.getReadPosition()).isEqualTo(third);
+    }
+
+    @Test(timeOut = 30000)
+    public void testAckOfBufferedPrefixWhileNextLedgerIsInFlight() throws Exception {
+        holdReadAt(fourth);
+        var old = read(cursor, 4);
+        started.get(5, TimeUnit.SECONDS);
+        var ack = ManagedLedgerUtils.markDelete(cursor, first, null);
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).containsExactly(second, third, fourth);
+        ack.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.getReadPosition()).isEqualTo(fourth.getNext());
+    }
+
+    @Test(timeOut = 30000)
+    public void testReplayReservesOnlyTheCurrentEntryOfAnInFlightRead() throws Exception {
+        holdReadAt(first);
+        var normal = ManagedLedgerUtils.readEntries(cursor, 2, second)
+                .thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+        started.get(5, TimeUnit.SECONDS);
+        // The cache may coalesce both requests into the same in-flight range. Check the reservation
+        // synchronously, then release storage before awaiting either read.
+        var replay = replay(Set.of(first));
+        assertThat(cursor.getReadPosition()).isEqualTo(second);
+        release.complete(null);
+        assertThat(replay.get(5, TimeUnit.SECONDS)).containsExactly(first);
+        assertThat(normal.get(5, TimeUnit.SECONDS)).containsExactly(second);
+        assertThat(cursor.getReadPosition()).isEqualTo(third);
+    }
+
+    @Test(timeOut = 30000)
+    public void testScanDoesNotMoveAnActiveReader() throws Exception {
+        holdReadAt(first);
+        var normal = read(cursor, 1);
+        started.get(5, TimeUnit.SECONDS);
+        List<Position> scanned = new ArrayList<>();
+        var result = cursor.scan(Optional.of(second), entry -> scanned.add(entry.getPosition()), 2, 10, 10000);
+        assertThat(result.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(scanned).containsExactly(second, third, fourth);
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+        release.complete(null);
+        assertThat(normal.get(5, TimeUnit.SECONDS)).containsExactly(first);
+    }
+
+    @Test(timeOut = 30000)
+    public void testScanSkipsMissingLedgerWithoutAcknowledgingIt() throws Exception {
+        ledger.getConfig().setAutoSkipNonRecoverableData(true);
+        ManagedCursor other = ledger.openCursor("other", InitialPosition.Earliest);
+        Position before = cursor.getMarkDeletedPosition();
+        Position otherBefore = other.getMarkDeletedPosition();
+        holdReadAt(first);
+        List<Position> scanned = new ArrayList<>();
+        var scan = cursor.scan(Optional.of(first), entry -> scanned.add(entry.getPosition()), 2, 10, 10000);
+        started.get(5, TimeUnit.SECONDS);
+        release.completeExceptionally(BKException.create(BKException.Code.NoSuchLedgerExistsException));
+        assertThat(scan.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(scanned).containsExactly(fourth);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(before);
+        assertThat(other.getMarkDeletedPosition()).isEqualTo(otherBefore);
+        assertThat(other.isMessageDeleted(first)).isFalse();
+    }
+
+    private CompletableFuture<List<Position>> waitForEntries() {
+        return ManagedLedgerUtils.readEntriesWithSkipOrWait(cursor, 1, ManagedLedgerUtils.NO_MAX_SIZE_LIMIT,
+                PositionFactory.LATEST, null).thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+    }
+
+    @Test(timeOut = 30000)
+    public void testRewindCompletesOnlyCurrentWait() throws Exception {
+        cursor.seek(fourth.getNext());
+        var cancelled = waitForEntries();
+        assertThat(cursor.cancelPendingReadRequest()).isTrue();
+        var waiting = waitForEntries();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+        cursor.rewind();
+        assertThat(waiting.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.hasPendingReadRequest()).isFalse();
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(first);
+        assertThat(cancelled).isNotDone();
+    }
+
+    @Test(timeOut = 30000)
+    public void testQueuedNotificationCannotClaimReplacementWait() throws Exception {
+        cursor.seek(fourth.getNext());
+        var old = waitForEntries();
+        var registration = ManagedCursorImpl.WAITING_READ_OP_UPDATER.get(cursor);
+        cursor.seek(fourth.getNext());
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        var replacement = waitForEntries();
+        cursor.notifyEntriesAvailable(registration);
+        // A stale publication dequeued after the replacement was registered can carry its
+        // registration, but cannot wake it without a readable entry.
+        cursor.notifyEntriesAvailable();
+        assertThat(replacement).isNotDone();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+        Position next = ledger.addEntry(new byte[] {5});
+        assertThat(replacement.get(5, TimeUnit.SECONDS)).containsExactly(next);
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadOnlySkipInvalidatesRead() throws Exception {
+        @Cleanup ReadOnlyCursorImpl reader = new ReadOnlyCursorImpl(bkc, ledger, first, "read-only");
+        holdReadAt(first);
+        var old = read(reader, 1);
+        started.get(5, TimeUnit.SECONDS);
+        reader.skipEntries(2);
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(read(reader, 1).get(5, TimeUnit.SECONDS)).containsExactly(third);
+    }
+
+    private CompletableFuture<List<Position>> replay(Set<Position> positions) {
+        var replay = new CompletableFuture<List<Position>>();
+        cursor.asyncReplayEntries(positions, new ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                replay.complete(positionsAndRelease(entries));
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                replay.completeExceptionally(exception);
+            }
+        }, null, true);
+        return replay;
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekInvalidatesReplay() throws Exception {
+        holdReadAt(first);
+        var replay = replay(Set.of(first, second));
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(fourth);
+        release.complete(null);
+        assertThat(replay.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getReadPosition()).isEqualTo(fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekAbortsScanBeforeInvokingPredicate() throws Exception {
+        holdReadAt(first);
+        var scan = cursor.scan(Optional.empty(), entry -> {
+            throw new AssertionError("Predicate invoked with an entry from a stale read");
+        }, 2, 4, 10000);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(fourth);
+        release.complete(null);
+        assertThat(scan.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.ABORTED);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekFromScanPredicateAbortsRestOfBatch() throws Exception {
+        ledger.entryCache.clear();
+        List<EntryReadCountHandler> readCounts = new ArrayList<>();
+        for (Position position : List.of(first, second, third)) {
+            EntryImpl entry = EntryImpl.create(position.getLedgerId(), position.getEntryId(), new byte[] {1}, 1);
+            try {
+                assertThat(ledger.entryCache.insert(entry)).isTrue();
+                readCounts.add(entry.getReadCountHandler());
+            } finally {
+                EntryImpl.releaseDiscarded(entry);
+            }
+        }
+        List<Position> scanned = new ArrayList<>();
+        var scan = cursor.scan(Optional.of(first), entry -> {
+            scanned.add(entry.getPosition());
+            cursor.seek(first);
+            return true;
+        }, 3, 10, 10000);
+        assertThat(scan.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.ABORTED);
+        assertThat(scanned).containsExactly(first);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(readCounts).extracting(EntryReadCountHandler::getExpectedReadCount).containsExactly(1, 1, 1);
+        assertThat(read(cursor, 3).get(5, TimeUnit.SECONDS)).containsExactly(first, second, third);
+        assertThat(readCounts).extracting(EntryReadCountHandler::getExpectedReadCount).containsExactly(0, 0, 0);
+    }
+}

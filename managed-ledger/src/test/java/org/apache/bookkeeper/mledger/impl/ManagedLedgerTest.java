@@ -9235,7 +9235,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         AtomicReference<Object> receivedCtx = new AtomicReference<>();
         AtomicReference<ManagedLedgerException> failure = new AtomicReference<>();
 
-        // updateReadStats is the first cursor call inside internalReadEntriesComplete; make it throw.
+        // Fail the cursor commit before the batch is handed to the reader.
         ManagedCursorImpl cursorSpy = Mockito.spy(cursor);
         Mockito.doThrow(new RuntimeException("simulated cursor failure"))
                 .when(cursorSpy).updateReadStats(Mockito.anyInt(), Mockito.anyLong());
@@ -9256,13 +9256,14 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
         long ledgerId = ledger.currentLedger.getId();
         EntryImpl entry = EntryImpl.create(ledgerId, 1, new byte[1]);
+        ByteBuf buffer = entry.getDataBuffer();
         // Must not throw even though the finalize hits the stubbed cursor failure.
         opReadEntry.readEntriesCompleteGuarded(List.of(entry), null, readCtx);
 
         assertTrue(latch.await(5, TimeUnit.SECONDS));
         assertNotNull(failure.get());
         assertEquals(receivedCtx.get(), readCtx, "the fallback must deliver the original read context");
-        entry.release();
+        assertThat(buffer.refCnt()).as("failed read must release its undelivered batch").isZero();
     }
 
     @Test

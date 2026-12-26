@@ -411,6 +411,31 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 30000)
+    public void testRewindAfterPositionAdvanceDiscardsQueuedCompletion() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("completion-rewind",
+                defaultConfig().setReadEntriesCallbackInline(false));
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            Position first = ledger.addEntry(new byte[] {1});
+            Position second = ledger.addEntry(new byte[] {2});
+            blockWorker(ledger, releaseWorker);
+            CompletableFuture<List<Position>> read = readPositions(cursor, 1);
+            // A cache hit has already advanced the cursor, but the callback is still queued.
+            assertThat(cursor.getReadPosition()).isEqualTo(second);
+            assertThat(cursor.getPendingReadOpsCount()).isZero();
+            assertThat(read).isNotDone();
+            cursor.rewind();
+            releaseWorker.countDown();
+            assertThat(read.get(10, TimeUnit.SECONDS)).isEmpty();
+            assertThat(readPositions(cursor, 1).get(10, TimeUnit.SECONDS)).containsExactly(first);
+        } finally {
+            releaseWorker.countDown();
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testLegacyCachedReadOnLedgerWorkerQueuesAtDepthLimit() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("completion-legacy-depth-limit",
                 defaultConfig().setReadEntriesCallbackInline(false));
@@ -481,7 +506,14 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
             Position first = ledger.addEntry(new byte[] {1});
             Position second = ledger.addEntry(new byte[] {2});
             ledger.entryCache.clear();
-            ByteBuf firstData = cacheEntry(ledger, first, (byte) 1);
+            EntryImpl cached = EntryImpl.create(first.getLedgerId(), first.getEntryId(), new byte[] {1}, 1);
+            ByteBuf firstData = cached.getDataBuffer();
+            var readCount = cached.getReadCountHandler();
+            try {
+                assertThat(ledger.entryCache.insert(cached)).isTrue();
+            } finally {
+                EntryImpl.releaseDiscarded(cached);
+            }
             ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
             doReturn(false).when(rejectingExecutor).isCurrentThread();
             doThrow(new RejectedExecutionException("test ledger-executor rejection"))
@@ -507,6 +539,7 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
             assertThat(failures.get()).isEqualTo(1);
             assertThat(cursor.getPendingReadOpsCount()).isZero();
             assertThat(firstData.refCnt()).isEqualTo(1); // Only the cache owns the rejected entry's buffer.
+            assertThat(readCount.getExpectedReadCount()).as("the callback never received the entry").isOne();
             assertThat(cursor.getReadPosition()).isEqualTo(second);
             verify(rejectingExecutor, times(1)).execute(any(Runnable.class));
         } finally {

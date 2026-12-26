@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.pulsar.common.protocol.Commands.serializeMetadataAndPayload;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -122,12 +123,13 @@ public class PersistentDispatcherMultipleConsumersStuckReadTest extends MockedBo
         topic = new PersistentTopic(TOPIC, ledger, pulsarTestContext.getBrokerService());
         // Open the cursor after topic construction so the topic does not auto-create a second
         // subscription sharing this cursor.
-        // Spied so a test can fail a scheduling attempt after the cursor has registered a wait-read.
-        cursor = ownMock(spy((ManagedCursorImpl) ledger.openCursor("sub")));
+        // Intercept the dispatcher's scheduling calls without copying the ledger's live cursor.
+        ManagedCursorImpl registered = (ManagedCursorImpl) ledger.openCursor("sub");
+        cursor = ownMock(mock(ManagedCursorImpl.class, delegatesTo(registered)));
         // The dispatcher field is assigned after the subscription: the override below is only
         // evaluated when the first consumer is added, so it hands the spied dispatcher to the
         // real subscription lifecycle (see the seam's javadoc on PersistentSubscription).
-        subscription = new PersistentSubscription(topic, "sub", cursor, true) {
+        subscription = new PersistentSubscription(topic, "sub", registered, true) {
             @Override
             protected Dispatcher reuseOrCreateDispatcher(Dispatcher existingDispatcher, Consumer newConsumer) {
                 return PersistentDispatcherMultipleConsumersStuckReadTest.this.dispatcher;
@@ -363,13 +365,12 @@ public class PersistentDispatcherMultipleConsumersStuckReadTest extends MockedBo
         subscription.addConsumer(consumer).get();
 
         // The first scheduling attempt registers the wait-read on the cursor, then fails.
+        var delegate = delegatesTo(subscription.getCursor());
         doAnswer(invocation -> {
-            invocation.callRealMethod();
+            delegate.answer(invocation);
             throw new RuntimeException("failure after the read was registered");
-        }).doAnswer(invocation -> {
-            invocation.callRealMethod();
-            return null;
-        }).when(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(), any());
+        }).doAnswer(delegate).when(cursor).asyncReadEntriesIfCurrent(
+                any(), anyInt(), anyLong(), any(), any(), any(), any());
 
         dispatcher.readMoreEntriesAsync();
 
@@ -378,7 +379,7 @@ public class PersistentDispatcherMultipleConsumersStuckReadTest extends MockedBo
                 .until(() -> cursor.hasPendingReadRequest() && dispatcher.havePendingRead);
         verify(cursor, org.mockito.Mockito.timeout(10_000)).cancelPendingReadRequest();
         verify(cursor, org.mockito.Mockito.timeout(10_000).times(2))
-                .asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(), any());
+                .asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
         Position p1 = publish();
         Awaitility.await("entry published after the failure should be delivered")
                 .atMost(Duration.ofSeconds(TIMEOUT_SECONDS))
