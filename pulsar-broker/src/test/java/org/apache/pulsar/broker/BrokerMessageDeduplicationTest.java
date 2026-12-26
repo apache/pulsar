@@ -35,6 +35,8 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.UnpooledByteBufAllocator;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -48,6 +50,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.MessageDeduplication;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -213,6 +216,76 @@ public class BrokerMessageDeduplicationTest {
         final var propertiesCaptor = ArgumentCaptor.forClass(Map.class);
         verify(cursor, times(1)).asyncMarkDelete(eq(lastConfirmedEntry), propertiesCaptor.capture(), any(), any());
         assertEquals(propertiesCaptor.getValue(), Map.of("p1", 0L));
+    }
+
+    @Test
+    public void takeSnapshotForCursorAdvanceSkipsPendingWritesAndWaitsForPendingSnapshot() throws Exception {
+        final var cursor = mock(ManagedCursor.class);
+        doAnswer(invocation -> {
+            ((AsyncCallbacks.OpenCursorCallback) invocation.getArgument(1)).openCursorComplete(cursor, null);
+            return null;
+        }).when(managedLedger).asyncOpenCursor(any(), any(), any());
+        doReturn(Map.of()).when(cursor).getProperties();
+        doReturn(false).when(cursor).hasMoreEntries();
+
+        final var policies = new HierarchyTopicPolicies();
+        policies.getDeduplicationSnapshotIntervalSeconds().updateBrokerValue(1);
+        doReturn(policies).when(topic).getHierarchyTopicPolicies();
+        final var pendingNonMarkerWrites = new AtomicLong();
+        doReturn(pendingNonMarkerWrites).when(topic).getPendingNonMarkerWriteOps();
+
+        deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+        assertEquals(String.valueOf(deduplication.getStatus()), "Enabled");
+
+        final Position markDeletedPosition = PositionFactory.create(1, 0);
+        final Position firstPosition = PositionFactory.create(1, 1);
+        final Position secondPosition = PositionFactory.create(1, 2);
+        doReturn(markDeletedPosition).when(cursor).getMarkDeletedPosition();
+        doReturn(firstPosition).when(managedLedger).getLastConfirmedEntry();
+
+        final List<Position> markDeletePositions = new ArrayList<>();
+        final List<Map<String, Long>> markDeleteProperties = new ArrayList<>();
+        final List<AsyncCallbacks.MarkDeleteCallback> markDeleteCallbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            markDeletePositions.add(invocation.getArgument(0));
+            markDeleteProperties.add(invocation.getArgument(1));
+            markDeleteCallbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursor).asyncMarkDelete(any(), any(), any(), any());
+
+        Topic.PublishContext context0 = mock(Topic.PublishContext.class);
+        doReturn("p1").when(context0).getProducerName();
+        doReturn(0L).when(context0).getSequenceId();
+        doReturn(0L).when(context0).getHighestSequenceId();
+        deduplication.recordMessagePersisted(context0, firstPosition);
+
+        // Start a snapshot that has not completed yet.
+        deduplication.takeSnapshot();
+        assertEquals(markDeletePositions, List.of(firstPosition));
+        assertEquals(markDeleteProperties, List.of(Map.of("p1", 0L)));
+
+        Topic.PublishContext context1 = mock(Topic.PublishContext.class);
+        doReturn("p1").when(context1).getProducerName();
+        doReturn(1L).when(context1).getSequenceId();
+        doReturn(1L).when(context1).getHighestSequenceId();
+        deduplication.recordMessagePersisted(context1, secondPosition);
+        doReturn(secondPosition).when(managedLedger).getLastConfirmedEntry();
+
+        // A write still in flight can have an entry behind the last confirmed entry without its sequence id recorded.
+        pendingNonMarkerWrites.set(1);
+        assertFalse(deduplication.takeSnapshotForCursorAdvance().get(3, TimeUnit.SECONDS));
+        assertEquals(markDeletePositions, List.of(firstPosition));
+
+        pendingNonMarkerWrites.set(0);
+        final var advanceFuture = deduplication.takeSnapshotForCursorAdvance();
+        assertFalse(advanceFuture.isDone());
+        // The first snapshot must finish first, and its position is stale, so another snapshot is needed.
+        markDeleteCallbacks.get(0).markDeleteComplete(null);
+        assertEquals(markDeletePositions, List.of(firstPosition, secondPosition));
+        assertFalse(advanceFuture.isDone());
+        markDeleteCallbacks.get(1).markDeleteComplete(null);
+        assertTrue(advanceFuture.get(3, TimeUnit.SECONDS));
+        assertEquals(markDeleteProperties, List.of(Map.of("p1", 0L), Map.of("p1", 1L)));
     }
 
     @Test
