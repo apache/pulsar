@@ -32,6 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -993,6 +994,7 @@ public class PersistentSubscriptionTest {
                 .withThrowableOfType(ExecutionException.class)
                 .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
         verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+        verify(testDispatcher).cursorResetFinished();
 
         // The subscription is not fenced after the failure: a later reset with a successful
         // disconnect proceeds to the cursor reset.
@@ -1001,6 +1003,62 @@ public class PersistentSubscriptionTest {
         Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(1));
         resetCallbacks.get(0).resetComplete(null);
         assertThat(retryFuture).succeedsWithin(5, TimeUnit.SECONDS);
+        verify(testDispatcher, times(2)).cursorResetFinished();
+    }
+
+    @Test
+    public void testCursorResetFinishesAfterCursorResetSuccessAndFailure() throws Exception {
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        List<Consumer> consumers = new ArrayList<>();
+        doReturn(consumers).when(testDispatcher).getConsumers();
+        doAnswer(invocation -> !consumers.isEmpty()).when(testDispatcher).isConsumerConnected();
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).close();
+        doAnswer(invocation -> {
+            consumers.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(null);
+        }).when(testDispatcher).addConsumer(any());
+        doAnswer(invocation -> {
+            consumers.remove(invocation.getArgument(0));
+            return null;
+        }).when(testDispatcher).removeConsumer(any());
+        doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).disconnectActiveConsumers(true);
+
+        boolean transactionCoordinatorEnabled = pulsarTestContext.getConfig().isTransactionCoordinatorEnabled();
+        try {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+            persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+                @Override
+                protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                    return testDispatcher;
+                }
+            };
+        } finally {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(transactionCoordinatorEnabled);
+        }
+
+        Consumer firstConsumer = mock(Consumer.class);
+        doReturn(CommandSubscribe.SubType.Exclusive).when(firstConsumer).subType();
+        doReturn(new ConsumerStatsImpl()).when(firstConsumer).getStats();
+        assertThat(persistentSubscription.addConsumer(firstConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+
+        List<AsyncCallbacks.ResetCursorCallback> resetCallbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            resetCallbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> failedReset = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(1));
+        resetCallbacks.get(0).resetFailed(new ManagedLedgerException("reset failed"), null);
+        assertThat(failedReset).failsWithin(5, TimeUnit.SECONDS);
+        verify(testDispatcher).cursorResetFinished();
+
+        CompletableFuture<Void> successfulReset = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(2));
+        resetCallbacks.get(1).resetComplete(null);
+        assertThat(successfulReset).succeedsWithin(5, TimeUnit.SECONDS);
+        verify(testDispatcher, times(2)).cursorResetFinished();
     }
 
     @Test

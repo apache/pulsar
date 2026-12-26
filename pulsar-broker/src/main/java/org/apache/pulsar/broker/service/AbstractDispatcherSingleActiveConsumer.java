@@ -517,6 +517,14 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
         closeFuture = null;
     }
 
+    @Override
+    public synchronized void cursorResetFinished() {
+        if (closeFuture == null && !consumers.isEmpty()
+                && (activeConsumer == null || !consumers.contains(activeConsumer))) {
+            pickAndScheduleActiveConsumer();
+        }
+    }
+
     public void reset() {
         resetCloseFuture();
         // close() has closed the rate limiter. Restore it before the dispatcher accepts consumers again.
