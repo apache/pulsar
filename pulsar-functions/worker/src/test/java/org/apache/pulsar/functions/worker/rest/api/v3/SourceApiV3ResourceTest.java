@@ -52,6 +52,7 @@ import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.SinkSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.SourceConfigUtils;
 import org.apache.pulsar.functions.utils.io.ConnectorUtils;
@@ -59,8 +60,10 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SourcesImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -931,6 +934,96 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
 
         updateDefaultSource();
+    }
+
+    @DataProvider
+    public Object[][] sourceEncodingSwitchCases() {
+        return new Object[][] {
+                {false, null, "STRING"},
+                {true, outputSerdeClassName, null}
+        };
+    }
+
+    @Test(dataProvider = "sourceEncodingSwitchCases")
+    public void testUpdateSourceSwitchBetweenSerdeAndSchema(boolean startWithSchema,
+                                                            String expectedSerde,
+                                                            String expectedSchema) throws Exception {
+        mockFunctionCommon(TENANT, NAMESPACE, source);
+        mockedFunctionMetaData.getPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        SinkSpec existingSink = mockedFunctionMetaData.getFunctionDetails().getSink();
+        if (startWithSchema) {
+            existingSink.clearSerDeClassName().setSchemaType("STRING");
+        }
+        existingSink.setProducerSpec().setMaxPendingMessages(42);
+        byte[] originalMetadata = mockedFunctionMetaData.toByteArray();
+
+        SourceConfig switchRequest = new SourceConfig();
+        if (expectedSchema != null) {
+            switchRequest.setSchemaType(expectedSchema);
+        } else {
+            switchRequest.setSerdeClassName(expectedSerde);
+        }
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, switchRequest, null, null);
+
+        ArgumentCaptor<FunctionMetaData> submitted = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(submitted.capture(), eq(false));
+        FunctionMetaData stored = new FunctionMetaData();
+        stored.parseFrom(submitted.getValue().toByteArray());
+        SourceConfig storedConfig = SourceConfigUtils.convertFromDetails(stored.getFunctionDetails());
+        assertEquals(storedConfig.getSerdeClassName(), expectedSerde);
+        assertEquals(storedConfig.getSchemaType(), expectedSchema);
+        assertEquals(storedConfig.getTopicName(), outputTopic);
+        assertEquals(stored.getFunctionDetails().getSink().getProducerSpec().getMaxPendingMessages(), 42);
+        assertEquals(mockedFunctionMetaData.toByteArray(), originalMetadata);
+
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(stored);
+        SourceConfig parallelismUpdate = new SourceConfig();
+        parallelismUpdate.setParallelism(PARALLELISM + 1);
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, parallelismUpdate, null, null);
+
+        Mockito.verify(mockedManager, times(2)).updateFunctionOnLeader(submitted.capture(), eq(false));
+        FunctionMetaData updated = new FunctionMetaData();
+        updated.parseFrom(submitted.getValue().toByteArray());
+        assertEquals(updated.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+        SourceConfig updatedConfig = SourceConfigUtils.convertFromDetails(updated.getFunctionDetails());
+        assertEquals(updatedConfig.getSerdeClassName(), expectedSerde);
+        assertEquals(updatedConfig.getSchemaType(), expectedSchema);
+    }
+
+    @Test
+    public void testUpdateSourcePreservesEncodingOnUnrelatedUpdate() throws Exception {
+        mockFunctionCommon(TENANT, NAMESPACE, source);
+        mockedFunctionMetaData.getPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+
+        SourceConfig update = new SourceConfig();
+        update.setParallelism(PARALLELISM + 1);
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> submitted = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(submitted.capture(), eq(false));
+        FunctionMetaData stored = new FunctionMetaData();
+        stored.parseFrom(submitted.getValue().toByteArray());
+        SourceConfig storedConfig = SourceConfigUtils.convertFromDetails(stored.getFunctionDetails());
+        assertEquals(storedConfig.getSerdeClassName(), outputSerdeClassName);
+        assertEquals(storedConfig.getSchemaType(), null);
+        assertEquals(stored.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+    }
+
+    @Test
+    public void testUpdateSourceRejectsBothSerdeAndSchema() throws Exception {
+        mockFunctionCommon(TENANT, NAMESPACE, source);
+        mockedFunctionMetaData.getPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+
+        SourceConfig update = new SourceConfig();
+        update.setSerdeClassName(outputSerdeClassName);
+        update.setSchemaType("STRING");
+        try {
+            resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+            fail("Update with both serdeClassName and schemaType should fail");
+        } catch (RestException e) {
+            assertEquals(e.getResponse().getStatusInfo(), Response.Status.BAD_REQUEST);
+            assertTrue(e.getMessage().contains("Only one of serdeClassName or schemaType should be set"));
+        }
     }
 
     @Test
