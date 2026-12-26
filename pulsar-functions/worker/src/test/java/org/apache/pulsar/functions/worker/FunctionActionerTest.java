@@ -120,6 +120,39 @@ public class FunctionActionerTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void testStartFunctionClearsPreviousStartupException() throws Exception {
+        WorkerConfig workerConfig = new WorkerConfig();
+        workerConfig.setWorkerId("worker-1");
+        RuntimeFactory factory = mock(RuntimeFactory.class);
+        doReturn(true).when(factory).externallyManaged();
+        Runtime runtime = mock(Runtime.class);
+        doReturn(runtime).when(factory).createContainer(any(), any(), any(), any(), any(), any());
+
+        @SuppressWarnings("resource")
+        FunctionActioner actioner = new FunctionActioner(workerConfig, factory, mock(Namespace.class),
+                mock(ConnectorsManager.class), mock(FunctionsManager.class), mock(PulsarAdmin.class),
+                mock(PackageUrlValidator.class));
+
+        FunctionMetaData function = new FunctionMetaData();
+        function.setFunctionDetails().setTenant("test-tenant")
+                .setNamespace("test-namespace").setName("func-1");
+        function.setPackageLocation().setPackagePath("function://public/default/func-1@latest");
+        function.setTransformFunctionPackageLocation().setPackagePath("");
+        Instance instance = new Instance();
+        instance.setFunctionMetaData().copyFrom(function);
+        instance.setInstanceId(0);
+        FunctionRuntimeInfo functionRuntimeInfo = new FunctionRuntimeInfo()
+                .setFunctionInstance(instance)
+                .setStartupException(new RuntimeException("previous failure"));
+
+        actioner.startFunction(functionRuntimeInfo);
+
+        assertNull(functionRuntimeInfo.getStartupException());
+        verify(runtime).start();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void testStartFunctionWithPkgUrl() throws Exception {
 
         WorkerConfig workerConfig = new WorkerConfig();
