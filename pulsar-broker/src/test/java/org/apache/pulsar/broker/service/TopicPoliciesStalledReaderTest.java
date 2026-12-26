@@ -202,7 +202,7 @@ public class TopicPoliciesStalledReaderTest extends MockedPulsarServiceBaseTest 
     }
 
     @Test(timeOut = 90_000)
-    public void testTopicDeletionDoesNotLeaveTopicFencedWhenReaderStalls() throws Exception {
+    public void testTopicDeletionCanBeRepeatedWhenReaderStalls() throws Exception {
         final TopicName topicName = newTopic();
         final String topic = topicName.toString();
         // Deleting a topic deletes its policies with an event of its own, and only a topic that has policies gets
@@ -218,17 +218,21 @@ public class TopicPoliciesStalledReaderTest extends MockedPulsarServiceBaseTest 
         assertStallReported(admin.topics().deleteAsync(topic, true), "the topic deletion",
                 PulsarAdminException.class);
 
-        // A fenced topic rejects producers with TopicFencedException ("Topic is temporarily unavailable").
-        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
-                .sendTimeout(10, TimeUnit.SECONDS).create()) {
-            producer.send("after the failed deletion".getBytes(StandardCharsets.UTF_8));
-        }
-
-        // The failed attempt also replaced the stalled reader, so deleting again goes through.
+        // The topic's policies are deleted after its managed ledger, so the failed deletion can't put the topic back
+        // into service. It replaced the stalled reader, so deleting again goes through and finishes the deletion.
         admin.topics().delete(topic, true);
         assertThat(admin.topics().getList(NAMESPACE))
                 .describedAs("the topic must be gone after the second deletion")
                 .doesNotContain(topic);
+        assertThat(TopicPolicyTestUtils.getLocalTopicPolicies(service, topicName))
+                .describedAs("the policies of the topic must be gone after the second deletion")
+                .isNull();
+
+        // A fenced topic rejects producers with TopicFencedException ("Topic is temporarily unavailable").
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .sendTimeout(10, TimeUnit.SECONDS).create()) {
+            producer.send("after the repeated deletion".getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     @Test(timeOut = 60_000)

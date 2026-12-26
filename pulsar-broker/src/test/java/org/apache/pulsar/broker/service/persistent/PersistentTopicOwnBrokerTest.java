@@ -173,7 +173,6 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void testDeleteTopicFail() throws Exception {
         final String fullyTopicName = "persistent://prop/ns-abc/" + "tp_"
                 + UUID.randomUUID().toString().replaceAll("-", "");
@@ -192,16 +191,9 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
         // Make a failed delete operation.
         AtomicBoolean makeDeletedFailed = new AtomicBoolean(true);
         PersistentTopic persistentTopic = (PersistentTopic) brokerService.getTopic(fullyTopicName, false).get().get();
-        doAnswer(invocation -> {
-            CompletableFuture future = (CompletableFuture) invocation.getArguments()[1];
-            if (makeDeletedFailed.get()) {
-                future.completeExceptionally(new RuntimeException("mock ex for test"));
-            } else {
-                future.complete(null);
-            }
-            return null;
-        }).when(brokerService)
-                .deleteTopicAuthenticationWithRetry(any(String.class), any(CompletableFuture.class), anyInt());
+        doAnswer(invocation -> makeDeletedFailed.get()
+                ? CompletableFuture.failedFuture(new RuntimeException("mock ex for test"))
+                : invocation.callRealMethod()).when(brokerService).checkPoliciesNotReadOnlyAsync();
         try {
             persistentTopic.delete().get();
         } catch (Exception e) {
