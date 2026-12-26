@@ -18,7 +18,10 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
@@ -46,6 +49,8 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     private final TenantResources tenantResources;
     private final ResourceGroupConfigListener rgConfigListener;
     private final Runnable cancelListener;
+    private final ConcurrentHashMap<NamespaceName, CompletableFuture<Void>> pendingNamespaceUpdates =
+            new ConcurrentHashMap<>();
 
     public ResourceGroupNamespaceConfigListener(ResourceGroupService rgService, PulsarService pulsarService,
             ResourceGroupConfigListener rgConfigListener) {
@@ -66,15 +71,43 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
         cancelListener.run();
     }
 
-    private void updateNamespaceResourceGroup(NamespaceName nsName) {
-        namespaceResources.getPoliciesAsync(nsName).whenCompleteAsync((optionalPolicies, ex) -> {
+    private void enqueueNamespaceUpdate(NamespaceName nsName, Supplier<CompletableFuture<Void>> update) {
+        CompletableFuture<Void> next = pendingNamespaceUpdates.compute(nsName, (ns, previous) -> {
+            CompletableFuture<Void> start = previous == null ? CompletableFuture.completedFuture(null)
+                    : previous.handle((__, ex) -> null);
+            return start.thenCompose(__ -> update.get());
+        });
+        next.whenComplete((__, ex) -> {
             if (ex != null) {
-                log.error().attr("namespace", nsName).exception(ex).log("Exception when getting namespace");
-                return;
+                log.error()
+                        .attr("namespace", nsName)
+                        .exception(ex)
+                        .log("Exception when updating namespace resource group");
             }
-            Policies policy = optionalPolicies.get();
-            reconcileNamespaceResourceGroup(nsName, policy);
-        }, pulsarService.getExecutor());
+            pendingNamespaceUpdates.remove(nsName, next);
+        });
+    }
+
+    private void updateNamespaceResourceGroup(NamespaceName nsName) {
+        enqueueNamespaceUpdate(nsName, () -> namespaceResources.getPoliciesAsync(nsName)
+                .thenAcceptAsync(optionalPolicies -> {
+                    Policies policy = optionalPolicies.get();
+                    reconcileNamespaceResourceGroup(nsName, policy);
+                }, pulsarService.getExecutor()));
+    }
+
+    private void unregisterNamespaceResourceGroup(NamespaceName nsName) {
+        enqueueNamespaceUpdate(nsName, () -> {
+            ResourceGroup rg = rgService.getNamespaceResourceGroup(nsName);
+            if (rg != null) {
+                try {
+                    rgService.unRegisterNameSpace(rg.resourceGroupName, nsName);
+                } catch (PulsarAdminException e) {
+                    log.error().exception(e).log("Failed to unregister namespace");
+                }
+            }
+            return CompletableFuture.completedFuture(null);
+        });
     }
 
     private void loadAllNamespaceResourceGroups() {
@@ -181,15 +214,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                 }
                 case Deleted: {
                     NamespaceName nsName = NamespaceResources.namespaceFromPath(notifyPath);
-                    ResourceGroup rg = rgService
-                            .getNamespaceResourceGroup(nsName);
-                    if (rg != null) {
-                        try {
-                            rgService.unRegisterNameSpace(rg.resourceGroupName, nsName);
-                        } catch (PulsarAdminException e) {
-                            log.error().exception(e).log("Failed to unregister namespace");
-                        }
-                    }
+                    unregisterNamespaceResourceGroup(nsName);
                     break;
                 }
             default:
