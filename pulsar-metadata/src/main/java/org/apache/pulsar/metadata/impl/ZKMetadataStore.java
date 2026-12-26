@@ -81,6 +81,8 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
     public static final String ZK_SCHEME_IDENTIFIER = "zk:";
     // ephemeralOwner value for persistent nodes
     private static final long NOT_EPHEMERAL = 0L;
+    // Only PulsarZooKeeperClient, which is always used outside tests, provides the last zxid that it has seen
+    private static final long UNKNOWN_ZXID = -1L;
 
     private final Set<CompletableFuture<Optional<GetResult>>> publicationReads = ConcurrentHashMap.newKeySet();
     private final String zkConnectString;
@@ -249,6 +251,7 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
     }
 
     private void batchOperation(List<MetadataOp> ops, boolean splitFromRejectedBatch) {
+        long lastZxid = zkc instanceof PulsarZooKeeperClient client ? client.getLastZxid() : UNKNOWN_ZXID;
         try {
             zkc.multi(ops.stream().map(this::convertOp).collect(Collectors.toList()), (rc, path, ctx, results) -> {
                 if (results == null) {
@@ -292,7 +295,7 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
 
                         // Retry with the individual operations
                         scheduleDelayedTask(100, TimeUnit.MILLISECONDS,
-                            () -> ops.forEach(o -> batchOperation(Collections.singletonList(o))));
+                            () -> ops.forEach(o -> retryAfterConnectionLoss(o, lastZxid)));
                     } else if (code == Code.BADARGUMENTS && ops.size() > 1 && ops.stream().allMatch(
                             op -> op.getType() == MetadataOp.Type.GET
                                     || op.getType() == MetadataOp.Type.GET_CHILDREN)) {
@@ -332,6 +335,66 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
         } catch (Throwable t) {
             ops.forEach(o -> o.getFuture().completeExceptionally(new MetadataStoreException(t)));
         }
+    }
+
+    private void retryAfterConnectionLoss(MetadataOp op, long lastZxid) {
+        if (op.getType() == MetadataOp.Type.DELETE && op.asDelete().getOptExpectedVersion().isPresent()
+                && lastZxid != UNKNOWN_ZXID) {
+            retryDeleteOfSameNode(op.asDelete(), lastZxid);
+        } else {
+            batchOperation(Collections.singletonList(op));
+        }
+    }
+
+    /**
+     * Sends a delete with an expected version again after its reply was lost, but only if the node is still the one
+     * that the delete was sent for. ZooKeeper may have applied the delete already, and another session may have created
+     * the node again since then. The version doesn't tell the two nodes apart, because it starts at 0 for every new
+     * node.
+     *
+     * @param lastZxid the last zxid that the client had seen when it sent the delete. The caller knew the version of
+     *                 the node by then, so a node that was created later is a different one.
+     */
+    private void retryDeleteOfSameNode(OpDelete op, long lastZxid) {
+        String path = op.getPath();
+        // The check is a write for ZooKeeper, so the first delete is either applied before it or never. A read doesn't
+        // ensure this, not even after a sync, which the leader doesn't order after the writes that it is committing.
+        Op check = Op.check(path, op.getOptExpectedVersion().orElse(-1L).intValue());
+        try {
+            zkc.multi(List.of(check), (rc, path1, ctx, results) -> {
+                if (rc != Code.OK.intValue()) {
+                    handleFailedDeleteRetry(op, lastZxid, Code.get(rc));
+                    return;
+                }
+                zkc.exists(path, false, (rc2, path2, ctx2, stat) -> {
+                    if (rc2 != Code.OK.intValue()) {
+                        handleFailedDeleteRetry(op, lastZxid, Code.get(rc2));
+                    } else if (stat.getCzxid() > lastZxid) {
+                        log.info().attr("path", path)
+                                .log("Not retrying the delete of a node that was created again in the meantime");
+                        handleFailedDeleteRetry(op, lastZxid, Code.NONODE);
+                    } else {
+                        batchOperation(Collections.singletonList(op));
+                    }
+                }, null);
+            }, null);
+        } catch (Throwable t) {
+            op.getFuture().completeExceptionally(new MetadataStoreException(t));
+        }
+    }
+
+    private void handleFailedDeleteRetry(OpDelete op, long lastZxid, Code code) {
+        safeExecuteCallback(() -> {
+            if (code != Code.CONNECTIONLOSS) {
+                op.getFuture().completeExceptionally(getException(code, op.getPath()));
+                return;
+            }
+            try {
+                scheduleDelayedTask(100, TimeUnit.MILLISECONDS, () -> retryDeleteOfSameNode(op, lastZxid));
+            } catch (RejectedExecutionException closed) {
+                op.getFuture().completeExceptionally(new MetadataStoreException.AlreadyClosedException(closed));
+            }
+        }, op.getFuture());
     }
 
     /**

@@ -87,6 +87,8 @@ public class PulsarZooKeeperClient extends ZooKeeper implements Watcher, AutoClo
 
     // state for the zookeeper client
     private final AtomicReference<ZooKeeper> zk = new AtomicReference<ZooKeeper>();
+    // The last zxid that the handles before the current one have seen
+    private volatile long lastZxidOfReplacedHandles;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean reconnectScheduled = new AtomicBoolean(false);
     // Only accessed by the single-threaded connectExecutor.
@@ -212,6 +214,7 @@ public class PulsarZooKeeperClient extends ZooKeeper implements Watcher, AutoClo
                             // handle.
                             synchronized (reconnectLock) {
                                 if (!closed.get()) {
+                                    lastZxidOfReplacedHandles = getLastZxid();
                                     zk.set(newZk);
                                     // Publish the generation after the handle. A reader that observes the new
                                     // generation must also observe the corresponding handle.
@@ -506,11 +509,19 @@ public class PulsarZooKeeperClient extends ZooKeeper implements Watcher, AutoClo
 
     @SuppressWarnings("deprecation")
     protected ZooKeeper createZooKeeper(Watcher watcher) throws IOException, QuorumPeerConfig.ConfigException {
-        if (null != configPath) {
-            return new ZooKeeper(connectString, sessionTimeoutMs, watcher, allowReadOnlyMode,
-                    new ZKClientConfig(configPath));
+        return new ZooKeeperHandle(connectString, sessionTimeoutMs, watcher, allowReadOnlyMode,
+                null == configPath ? null : new ZKClientConfig(configPath));
+    }
+
+    private static class ZooKeeperHandle extends ZooKeeper {
+        ZooKeeperHandle(String connectString, int sessionTimeoutMs, Watcher watcher, boolean allowReadOnlyMode,
+                        ZKClientConfig config) throws IOException {
+            super(connectString, sessionTimeoutMs, watcher, allowReadOnlyMode, config);
         }
-        return new ZooKeeper(connectString, sessionTimeoutMs, watcher, allowReadOnlyMode);
+
+        long getLastZxid() {
+            return cnxn.getLastZxid();
+        }
     }
 
     @Override
@@ -750,6 +761,19 @@ public class PulsarZooKeeperClient extends ZooKeeper implements Watcher, AutoClo
 
     private long getInitialHandleSessionId() {
         return super.getSessionId();
+    }
+
+    /**
+     * Returns the last zxid that ZooKeeper has reported to this client. All data that the client has read or written
+     * so far is from this transaction or an earlier one. The value is kept when a new session replaces an expired one.
+     */
+    long getLastZxid() {
+        ZooKeeper zkHandle = zk.get();
+        if (null == zkHandle) {
+            return cnxn.getLastZxid();
+        }
+        long lastZxid = zkHandle instanceof ZooKeeperHandle handle ? handle.getLastZxid() : 0;
+        return Math.max(lastZxid, lastZxidOfReplacedHandles);
     }
 
     @Override
