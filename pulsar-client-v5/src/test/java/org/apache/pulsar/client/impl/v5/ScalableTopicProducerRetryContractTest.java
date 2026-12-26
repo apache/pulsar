@@ -300,6 +300,79 @@ public class ScalableTopicProducerRetryContractTest {
     }
 
     @Test
+    public void flushFlushesTheSegmentProducer() throws Exception {
+        try (var harness = new Harness(1000)) {
+            harness.acknowledgeOnFlush = true;
+            var send = harness.send(false);
+            harness.nextAttempt();
+            var flushing = harness.producer.flushAsync();
+            assertThat(harness.flushed.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(send).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(flushing).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @Test
+    public void flushFlushesEverySegmentProducer() throws Exception {
+        try (var harness = new Harness(1000)) {
+            harness.acknowledgeOnFlush = true;
+            harness.applyLayout(twoActiveSegmentsLayout(1));
+            var first = harness.send(keyForSegment(harness.current, 0));
+            var second = harness.send(keyForSegment(harness.current, 1));
+            var firstAttempt = harness.nextAttempt();
+            var secondAttempt = harness.nextAttempt();
+            assertThat(firstAttempt.segmentId()).isEqualTo(0);
+            assertThat(secondAttempt.segmentId()).isEqualTo(1);
+            var flushing = harness.producer.flushAsync();
+            assertThat(harness.flushed.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(first).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(second).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(flushing).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(harness.flushCounts).containsOnlyKeys(0L, 1L);
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @Test
+    public void flushFlushesAQueuedDispatchWhenItIsHandedOver() throws Exception {
+        try (var harness = new Harness(1000)) {
+            harness.acknowledgeOnFlush = true;
+            CompletableFuture<Producer<String>> creation = new CompletableFuture<>();
+            doReturn(creation).when(harness.v4).createSegmentProducerAsync(any(), any());
+            var send = harness.send(false);
+            assertThat(harness.producer.queuedDispatchCount()).isEqualTo(1);
+            var flushing = harness.producer.flushAsync();
+            assertThat(flushing).isNotDone();
+            creation.complete(harness.segmentProducer(0));
+            assertThat(harness.flushed.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(send).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(flushing).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @Test
+    public void flushStillFlushesASendRetriedAfterALayoutChange() throws Exception {
+        try (var harness = new Harness(1000)) {
+            var send = harness.send(false);
+            Attempt first = harness.nextAttempt();
+            var flushing = harness.producer.flushAsync();
+            assertThat(flushing).isNotDone();
+            assertThat(harness.flushCounts).containsKey(0L);
+            harness.acknowledgeOnFlush = true;
+            first.fail(new TopicTerminatedException("sealed"));
+            harness.applyLayout(1);
+            Attempt retried = harness.nextAttempt();
+            assertThat(retried.segmentId()).isEqualTo(1);
+            assertThat(harness.flushCounts).containsKey(1L);
+            assertThat(send).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(flushing).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @Test
     public void aFlushAlreadyWaitingForASynchronousSendSurvivesDroppedExternalCompletions() throws Exception {
         var completion = new DiscardingExecutor();
         try (var harness = new Harness(1000, completion)) {
@@ -835,6 +908,7 @@ public class ScalableTopicProducerRetryContractTest {
         final List<TestTimeout> timeouts = new CopyOnWriteArrayList<>();
         final MemoryLimitController memory = new MemoryLimitController(16 * 1024 * 1024);
         final CountDownLatch flushed = new CountDownLatch(1);
+        final Map<Long, AtomicInteger> flushCounts = new ConcurrentHashMap<>();
         final ExecutorService dispatch;
         final ExecutorService caller = Executors.newSingleThreadExecutor(new DefaultThreadFactory("sync-contract"));
         final ExecutorService completion;
@@ -955,6 +1029,7 @@ public class ScalableTopicProducerRetryContractTest {
                 return builder;
             });
             when(segment.flushAsync()).thenAnswer(__ -> {
+                flushCounts.computeIfAbsent(segmentId, id -> new AtomicInteger()).incrementAndGet();
                 if (acknowledgeOnFlush) {
                     attempts.stream().filter(a -> a.segmentId() == segmentId)
                             .forEach(a -> a.result().complete(MessageId.earliest));
@@ -1104,6 +1179,15 @@ public class ScalableTopicProducerRetryContractTest {
                 segment.addParentId(id - 1);
             }
         }
+        return ClientSegmentLayout.fromProto(dag, TOPIC);
+    }
+
+    private static ClientSegmentLayout twoActiveSegmentsLayout(int epoch) {
+        ScalableTopicDAG dag = new ScalableTopicDAG().setEpoch(epoch);
+        dag.addSegment().setSegmentId(0).setHashStart(0).setHashEnd(0x7fff)
+                .setState(SegmentState.ACTIVE).setCreatedAtEpoch(0);
+        dag.addSegment().setSegmentId(1).setHashStart(0x8000).setHashEnd(0xffff)
+                .setState(SegmentState.ACTIVE).setCreatedAtEpoch(0);
         return ClientSegmentLayout.fromProto(dag, TOPIC);
     }
 

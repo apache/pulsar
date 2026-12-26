@@ -20,6 +20,7 @@ package org.apache.pulsar.client.api.v5;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
@@ -96,6 +97,36 @@ public class V5ProducerBatchingTest extends V5ClientBaseTest {
                 .maxSize(MemorySize.ofMegabytes(1))
                 .build();
         produceAndVerify(tight, 50, "tight-delay");
+    }
+
+    @Test
+    public void testFlushPublishesPendingBatchImmediately() throws Exception {
+        String topic = newScalableTopic(1);
+        BatchingPolicy longDelay = BatchingPolicy.builder()
+                .enabled(true)
+                .maxPublishDelay(Duration.ofSeconds(10))
+                .build();
+
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .batchingPolicy(longDelay)
+                .create();
+        @Cleanup
+        QueueConsumer<String> consumer = v5Client.newQueueConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("flush-long-delay")
+                .subscribe();
+
+        CompletableFuture<MessageId> send = producer.async().newMessage()
+                .value("pending-batch").send();
+        producer.async().flush().get(5, TimeUnit.SECONDS);
+        assertTrue(send.isDone(), "flush must publish the pending batch");
+
+        Message<String> msg = consumer.receive(Duration.ofSeconds(5));
+        assertNotNull(msg, "expected the flushed message");
+        assertEquals(msg.value(), "pending-batch");
+        consumer.acknowledge(msg.id());
     }
 
     @Test
