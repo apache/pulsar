@@ -124,7 +124,7 @@ public class FunctionConfigUtils {
             functionConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serdeClassName)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()));
             });
         }
         if (functionConfig.getCustomSchemaInputs() != null) {
@@ -133,7 +133,7 @@ public class FunctionConfigUtils {
                     ConsumerConfig consumerConfig = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
                     ConsumerSpec cs = sourceSpec.putInputSpecs(topicName)
                             .setSchemaType(consumerConfig.getSchemaType())
-                            .setIsRegexPattern(false);
+                            .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()));
                     if (consumerConfig.getSchemaProperties() != null) {
                         consumerConfig.getSchemaProperties().forEach(cs::putSchemaProperties);
                     }
@@ -1185,8 +1185,7 @@ public class FunctionConfigUtils {
     }
 
     private static boolean preservesTopicsPattern(FunctionConfig config, String topicName) {
-        return topicName.equals(config.getTopicsPattern())
-                && config.getInputSpecs() != null && config.getInputSpecs().containsKey(topicName);
+        return topicName.equals(config.getTopicsPattern());
     }
 
     /**

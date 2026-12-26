@@ -135,14 +135,14 @@ public class SinkConfigUtils {
             sinkConfig.getTopicToSerdeClassName().forEach((topicName, serde) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serde == null ? "" : serde)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(sinkConfig.getTopicsPattern()));
             });
         }
         if (sinkConfig.getTopicToSchemaType() != null) {
             sinkConfig.getTopicToSchemaType().forEach((topicName, schemaType) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSchemaType(schemaType == null ? "" : schemaType)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(sinkConfig.getTopicsPattern()));
             });
         }
         if (sinkConfig.getInputSpecs() != null) {
@@ -675,7 +675,7 @@ public class SinkConfigUtils {
                 ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
                 spec.setSerdeClassName(serdeClassName);
                 spec.setSchemaType(null);
-                spec.setRegexPattern(preservesTopicsPattern(pattern, explicitSpecs, topicName));
+                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
                 newConfig.getInputSpecs().put(topicName, spec);
             });
         }
@@ -684,7 +684,7 @@ public class SinkConfigUtils {
                 ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
                 spec.setSchemaType(schemaType);
                 spec.setSerdeClassName(null);
-                spec.setRegexPattern(preservesTopicsPattern(pattern, explicitSpecs, topicName));
+                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
                 newConfig.getInputSpecs().put(topicName, spec);
             });
         }
@@ -771,9 +771,8 @@ public class SinkConfigUtils {
         return mergedConfig;
     }
 
-    private static boolean preservesTopicsPattern(String pattern, Map<String, ConsumerConfig> explicitSpecs,
-                                                  String topicName) {
-        return topicName.equals(pattern) && explicitSpecs.containsKey(topicName);
+    private static boolean preservesTopicsPattern(String pattern, String topicName) {
+        return topicName.equals(pattern);
     }
 
     private static ConsumerConfig literalInputSpec(ConsumerConfig spec, SinkConfig merged, String topic) {

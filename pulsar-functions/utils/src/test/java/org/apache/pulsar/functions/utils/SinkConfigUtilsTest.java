@@ -220,6 +220,9 @@ public class SinkConfigUtilsTest {
         assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
                 .isTrue();
         assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
+        config.setInputSpecs(null);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
     }
 
     @Test
@@ -237,6 +240,9 @@ public class SinkConfigUtilsTest {
         assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
                 .isTrue();
         assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
+        config.setInputSpecs(null);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
     }
 
     @Test
