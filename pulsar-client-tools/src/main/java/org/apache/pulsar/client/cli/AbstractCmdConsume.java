@@ -79,7 +79,9 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
     @CustomLog
     public static class ConsumerSocket {
         private static final String X_PULSAR_MESSAGE_ID = "messageId";
+        private static final long CLOSE_POLL_INTERVAL_MILLIS = 100;
         private final CountDownLatch closeLatch;
+        private volatile boolean closed;
         private Session session;
         private CompletableFuture<Void> connected;
         final BlockingQueue<String> incomingMessages;
@@ -95,9 +97,10 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
         }
 
         @OnWebSocketClose
-        public void onClose(int statusCode, String reason) {
+        public synchronized void onClose(int statusCode, String reason) {
             log.info().attr("statusCode", statusCode).attr("reason", reason)
                     .log("Connection closed");
+            this.closed = true;
             this.session = null;
             this.closeLatch.countDown();
         }
@@ -121,7 +124,24 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
         }
 
         public String receive(long timeout, TimeUnit unit) throws Exception {
-            return incomingMessages.poll(timeout, unit);
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            while (!closed) {
+                long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    return null;
+                }
+                String msg = incomingMessages.poll(
+                        Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(CLOSE_POLL_INTERVAL_MILLIS)),
+                        TimeUnit.NANOSECONDS);
+                if (msg != null) {
+                    return msg;
+                }
+            }
+            return incomingMessages.poll();
+        }
+
+        public boolean isClosed() {
+            return closed;
         }
 
         public Session getSession() {
