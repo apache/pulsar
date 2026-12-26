@@ -1318,8 +1318,12 @@ public class ManagedCursorImpl implements ManagedCursor {
                                  Map<String, String> cursorProperties,
                                  LedgerHandle recoveredFromCursorLedger) {
         // if the position was at a ledger that didn't exist (since it will be deleted if it was previously empty),
-        // we need to move to the next existing ledger
-        if (position.getEntryId() == -1L && !ledger.ledgerExists(position.getLedgerId())) {
+        // we need to move to the next existing ledger. The source of a shadow managed ledger can also delete ledgers
+        // that the cursor has not consumed. Like the cursors of a loaded shadow, move past them, so that
+        // acknowledgments of their entries don't count for the backlog. Other cursors keep their position: the broker
+        // reads a compacted topic from the start again for a subscription whose position has the entry ID -1.
+        if ((position.getEntryId() == -1L || !ledger.ownsLedgerData())
+                && !ledger.ledgerExists(position.getLedgerId())) {
             Long nextExistingLedger = ledger.getNextValidLedger(position.getLedgerId());
             if (nextExistingLedger == null) {
                 log.info().attr("position", position).log("Couldn't find next valid ledger for recovery");

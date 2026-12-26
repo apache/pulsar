@@ -51,6 +51,8 @@ import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -59,6 +61,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
@@ -854,5 +857,49 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             assertEquals(ledgerIds(shadow), ledgerIds(source));
             assertEquals(shadow.currentLedger.getId(), source.currentLedger.getId());
         });
+    }
+
+    @DataProvider(name = "shadowLoaded")
+    public Object[][] shadowLoaded() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "shadowLoaded")
+    public void testReopenedShadowSkipsLedgersDeletedBySource(boolean shadowLoaded) throws Exception {
+        String suffix = shadowLoaded ? "_loaded" : "_unloaded";
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_deleted" + suffix);
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_deleted" + suffix, source.getName());
+        shadow.openCursor("unread", InitialPosition.Earliest);
+        // This cursor has acknowledged an entry in each of the ledgers that the source deletes
+        long firstLedgerId = source.ledgers.firstKey();
+        ManagedCursor partlyAcked = shadow.openCursor("partly_acked", InitialPosition.Earliest);
+        partlyAcked.markDelete(PositionFactory.create(firstLedgerId, 0));
+        partlyAcked.delete(PositionFactory.create(source.ledgers.higherKey(firstLedgerId), 0));
+        if (!shadowLoaded) {
+            shadow.close();
+        }
+
+        // The source deletes its closed ledgers and keeps the current one, which has one entry
+        source.asyncTruncate().get(5, TimeUnit.SECONDS);
+        assertEquals(source.ledgers.size(), 1);
+        if (shadowLoaded) {
+            Awaitility.await().untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIds(source)));
+            shadow.close();
+        }
+
+        ShadowManagedLedgerImpl reopened = openShadowManagedLedger(shadow.getName(), source.getName());
+        assertEquals(ledgerIds(reopened), ledgerIds(source));
+        assertEquals(reopened.getNumberOfEntries(), 1);
+        for (String cursorName : List.of("unread", "partly_acked", "new")) {
+            ManagedCursor cursor = reopened.openCursor(cursorName, InitialPosition.Earliest);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            // A consumer can still acknowledge a deleted entry that it received before the shadow was reopened
+            cursor.delete(PositionFactory.create(firstLedgerId, 1));
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            List<Entry> entries = cursor.readEntries(10);
+            List<Position> positions = entries.stream().map(Entry::getPosition).toList();
+            entries.forEach(Entry::release);
+            assertEquals(positions, List.of(source.getLastConfirmedEntry()), cursorName);
+        }
     }
 }
