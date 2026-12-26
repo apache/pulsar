@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotSame;
@@ -32,6 +34,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.testng.annotations.Test;
 
@@ -125,5 +128,42 @@ public class BuildersTest {
         } finally {
             client.close();
         }
+    }
+
+    @Test
+    public void testLoadConfRejectsAutoUpdatePartitionsIntervalBelowOneSecond() {
+        ProducerBuilderImpl<byte[]> producerBuilder = new ProducerBuilderImpl<>(null, Schema.BYTES);
+        ConsumerBuilderImpl<byte[]> consumerBuilder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        ReaderBuilderImpl<byte[]> readerBuilder = new ReaderBuilderImpl<>(null, Schema.BYTES);
+
+        for (int interval : new int[]{0, -1}) {
+            Map<String, Object> config = Map.of("autoUpdatePartitionsIntervalSeconds", interval);
+            assertThatThrownBy(() -> producerBuilder.loadConf(config), "producer, interval %s", interval)
+                    .rootCause().isInstanceOf(IllegalArgumentException.class).hasMessageContaining("interval");
+            assertThatThrownBy(() -> consumerBuilder.loadConf(config), "consumer, interval %s", interval)
+                    .rootCause().isInstanceOf(IllegalArgumentException.class).hasMessageContaining("interval");
+            assertThatThrownBy(() -> readerBuilder.loadConf(config), "reader, interval %s", interval)
+                    .rootCause().isInstanceOf(IllegalArgumentException.class).hasMessageContaining("interval");
+        }
+
+        Map<String, Object> config = Map.of("autoUpdatePartitionsIntervalSeconds", 1);
+        producerBuilder.loadConf(config);
+        consumerBuilder.loadConf(config);
+        readerBuilder.loadConf(config);
+        assertThat(producerBuilder.getConf().getAutoUpdatePartitionsIntervalSeconds()).isEqualTo(1);
+        assertThat(consumerBuilder.getConf().getAutoUpdatePartitionsIntervalSeconds()).isEqualTo(1);
+        assertThat(readerBuilder.getConf().getAutoUpdatePartitionsIntervalSeconds()).isEqualTo(1);
+    }
+
+    @Test
+    public void testAutoUpdatePartitionsIntervalIsCheckedInSeconds() {
+        ProducerBuilderImpl<byte[]> producerBuilder = new ProducerBuilderImpl<>(null, Schema.BYTES);
+        ConsumerBuilderImpl<byte[]> consumerBuilder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+
+        // 999 ms would be stored as 0 seconds
+        assertThatThrownBy(() -> producerBuilder.autoUpdatePartitionsInterval(999, TimeUnit.MILLISECONDS))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> consumerBuilder.autoUpdatePartitionsInterval(999, TimeUnit.MILLISECONDS))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

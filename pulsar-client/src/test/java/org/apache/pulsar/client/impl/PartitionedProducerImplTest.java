@@ -64,6 +64,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.assertj.core.util.Sets;
+import org.awaitility.Awaitility;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -360,19 +361,17 @@ public class PartitionedProducerImplTest {
         ProducerConfigurationData producerConfData = new ProducerConfigurationData();
         producerConfData.setMessageRoutingMode(MessageRoutingMode.CustomPartition);
         producerConfData.setCustomMessageRouter(new CustomMessageRouter());
-        producerConfData.setAutoUpdatePartitionsIntervalSeconds(1, TimeUnit.MILLISECONDS);
+        producerConfData.setAutoUpdatePartitionsIntervalSeconds(1, TimeUnit.SECONDS);
 
         PartitionedProducerImpl<?> impl = new PartitionedProducerImpl<>(
                 clientImpl, topicName, producerConfData, 1, null, null, null);
 
         impl.setState(HandlerState.State.Ready);
-        Thread.sleep(1000);
-        CompletableFuture<?> future = impl.getPartitionsAutoUpdateFuture();
 
         // When null is returned in method thenCompose we will encounter an NPE exception.
         // Because the returned value will be applied to the next stage.
         // We use future instead of null as the return value.
-        assertNotNull(future);
+        Awaitility.await().untilAsserted(() -> assertNotNull(impl.getPartitionsAutoUpdateFuture()));
     }
 
     /**
