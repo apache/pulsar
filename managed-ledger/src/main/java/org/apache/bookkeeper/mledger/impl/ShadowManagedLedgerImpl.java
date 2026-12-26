@@ -302,9 +302,12 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     synchronized void countAddedEntry(Position position, int size) {
         LedgerInfo info = ledgers.get(position.getLedgerId());
         if (info != null && position.getEntryId() >= info.getEntries()) {
+            // A close time set when the ledger was opened doesn't cover this entry, and message expiry and searches by
+            // time would take the entry to be older than it. Like any open ledger, this one gets no close time.
             putLedgerInfo(new LedgerInfo().copyFrom(info)
                     .setEntries(position.getEntryId() + 1)
-                    .setSize(info.getSize() + size));
+                    .setSize(info.getSize() + size)
+                    .setTimestamp(0));
         }
     }
 

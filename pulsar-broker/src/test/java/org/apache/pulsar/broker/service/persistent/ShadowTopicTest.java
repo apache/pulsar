@@ -592,6 +592,35 @@ public class ShadowTopicTest extends BrokerTestBase {
         Assert.assertEquals(msg.getValue(), content);
     }
 
+    @Test(timeOut = 60000)
+    public void testMessageExpiryKeepsNewMessagesOfShadowTopic() throws Exception {
+        String sourceTopic = newTopicName();
+        String shadowTopic = sourceTopic + "-shadow";
+        admin.topics().createNonPartitionedTopic(sourceTopic);
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(sourceTopic).create();
+        producer.send(new byte[1]);
+        // The shadow topic opens the ledger of the source that already has the first message
+        admin.topics().createShadowTopic(shadowTopic, sourceTopic);
+        admin.topics().createSubscription(shadowTopic, "sub", MessageId.earliest);
+        admin.topics().setShadowTopics(sourceTopic, Lists.newArrayList(shadowTopic));
+        awaitUntilShadowReplicatorReady(sourceTopic, shadowTopic);
+
+        int ttlSeconds = 5;
+        Thread.sleep(TimeUnit.SECONDS.toMillis(ttlSeconds + 1));
+        producer.send(new byte[1]);
+        PersistentTopic topic =
+                (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(shadowTopic).get().orElseThrow();
+        PersistentSubscription subscription = topic.getSubscription("sub");
+        Awaitility.await().untilAsserted(() ->
+                assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(2));
+
+        admin.topics().expireMessages(shadowTopic, "sub", ttlSeconds);
+
+        // Only the first message is older than the TTL
+        Awaitility.await().untilAsserted(() ->
+                assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(1));
+    }
+
     @Test
     public void testShadowTopicConsumingWithStringSchema() throws Exception {
         String sourceTopic = newTopicName();
