@@ -30,6 +30,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongConsumer;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.FindEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -63,6 +64,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
     private final PersistentSubscription subscription;
     private final PersistentMessageFinder finder;
     private final Clock clock;
+    private final LongConsumer messagesExpiredListener;
 
     private static final int FALSE = 0;
     private static final int TRUE = 1;
@@ -74,11 +76,18 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
 
     public PersistentMessageExpiryMonitor(PersistentTopic topic, String subscriptionName, ManagedCursor cursor,
                                           @Nullable PersistentSubscription subscription) {
+        this(topic, subscriptionName, cursor, subscription, ignored -> { });
+    }
+
+    public PersistentMessageExpiryMonitor(PersistentTopic topic, String subscriptionName, ManagedCursor cursor,
+                                          @Nullable PersistentSubscription subscription,
+                                          LongConsumer messagesExpiredListener) {
         this.topic = topic;
         this.topicName = topic.getName();
         this.cursor = cursor;
         this.subName = subscriptionName;
         this.subscription = subscription;
+        this.messagesExpiredListener = Objects.requireNonNull(messagesExpiredListener);
         this.msgExpired = new Rate();
         this.totalMsgExpired = new LongAdder();
         this.log = LOG.with()
@@ -234,6 +243,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             long numMessagesExpired = (long) ctx - cursor.getNumberOfEntriesInBacklog(false);
             msgExpired.recordMultipleEvents(numMessagesExpired, 0 /* no value stats */);
             totalMsgExpired.add(numMessagesExpired);
+            messagesExpiredListener.accept(numMessagesExpired);
             notifyMarkDeletePositionMoveForward();
             expirationCheckInProgress = FALSE;
             log.debug()

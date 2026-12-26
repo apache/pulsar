@@ -209,7 +209,7 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                 }
 
                 if (msg.isExpired(messageTTLInSeconds)) {
-                    msgExpired.recordEvent(0 /* no value stat */);
+                    recordExpiredMessage();
                     log.debug()
                             .attr("position", entry.getPosition())
                             .attr("replicateTo", msg.getReplicateTo())

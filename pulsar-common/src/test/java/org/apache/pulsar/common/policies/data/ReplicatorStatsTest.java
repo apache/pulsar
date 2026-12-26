@@ -66,6 +66,25 @@ public class ReplicatorStatsTest {
     }
 
     @Test
+    public void testReplicatorMsgExpiredCountAcrossPartitions() throws Exception {
+        var partition = new TopicStatsImpl();
+        var replicator = new ReplicatorStatsImpl();
+        replicator.incrementMsgExpiredCount();
+        replicator.addMsgExpiredCount(2);
+        assertThat(replicator.getMsgExpiredCount()).isEqualTo(3);
+        partition.replication.put("remote", replicator);
+
+        var mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        var remote = mapper.readValue(mapper.writeValueAsBytes(partition), TopicStats.class);
+        assertThat(remote.getReplication().get("remote").getMsgExpiredCount()).isEqualTo(3);
+
+        var aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partition);
+        aggregate.add(remote);
+        assertThat(aggregate.getReplication().get("remote").getMsgExpiredCount()).isEqualTo(6);
+    }
+
+    @Test
     public void testNonPersistentReplicatorDropsAcrossPartitions() throws Exception {
         var partition = new NonPersistentTopicStatsImpl();
         var replicator = new NonPersistentReplicatorStatsImpl();
