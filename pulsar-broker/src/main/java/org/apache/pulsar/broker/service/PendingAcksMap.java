@@ -262,6 +262,10 @@ public class PendingAcksMap {
             } else {
                 processPendingAcks(processor);
             }
+            if (mutableTraversals > 1) {
+                // An outer traversal may still hold a ledger map after this clear has reported its entries.
+                pendingAcks.values().forEach(PendingAcksLedgerMap::clear);
+            }
             pendingAcks.clear();
             size = 0;
         } finally {
@@ -480,6 +484,13 @@ public class PendingAcksMap {
                 Long2ObjectMap.Entry<PendingAcksLedgerMap> entry = ledgerMapIterator.next();
                 long ledgerId = entry.getLongKey();
                 PendingAcksLedgerMap ledgerMap = entry.getValue();
+                if (acquiredWriteLock && ledgerMap.isEmpty()) {
+                    // A nested clear can also detach the iterator's prefetched ledger.
+                    ledgerMap = pendingAcks.get(ledgerId);
+                    if (ledgerMap == null) {
+                        continue;
+                    }
+                }
                 long maxEntryId = ledgerId == markDeleteLedgerId ? markDeleteEntryId : Long.MAX_VALUE;
                 if (!acquiredWriteLock) {
                     if (ledgerMap.hasEntriesUpTo(maxEntryId) || ledgerMap.isEmpty()) {
@@ -497,19 +508,27 @@ public class PendingAcksMap {
                         pendingAcksRemoveHandler.startBatch();
                         batchStarted = true;
                     }
+                    long packedValue = ledgerMap.get(entryId);
                     if (removedEntryCallback != null) {
-                        long packedValue = ledgerMap.get(entryId);
+                        int beforeCallback = ledgerMap.modificationCount();
                         removedEntryCallback.accept(ledgerId, entryId, PendingAckValues.remainingUnacked(packedValue),
                                 PendingAckValues.stickyKeyHash(packedValue));
-                    }
-                    if (pendingAcksRemoveHandler != null) {
-                        // A reentrant remove has already notified the handler. Check the live value after
-                        // the callback, but keep the entry in place until the handler succeeds.
-                        long currentValue = ledgerMap.get(entryId);
-                        if (!PendingAckValues.isNotFound(currentValue)) {
-                            pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId,
-                                    PendingAckValues.stickyKeyHash(currentValue), closed);
+                        if (beforeCallback != ledgerMap.modificationCount()) {
+                            // An emptied ledger may have been replaced. The old entry was already reported.
+                            if (ledgerMap.isEmpty()) {
+                                PendingAcksLedgerMap replacement = pendingAcks.get(ledgerId);
+                                if (replacement != null && replacement != ledgerMap) {
+                                    ledgerMap = replacement;
+                                    entryId = ledgerMap.higherEntryId(entryId);
+                                    continue;
+                                }
+                            }
+                            packedValue = ledgerMap.get(entryId);
                         }
+                    }
+                    if (pendingAcksRemoveHandler != null && !PendingAckValues.isNotFound(packedValue)) {
+                        pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId,
+                                PendingAckValues.stickyKeyHash(packedValue), closed);
                     }
                     if (!PendingAckValues.isNotFound(ledgerMap.remove(entryId))) {
                         size--;
