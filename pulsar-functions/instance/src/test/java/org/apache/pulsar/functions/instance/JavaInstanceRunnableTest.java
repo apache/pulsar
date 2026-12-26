@@ -19,12 +19,16 @@
 package org.apache.pulsar.functions.instance;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.gson.Gson;
 import com.google.protobuf.Any;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -32,6 +36,7 @@ import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -43,11 +48,16 @@ import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.pulsar.client.api.ClientBuilder;
+import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SchemaSerializationException;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.nar.NarClassLoader;
 import org.apache.pulsar.common.schema.SchemaType;
@@ -58,6 +68,7 @@ import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.SerDe;
 import org.apache.pulsar.functions.instance.stats.ComponentStatsManager;
 import org.apache.pulsar.functions.instance.stats.FunctionStatsManager;
+import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionStatus;
 import org.apache.pulsar.functions.proto.MetricsData;
@@ -65,12 +76,14 @@ import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.SinkSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.secretsprovider.EnvironmentBasedSecretsProvider;
+import org.apache.pulsar.functions.windowing.WindowFunctionExecutor;
 import org.apache.pulsar.io.core.Sink;
 import org.apache.pulsar.io.core.SinkContext;
 import org.apache.pulsar.io.core.Source;
 import org.apache.pulsar.io.core.SourceContext;
 import org.awaitility.Awaitility;
 import org.jspecify.annotations.NonNull;
+import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -600,6 +613,94 @@ public class JavaInstanceRunnableTest {
         } finally {
             Thread.currentThread().setContextClassLoader(original);
         }
+    }
+
+    private static final String WINDOW_INPUT_TOPIC = "persistent://public/default/window-input";
+
+    private static FunctionDetails createWindowFunctionDetails(WindowConfig windowConfig,
+                                                                Map<String, String> consumerProperties) {
+        FunctionDetails functionDetails = new FunctionDetails()
+                .setTenant("public")
+                .setNamespace("default")
+                .setName("window-function")
+                .setClassName(WindowFunctionExecutor.class.getName())
+                .setProcessingGuarantees(ProcessingGuarantees.MANUAL)
+                .setUserConfig(new Gson().toJson(Map.of(WindowConfig.WINDOW_CONFIG_KEY, windowConfig)));
+        ConsumerSpec inputSpec = functionDetails.getSource()
+                .putInputSpecs(WINDOW_INPUT_TOPIC)
+                .setSchemaType("STRING")
+                .setPoolMessages(true);
+        consumerProperties.forEach(inputSpec::putConsumerProperties);
+        functionDetails.getSource()
+                .setTypeClassName(String.class.getName())
+                .setSubscriptionName("window-subscription");
+        return functionDetails;
+    }
+
+    @SuppressWarnings("unchecked")
+    private ConsumerBuilder<String> invokeSetupInput(FunctionDetails functionDetails)
+            throws Exception {
+        ConsumerBuilder<String> consumerBuilder = mock(ConsumerBuilder.class, Answers.RETURNS_SELF);
+        Consumer<String> consumer = mock(Consumer.class);
+        when(consumerBuilder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(consumer));
+        PulsarClientImpl pulsarClient = mock(PulsarClientImpl.class);
+        doReturn(consumerBuilder).when(pulsarClient).newConsumer(any());
+
+        InstanceConfig config = createInstanceConfig(functionDetails);
+        config.setClusterName("test-cluster");
+        ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+        JavaInstanceRunnable runnable = new JavaInstanceRunnable(config, mock(ClientBuilder.class), pulsarClient,
+                null, null, null, null, null, classLoader, classLoader);
+
+        ContextImpl context = mock(ContextImpl.class);
+        when(context.getSubscriptionType()).thenReturn(SubscriptionType.Shared);
+        Map<String, Object> userConfig = new Gson().fromJson(functionDetails.getUserConfig(), Map.class);
+        when(context.getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY))
+                .thenReturn(Optional.of(userConfig.get(WindowConfig.WINDOW_CONFIG_KEY)));
+
+        Method method = JavaInstanceRunnable.class.getDeclaredMethod("setupInput", ContextImpl.class);
+        method.setAccessible(true);
+        method.invoke(runnable, context);
+        return consumerBuilder;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testPoolingDisabledForOverlappingCountWindow() throws Exception {
+        Map<String, String> consumerProperties = new HashMap<>();
+        consumerProperties.put("poolMessages", "true");
+        consumerProperties.put("ackReceiptEnabled", "true");
+        WindowConfig windowConfig = new WindowConfig()
+                .setWindowLengthCount(2)
+                .setSlidingIntervalCount(1)
+                .setProcessingGuarantees(WindowConfig.ProcessingGuarantees.ATLEAST_ONCE);
+        FunctionDetails functionDetails = createWindowFunctionDetails(windowConfig, consumerProperties);
+        String storedUserConfig = functionDetails.getUserConfig();
+
+        ConsumerBuilder<String> consumerBuilder = invokeSetupInput(functionDetails);
+
+        verify(consumerBuilder, never()).poolMessages(anyBoolean());
+        ArgumentCaptor<Map<String, Object>> confCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(consumerBuilder).loadConf(confCaptor.capture());
+        Assert.assertFalse(confCaptor.getValue().containsKey("poolMessages"));
+        Assert.assertEquals(confCaptor.getValue().get("ackReceiptEnabled"), "true");
+        Assert.assertTrue(functionDetails.getSource().getInputSpecs(WINDOW_INPUT_TOPIC).isPoolMessages());
+        Assert.assertEquals(functionDetails.getUserConfig(), storedUserConfig);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testPoolingKeptForTumblingCountWindow() throws Exception {
+        WindowConfig windowConfig = new WindowConfig()
+                .setWindowLengthCount(2)
+                .setSlidingIntervalCount(2)
+                .setProcessingGuarantees(WindowConfig.ProcessingGuarantees.ATLEAST_ONCE);
+        FunctionDetails functionDetails = createWindowFunctionDetails(windowConfig, new HashMap<>());
+        ConsumerBuilder<String> consumerBuilder = invokeSetupInput(functionDetails);
+
+        verify(consumerBuilder).poolMessages(true);
+        verify(consumerBuilder, never()).loadConf(any());
+        Assert.assertTrue(functionDetails.getSource().getInputSpecs(WINDOW_INPUT_TOPIC).isPoolMessages());
     }
 
     @AfterClass
