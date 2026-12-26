@@ -24,12 +24,14 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertTrue;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.KeySharedPolicy.KeySharedPolicySticky;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -103,6 +105,51 @@ public class ReaderImplTest {
         builder.keyHashRange(Range.of(0, 65535));
         assertThatIllegalArgumentException().isThrownBy(() -> builder.keyHashRange(Range.of(0, 65536)));
         assertThatIllegalArgumentException().isThrownBy(() -> builder.keyHashRange(Range.of(65536, 65536)));
+    }
+
+    @DataProvider
+    public static Object[][] invalidKeyHashRangeConfigs() {
+        return new Object[][] {
+                {List.of(Map.of("start", -5, "end", 10))},
+                {List.of(Map.of("start", 0, "end", 65536))},
+                {List.of(Map.of("start", 65536, "end", 65536))},
+                {List.of(Map.of("start", 70000, "end", 80000))},
+                {List.of(Map.of("start", 0, "end", 10), Map.of("start", 5, "end", 20))},
+                {List.of()}
+        };
+    }
+
+    @Test(dataProvider = "invalidKeyHashRangeConfigs")
+    public void testReaderRejectsInvalidKeyHashRangesFromLoadConf(List<?> ranges) {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("testTopicName").startMessageId(MessageId.earliest);
+        builder.loadConf(Map.of("keyHashRanges", ranges));
+        ReaderConfigurationData<byte[]> readerConfiguration = builder.getConf();
+
+        assertThatIllegalArgumentException().isThrownBy(() -> new ReaderImpl<>(client, readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(), new CompletableFuture<>(), Schema.BYTES));
+        assertThatIllegalArgumentException().isThrownBy(() -> new MultiTopicsReaderImpl<>(client, readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(), new CompletableFuture<>(), Schema.BYTES));
+    }
+
+    @Test
+    public void testReaderAcceptsValidKeyHashRangesFromLoadConf() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("testTopicName").startMessageId(MessageId.earliest);
+        builder.loadConf(Map.of("keyHashRanges", List.of(
+                Map.of("start", 0, "end", 10),
+                Map.of("start", 11, "end", 65535))));
+        List<Range> expectedRanges = List.of(Range.of(0, 10), Range.of(11, 65535));
+
+        ReaderImpl<byte[]> reader = new ReaderImpl<>(client, builder.getConf(),
+                ClientTestFixtures.createMockedExecutorProvider(), new CompletableFuture<>(), Schema.BYTES);
+        assertEquals(((KeySharedPolicySticky) reader.getConsumer().conf.getKeySharedPolicy()).getRanges(),
+                expectedRanges);
+
+        MultiTopicsReaderImpl<byte[]> multiTopicsReader = new MultiTopicsReaderImpl<>(client, builder.getConf(),
+                ClientTestFixtures.createMockedExecutorProvider(), new CompletableFuture<>(), Schema.BYTES);
+        assertEquals(((KeySharedPolicySticky) multiTopicsReader.getMultiTopicsConsumer().conf.getKeySharedPolicy())
+                .getRanges(), expectedRanges);
     }
 
     @Test

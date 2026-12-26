@@ -161,11 +161,11 @@ public class ReaderImpl<T> implements Reader<T> {
         }
 
         if (readerConfiguration.getKeyHashRanges() != null) {
-            consumerConfiguration.setKeySharedPolicy(
-                    KeySharedPolicy
-                            .stickyHashRange()
-                            .ranges(readerConfiguration.getKeyHashRanges())
-            );
+            KeySharedPolicy keySharedPolicy = KeySharedPolicy
+                    .stickyHashRange()
+                    .ranges(readerConfiguration.getKeyHashRanges());
+            keySharedPolicy.validate();
+            consumerConfiguration.setKeySharedPolicy(keySharedPolicy);
         }
 
         ConsumerInterceptors<T> consumerInterceptors =

@@ -63,6 +63,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
+import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -1328,6 +1329,14 @@ public class PulsarClientImpl implements PulsarClient {
         if (conf.getStartMessageId() == null) {
             return FutureUtil
                     .failedFuture(new PulsarClientException.InvalidConfigurationException("Invalid startMessageId"));
+        }
+
+        if (conf.getKeyHashRanges() != null) {
+            try {
+                KeySharedPolicy.stickyHashRange().ranges(conf.getKeyHashRanges()).validate();
+            } catch (IllegalArgumentException e) {
+                return FutureUtil.failedFuture(e);
+            }
         }
 
         if (conf.getTopicNames().size() == 1) {

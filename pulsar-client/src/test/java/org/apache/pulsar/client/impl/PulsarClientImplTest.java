@@ -81,12 +81,14 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientSharedResources;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
+import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
@@ -957,6 +959,45 @@ public class PulsarClientImplTest {
         ex = segFuture.handle((v, t) -> t).join();
         assertTrue(ex instanceof PulsarClientException.InvalidTopicNameException);
         assertTrue(ex.getMessage().contains("V5 client SDK"));
+    }
+
+    @DataProvider
+    public static Object[][] invalidReaderKeyHashRanges() {
+        return new Object[][] {
+                {List.of(Range.of(-5, 10))},
+                {List.of(Range.of(0, 65536))},
+                {List.of(Range.of(65536, 65536))},
+                {List.of(Range.of(70000, 80000))},
+                {List.of(Range.of(0, 10), Range.of(5, 20))},
+                {List.<Range>of()}
+        };
+    }
+
+    @Test(dataProvider = "invalidReaderKeyHashRanges")
+    public void testRejectInvalidKeyHashRangesOnReader(List<Range> ranges) throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("pulsar://localhost:6650");
+        initializeEventLoopGroup(conf);
+        @Cleanup PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup);
+
+        ReaderConfigurationData<byte[]> singleTopicConf = new ReaderConfigurationData<>();
+        singleTopicConf.setTopicName("persistent://public/default/testReaderKeyHashRange");
+        singleTopicConf.setStartMessageId(MessageId.earliest);
+        singleTopicConf.setKeyHashRanges(ranges);
+        var singleTopicError = client.createReaderAsync(singleTopicConf, Schema.BYTES)
+                .handle((reader, error) -> error).join();
+        assertTrue(singleTopicError instanceof IllegalArgumentException,
+                "Expected IllegalArgumentException but got: " + singleTopicError);
+
+        ReaderConfigurationData<byte[]> multiTopicConf = new ReaderConfigurationData<>();
+        multiTopicConf.setTopicName("persistent://public/default/testReaderKeyHashRange-1");
+        multiTopicConf.getTopicNames().add("persistent://public/default/testReaderKeyHashRange-2");
+        multiTopicConf.setStartMessageId(MessageId.earliest);
+        multiTopicConf.setKeyHashRanges(ranges);
+        var multiTopicError = client.createReaderAsync(multiTopicConf, Schema.BYTES)
+                .handle((reader, error) -> error).join();
+        assertTrue(multiTopicError instanceof IllegalArgumentException,
+                "Expected IllegalArgumentException but got: " + multiTopicError);
     }
 
     private static class CloseCountingServiceUrlProvider implements ServiceUrlProvider {
