@@ -228,6 +228,42 @@ public class TopicTransactionBufferCloseTest {
     }
 
     @Test(timeOut = 10_000)
+    public void testDowngradeWithTrimmedLedgersDoesNotWaitForSnapshot() throws Exception {
+        CompletableFuture<Position> snapshot = new CompletableFuture<>();
+        Position trimmed = PositionFactory.create(1, 10);
+        try (TestContext context = new TestContext(snapshot, trimmed)) {
+            when(context.managedCursor.hasMoreEntries()).thenReturn(false);
+            CompletableFuture<Void> write = new CompletableFuture<>();
+            when(context.processor.takeAbortedTxnsSnapshot(trimmed)).thenReturn(write);
+
+            snapshot.complete(PositionFactory.EARLIEST);
+            context.transactionBuffer.checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS);
+            verify(context.processor).takeAbortedTxnsSnapshot(trimmed);
+            assertThat(context.transactionBuffer.checkIfReady()).isTrue();
+            write.complete(null);
+        }
+    }
+
+    @Test(timeOut = 10_000)
+    public void testDowngradeDoesNotCheckpointPrematureCursorClosure() throws Exception {
+        CompletableFuture<Position> snapshot = new CompletableFuture<>();
+        try (TestContext context = new TestContext(snapshot, PositionFactory.create(1, 10))) {
+            var closed = new ManagedLedgerException.CursorAlreadyClosedException("closed during replay");
+            when(context.managedCursor.hasMoreEntries()).thenReturn(true);
+            doAnswer(invocation -> {
+                AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
+                callback.readEntriesFailed(closed, invocation.getArgument(2));
+                return null;
+            }).when(context.managedCursor).asyncReadEntries(anyInt(), any(), anyLong(), any());
+
+            snapshot.complete(PositionFactory.EARLIEST);
+            assertThatThrownBy(() -> context.transactionBuffer.checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS))
+                    .hasCause(closed);
+            verify(context.processor, never()).takeAbortedTxnsSnapshot(any());
+        }
+    }
+
+    @Test(timeOut = 10_000)
     public void testReplayFailsWhenLedgerIsFencedBeforeLastConfirmedEntry() throws Exception {
         CompletableFuture<Position> snapshot = new CompletableFuture<>();
         try (TestContext context = new TestContext(snapshot, PositionFactory.create(1, 10))) {
