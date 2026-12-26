@@ -291,6 +291,8 @@ public class ManagedLedgerWriter extends CmdBase{
                                 isDone.set(true);
                                 Thread.sleep(5000);
                                 PerfClientUtils.exit(0);
+                                // The exit procedure can return, for example when a test replaces it.
+                                return;
                             }
 
                             final long sendTime = System.nanoTime();
