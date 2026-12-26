@@ -2755,6 +2755,21 @@ public class ConsumerImplTest {
     }
 
     @DataProvider
+    public Object[][] sparseRedeliveryProcessorModes() {
+        return new Object[][] {
+                {"standard batch path", null},
+                {"default payload processor", MessagePayloadProcessor.DEFAULT},
+                {"delegating payload processor", new MessagePayloadProcessor() {
+                    @Override
+                    public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                            java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                        MessagePayloadProcessor.DEFAULT.process(payload, context, schema, messageConsumer);
+                    }
+                }}
+        };
+    }
+
+    @DataProvider
     public Object[][] truncatedBatchModes() {
         return new Object[][] {
                 {"standard batch path, batch-index ack enabled", null, true},
@@ -2824,7 +2839,7 @@ public class ConsumerImplTest {
         assertReceivesPayload("after-truncated-batch", description);
     }
 
-    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    @Test(dataProvider = "sparseRedeliveryProcessorModes", timeOut = 10000)
     public void testSparseRedeliveryReturnsOnlyChargedPermits(
             String description, MessagePayloadProcessor payloadProcessor) throws Exception {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();

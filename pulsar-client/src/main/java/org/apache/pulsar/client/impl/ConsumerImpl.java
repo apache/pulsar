@@ -96,7 +96,6 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
-import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -1787,8 +1786,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             });
             // The broker did not charge permits for batch indexes it already acknowledged.
-            permitsToReturn = conf.getPayloadProcessor() == MessagePayloadProcessor.DEFAULT && entryContext.isBatch()
-                    ? chargedPermits - deliveredMessages.get() : skippedMessages.get();
+            permitsToReturn = entryContext.isBatch()
+                    ? Math.min(skippedMessages.get(), chargedPermits - deliveredMessages.get())
+                    : skippedMessages.get();
         } catch (Throwable throwable) {
             log.warn().attr("messageId", messageId).exception(throwable)
                     .log("unable to obtain message in batch");
