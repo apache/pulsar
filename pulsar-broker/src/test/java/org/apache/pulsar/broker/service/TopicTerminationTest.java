@@ -21,17 +21,21 @@ package org.apache.pulsar.broker.service;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.util.HashedWheelTimer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotAllowedException;
 import org.apache.pulsar.client.api.Consumer;
@@ -44,7 +48,9 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderListener;
+import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -449,5 +455,196 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
                 .subscriptionName("my-sub").subscribe();
 
         Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testTerminationMessageListenerOnPartitionedTopic() throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createPartitionedTopic(topicName, 2);
+        String partition0 = TopicName.get(topicName).getPartition(0).toString();
+        String partition1 = TopicName.get(topicName).getPartition(1).toString();
+
+        AtomicInteger notifications = new AtomicInteger();
+        AtomicReference<Consumer<byte[]>> notifiedConsumer = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("my-sub")
+                .messageListener(new MessageListener<byte[]>() {
+                    @Override
+                    public void received(Consumer<byte[]> consumer, Message<byte[]> msg) {
+                    }
+
+                    @Override
+                    public void reachedEndOfTopic(Consumer<byte[]> consumer) {
+                        notifiedConsumer.set(consumer);
+                        notifications.incrementAndGet();
+                        latch.countDown();
+                    }
+                }).subscribe();
+
+        admin.topics().terminateTopicAsync(partition0).get();
+        awaitChildReachedEndOfTopic(consumer, partition0);
+        assertEquals(notifications.get(), 0);
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        admin.topics().terminateTopicAsync(partition1).get();
+        assertTrue(latch.await(5, TimeUnit.SECONDS));
+        assertSame(notifiedConsumer.get(), consumer);
+        assertTrue(consumer.hasReachedEndOfTopic());
+        Awaitility.await().during(200, TimeUnit.MILLISECONDS)
+                .untilAsserted(() -> assertEquals(notifications.get(), 1));
+    }
+
+    @Test(timeOut = 30000)
+    public void testTerminationMessageListenerOnMultiTopics() throws Exception {
+        String topic1 = newTopicName();
+        String topic2 = newTopicName();
+        admin.topics().createNonPartitionedTopic(topic1);
+        admin.topics().createNonPartitionedTopic(topic2);
+
+        AtomicInteger notifications = new AtomicInteger();
+        CountDownLatch latch = new CountDownLatch(1);
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic1, topic2)
+                .subscriptionName("my-sub")
+                .messageListener(new MessageListener<byte[]>() {
+                    @Override
+                    public void received(Consumer<byte[]> consumer, Message<byte[]> msg) {
+                    }
+
+                    @Override
+                    public void reachedEndOfTopic(Consumer<byte[]> consumer) {
+                        notifications.incrementAndGet();
+                        latch.countDown();
+                    }
+                }).subscribe();
+
+        admin.topics().terminateTopicAsync(topic1).get();
+        awaitChildReachedEndOfTopic(consumer, topic1);
+        assertEquals(notifications.get(), 0);
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        admin.topics().terminateTopicAsync(topic2).get();
+        assertTrue(latch.await(5, TimeUnit.SECONDS));
+        assertTrue(consumer.hasReachedEndOfTopic());
+        Awaitility.await().during(200, TimeUnit.MILLISECONDS)
+                .untilAsserted(() -> assertEquals(notifications.get(), 1));
+    }
+
+    @Test(timeOut = 30000)
+    public void testTerminationMessageListenerOnPattern() throws Exception {
+        String baseTopic = newTopicName();
+        String topic1 = baseTopic + "-one";
+        String topic2 = baseTopic + "-two";
+        admin.topics().createNonPartitionedTopic(topic1);
+        admin.topics().createNonPartitionedTopic(topic2);
+
+        AtomicInteger notifications = new AtomicInteger();
+        CountDownLatch latch = new CountDownLatch(1);
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topicsPattern(baseTopic + ".*")
+                .subscriptionName("my-sub")
+                .messageListener(new MessageListener<byte[]>() {
+                    @Override
+                    public void received(Consumer<byte[]> consumer, Message<byte[]> msg) {
+                    }
+
+                    @Override
+                    public void reachedEndOfTopic(Consumer<byte[]> consumer) {
+                        notifications.incrementAndGet();
+                        latch.countDown();
+                    }
+                }).subscribe();
+
+        admin.topics().terminateTopicAsync(topic1).get();
+        awaitChildReachedEndOfTopic(consumer, topic1);
+        assertEquals(notifications.get(), 0);
+        assertFalse(consumer.hasReachedEndOfTopic());
+
+        admin.topics().terminateTopicAsync(topic2).get();
+        assertTrue(latch.await(5, TimeUnit.SECONDS));
+        assertTrue(consumer.hasReachedEndOfTopic());
+        Awaitility.await().during(200, TimeUnit.MILLISECONDS)
+                .untilAsserted(() -> assertEquals(notifications.get(), 1));
+    }
+
+    @Test(timeOut = 30000)
+    public void testTerminationReaderListenerOnPartitionedTopic() throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createPartitionedTopic(topicName, 2);
+        String partition0 = TopicName.get(topicName).getPartition(0).toString();
+        String partition1 = TopicName.get(topicName).getPartition(1).toString();
+
+        AtomicInteger notifications = new AtomicInteger();
+        AtomicReference<Reader<byte[]>> notifiedReader = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader().topic(topicName)
+                .startMessageId(MessageId.earliest)
+                .readerListener(new ReaderListener<byte[]>() {
+                    @Override
+                    public void received(Reader<byte[]> reader, Message<byte[]> msg) {
+                    }
+
+                    @Override
+                    public void reachedEndOfTopic(Reader<byte[]> reader) {
+                        notifiedReader.set(reader);
+                        notifications.incrementAndGet();
+                        latch.countDown();
+                    }
+                }).create();
+
+        admin.topics().terminateTopicAsync(partition0).get();
+        admin.topics().terminateTopicAsync(partition1).get();
+        assertTrue(latch.await(5, TimeUnit.SECONDS));
+        assertSame(notifiedReader.get(), reader);
+        assertTrue(reader.hasReachedEndOfTopic());
+        Awaitility.await().during(200, TimeUnit.MILLISECONDS)
+                .untilAsserted(() -> assertEquals(notifications.get(), 1));
+    }
+
+    @Test(timeOut = 30000)
+    public void testTerminatedPartitionedTopicBeforeSubscribeNotifiesListenerOnce() throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createPartitionedTopic(topicName, 2);
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
+                .enableBatching(false)
+                .messageRoutingMode(MessageRoutingMode.RoundRobinPartition)
+                .create();
+        for (int i = 0; i < 4; i++) {
+            producer.send(("msg-" + i).getBytes());
+        }
+        Map<Integer, MessageId> lastMessageIds = admin.topics().terminatePartitionedTopicAsync(topicName).get();
+        assertEquals(lastMessageIds.size(), 2);
+
+        AtomicInteger notifications = new AtomicInteger();
+        CountDownLatch latch = new CountDownLatch(1);
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("my-sub")
+                .messageListener(new MessageListener<byte[]>() {
+                    @Override
+                    public void received(Consumer<byte[]> consumer, Message<byte[]> msg) {
+                    }
+
+                    @Override
+                    public void reachedEndOfTopic(Consumer<byte[]> consumer) {
+                        notifications.incrementAndGet();
+                        latch.countDown();
+                    }
+                }).subscribe();
+
+        assertTrue(latch.await(5, TimeUnit.SECONDS));
+        assertTrue(consumer.hasReachedEndOfTopic());
+        Awaitility.await().during(200, TimeUnit.MILLISECONDS)
+                .untilAsserted(() -> assertEquals(notifications.get(), 1));
+    }
+
+    private static void awaitChildReachedEndOfTopic(Consumer<byte[]> consumer, String topic) {
+        MultiTopicsConsumerImpl<?> multiTopicsConsumer = (MultiTopicsConsumerImpl<?>) consumer;
+        Awaitility.await().untilAsserted(() -> assertTrue(multiTopicsConsumer.getConsumers().stream()
+                .anyMatch(child -> child.getTopic().equals(topic) && child.hasReachedEndOfTopic())));
     }
 }
