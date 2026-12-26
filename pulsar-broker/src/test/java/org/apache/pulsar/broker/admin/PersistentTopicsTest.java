@@ -19,7 +19,9 @@
 
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -2412,6 +2414,32 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                 .subscriptionName("pulsar.replay")
                 .subscribe();
         assertTrue(admin.topics().getSubscriptions(nonPersistentTopicName).contains("pulsar.replay"));
+    }
+
+    @Test
+    public void testPeekBatchedMessageMetadata() throws Exception {
+        String topic = "persistent://" + testTenant + "/" + testNamespaceLocal + "/testPeekBatchedMessageMetadata";
+        admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(true).batchingMaxPublishDelay(1, TimeUnit.MINUTES).batchingMaxMessages(3).create();
+        producer.newMessage().key("a").orderingKey(new byte[]{1}).property("p", "1")
+                .sequenceId(10).value("first").sendAsync();
+        producer.newMessage().keyBytes(new byte[]{2}).property("p", "2")
+                .sequenceId(11).eventTime(1234).value(null).sendAsync();
+        producer.newMessage().key(null).property("q", "3").sequenceId(12).value("").send();
+
+        List<Message<byte[]>> messages = admin.topics().peekMessages(topic, "sub-peek", 3);
+        assertThat(messages).allSatisfy(m -> assertThat(m.getProperty("X-Pulsar-num-batch-message")).isEqualTo("3"));
+        assertThat(messages).extracting(Message::getKey, m -> m.getProperty("p"), m -> m.getProperty("q"))
+                .containsExactly(tuple("a", "1", null), tuple("Ag==", "2", null), tuple(null, null, "3"));
+        assertThat(messages.get(0).getOrderingKey()).containsExactly(1);
+        assertThat(messages.get(1).hasOrderingKey()).isFalse();
+        assertThat(messages.get(1).getKeyBytes()).containsExactly(2);
+        assertThat(messages.get(1).getData()).isNull();
+        assertThat(messages.get(2).getData()).isEmpty();
+        assertThat(messages).extracting(Message::getEventTime).containsExactly(0L, 1234L, 0L);
+        assertThat(messages).extracting(Message::getSequenceId).containsExactly(10L, 11L, 12L);
     }
 
     @Test
