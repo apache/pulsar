@@ -1339,6 +1339,10 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     completionFuture.complete(null);
                 })
                 .exceptionally(ex -> {
+                    // The cached bundle ranges can be outdated, if this broker missed a metadata notification. Every
+                    // further attempt would fail with BadVersion, and no other broker takes over the split while this
+                    // broker is active. Drop them, so that the next attempt reads them again.
+                    bundleFactory.invalidateBundleCache(parentBundle.getNamespaceObject());
                     // Retry several times on BadVersion
                     Throwable throwable = FutureUtil.unwrapCompletionException(ex);
                     if ((throwable instanceof MetadataStoreException.BadVersionException)
@@ -1642,7 +1646,13 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                                                       boolean gracefully) {
 
         final var version = getNextVersionId(orphanData);
-        return selectBroker(serviceUnit, inactiveBroker)
+        // A timed-out split stays on its source broker while that broker is active. The source broker has the topics
+        // of the bundle loaded and can already own the child bundles. Another broker would load the topics too, and
+        // keep them after the split.
+        final var selectFuture = orphanData.state() == Splitting && inactiveBroker == null
+                ? CompletableFuture.completedFuture(Optional.of(orphanData.sourceBroker()))
+                : selectBroker(serviceUnit, inactiveBroker);
+        return selectFuture
                 .thenApply(selectedOpt ->
                         selectedOpt.map(selectedBroker -> {
                             if (orphanData.state() == Splitting) {

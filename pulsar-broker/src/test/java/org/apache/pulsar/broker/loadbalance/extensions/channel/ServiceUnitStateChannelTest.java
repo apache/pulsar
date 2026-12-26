@@ -47,6 +47,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -59,6 +60,7 @@ import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertNotNull;
 import static org.testng.AssertJUnit.assertNull;
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import java.lang.reflect.Field;
 import java.util.HashSet;
 import java.util.List;
@@ -107,6 +109,8 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.TableView;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceBundleFactory;
+import org.apache.pulsar.common.naming.NamespaceBundles;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
@@ -965,6 +969,49 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 "inFlightStateWaitingTimeInMillis", 30 * 1000, true);
         FieldUtils.writeDeclaredField(channel2,
                 "stateTombstoneDelayTimeInMillis", 300 * 1000, true);
+    }
+
+    @Test(priority = 6)
+    public void testSplitWithOutdatedCachedBundleRanges() throws Exception {
+        String namespace = "my-tenant/outdated-bundle-ranges";
+        String parentBundle = namespace + "/0x00000000_0xffffffff";
+        admin.namespaces().createNamespace(namespace);
+        channel1.publishAssignEventAsync(parentBundle, brokerId1);
+        waitUntilNewOwner(channel1, parentBundle, brokerId1);
+
+        // The source broker of the split doesn't see an update of the local policies, as when its metadata store
+        // connection is lost for a moment. It keeps the bundle ranges that it has cached, with their old version.
+        NamespaceBundleFactory bundleFactory = pulsar1.getNamespaceService().getNamespaceBundleFactory();
+        putOutdatedBundleRanges(bundleFactory, NamespaceName.get(namespace));
+
+        channel1.publishSplitEventAsync(new Split(parentBundle, brokerId1, Map.of(
+                childBundle1Range, Optional.empty(), childBundle2Range, Optional.empty())));
+
+        waitUntilState(channel1, parentBundle, Init);
+        waitUntilNewOwner(channel1, namespace + "/" + childBundle1Range, brokerId1);
+        waitUntilNewOwner(channel1, namespace + "/" + childBundle2Range, brokerId1);
+        Assertions.assertThat(bundleFactory.getBundles(NamespaceName.get(namespace)).getBundles())
+                .extracting(NamespaceBundle::getBundleRange)
+                .containsExactly(childBundle2Range, childBundle1Range);
+    }
+
+    private void putOutdatedBundleRanges(NamespaceBundleFactory bundleFactory, NamespaceName namespace)
+            throws Exception {
+        NamespaceBundles outdatedBundles = bundleFactory.getBundles(namespace);
+        // Called after the listener of the bundle factory, which drops the cached ranges
+        CountDownLatch notified = new CountDownLatch(1);
+        @Cleanup("run")
+        Runnable cancelListener = pulsar1.getLocalMetadataStore().registerCancellableListener(notification -> {
+            if (notification.getType() == NotificationType.Modified
+                    && notification.getPath().equals("/admin/local-policies/" + namespace)) {
+                notified.countDown();
+            }
+        });
+        pulsar1.getPulsarResources().getLocalPolicies().setLocalPoliciesAsync(namespace, policies -> policies).get();
+        assertTrue(notified.await(10, TimeUnit.SECONDS));
+        var bundlesCache = (AsyncLoadingCache<NamespaceName, NamespaceBundles>)
+                FieldUtils.readDeclaredField(bundleFactory, "bundlesCache", true);
+        bundlesCache.put(namespace, CompletableFuture.completedFuture(outdatedBundles));
     }
 
     @Test(priority = 7)
@@ -2048,12 +2095,16 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 });
         ServiceUnitStateChannelImpl leader =
                 (ServiceUnitStateChannelImpl) (channel1.isChannelOwnerAsync().get() ? channel1 : channel2);
-        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
+        // The source broker is active, so the monitor leaves the split to it and does not use the selected broker
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
+        clearInvocations(channel2);
         leader.monitorOwnerships(List.of(brokerId1, brokerId2));
 
         waitUntilState(leader, bundle3, Init);
         waitUntilState(channel1, bundle3, Init);
         waitUntilState(channel2, bundle3, Init);
+        verify(((ServiceUnitStateChannelImpl) channel2), never())
+                .splitServiceUnitOnceAndRetry(any(), any(), any(), any(), any(), any(), any(), any(), anyLong(), any());
 
         waitUntilNewOwner(channel1, childBundle31, brokerId1);
         waitUntilNewOwner(channel1, childBundle32, brokerId1);
@@ -2260,8 +2311,9 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         // The split ends with the parent bundle Deleted, then removed
         waitUntilState(channel2, splittingBundle, Init);
         assertTrue(channel2.getOwnerAsync(splittingBundle).get().isEmpty());
-        waitUntilNewOwner(channel2, childBundle11, brokerId2);
-        waitUntilNewOwner(channel2, childBundle12, brokerId2);
+        // The source broker of the split is active, so it finishes the split instead of the selected broker
+        waitUntilNewOwner(channel2, childBundle11, broker);
+        waitUntilNewOwner(channel2, childBundle12, broker);
         waitUntilNewOwner(channel2, assigningBundle1, brokerId2);
         waitUntilNewOwner(channel2, assigningBundle2, brokerId2);
         assertTrue(channel2.getOwnerAsync(freeBundle).get().isEmpty());
