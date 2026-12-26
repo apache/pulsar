@@ -18,6 +18,10 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -31,6 +35,8 @@ import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.ResourceGroupMonitoringClass;
+import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.service.resource.usage.NetworkUsage;
 import org.apache.pulsar.broker.service.resource.usage.ResourceUsage;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -38,6 +44,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.utils.TestLogAppender;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -78,6 +85,7 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         // Somehow, pulsar.resourceUsageTransportManager is null here; work around for now.
         ResourceUsageTopicTransportManager transportMgr = new ResourceUsageTopicTransportManager(pulsar);
         this.rgs = new ResourceGroupService(pulsar, TimeUnit.MILLISECONDS, transportMgr, dummyQuotaCalc);
+        awaitInitialResourceGroupLoad(this.rgs);
     }
 
     @AfterClass(alwaysRun = true)
@@ -355,7 +363,15 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
      * Each test should create its own instance to ensure isolation.
      */
     private ResourceGroupService createResourceGroupService() {
-        return new ResourceGroupService(pulsar);
+        ResourceGroupService service = new ResourceGroupService(pulsar);
+        awaitInitialResourceGroupLoad(service);
+        return service;
+    }
+
+    private void awaitInitialResourceGroupLoad(ResourceGroupService service) {
+        Awaitility.await().untilAsserted(() ->
+                Assert.assertNotNull(service.getRgConfigListener().getRgNamespaceConfigListener(),
+                        "Resource group config listener did not finish initial load"));
     }
 
     /**
@@ -581,6 +597,34 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
 
             rgs.resourceGroupDelete(rg);
             Assert.assertEquals(rgs.getNumResourceGroups(), 0, "Resource group should be deleted.");
+        }
+    }
+
+    /**
+     * A fresh ResourceGroupService loads resource groups from metadata asynchronously. The test helper must wait
+     * for that load to finish before a test creates groups directly in memory, otherwise the initial load can
+     * delete them.
+     */
+    @Test(timeOut = 60000)
+    public void testCreatedServiceWaitsForInitialResourceGroupLoad() throws Exception {
+        PulsarResources realResources = pulsar.getPulsarResources();
+        PulsarResources slowResources = spy(realResources);
+        ResourceGroupResources slowRgResources = spy(realResources.getResourcegroupResources());
+        doAnswer(inv -> {
+            Thread.sleep(500);
+            return inv.callRealMethod();
+        }).when(slowRgResources).listResourceGroupsAsync();
+        doReturn(slowRgResources).when(slowResources).getResourcegroupResources();
+        doReturn(slowResources).when(pulsar).getPulsarResources();
+
+        final String rg = "rg-initial-load";
+        try (ResourceGroupService rgs = createResourceGroupService()) {
+            Assert.assertNotNull(rgs.getRgConfigListener().getRgNamespaceConfigListener(),
+                    "Initial resource group load should complete before the service is returned.");
+            rgs.resourceGroupCreate(rg, new org.apache.pulsar.common.policies.data.ResourceGroup());
+            rgs.resourceGroupDelete(rg);
+        } finally {
+            doCallRealMethod().when(pulsar).getPulsarResources();
         }
     }
 

@@ -1032,4 +1032,9 @@ public class ResourceGroupService implements AutoCloseable{
     boolean isSchedulersRunning() {
         return schedulersRunning.get();
     }
+
+    @VisibleForTesting
+    ResourceGroupConfigListener getRgConfigListener() {
+        return rgConfigListener;
+    }
 }
