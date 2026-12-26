@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -44,6 +45,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderListener;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
@@ -300,6 +302,140 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
         Message<byte[]> msg4 = consumer.receive(100, TimeUnit.MILLISECONDS);
         assertNull(msg4);
 
+        Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetCursorClearsEndOfTopic() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "my-sub";
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
+                .enableBatching(false)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName(subscriptionName).subscribe();
+
+        List<MessageId> messageIds = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            messageIds.add(producer.send(("test-msg-" + i).getBytes()));
+        }
+        admin.topics().terminateTopicAsync(topicName).get();
+
+        for (MessageId expected : messageIds) {
+            Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            assertEquals(msg.getMessageId(), expected);
+            consumer.acknowledge(msg);
+        }
+        Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+
+        admin.topics().resetCursor(topicName, subscriptionName, MessageId.earliest);
+
+        for (MessageId expected : messageIds) {
+            Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            assertEquals(msg.getMessageId(), expected);
+            assertFalse(consumer.hasReachedEndOfTopic());
+            consumer.acknowledge(msg);
+        }
+        Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekOnOtherConsumerClearsEndOfTopic() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "my-sub";
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
+                .enableBatching(false)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+        @Cleanup
+        Consumer<byte[]> consumerA = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared)
+                .receiverQueueSize(0)
+                .subscribe();
+        @Cleanup
+        Consumer<byte[]> consumerB = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        List<MessageId> messageIds = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            messageIds.add(producer.send(("test-msg-" + i).getBytes()));
+        }
+        admin.topics().terminateTopicAsync(topicName).get();
+
+        for (MessageId expected : messageIds) {
+            Message<byte[]> msg = consumerB.receive(5, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            assertEquals(msg.getMessageId(), expected);
+            consumerB.acknowledge(msg);
+        }
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(consumerA.hasReachedEndOfTopic());
+            assertTrue(consumerB.hasReachedEndOfTopic());
+        });
+
+        consumerA.seek(MessageId.earliest);
+
+        for (MessageId expected : messageIds) {
+            Message<byte[]> msg = consumerB.receive(5, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            assertEquals(msg.getMessageId(), expected);
+            assertFalse(consumerB.hasReachedEndOfTopic());
+            consumerB.acknowledge(msg);
+        }
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(consumerA.hasReachedEndOfTopic());
+            assertTrue(consumerB.hasReachedEndOfTopic());
+        });
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetCursorClearsEndOfTopicOnMultiTopicsConsumer() throws Exception {
+        String topic1 = newTopicName();
+        String topic2 = newTopicName();
+        String subscriptionName = "my-sub";
+        @Cleanup
+        Producer<byte[]> producer1 = pulsarClient.newProducer().topic(topic1)
+                .enableBatching(false)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+        @Cleanup
+        Producer<byte[]> producer2 = pulsarClient.newProducer().topic(topic2)
+                .enableBatching(false)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topics(List.of(topic1, topic2))
+                .subscriptionName(subscriptionName).subscribe();
+
+        MessageId msgId1 = producer1.send("test-msg-1".getBytes());
+        producer2.send("test-msg-2".getBytes());
+        admin.topics().terminateTopicAsync(topic1).get();
+        admin.topics().terminateTopicAsync(topic2).get();
+
+        for (int i = 0; i < 2; i++) {
+            Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            consumer.acknowledge(msg);
+        }
+        Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
+
+        admin.topics().resetCursor(topic1, subscriptionName, MessageId.earliest);
+
+        Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+        assertNotNull(msg);
+        assertEquals(msg.getTopicName(), topic1);
+        assertEquals(msg.getMessageId(), msgId1);
+        assertFalse(consumer.hasReachedEndOfTopic());
+        consumer.acknowledge(msg);
         Awaitility.await().untilAsserted(() -> assertTrue(consumer.hasReachedEndOfTopic()));
     }
 
