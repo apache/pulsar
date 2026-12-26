@@ -160,6 +160,20 @@ public class ShadowReplicatorTest extends BrokerTestBase {
         Assert.assertEquals(replicator.stats.getBytesOutCount(), 0);
 
         Assert.assertEquals(shadowMessage.getMessageId(), sourceMessage.getMessageId());
+
+        admin.topicPolicies(true).setMessageTTL(sourceTopicName, 60);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(sourceTopic.getHierarchyTopicPolicies().getMessageTTLInSeconds().get()).isEqualTo(60));
+        sourceTopic.checkReplication().get(10, TimeUnit.SECONDS);
+        assertThat(sourceTopic.getShadowReplicators()).containsEntry(shadowTopicName, replicator);
+
+        admin.topics().setShadowTopics(sourceTopicName, List.of(shadowTopicName));
+        Awaitility.await().untilAsserted(() ->
+                assertThat(sourceTopic.getShadowReplicators()).containsOnlyKeys(shadowTopicName));
+
+        admin.topics().removeShadowTopics(sourceTopicName);
+        Awaitility.await().untilAsserted(() -> assertThat(sourceTopic.getShadowReplicators()).isEmpty());
+        assertThat(sourceTopic.getManagedLedger().getCursors()).doesNotContain(replicator.getCursor());
     }
 
     @Test

@@ -106,9 +106,10 @@ public class Range implements Comparable<Range>, Serializable {
     }
 
     /**
-     * Check if the range is fully contained in the other range.
-     * @param otherRange
-     * @return true if the range is fully contained in the other range.
+     * Checks whether this range fully contains {@code otherRange}.
+     *
+     * @param otherRange the range to check
+     * @return {@code true} if both endpoints of {@code otherRange} lie within this range, including its boundaries
      */
     public boolean contains(Range otherRange) {
         return start <= otherRange.start && end >= otherRange.end;
