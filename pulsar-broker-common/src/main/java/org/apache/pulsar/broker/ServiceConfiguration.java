@@ -3112,7 +3112,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
             + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
             + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
-            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
+            + " so its messages are lost; it is left in BookKeeper. A managed ledger also opens when the last"
+            + " entry of its last ledger cannot be read; that ledger is kept. In both cases, transaction IDs and"
+            + " broker entry indexes recorded only in that ledger can be issued again, and messages of a committed"
+            + " transaction may never be delivered if its ID was used before by an aborted transaction. Enable it"
+            + " only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
