@@ -234,6 +234,56 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         assertFalse(reader.hasMessageAvailable());
     }
 
+    @Test
+    public void testHasMessageAvailableFromUndecryptableBatch() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/undecryptable-batch-resume");
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .addEncryptionKey("client-rsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .batchingMaxPublishDelay(1, TimeUnit.DAYS).batchingMaxMessages(10).create();
+        for (int i = 0; i < 10; i++) {
+            producer.sendAsync(new byte[] {(byte) i});
+        }
+        producer.flush();
+
+        @Cleanup Reader<byte[]> reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-mismatch-rsa.pem")
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME).create();
+        Message<byte[]> message = reader.readNext(5, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(((MessageIdAdv) message.getMessageId()).getBatchIndex(), -1);
+        MessageId startMessageId = message.getMessageId();
+
+        @Cleanup Reader<byte[]> resumedReader = pulsarClient.newReader().topic(topic)
+                .startMessageId(startMessageId)
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-mismatch-rsa.pem")
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME).create();
+        assertFalse(resumedReader.hasMessageAvailable());
+        assertNull(resumedReader.readNext(1, TimeUnit.SECONDS));
+        assertFalse(resumedReader.hasMessageAvailable());
+
+        reader.seek(startMessageId);
+        assertFalse(reader.hasMessageAvailable());
+        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        assertFalse(reader.hasMessageAvailable());
+
+        @Cleanup Reader<byte[]> inclusiveReader = pulsarClient.newReader().topic(topic)
+                .startMessageId(startMessageId).startMessageIdInclusive()
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-mismatch-rsa.pem")
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME).create();
+        assertTrue(inclusiveReader.hasMessageAvailable());
+        assertNotNull(inclusiveReader.readNext(1, TimeUnit.SECONDS));
+        assertFalse(inclusiveReader.hasMessageAvailable());
+
+        @Cleanup Producer<String> plainProducer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+        plainProducer.send("after");
+        assertTrue(resumedReader.hasMessageAvailable());
+        Message<byte[]> after = resumedReader.readNext(2, TimeUnit.SECONDS);
+        assertNotNull(after);
+        assertEquals(new String(after.getData(), StandardCharsets.UTF_8), "after");
+        assertFalse(resumedReader.hasMessageAvailable());
+    }
+
     @DataProvider
     public static Object[][] seekBeforeHasMessageAvailable() {
         return new Object[][] { { true }, { false } };

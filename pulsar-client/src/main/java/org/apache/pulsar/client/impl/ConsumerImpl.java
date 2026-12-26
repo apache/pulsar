@@ -3913,13 +3913,38 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private boolean hasMoreMessages(MessageId lastMessageIdInBroker, MessageId messageId, boolean inclusive) {
-        if (inclusive && lastMessageIdInBroker.compareTo(messageId) >= 0
-                && ((MessageIdImpl) lastMessageIdInBroker).getEntryId() != -1) {
-            return true;
+        if (((MessageIdImpl) lastMessageIdInBroker).getEntryId() == -1) {
+            return false;
         }
+        int comparison = compareMessageIds(lastMessageIdInBroker, messageId);
+        return inclusive ? comparison >= 0 : comparison > 0;
+    }
 
-        return !inclusive && lastMessageIdInBroker.compareTo(messageId) > 0
-                && ((MessageIdImpl) lastMessageIdInBroker).getEntryId() != -1;
+    /**
+     * Compare the broker's last message id with a read position. A position that is not a batch message
+     * id identifies a whole entry: either a non-batched message or a batch that could not be decrypted
+     * and was delivered as one message. That entry covers all the batch indexes the broker reports for
+     * it, while a batch message id (including one before index 0) is compared by batch index.
+     */
+    private static int compareMessageIds(MessageId lastMessageIdInBroker, MessageId messageId) {
+        MessageIdAdv current = (MessageIdAdv) messageId;
+        while (current instanceof TopicMessageIdImpl topicMessageId) {
+            current = topicMessageId.getWrappedMessageId();
+        }
+        if (current instanceof BatchMessageIdImpl) {
+            return lastMessageIdInBroker.compareTo(messageId);
+        }
+        MessageIdAdv last = (MessageIdAdv) lastMessageIdInBroker;
+        MessageIdAdv position = (MessageIdAdv) messageId;
+        int result = Long.compare(last.getLedgerId(), position.getLedgerId());
+        if (result != 0) {
+            return result;
+        }
+        result = Long.compare(last.getEntryId(), position.getEntryId());
+        if (result != 0) {
+            return result;
+        }
+        return Integer.compare(last.getPartitionIndex(), position.getPartitionIndex());
     }
 
     private boolean hasMoreMessagesThanMarkDeletePosition(GetLastMessageIdResponse response, boolean inclusive,
