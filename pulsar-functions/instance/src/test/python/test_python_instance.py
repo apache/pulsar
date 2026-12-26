@@ -22,6 +22,7 @@
 
 from mock import Mock, patch
 import sys
+import threading
 sys.modules['prometheus_client'] = Mock()
 sys.modules['bookkeeper'] = Mock()
 sys.modules['bookkeeper.types'] = Mock()
@@ -99,6 +100,108 @@ class TestContextImpl(unittest.TestCase):
 
     args, kwargs = consumer.acknowledge.call_args
     self.assertEqual(args[0], "test_message_id")
+
+  def _create_context_impl_for_metrics(self):
+    function_details = Function_pb2.FunctionDetails()
+    instance_config = InstanceConfig('test_instance_id', 'test_function_id', 'test_function_version',
+                                     function_details, 100)
+    context_impl = ContextImpl(instance_config, log.Log, Mock(), __file__, None, None, [], None, None)
+    context_impl.user_metrics_summary = Mock()
+    return context_impl
+
+  def test_get_metrics_concurrent_with_record_metric(self):
+    context_impl = self._create_context_impl_for_metrics()
+    blocked = threading.Event()
+    release = threading.Event()
+    added = threading.Event()
+
+    class SignalingDict(dict):
+      def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if key == "second":
+          added.set()
+
+    context_impl.user_metrics_map = SignalingDict()
+    first_metric = Mock()
+    first_metric._count.get.return_value = 1.0
+
+    def blocking_sum_get():
+      blocked.set()
+      release.wait(5)
+      return 1.0
+
+    first_metric._sum.get.side_effect = blocking_sum_get
+    second_metric = Mock()
+    second_metric._count.get.return_value = 1.0
+    second_metric._sum.get.return_value = 2.0
+    context_impl.user_metrics_summary.labels.side_effect = (
+        lambda *labels: first_metric if labels[-1] == "first" else second_metric)
+    context_impl.record_metric("first", 1.0)
+
+    result = {}
+    errors = []
+
+    def read_metrics():
+      try:
+        result["metrics"] = context_impl.get_metrics()
+      except BaseException as e:
+        errors.append(e)
+
+    reader = threading.Thread(target=read_metrics)
+    reader.start()
+    self.assertTrue(blocked.wait(5))
+    writer = threading.Thread(target=context_impl.record_metric, args=("second", 2.0))
+    writer.start()
+    added.wait(0.5)
+    release.set()
+    reader.join(5)
+    writer.join(5)
+    self.assertFalse(reader.is_alive())
+    self.assertFalse(writer.is_alive())
+    self.assertEqual(errors, [])
+    self.assertEqual(result["metrics"], {
+        "user_metric_first_sum": 1.0,
+        "user_metric_first_count": 1.0,
+    })
+
+  def test_reset_metrics_concurrent_with_record_metric(self):
+    context_impl = self._create_context_impl_for_metrics()
+    blocked = threading.Event()
+    release = threading.Event()
+    added = threading.Event()
+
+    class SignalingDict(dict):
+      def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if key == "second":
+          added.set()
+
+    context_impl.user_metrics_map = SignalingDict()
+    first_metric = Mock()
+    first_metric._sum.set.side_effect = lambda value: (blocked.set(), release.wait(5))
+    context_impl.user_metrics_summary.labels.return_value = first_metric
+    context_impl.record_metric("first", 1.0)
+
+    errors = []
+
+    def reset_metrics():
+      try:
+        context_impl.reset_metrics()
+      except BaseException as e:
+        errors.append(e)
+
+    reader = threading.Thread(target=reset_metrics)
+    reader.start()
+    self.assertTrue(blocked.wait(5))
+    writer = threading.Thread(target=context_impl.record_metric, args=("second", 2.0))
+    writer.start()
+    added.wait(0.5)
+    release.set()
+    reader.join(5)
+    writer.join(5)
+    self.assertFalse(reader.is_alive())
+    self.assertFalse(writer.is_alive())
+    self.assertEqual(errors, [])
 
 class TestPropertiesForwarding(unittest.TestCase):
 
