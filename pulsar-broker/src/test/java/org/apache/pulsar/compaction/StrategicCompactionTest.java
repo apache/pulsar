@@ -41,6 +41,7 @@ import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -67,7 +68,6 @@ import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
-import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-compaction")
@@ -332,38 +332,50 @@ public class StrategicCompactionTest extends MockedPulsarServiceBaseTest {
         assertThat(ledgerExists(newLedger)).as("current ledger exists").isTrue();
     }
 
-    @DataProvider
-    public Object[][] newMessagesBetweenCompactions() {
-        return new Object[][] {{true}, {false}};
-    }
-
-    @Test(timeOut = 60000, dataProvider = "newMessagesBetweenCompactions")
-    public void testStoredLedgerIsKeptWhenNextMarkDeleteIsThrottled(boolean newMessages) throws Exception {
-        String topic = "persistent://my-property/my-ns/throttled-mark-delete-" + UUID.randomUUID();
+    @Test(timeOut = 60000)
+    public void testCompactionCursorMarkDeleteIsNotThrottled() throws Exception {
+        String topic = "persistent://my-property/my-ns/unthrottled-mark-delete-" + UUID.randomUUID();
         sendWithKey(topic, "key1", 1);
         long storedLedger = compactAndAwaitAck(topic);
-        // A new rate limiter grants the first mark-delete, which fails, and throttles the ones after it.
+        // The compaction cursor is exempt from throttling. Otherwise a new rate limiter with this rate would grant
+        // the first mark-delete, which fails, and throttle the one after it.
         ManagedCursor cursor = getCompactionCursor(topic);
         cursor.setThrottleMarkDelete(0);
         cursor.setThrottleMarkDelete(0.0001);
 
-        if (newMessages) {
-            sendWithKey(topic, "key2", 2);
-        }
+        sendWithKey(topic, "key2", 2);
         long unstoredLedger = compactWithFailedMarkDelete(topic);
-        if (newMessages) {
-            sendWithKey(topic, "key3", 3);
-        }
+        assertThat(ledgerExists(storedLedger)).as("ledger that the stored cursor references exists").isTrue();
+        Position storedPosition = cursor.getPersistentMarkDeletedPosition();
+
+        sendWithKey(topic, "key3", 3);
+        long newLedger = compactAndAwaitAck(topic);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(cursor.getPersistentMarkDeletedPosition()).isGreaterThan(storedPosition);
+            assertThat(ledgerExists(storedLedger)).as("replaced ledger exists").isFalse();
+            assertThat(ledgerExists(unstoredLedger)).as("previous ledger exists").isFalse();
+        });
+        assertThat(ledgerExists(newLedger)).as("current ledger exists").isTrue();
+    }
+
+    @Test(timeOut = 60000)
+    public void testReplacedLedgerIsKeptUntilStoredPositionAdvances() throws Exception {
+        String topic = "persistent://my-property/my-ns/unchanged-mark-delete-position-" + UUID.randomUUID();
+        sendWithKey(topic, "key1", 1);
+        long storedLedger = compactAndAwaitAck(topic);
+        long unstoredLedger = compactWithFailedMarkDelete(topic);
+
+        // Without new messages, the positions can't show whether this mark-delete was persisted.
         compactAndAwaitAck(topic);
         Awaitility.await().untilAsserted(() ->
                 assertThat(ledgerExists(unstoredLedger)).as("previous ledger exists").isFalse());
-        assertThat(ledgerExists(storedLedger)).as("ledger that the stored cursor references exists").isTrue();
+        assertThat(ledgerExists(storedLedger)).as("replaced ledger exists").isTrue();
 
-        cursor.setThrottleMarkDelete(0);
-        sendWithKey(topic, "key4", 4);
+        sendWithKey(topic, "key2", 2);
         compactAndAwaitAck(topic);
         Awaitility.await().untilAsserted(() ->
-                assertThat(ledgerExists(storedLedger)).as("ledger that is no longer referenced exists").isFalse());
+                assertThat(ledgerExists(storedLedger)).as("replaced ledger exists").isFalse());
     }
 
     @Test(timeOut = 60000)
