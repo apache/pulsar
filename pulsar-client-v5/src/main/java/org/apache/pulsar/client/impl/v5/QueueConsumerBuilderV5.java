@@ -18,10 +18,12 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.client.api.RedeliveryBackoff;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
@@ -31,6 +33,7 @@ import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.config.ProcessingTimeoutPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -201,12 +204,7 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
         conf.setAckTimeoutMillis(V5Utils.toMillisKeepingPositive(policy.timeout()));
         BackoffPolicy backoff = policy.redeliveryBackoff();
         if (backoff != null) {
-            conf.setAckTimeoutRedeliveryBackoff(
-                    org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff.builder()
-                            .minDelayMs(V5Utils.toMillisKeepingPositive(backoff.initialInterval()))
-                            .maxDelayMs(V5Utils.toMillisKeepingPositive(backoff.maxInterval()))
-                            .multiplier(backoff.multiplier())
-                            .build());
+            conf.setAckTimeoutRedeliveryBackoff(toRedeliveryBackoff(backoff));
         } else {
             conf.setAckTimeoutRedeliveryBackoff(null);
         }
@@ -227,13 +225,27 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> negativeAckRedeliveryBackoff(BackoffPolicy backoff) {
-        conf.setNegativeAckRedeliveryBackoff(
-                org.apache.pulsar.client.impl.MultiplierRedeliveryBackoff.builder()
-                        .minDelayMs(V5Utils.toMillisKeepingPositive(backoff.initialInterval()))
-                        .maxDelayMs(V5Utils.toMillisKeepingPositive(backoff.maxInterval()))
-                        .multiplier(backoff.multiplier())
-                        .build());
+        conf.setNegativeAckRedeliveryBackoff(toRedeliveryBackoff(backoff));
         return this;
+    }
+
+    /**
+     * Convert a V5 backoff policy to the v4 redelivery backoff. {@link MultiplierRedeliveryBackoff} only
+     * accepts a multiplier above 1, so a fixed policy is converted to a constant delay instead.
+     */
+    private static RedeliveryBackoff toRedeliveryBackoff(BackoffPolicy backoff) {
+        long initialDelayMs = V5Utils.toMillisKeepingPositive(backoff.initialInterval());
+        long maxDelayMs = V5Utils.toMillisKeepingPositive(backoff.maxInterval());
+        if (backoff.multiplier() == 1.0) {
+            checkArgument(initialDelayMs >= 0, "initialInterval must be >= 0");
+            checkArgument(maxDelayMs >= initialDelayMs, "maxInterval must be >= initialInterval");
+            return redeliveryCount -> initialDelayMs;
+        }
+        return MultiplierRedeliveryBackoff.builder()
+                .minDelayMs(initialDelayMs)
+                .maxDelayMs(maxDelayMs)
+                .multiplier(backoff.multiplier())
+                .build();
     }
 
     @Override

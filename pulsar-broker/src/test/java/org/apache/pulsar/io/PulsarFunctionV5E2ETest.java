@@ -124,6 +124,32 @@ public class PulsarFunctionV5E2ETest extends AbstractPulsarE2ETest {
     }
 
     @Test(timeOut = 120000)
+    public void testSharedFunctionWithTimeoutOnScalableTopics() throws Exception {
+        String input = topic("topic", "timeout-in");
+        String output = topic("topic", "timeout-out");
+        FunctionConfig functionConfig = exclamationFunction("v5-timeout", input, output);
+        // also used as the function's negative-ack redelivery delay
+        functionConfig.setTimeoutMs(10_000L);
+        admin.scalableTopics().createScalableTopic(input, 1);
+        admin.scalableTopics().createScalableTopic(output, 1);
+
+        try (PulsarClient client = newV5Client();
+             QueueConsumer<String> consumer = client.newQueueConsumer(Schema.string())
+                     .topic(output)
+                     .subscriptionName("verify")
+                     .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                     .subscribe();
+             Producer<String> producer = client.newProducer(Schema.string()).topic(input).create()) {
+            createFunction(functionConfig);
+
+            producer.newMessage().value("message").send();
+            assertThat(receiveValues(consumer, 1)).containsExactly("message!");
+        } finally {
+            admin.functions().deleteFunction(tenant, NAMESPACE, "v5-timeout");
+        }
+    }
+
+    @Test(timeOut = 120000)
     public void testKeyOrderedFunctionOnScalableTopics() throws Exception {
         String input = topic("topic", "keyed-in");
         String output = topic("topic", "keyed-out");
