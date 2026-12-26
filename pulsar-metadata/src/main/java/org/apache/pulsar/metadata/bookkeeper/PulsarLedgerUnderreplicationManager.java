@@ -132,6 +132,10 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
 
     private final List<BookkeeperInternalCallbacks.GenericCallback<Void>> replicationEnabledCallbacks =
             new ArrayList<>();
+    // Callbacks that were called when they were registered. The next notification calls them again, but the check
+    // after a reconnection doesn't. Guarded by replicationEnabledCallbacks.
+    private final List<BookkeeperInternalCallbacks.GenericCallback<Void>> calledReplicationEnabledCallbacks =
+            new ArrayList<>();
     private final List<BookkeeperInternalCallbacks.GenericCallback<Void>> lostBookieRecoveryDelayCallbacks =
             new ArrayList<>();
 
@@ -287,6 +291,10 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
                     return;
                 }
                 if (replicationDisablePath.equals(n.getPath()) && n.getType() == NotificationType.Deleted) {
+                    synchronized (replicationEnabledCallbacks) {
+                        replicationEnabledCallbacks.addAll(calledReplicationEnabledCallbacks);
+                        calledReplicationEnabledCallbacks.clear();
+                    }
                     completeReplicationEnabledCallbacks();
                 }
             }
@@ -978,6 +986,11 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
                     .get(BLOCKING_CALL_TIMEOUT, MILLISECONDS)) {
                 log.info("LedgerReplication is enabled externally through metadata store,"
                         + " since DISABLE_NODE node is deleted");
+                synchronized (replicationEnabledCallbacks) {
+                    if (replicationEnabledCallbacks.remove(cb)) {
+                        calledReplicationEnabledCallbacks.add(cb);
+                    }
+                }
                 cb.operationComplete(0, null);
                 return;
             }

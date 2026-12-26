@@ -2207,6 +2207,25 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         assertThat(ledgerToReplicate).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(ledgerId);
     }
 
+    @Test(timeOut = 60000)
+    public void testReconnectionDoesNotCallAlreadyCalledCallbackAgain() throws Exception {
+        FaultInjectionMetadataStore faultInjectionStore = new FaultInjectionMetadataStore(MetadataStoreExtended.create(
+                zks.getConnectionString(), MetadataStoreConfig.builder().fsyncEnable(false).build()));
+        methodSetup(faultInjectionStore);
+        AtomicInteger callbackCount = new AtomicInteger();
+        // The replication is enabled, so the callback is called right away, and again for the next notification
+        lum.notifyLedgerReplicationEnabled((rc, result) -> callbackCount.incrementAndGet());
+        assertThat(callbackCount).hasValue(1);
+
+        faultInjectionStore.triggerSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().during(1, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(callbackCount).hasValue(1));
+
+        lum.disableLedgerReplication();
+        lum.enableLedgerReplication();
+        Awaitility.await().untilAsserted(() -> assertThat(callbackCount).hasValue(2));
+    }
+
     @Test(timeOut = 60000, dataProvider = "impl")
     public void testCheckAllLedgersCTime(String provider, Supplier<String> urlSupplier)
             throws Exception {
