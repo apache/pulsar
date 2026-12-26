@@ -49,6 +49,7 @@ import org.apache.commons.lang3.mutable.MutableInt;
 public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRangeSet<T> {
 
     protected final NavigableMap<Long, BitSet> rangeBitSetMap = new ConcurrentSkipListMap<>();
+    private final Object mapUpdateLock = new Object();
     private boolean threadSafe = true;
     private final int bitSetSize;
     private final LongPairConsumer<T> consumer;
@@ -83,38 +84,40 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
      */
     @Override
     public void addOpenClosed(long lowerKey, long lowerValueOpen, long upperKey, long upperValue) {
-        long lowerValue = lowerValueOpen + 1;
-        if (lowerKey != upperKey) {
-            // (1) set lower to last in lowerRange.getKey()
-            if (isValid(lowerKey, lowerValue)) {
-                BitSet rangeBitSet = rangeBitSetMap.get(lowerKey);
-                // if lower and upper has different key/ledger then set ranges for lower-key only if
-                // a. bitSet already exist and given value is not the last value in the bitset.
-                // it will prevent setting up values which are not actually expected to set
-                // eg: (2:10..4:10] in this case, don't set any value for 2:10 and set [4:0..4:10]
-                if (rangeBitSet != null && (rangeBitSet.previousSetBit(rangeBitSet.size()) > lowerValueOpen)) {
-                    int lastValue = rangeBitSet.previousSetBit(rangeBitSet.size());
-                    rangeBitSet.set((int) lowerValue, (int) Math.max(lastValue, lowerValue) + 1);
+        synchronized (mapUpdateLock) {
+            long lowerValue = lowerValueOpen + 1;
+            if (lowerKey != upperKey) {
+                // (1) set lower to last in lowerRange.getKey()
+                if (isValid(lowerKey, lowerValue)) {
+                    BitSet rangeBitSet = rangeBitSetMap.get(lowerKey);
+                    // if lower and upper has different key/ledger then set ranges for lower-key only if
+                    // a. bitSet already exist and given value is not the last value in the bitset.
+                    // it will prevent setting up values which are not actually expected to set
+                    // eg: (2:10..4:10] in this case, don't set any value for 2:10 and set [4:0..4:10]
+                    if (rangeBitSet != null && (rangeBitSet.previousSetBit(rangeBitSet.size()) > lowerValueOpen)) {
+                        int lastValue = rangeBitSet.previousSetBit(rangeBitSet.size());
+                        rangeBitSet.set((int) lowerValue, (int) Math.max(lastValue, lowerValue) + 1);
+                    }
                 }
-            }
-            // (2) set 0th-index to upper-index in upperRange.getKey()
-            if (isValid(upperKey, upperValue)) {
-                BitSet rangeBitSet = rangeBitSetMap.computeIfAbsent(upperKey, (key) -> createNewBitSet());
-                if (rangeBitSet != null) {
-                    rangeBitSet.set(0, (int) upperValue + 1);
+                // (2) set 0th-index to upper-index in upperRange.getKey()
+                if (isValid(upperKey, upperValue)) {
+                    BitSet rangeBitSet = rangeBitSetMap.computeIfAbsent(upperKey, (key) -> createNewBitSet());
+                    if (rangeBitSet != null) {
+                        rangeBitSet.set(0, (int) upperValue + 1);
+                    }
                 }
+                // No-op if values are not valid eg: if lower == LongPair.earliest or upper == LongPair.latest then
+                // nothing to set
+            } else if (lowerValueOpen < upperValue) {
+                // No-op if the range is empty: a bitSet without any value must not be added to the map, because
+                // firstRange, lastRange and span read the first and the last bitSet without checking for it
+                long key = lowerKey;
+                BitSet rangeBitSet = rangeBitSetMap.computeIfAbsent(key, (k) -> createNewBitSet());
+                rangeBitSet.set((int) lowerValue, (int) upperValue + 1);
             }
-            // No-op if values are not valid eg: if lower == LongPair.earliest or upper == LongPair.latest then nothing
-            // to set
-        } else if (lowerValueOpen < upperValue) {
-            // No-op if the range is empty: a bitSet without any value must not be added to the map, because firstRange,
-            // lastRange and span read the first and the last bitSet without checking for it
-            long key = lowerKey;
-            BitSet rangeBitSet = rangeBitSetMap.computeIfAbsent(key, (k) -> createNewBitSet());
-            rangeBitSet.set((int) lowerValue, (int) upperValue + 1);
+            updatedAfterCachedForSize = true;
+            updatedAfterCachedForToString = true;
         }
-        updatedAfterCachedForSize = true;
-        updatedAfterCachedForToString = true;
     }
 
     private boolean isValid(long key, long value) {
@@ -169,9 +172,11 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
 
     @Override
     public void clear() {
-        rangeBitSetMap.clear();
-        updatedAfterCachedForSize = true;
-        updatedAfterCachedForToString = true;
+        synchronized (mapUpdateLock) {
+            rangeBitSetMap.clear();
+            updatedAfterCachedForSize = true;
+            updatedAfterCachedForToString = true;
+        }
     }
 
     @Override
@@ -275,9 +280,11 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
 
     @Override
     public void build(Map<Long, long[]> internalRange) {
-        internalRange.forEach((id, ranges) -> rangeBitSetMap.put(id, valueOf(ranges)));
-        updatedAfterCachedForSize = true;
-        updatedAfterCachedForToString = true;
+        synchronized (mapUpdateLock) {
+            internalRange.forEach((id, ranges) -> rangeBitSetMap.put(id, valueOf(ranges)));
+            updatedAfterCachedForSize = true;
+            updatedAfterCachedForToString = true;
+        }
     }
 
     @Override
@@ -371,23 +378,25 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
      * no-op.
      */
     public void add(Range<LongPair> range) {
-        LongPair lowerEndpoint = range.hasLowerBound() ? range.lowerEndpoint() : LongPair.earliest;
-        LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
+        synchronized (mapUpdateLock) {
+            LongPair lowerEndpoint = range.hasLowerBound() ? range.lowerEndpoint() : LongPair.earliest;
+            LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
 
-        long lowerValueOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
-                : getSafeEntry(lowerEndpoint);
-        long upperValueClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) + 1;
+            long lowerValueOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
+                    ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
+                    : getSafeEntry(lowerEndpoint);
+            long upperValueClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
+                    ? getSafeEntry(upperEndpoint)
+                    : getSafeEntry(upperEndpoint) + 1;
 
-        // #addOpenClosed doesn't create bitSet for lower-key because it avoids setting up values for non-exist items
-        // into the key-ledger. so, create bitSet and initialize so, it can't be ignored at #addOpenClosed
-        if (range.hasLowerBound()) {
-            rangeBitSetMap.computeIfAbsent(lowerEndpoint.getKey(), (key) -> createNewBitSet())
-                    .set((int) lowerValueOpen + 1);
+            // #addOpenClosed doesn't create bitSet for lower-key because it avoids setting up values for non-exist
+            // items into the key-ledger. so, create bitSet and initialize so, it can't be ignored at #addOpenClosed
+            if (range.hasLowerBound()) {
+                rangeBitSetMap.computeIfAbsent(lowerEndpoint.getKey(), (key) -> createNewBitSet())
+                        .set((int) lowerValueOpen + 1);
+            }
+            this.addOpenClosed(lowerEndpoint.getKey(), lowerValueOpen, upperEndpoint.getKey(), upperValueClosed);
         }
-        this.addOpenClosed(lowerEndpoint.getKey(), lowerValueOpen, upperEndpoint.getKey(), upperValueClosed);
     }
 
     public boolean contains(LongPair position) {
@@ -396,60 +405,62 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
     }
 
     public void remove(Range<LongPair> range) {
-        LongPair lowerEndpoint = range.hasLowerBound() ? range.lowerEndpoint() : LongPair.earliest;
-        LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
+        synchronized (mapUpdateLock) {
+            LongPair lowerEndpoint = range.hasLowerBound() ? range.lowerEndpoint() : LongPair.earliest;
+            LongPair upperEndpoint = range.hasUpperBound() ? range.upperEndpoint() : LongPair.latest;
 
-        long lower = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(lowerEndpoint)
-                : getSafeEntry(lowerEndpoint) + 1;
-        long upper = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) - 1;
+            long lower = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
+                    ? getSafeEntry(lowerEndpoint)
+                    : getSafeEntry(lowerEndpoint) + 1;
+            long upper = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
+                    ? getSafeEntry(upperEndpoint)
+                    : getSafeEntry(upperEndpoint) - 1;
 
-        // if lower-bound is not set then remove all the keys less than given upper-bound range
-        if (lowerEndpoint.equals(LongPair.earliest)) {
-            // remove all keys with
+            // if lower-bound is not set then remove all the keys less than given upper-bound range
+            if (lowerEndpoint.equals(LongPair.earliest)) {
+                // remove all keys with
+                rangeBitSetMap.forEach((key, set) -> {
+                    if (key < upperEndpoint.getKey()) {
+                        rangeBitSetMap.remove(key);
+                    }
+                });
+            }
+
+            // if upper-bound is not set then remove all the keys greater than given lower-bound range
+            if (upperEndpoint.equals(LongPair.latest)) {
+                // remove all keys with
+                rangeBitSetMap.forEach((key, set) -> {
+                    if (key > lowerEndpoint.getKey()) {
+                        rangeBitSetMap.remove(key);
+                    }
+                });
+            }
+
+            // remove all the keys between two endpoint keys
             rangeBitSetMap.forEach((key, set) -> {
-                if (key < upperEndpoint.getKey()) {
+                if (lowerEndpoint.getKey() == upperEndpoint.getKey() && key == upperEndpoint.getKey()) {
+                    set.clear((int) lower, (int) upper + 1);
+                } else {
+                    // eg: remove-range: [(3,5) - (5,5)] -> Delete all items from 3,6->3,N,4.*,5,0->5,5
+                    if (key == lowerEndpoint.getKey()) {
+                        // remove all entries from given position to last position
+                        set.clear((int) lower, set.previousSetBit(set.size()));
+                    } else if (key == upperEndpoint.getKey()) {
+                        // remove all entries from 0 to given position
+                        set.clear(0, (int) upper + 1);
+                    } else if (key > lowerEndpoint.getKey() && key < upperEndpoint.getKey()) {
+                        rangeBitSetMap.remove(key);
+                    }
+                }
+                // remove bit-set if set is empty
+                if (set.isEmpty()) {
                     rangeBitSetMap.remove(key);
                 }
             });
+
+            updatedAfterCachedForSize = true;
+            updatedAfterCachedForToString = true;
         }
-
-        // if upper-bound is not set then remove all the keys greater than given lower-bound range
-        if (upperEndpoint.equals(LongPair.latest)) {
-            // remove all keys with
-            rangeBitSetMap.forEach((key, set) -> {
-                if (key > lowerEndpoint.getKey()) {
-                    rangeBitSetMap.remove(key);
-                }
-            });
-        }
-
-        // remove all the keys between two endpoint keys
-        rangeBitSetMap.forEach((key, set) -> {
-            if (lowerEndpoint.getKey() == upperEndpoint.getKey() && key == upperEndpoint.getKey()) {
-                set.clear((int) lower, (int) upper + 1);
-            } else {
-                // eg: remove-range: [(3,5) - (5,5)] -> Delete all items from 3,6->3,N,4.*,5,0->5,5
-                if (key == lowerEndpoint.getKey()) {
-                    // remove all entries from given position to last position
-                    set.clear((int) lower, set.previousSetBit(set.size()));
-                } else if (key == upperEndpoint.getKey()) {
-                    // remove all entries from 0 to given position
-                    set.clear(0, (int) upper + 1);
-                } else if (key > lowerEndpoint.getKey() && key < upperEndpoint.getKey()) {
-                    rangeBitSetMap.remove(key);
-                }
-            }
-            // remove bit-set if set is empty
-            if (set.isEmpty()) {
-                rangeBitSetMap.remove(key);
-            }
-        });
-
-        updatedAfterCachedForSize = true;
-        updatedAfterCachedForToString = true;
     }
 
     private int getSafeEntry(LongPair position) {
