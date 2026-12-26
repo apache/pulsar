@@ -1342,6 +1342,10 @@ public class SimpleLoadManagerImpl implements LoadManager, Consumer<Notification
                     for (Map.Entry<String, NamespaceBundleStats> bundleStat : bundleStats.entrySet()) {
                         String bundleName = bundleStat.getKey();
                         NamespaceBundleStats stats = bundleStat.getValue();
+                        if (stats.msgRateIn + stats.msgRateOut <= 0
+                                && stats.msgThroughputIn + stats.msgThroughputOut <= 0) {
+                            continue;
+                        }
                         // We need at least one underloaded RU from list of candidates that can host this bundle
                         if (isBrokerAvailableForRebalancing(bundleStat.getKey(), comfortLoadLevel)) {
                             log.infof(

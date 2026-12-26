@@ -39,23 +39,25 @@ public class NamespaceBundleStatsComparator implements Comparator<String>, Seria
 
     // sort in reverse order, maximum loaded should be on top
     public int compare(String a, String b) {
+        NamespaceBundleStats statsA = map.get(a);
+        NamespaceBundleStats statsB = map.get(b);
         int result = 0;
         if (this.resType == ResourceType.CPU) {
-            result = map.get(a).compareByMsgRate(map.get(b));
+            result = statsA.compareByMsgRate(statsB);
         } else if (this.resType == ResourceType.Memory) {
-            result = map.get(a).compareByTopicConnections(map.get(b));
+            result = statsA.compareByTopicConnections(statsB);
         } else if (this.resType == ResourceType.BandwidthIn) {
-            result = map.get(a).compareByBandwidthIn(map.get(b));
+            result = statsA.compareByBandwidthIn(statsB);
         } else if (this.resType == ResourceType.BandwidthOut) {
-            result = map.get(a).compareByBandwidthOut(map.get(b));
+            result = statsA.compareByBandwidthOut(statsB);
         } else {
-            result = map.get(a).compareTo(map.get(b));
+            result = statsA.compareTo(statsB);
         }
 
-        if (result > 0) {
-            return -1;
-        } else {
-            return 1;
+        if (result == 0) {
+            result = Double.compare(statsA.msgThroughputIn + statsA.msgThroughputOut,
+                    statsB.msgThroughputIn + statsB.msgThroughputOut);
         }
+        return result != 0 ? -result : a.compareTo(b);
     }
 }
