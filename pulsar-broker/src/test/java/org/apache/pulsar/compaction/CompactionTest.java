@@ -884,7 +884,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         ledger.addEntry(chunk("a", 0, 2));
         ledger.addEntry(chunk("b", 0, 3));
         ledger.addEntry(chunk("b", 2, 3)); // Missing the middle chunk.
-        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        // No deliverable entry follows the pending prefix. Leave it available for the next pass.
+        assertEquals(compactor.compact(topic).get(30, TimeUnit.SECONDS).longValue(), -1L);
         try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
                 .readCompacted(true).create()) {
             assertEquals(reader.readNext(5, TimeUnit.SECONDS).getData(), new byte[]{1});
@@ -932,9 +933,55 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test
+    public void testKeyedChunkBeforeTombstone() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/pending");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("other", new byte[]{1}, 0));
+        ledger.addEntry(chunk("a", 0, 2));
+        ledger.addEntry(buildNonBatchEntry("k", null, 1));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 3L);
+        try (var view = pulsarClient.newTableViewBuilder(Schema.BYTES).topic(topic)
+                .createAsync().get(10, TimeUnit.SECONDS)) {
+            assertEquals(view.get("other"), new byte[]{1});
+            assertNull(view.get("k"));
+        }
+
+        ledger.addEntry(chunk("a", 1, 2));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 3L);
+        try (var view = pulsarClient.newTableViewBuilder(Schema.BYTES).topic(topic)
+                .createAsync().get(10, TimeUnit.SECONDS)) {
+            assertEquals(view.get("k"), new byte[]{'a', 'a'});
+        }
+    }
+
+    @Test
+    public void testKeyedChunkExpiry() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/expired");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(chunk("a", 0, 2, 1));
+        ledger.addEntry(chunk("b", 0, 2, 1));
+        ledger.addEntry(chunk("b", 1, 2, 1));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 2L);
+    }
+
     private static byte[] chunk(String uuid, int index, int count) {
+        return chunk(uuid, index, count, System.currentTimeMillis());
+    }
+
+    private static byte[] chunk(String uuid, int index, int count, long publishTime) {
         MessageMetadata metadata = new MessageMetadata().setPartitionKey("k").setProducerName(uuid)
-                .setSequenceId(0).setPublishTime(System.currentTimeMillis()).setUuid(uuid)
+                .setSequenceId(0).setPublishTime(publishTime).setUuid(uuid)
                 .setChunkId(index).setNumChunksFromMsg(count).setTotalChunkMsgSize(count);
         ByteBuf payload = Unpooled.copiedBuffer(uuid, StandardCharsets.UTF_8);
         try {
