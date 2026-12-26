@@ -2315,6 +2315,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     // to update the id generator the first time the producer gets established, and ignore the
                     // sequence id sent by broker in subsequent producer reconnects
                     this.lastSequenceIdPublished = lastSequenceId;
+                    // Start from the broker's last sequence id so batching does not combine retried sequence ids
+                    // with new ones.
+                    this.lastSequenceIdPushed = Math.max(this.lastSequenceIdPushed, lastSequenceId);
                     this.msgIdGenerator = lastSequenceId + 1;
                 }
 
