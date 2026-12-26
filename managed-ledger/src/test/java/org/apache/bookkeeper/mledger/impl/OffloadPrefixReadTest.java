@@ -56,6 +56,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -642,14 +643,23 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
 
     @DataProvider(name = "recoveryInterceptor")
     public Object[][] recoveryInterceptor() {
-        return new Object[][] {{false}, {true}};
+        return new Object[][] {{false, false}, {true, false}, {true, true}};
     }
 
     @Test(timeOut = 30000, dataProvider = "recoveryInterceptor")
-    public void testRecoverOffloadedTailAfterEmptyLedgerRolloverAndFailedTermination(boolean withInterceptor)
-            throws Exception {
+    public void testRecoverOffloadedTailAfterEmptyLedgerRolloverAndFailedTermination(
+            boolean withInterceptor, boolean forceRecoveryOfUnreadableTail) throws Exception {
         MockClock clock = new MockClock();
-        MockLedgerOffloader offloader = new MockLedgerOffloader();
+        AtomicBoolean failOffloadedReads = new AtomicBoolean();
+        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            @Override
+            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                               Map<String, String> offloadDriverMetadata) {
+                return failOffloadedReads.get()
+                        ? CompletableFuture.failedFuture(new BKException.BKUnexpectedConditionException())
+                        : super.readOffloaded(ledgerId, uuid, offloadDriverMetadata);
+            }
+        };
         offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
         ManagedLedgerConfig config = defaultConfig();
         config.setMaxEntriesPerLedger(1);
@@ -659,7 +669,8 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         config.setLedgerOffloader(offloader);
         config.setClock(clock);
 
-        String ledgerName = "offloaded_tail_after_empty_rollover_" + withInterceptor;
+        String ledgerName =
+                "offloaded_tail_after_empty_rollover_" + withInterceptor + "_" + forceRecoveryOfUnreadableTail;
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
         try {
             long retainedLedgerId = ledger.addEntry("entry-0".getBytes(UTF_8)).getLedgerId();
@@ -697,12 +708,20 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         if (withInterceptor) {
             doAnswer(invocation -> {
                 LastEntryHandle handle = invocation.getArgument(1);
-                return handle.readLastEntryAsync().thenAccept(lastEntry ->
-                        assertThat(lastEntry.orElseThrow().getDataAndRelease()).isEqualTo("entry-0".getBytes(UTF_8)));
+                return handle.readLastEntryAsync().thenAccept(lastEntry -> {
+                    if (forceRecoveryOfUnreadableTail) {
+                        assertThat(lastEntry).isEmpty();
+                    } else {
+                        assertThat(lastEntry.orElseThrow().getDataAndRelease()).isEqualTo("entry-0".getBytes(UTF_8));
+                    }
+                });
             }).when(interceptor).onManagedLedgerLastLedgerInitialize(eq(ledgerName), any());
             config.setManagedLedgerInterceptor(interceptor);
         }
+        config.setLedgerForceRecovery(forceRecoveryOfUnreadableTail);
+        failOffloadedReads.set(forceRecoveryOfUnreadableTail);
         ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        failOffloadedReads.set(false);
         try {
             if (withInterceptor) {
                 verify(interceptor).onManagedLedgerLastLedgerInitialize(eq(ledgerName), any());

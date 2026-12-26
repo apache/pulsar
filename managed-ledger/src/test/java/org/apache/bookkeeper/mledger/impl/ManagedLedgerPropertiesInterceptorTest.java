@@ -33,15 +33,19 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.UpdatePropertiesCallback;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
+import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor.LastEntryHandle;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedLedgerPropertiesInterceptorTest extends MockedBookKeeperTestCase {
@@ -135,6 +139,71 @@ public class ManagedLedgerPropertiesInterceptorTest extends MockedBookKeeperTest
             retryResult.completeExceptionally(new MetadataStoreException("test cleanup"));
             gatedFactory.shutdown();
         }
+    }
+
+    @DataProvider(name = "forceRecovery")
+    public Object[][] forceRecovery() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "forceRecovery")
+    public void testOpenWhenInterceptorCannotReadLastEntry(boolean forceRecovery) throws Exception {
+        String ledgerName = "unreadable-last-entry-" + forceRecovery;
+        AtomicReference<Boolean> lastEntryPresent = new AtomicReference<>();
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        doAnswer(invocation -> {
+            LastEntryHandle handle = invocation.getArgument(1);
+            return handle.readLastEntryAsync().thenAccept(lastEntry -> {
+                lastEntryPresent.set(lastEntry.isPresent());
+                lastEntry.ifPresent(Entry::release);
+            });
+        }).when(interceptor).onManagedLedgerLastLedgerInitialize(eq(ledgerName), any());
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setLedgerForceRecovery(forceRecovery);
+        config.setManagedLedgerInterceptor(interceptor);
+
+        ManagedLedger ledger = factory.open(ledgerName, config);
+        ledger.addEntry("entry-1".getBytes());
+        ledger.addEntry("entry-2".getBytes());
+        ledger.close();
+
+        // Opening the closed last ledger succeeds, the following read of its last entry fails.
+        bkc.failAfter(1, BKException.Code.BookieHandleNotAvailableException);
+        if (forceRecovery) {
+            ManagedLedger reopened = factory.open(ledgerName, config);
+            assertThat(lastEntryPresent).hasValue(false);
+            reopened.addEntry("entry-3".getBytes());
+            assertThat(reopened.getNumberOfEntries()).isEqualTo(3);
+        } else {
+            assertThatThrownBy(() -> factory.open(ledgerName, config))
+                    .isInstanceOf(ManagedLedgerException.ManagedLedgerInterceptException.class)
+                    .hasCauseInstanceOf(BKException.BKBookieHandleNotAvailableException.class);
+            assertThat(lastEntryPresent).hasValue(null);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testForceRecoveryDoesNotIgnoreInterceptorFailure() throws Exception {
+        String ledgerName = "force-recovery-interceptor-failure";
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        doAnswer(invocation -> {
+            LastEntryHandle handle = invocation.getArgument(1);
+            return handle.readLastEntryAsync().thenAccept(lastEntry -> {
+                lastEntry.orElseThrow().release();
+                throw new IllegalStateException("interceptor failed");
+            });
+        }).when(interceptor).onManagedLedgerLastLedgerInitialize(eq(ledgerName), any());
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setLedgerForceRecovery(true);
+        config.setManagedLedgerInterceptor(interceptor);
+
+        ManagedLedger ledger = factory.open(ledgerName, config);
+        ledger.addEntry("entry-1".getBytes());
+        ledger.close();
+
+        assertThatThrownBy(() -> factory.open(ledgerName, config))
+                .isInstanceOf(ManagedLedgerException.ManagedLedgerInterceptException.class)
+                .hasRootCauseMessage("interceptor failed");
     }
 
     private static CompletableFuture<Map<String, String>> updateProperty(ManagedLedger ledger) {

@@ -631,8 +631,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         initializeBookKeeper(callback);
                     } else {
                         long id = ledgers.lastKey();
-                        LastEntryHandle lastEntry =
-                                () -> getLedgerHandle(id).thenCompose(ManagedLedgerImpl::readLastEntry);
+                        LastEntryHandle lastEntry = createLastEntryHandle(id,
+                                () -> getLedgerHandle(id).thenCompose(ManagedLedgerImpl::readLastEntry));
                         initializeAfterInterceptor(callback, FutureUtil.supplySafely(
                                 () -> managedLedgerInterceptor.onManagedLedgerLastLedgerInitialize(name, lastEntry)));
                     }
@@ -749,7 +749,27 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     protected LastEntryHandle createLastEntryHandle(LedgerHandle lh) {
-        return () -> readLastEntry(lh);
+        return createLastEntryHandle(lh.getId(), () -> readLastEntry(lh));
+    }
+
+    /**
+     * Creates the handle that the interceptor reads the last entry with. When the read fails and force recovery is
+     * enabled, the interceptor gets no entry, as for an empty ledger, so that the managed ledger can still be opened.
+     */
+    private LastEntryHandle createLastEntryHandle(long ledgerId,
+                                                  Supplier<CompletableFuture<Optional<Entry>>> lastEntryReader) {
+        return () -> FutureUtil.supplySafely(lastEntryReader).exceptionally(error -> {
+            if (!config.isLedgerForceRecovery()) {
+                throw FutureUtil.wrapToCompletionException(error);
+            }
+            log.error().attr("ledgerId", ledgerId).exception(error)
+                    .log("Failed to read the last entry of the last ledger, skipping it because force recovery is"
+                            + " enabled. The interceptor continues from the managed ledger properties, so broker entry"
+                            + " indexes or transaction IDs recorded only in this ledger can be issued again."
+                            + " Messages of a committed transaction may never be delivered if its ID was used before by"
+                            + " an aborted transaction");
+            return Optional.empty();
+        });
     }
 
     private static CompletableFuture<Optional<Entry>> readLastEntry(ReadHandle handle) {

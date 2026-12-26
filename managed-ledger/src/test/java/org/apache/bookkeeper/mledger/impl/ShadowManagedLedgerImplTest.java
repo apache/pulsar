@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -51,11 +53,14 @@ import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
+import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor.LastEntryHandle;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -131,6 +136,32 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                 .filter(e -> e.getValue().getLedgerMetadata().getCustomMetadata().containsKey("pulsar/cursor"))
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toList());
+    }
+
+    @Test
+    public void testForceRecoveryWhenInterceptorCannotReadLastEntry() throws Exception {
+        ManagedLedger sourceLedger = factory.open("source_unreadable_last_entry");
+        Position lastPosition = sourceLedger.addEntry(new byte[10]);
+        String shadowName = "shadow_unreadable_last_entry";
+        List<Boolean> lastEntryPresent = new CopyOnWriteArrayList<>();
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        doAnswer(invocation -> {
+            LastEntryHandle handle = invocation.getArgument(1);
+            return handle.readLastEntryAsync().thenAccept(lastEntry -> {
+                lastEntryPresent.add(lastEntry.isPresent());
+                lastEntry.ifPresent(Entry::release);
+            });
+        }).when(interceptor).onManagedLedgerLastLedgerInitialize(eq(shadowName), any());
+        ManagedLedgerConfig config = defaultConfig();
+        config.setLedgerForceRecovery(true);
+        config.setManagedLedgerInterceptor(interceptor);
+
+        // Opening the last ledger of the source succeeds, the following read of its last entry fails.
+        bkc.failAfter(1, BKException.Code.BookieHandleNotAvailableException);
+        ShadowManagedLedgerImpl shadowLedger =
+                openShadowManagedLedger(shadowName, "source_unreadable_last_entry", config);
+        assertFalse(lastEntryPresent.get(0));
+        assertEquals(shadowLedger.getLastConfirmedEntry(), lastPosition);
     }
 
     @Test

@@ -82,7 +82,8 @@ public interface ManagedLedgerInterceptor {
         /**
          * Read the last entry from the ledger.
          * The caller is responsible for releasing the entry.
-         * @return the last entry from the ledger, if any
+         * @return the last entry from the ledger, if any. It's also empty when the entry can't be read and force
+         *         recovery is enabled for the managed ledger
          */
         CompletableFuture<Optional<Entry>> readLastEntryAsync();
     }
