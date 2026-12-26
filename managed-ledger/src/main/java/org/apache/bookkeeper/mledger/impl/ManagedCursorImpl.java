@@ -2051,7 +2051,14 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (isCompactionCursor()) {
             newMarkDeletePosition = markDeletePosition;
         } else {
-            newMarkDeletePosition = ledger.getPreviousPosition(newReadPosition);
+            Position previousPosition = ledger.getPreviousPosition(newReadPosition);
+            if (proposedReadPosition.equals(PositionFactory.LATEST) && isDurable()
+                    && previousPosition.getLedgerId() >= 0 && previousPosition.getEntryId() == -1) {
+                // Resetting to latest skips the retained stream just like advancing past a consumed ledger.
+                // Keep the boundary marker so compacted readers do not replay old compacted values.
+                previousPosition = new ImmutablePositionImpl(previousPosition.getLedgerId(), -1, true);
+            }
+            newMarkDeletePosition = previousPosition;
         }
 
         Runnable alignAcknowledgeStatusAfterPersisted = () -> {
