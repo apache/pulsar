@@ -45,6 +45,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.util.BookKeeperMetadataServiceUriUtils;
 import org.apache.pulsar.docs.tools.CmdGenerateDocs;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -357,6 +358,7 @@ public class PulsarClusterMetadataSetup {
             } else {
                 uriStr = "zk+null://" + metadataStoreUrlNoIdentifier + BookKeeperConstants.DEFAULT_ZK_LEDGERS_ROOT_PATH;
             }
+            uriStr = BookKeeperMetadataServiceUriUtils.normalizeToZooKeeperMetadataServiceUri(uriStr);
 
             // initial distributed log metadata
             initialDlogNamespaceMetadata(arguments.configurationMetadataStore, uriStr);

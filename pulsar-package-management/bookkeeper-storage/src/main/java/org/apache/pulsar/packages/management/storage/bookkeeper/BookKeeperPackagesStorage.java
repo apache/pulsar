@@ -42,6 +42,7 @@ import org.apache.distributedlog.impl.metadata.BKDLConfig;
 import org.apache.distributedlog.metadata.DLMetadata;
 import org.apache.distributedlog.namespace.NamespaceDriver;
 import org.apache.pulsar.client.internal.PropertiesUtils;
+import org.apache.pulsar.common.util.BookKeeperMetadataServiceUriUtils;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageConfiguration;
 import org.apache.zookeeper.KeeperException;
@@ -112,7 +113,8 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
         String ledgersRootPath;
         String ledgersStoreServers;
         if (StringUtils.isNotBlank(bookkeeperMetadataServiceUri)) {
-            URI metadataServiceUri = URI.create(bookkeeperMetadataServiceUri);
+            URI metadataServiceUri = URI.create(BookKeeperMetadataServiceUriUtils
+                    .normalizeToZooKeeperMetadataServiceUri(bookkeeperMetadataServiceUri));
             ledgersStoreServers = metadataServiceUri.getAuthority().replace(";", ",");
             ledgersRootPath = metadataServiceUri.getPath();
         } else {

@@ -64,6 +64,7 @@ import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.common.functions.WorkerInfo;
 import org.apache.pulsar.common.policies.data.FunctionInstanceStatsDataImpl;
 import org.apache.pulsar.common.policies.data.FunctionInstanceStatsImpl;
+import org.apache.pulsar.common.util.BookKeeperMetadataServiceUriUtils;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.functions.proto.MetricsData;
 import org.apache.pulsar.functions.runtime.Runtime;
@@ -197,7 +198,8 @@ public final class WorkerUtils {
             ledgersStoreServers = removeIdentifierFromMetadataURL(internalConf.getMetadataStoreUrl());
             chrootPath = "";
         } else {
-            URI metadataServiceUri = URI.create(internalConf.getBookkeeperMetadataServiceUri());
+            URI metadataServiceUri = URI.create(BookKeeperMetadataServiceUriUtils
+                    .normalizeToZooKeeperMetadataServiceUri(internalConf.getBookkeeperMetadataServiceUri()));
             ledgersStoreServers = metadataServiceUri.getAuthority().replace(";", ",");
             final String fullPath = metadataServiceUri.getPath();
             if (StringUtils.isBlank(fullPath)) {
