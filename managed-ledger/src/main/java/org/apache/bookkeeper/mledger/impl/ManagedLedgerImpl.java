@@ -253,7 +253,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             .newUpdater(ManagedLedgerImpl.class, "entriesAddedCounter");
     @SuppressWarnings("unused")
     private volatile long entriesAddedCounter = 0;
-    // Held to update entriesAddedCounter and lastConfirmedEntry as one when an entry is added
+    // Held to update entriesAddedCounter and lastConfirmedEntry as one when entries are added or recovered
     private final StampedLock lastPositionAndCounterLock = new StampedLock();
 
     static final AtomicLongFieldUpdater<ManagedLedgerImpl> NUMBER_OF_ENTRIES_UPDATER = AtomicLongFieldUpdater
@@ -2253,7 +2253,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     long lastAddConfirmed = recovered.getLastAddConfirmed();
                     hasNewEntries = lastAddConfirmed >= 0
                             && lastConfirmedEntry.compareTo(ledgerId, lastAddConfirmed) < 0;
-                    lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
+                    Position recoveredLastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
+                    if (hasNewEntries) {
+                        long recoveredEntries = lastConfirmedEntry.getLedgerId() == ledgerId
+                                ? lastAddConfirmed - lastConfirmedEntry.getEntryId()
+                                : lastAddConfirmed + 1;
+                        updateLastPositionAndCounter(recoveredLastConfirmedEntry, recoveredEntries);
+                    } else {
+                        lastConfirmedEntry = recoveredLastConfirmedEntry;
+                    }
                     updateClosedLedgerInfo(recovered, lastAddConfirmed, false);
                     terminationPositionReady = true;
                 }
@@ -6833,10 +6841,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      * unchanged, so they don't take the lock.
      */
     void updateLastPositionAndCounter(Position addedEntry) {
+        updateLastPositionAndCounter(addedEntry, 1);
+    }
+
+    private void updateLastPositionAndCounter(Position lastEntry, long addedEntries) {
         long stamp = lastPositionAndCounterLock.writeLock();
         try {
-            ENTRIES_ADDED_COUNTER_UPDATER.incrementAndGet(this);
-            lastConfirmedEntry = addedEntry;
+            ENTRIES_ADDED_COUNTER_UPDATER.addAndGet(this, addedEntries);
+            lastConfirmedEntry = lastEntry;
         } finally {
             lastPositionAndCounterLock.unlockWrite(stamp);
         }

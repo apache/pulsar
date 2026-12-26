@@ -604,6 +604,143 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void terminationRetryCountsRecoveredEntryInBacklog() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-recovery-backlog",
+                initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry("entry-0".getBytes());
+        cursor.markDelete(first);
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isZero();
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+        assertThat(cursor.hasBacklog(false)).isFalse();
+
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        try {
+            addEntryAsync(ledger, "entry-1");
+            Awaitility.await().untilAsserted(
+                    () -> assertThat(bkc.getLedgerMap().get(first.getLedgerId()).getLastAddConfirmed())
+                            .isEqualTo(1));
+            bkc.failNow(BKException.Code.WriteException);
+            assertThatThrownBy(() -> terminateAsync(ledger).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.class);
+            Position recovered = terminateAsync(ledger).get(5, TimeUnit.SECONDS);
+
+            assertThat(recovered).isEqualTo(first.getNext());
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(first.getNext());
+            assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(1);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(1);
+            assertThat(cursor.hasBacklog(false)).isTrue();
+            assertThat(cursor.hasBacklog(true)).isTrue();
+            List<Entry> entries = cursor.readEntries(10);
+            try {
+                assertThat(entries).extracting(Entry::getPosition).containsExactly(first.getNext());
+            } finally {
+                entries.forEach(Entry::release);
+            }
+            cursor.markDelete(first.getNext());
+            assertThat(cursor.getNumberOfEntriesInBacklog(false)).isZero();
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+            assertThat(cursor.hasBacklog(false)).isFalse();
+        } finally {
+            responseGate.completeExceptionally(new BKException.BKWriteException());
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void terminationRetryCountsAllRecoveredEntriesInBacklog() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-recovery-multiple-entries",
+                initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry("entry-0".getBytes());
+        cursor.markDelete(first);
+
+        CompletableFuture<Void> responseGate1 = bkc.addEntryResponseGate();
+        CompletableFuture<Void> responseGate2 = bkc.addEntryResponseGate();
+        try {
+            addEntryAsync(ledger, "entry-1");
+            addEntryAsync(ledger, "entry-2");
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(ledger.getPendingAddEntriesCount()).isEqualTo(2);
+                assertThat(bkc.getLedgerMap().get(first.getLedgerId()).getLastAddConfirmed()).isEqualTo(2);
+            });
+            bkc.failNow(BKException.Code.WriteException);
+            assertThatThrownBy(() -> terminateAsync(ledger).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.class);
+            Position recovered = terminateAsync(ledger).get(5, TimeUnit.SECONDS);
+
+            assertThat(recovered).isEqualTo(PositionFactory.create(first.getLedgerId(), 2));
+            assertThat(ledger.getEntriesAddedCounter()).isEqualTo(3);
+            assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(2);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+            assertThat(cursor.hasBacklog(false)).isTrue();
+        } finally {
+            BKException.BKWriteException failure = new BKException.BKWriteException();
+            responseGate1.completeExceptionally(failure);
+            responseGate2.completeExceptionally(failure);
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void terminationRetryCountsRecoveredEntryInNewLedger() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setMaxEntriesPerLedger(1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-recovery-new-ledger", config);
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry("entry-0".getBytes());
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.LedgerOpened);
+            assertThat(ledger.getCurrentLedger().getId()).isGreaterThan(first.getLedgerId());
+        });
+        long currentLedgerId = ledger.getCurrentLedger().getId();
+        cursor.markDelete(first);
+
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        try {
+            addEntryAsync(ledger, "entry-1");
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(ledger.getPendingAddEntriesCount()).isEqualTo(1);
+                assertThat(bkc.getLedgerMap().get(currentLedgerId).getLastAddConfirmed()).isZero();
+            });
+            bkc.failNow(BKException.Code.WriteException);
+            assertThatThrownBy(() -> terminateAsync(ledger).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.class);
+            Position recovered = terminateAsync(ledger).get(5, TimeUnit.SECONDS);
+
+            assertThat(recovered).isEqualTo(PositionFactory.create(currentLedgerId, 0));
+            assertThat(ledger.getEntriesAddedCounter()).isEqualTo(2);
+            assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(1);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(1);
+            assertThat(cursor.hasBacklog(false)).isTrue();
+        } finally {
+            responseGate.completeExceptionally(new BKException.BKWriteException());
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void terminationRetryWithoutRecoveredEntriesKeepsBacklog() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-recovery-no-new-entries",
+                initManagedLedgerConfig(defaultConfig()));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry("entry-0".getBytes());
+        cursor.markDelete(first);
+
+        bkc.failNow(BKException.Code.WriteException);
+        assertThatThrownBy(() -> terminateAsync(ledger).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerException.class);
+        Position recovered = terminateAsync(ledger).get(5, TimeUnit.SECONDS);
+
+        assertThat(recovered).isEqualTo(first);
+        assertThat(ledger.getEntriesAddedCounter()).isEqualTo(1);
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isZero();
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+        assertThat(cursor.hasBacklog(false)).isFalse();
+        ledger.close();
+    }
+
+    @Test(timeOut = 20000)
     public void terminateWithCursor() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
