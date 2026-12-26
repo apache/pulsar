@@ -37,27 +37,36 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.testng.annotations.DataProvider;
@@ -495,6 +504,191 @@ public class ConsumerQueuePermitTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testPendingReceiveStaleEpochDropRefundsPermitForPooledMessage() throws Exception {
+        CountDownLatch firstArrived = new CountDownLatch(1);
+        CountDownLatch firstRelease = new CountDownLatch(1);
+        CountDownLatch secondArrived = new CountDownLatch(1);
+        CountDownLatch secondRelease = new CountDownLatch(1);
+        AtomicReference<CountDownLatch> activeArrived = new AtomicReference<>(firstArrived);
+        AtomicReference<CountDownLatch> activeRelease = new AtomicReference<>(firstRelease);
+        AtomicBoolean releaseTimedOut = new AtomicBoolean(false);
+        AtomicInteger onArrivalCalls = new AtomicInteger();
+        ConsumerInterceptor<byte[]> interceptor = new ConsumerInterceptor<>() {
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public Message<byte[]> onArrival(Consumer<byte[]> consumer, Message<byte[]> message) {
+                onArrivalCalls.incrementAndGet();
+                CountDownLatch arrived = activeArrived.get();
+                CountDownLatch release = activeRelease.get();
+                if (arrived != null && release != null) {
+                    arrived.countDown();
+                    try {
+                        if (!release.await(10, TimeUnit.SECONDS)) {
+                            releaseTimedOut.set(true);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        releaseTimedOut.set(true);
+                    }
+                }
+                return message;
+            }
+
+            @Override
+            public Message<byte[]> beforeConsume(Consumer<byte[]> consumer, Message<byte[]> message) {
+                return message;
+            }
+
+            @Override
+            public void onAcknowledge(Consumer<byte[]> consumer, MessageId messageId, Throwable exception) {
+            }
+
+            @Override
+            public void onAcknowledgeCumulative(Consumer<byte[]> consumer, MessageId messageId, Throwable exception) {
+            }
+
+            @Override
+            public void onNegativeAcksSend(Consumer<byte[]> consumer, Set<MessageId> messageIds) {
+            }
+
+            @Override
+            public void onAckTimeoutSend(Consumer<byte[]> consumer, Set<MessageId> messageIds) {
+            }
+        };
+
+        try (TestConsumer fixture = new TestConsumer(false, false, 4, null, interceptor, true,
+                SubscriptionType.Exclusive, false)) {
+            Connection oldConnection = new Connection();
+            CompletableFuture<Void> opened = fixture.consumer.connectionOpened(oldConnection.cnx);
+            oldConnection.subscribeReply.complete(null);
+            opened.get(5, TimeUnit.SECONDS);
+            oldConnection.sentCommands.clear();
+            oldConnection.sentPermits.set(0);
+
+            // 1. Same connection: pooled stale message during onArrival must not complete pending receiveAsync(),
+            // must release its buffer, and must refund 1 permit even after MessageImpl.recycle() clears cnx.
+            CompletableFuture<Message<byte[]>> pending = fixture.consumer.receiveAsync();
+            fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(fixture.consumer.hasNextPendingReceive()).isTrue();
+
+            ByteBuf firstFrame = deliverSingleMessage(fixture.consumer, oldConnection.cnx, 1, 1, 0, "stale-same");
+            assertThat(firstArrived.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(firstFrame.refCnt()).isPositive();
+            try {
+                fixture.consumer.redeliverUnacknowledgedMessages();
+            } finally {
+                firstRelease.countDown();
+            }
+            fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+            assertThat(releaseTimedOut.get()).isFalse();
+            assertThat(firstFrame.refCnt()).isZero();
+            assertThat(pending.isDone()).isFalse();
+            assertThat(fixture.consumer.hasNextPendingReceive()).isTrue();
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(fixture.consumer.getIncomingMessageSize()).isZero();
+            assertThat(fixture.consumer.getAvailablePermits() + oldConnection.sentPermits.get()).isEqualTo(1);
+
+            // A subsequent message with the new epoch completes the same pending future.
+            activeArrived.set(null);
+            activeRelease.set(null);
+            deliverSingleMessage(fixture.consumer, oldConnection.cnx, 1, 2, 1, "fresh-1");
+            Message<byte[]> fresh = pending.get(5, TimeUnit.SECONDS);
+            try {
+                assertThat(new String(fresh.getValue(), StandardCharsets.UTF_8)).isEqualTo("fresh-1");
+            } finally {
+                fresh.release();
+            }
+
+            // 2. Reconnected to a new connection before onArrival finishes: stale drop must not credit newConnection.
+            CompletableFuture<Message<byte[]>> pendingAfterReconnect = fixture.consumer.receiveAsync();
+            fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(fixture.consumer.hasNextPendingReceive()).isTrue();
+
+            activeArrived.set(secondArrived);
+            activeRelease.set(secondRelease);
+            ByteBuf secondFrame = deliverSingleMessage(fixture.consumer, oldConnection.cnx, 1, 3, 1, "stale-old-cnx");
+            assertThat(secondArrived.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(secondFrame.refCnt()).isPositive();
+            Connection newConnection = new Connection();
+            int grantsOnNewConnection;
+            try {
+                assertThat(fixture.consumer.changeToConnecting()).isTrue();
+                CompletableFuture<Void> reconnected = fixture.consumer.connectionOpened(newConnection.cnx);
+                newConnection.subscribeReply.complete(null);
+                reconnected.get(5, TimeUnit.SECONDS);
+                grantsOnNewConnection = newConnection.sentPermits.get();
+                fixture.consumer.redeliverUnacknowledgedMessages();
+            } finally {
+                secondRelease.countDown();
+            }
+            fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+            assertThat(releaseTimedOut.get()).isFalse();
+            assertThat(secondFrame.refCnt()).isZero();
+            assertThat(pendingAfterReconnect.isDone()).isFalse();
+            assertThat(newConnection.sentPermits.get()).isEqualTo(grantsOnNewConnection);
+            assertThat(fixture.consumer.getAvailablePermits()).isZero();
+
+            // 3. Pre-arrival stale message (first epoch check): skips onArrival, releases buffer, refunds 1 permit.
+            int arrivalsBeforeFastPath = onArrivalCalls.get();
+            ByteBuf thirdFrame = deliverSingleMessage(fixture.consumer, newConnection.cnx, 1, 4, 1, "stale-fast");
+            fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(onArrivalCalls.get()).isEqualTo(arrivalsBeforeFastPath);
+            assertThat(thirdFrame.refCnt()).isZero();
+            assertThat(pendingAfterReconnect.isDone()).isFalse();
+            assertThat(fixture.consumer.getAvailablePermits()
+                    + (newConnection.sentPermits.get() - grantsOnNewConnection)).isEqualTo(1);
+
+            // 4. Cancelled pending future still queued in pendingReceives is skipped and falls back to enqueue.
+            assertThat(pendingAfterReconnect.cancel(false)).isTrue();
+            CompletableFuture<Message<byte[]>> cancelled = new CompletableFuture<>();
+            cancelled.cancel(false);
+            fixture.consumer.pendingReceives.add(cancelled);
+            assertThat(fixture.consumer.hasNextPendingReceive()).isTrue();
+            activeArrived.set(null);
+            activeRelease.set(null);
+            deliverSingleMessage(fixture.consumer, newConnection.cnx, 1, 5, 2, "after-cancel");
+            Message<byte[]> fallback = fixture.consumer.receive(5, TimeUnit.SECONDS);
+            try {
+                assertThat(fallback).isNotNull();
+                assertThat(new String(fallback.getValue(), StandardCharsets.UTF_8)).isEqualTo("after-cancel");
+                assertThat(fixture.consumer.hasNextPendingReceive()).isFalse();
+            } finally {
+                if (fallback != null) {
+                    fallback.release();
+                }
+            }
+        }
+    }
+
+    private static ByteBuf deliverSingleMessage(ConsumerImpl<byte[]> consumer, ClientCnx cnx,
+                                                long ledgerId, long entryId, long epoch, String value) {
+        ByteBuf payload = Unpooled.copiedBuffer(value, StandardCharsets.UTF_8);
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("p")
+                .setSequenceId(entryId)
+                .setPublishTime(System.currentTimeMillis());
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(
+                Commands.ChecksumType.Crc32c, metadata, payload);
+        payload.release();
+        CommandMessage cmd = new CommandMessage()
+                .setConsumerId(consumer.consumerId)
+                .setRedeliveryCount(0)
+                .setConsumerEpoch(epoch);
+        cmd.setMessageId().setLedgerId(ledgerId).setEntryId(entryId);
+        try {
+            consumer.messageReceived(cmd, headersAndPayload, cnx);
+        } finally {
+            headersAndPayload.release();
+        }
+        return headersAndPayload;
+    }
+
     private static final class TestConsumer implements AutoCloseable {
         private final ExecutorProvider executorProvider = new ExecutorProvider(1, "queue-permit-test");
         private final ExecutorService internalExecutor = Executors.newSingleThreadExecutor();
@@ -520,6 +714,13 @@ public class ConsumerQueuePermitTest {
         }
 
         TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy) {
+            this(hasParentConsumer, startPaused, receiverQueueSize, policy, null, false,
+                    SubscriptionType.Exclusive, true);
+        }
+
+        TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy,
+                     ConsumerInterceptor<byte[]> interceptor, boolean poolMessages,
+                     SubscriptionType subscriptionType, boolean autoScaled) {
             client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
             client.getConfiguration().setStatsIntervalSeconds(0);
             when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
@@ -530,9 +731,11 @@ public class ConsumerQueuePermitTest {
             ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
             conf.setSubscriptionName("queue-permit-test");
             conf.setSubscriptionMode(SubscriptionMode.NonDurable);
+            conf.setSubscriptionType(subscriptionType);
             conf.setReceiverQueueSize(receiverQueueSize);
-            conf.setAutoScaledReceiverQueueSizeEnabled(true);
+            conf.setAutoScaledReceiverQueueSizeEnabled(autoScaled);
             conf.setStartPaused(startPaused);
+            conf.setPoolMessages(poolMessages);
             if (policy != null) {
                 conf.setBatchReceivePolicy(policy);
             }
@@ -543,9 +746,11 @@ public class ConsumerQueuePermitTest {
                     return super.complete(value);
                 }
             };
+            ConsumerInterceptors<byte[]> interceptors = interceptor == null
+                    ? null : new ConsumerInterceptors<>(Collections.singletonList(interceptor));
             consumer = ConsumerImpl.newConsumerImpl(client, "non-persistent://public/default/queue-permit-test",
                     conf, executorProvider, -1, hasParentConsumer, subscribeFuture,
-                    null, Schema.BYTES, null, true);
+                    null, Schema.BYTES, interceptors, true);
         }
 
         @Override
