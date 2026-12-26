@@ -18,8 +18,10 @@
  */
 package org.apache.pulsar.broker.admin.impl;
 
+import javax.ws.rs.core.Response.Status;
 import java.util.concurrent.CompletableFuture;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.policies.data.ResourceQuota;
 
@@ -61,11 +63,17 @@ public abstract class ResourceQuotasBase extends NamespacesBase {
                         pulsar().getBrokerService().getBundlesQuotas().resetResourceQuota(nsBundle));
     }
 
-    private CompletableFuture<NamespaceBundle> getNamespaceBundleRangeAsync(String bundleRange, boolean checkReadOnly) {
+    private CompletableFuture<NamespaceBundle> getNamespaceBundleRangeAsync(String bundleRange, boolean write) {
         CompletableFuture<Void> ret =
                 validateSuperUserAccessAsync().thenCompose(__ -> {
-                    if (checkReadOnly) {
-                        return validatePoliciesReadOnlyAccessAsync();
+                    if (write) {
+                        return validatePoliciesReadOnlyAccessAsync()
+                                .thenCompose(ignored -> namespaceResources().namespaceExistsAsync(namespaceName))
+                                .thenAccept(exists -> {
+                                    if (!exists) {
+                                        throw new RestException(Status.NOT_FOUND, "Namespace does not exist");
+                                    }
+                                });
                     } else {
                         return CompletableFuture.completedFuture(null);
                     }
