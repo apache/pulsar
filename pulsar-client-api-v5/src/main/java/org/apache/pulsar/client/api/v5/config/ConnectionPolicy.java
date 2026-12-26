@@ -35,6 +35,8 @@ import lombok.ToString;
 @ToString
 public final class ConnectionPolicy {
 
+    private static final Duration MAX_CONNECTION_TIMEOUT = Duration.ofMillis(Integer.MAX_VALUE);
+
     private final Duration connectionTimeout;
     private final int connectionsPerBroker;
     private final boolean enableTcpNoDelay;
@@ -57,6 +59,10 @@ public final class ConnectionPolicy {
                              ProxyProtocol proxyProtocol,
                              BackoffPolicy connectionBackoff) {
         Objects.requireNonNull(connectionTimeout, "connectionTimeout must not be null");
+        if (connectionTimeout.isNegative() || connectionTimeout.compareTo(MAX_CONNECTION_TIMEOUT) > 0) {
+            throw new IllegalArgumentException(
+                    "connectionTimeout must be between 0 and " + Integer.MAX_VALUE + " ms");
+        }
         Objects.requireNonNull(keepAliveInterval, "keepAliveInterval must not be null");
         Objects.requireNonNull(connectionMaxIdleTime, "connectionMaxIdleTime must not be null");
         Objects.requireNonNull(connectionBackoff, "connectionBackoff must not be null");
