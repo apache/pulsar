@@ -31,10 +31,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import lombok.CustomLog;
@@ -46,6 +51,7 @@ import org.apache.pulsar.packages.management.core.common.PackageMetadata;
 import org.apache.pulsar.packages.management.core.common.PackageName;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
 import org.apache.pulsar.packages.management.core.impl.PackagesManagementImpl;
+import org.testng.SkipException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -147,7 +153,7 @@ public class FileSystemPackagesStorageTest {
         assertEquals(writePaths.size(), 0);
 
         // list non-existent path
-        storage.listAsync("non-existent").get();
+        assertTrue(storage.listAsync("non-existent").get().isEmpty());
     }
 
     @Test(timeOut = 60000)
@@ -215,6 +221,38 @@ public class FileSystemPackagesStorageTest {
 
         exist = storage.existAsync("test-path").get();
         assertTrue(exist);
+    }
+
+    @Test(timeOut = 60000)
+    public void testExistAndListPropagateStorageErrors() throws Exception {
+        if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            throw new SkipException("Requires POSIX file permissions");
+        }
+        storage.writeAsync("restricted/test", new ByteArrayInputStream("test".getBytes())).get();
+        Path restrictedDir = storagePath.resolve("restricted");
+        Set<PosixFilePermission> originalPermissions = Files.getPosixFilePermissions(restrictedDir);
+        try {
+            Files.setPosixFilePermissions(restrictedDir, PosixFilePermissions.fromString("---------"));
+            if (Files.isReadable(restrictedDir)) {
+                throw new SkipException("File permissions are not enforced for the current user");
+            }
+
+            try {
+                storage.existAsync("restricted/test").get();
+                fail("should throw exception");
+            } catch (ExecutionException e) {
+                assertThat(e.getCause()).isInstanceOf(AccessDeniedException.class);
+            }
+
+            try {
+                storage.listAsync("restricted").get();
+                fail("should throw exception");
+            } catch (ExecutionException e) {
+                assertThat(e.getCause()).isInstanceOf(AccessDeniedException.class);
+            }
+        } finally {
+            Files.setPosixFilePermissions(restrictedDir, originalPermissions);
+        }
     }
 
     @Test(timeOut = 60000)
