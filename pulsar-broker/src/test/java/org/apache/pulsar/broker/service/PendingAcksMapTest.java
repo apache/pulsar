@@ -31,27 +31,31 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.NavigableMap;
 import java.util.Random;
 import java.util.TreeMap;
 import org.testng.annotations.Test;
 
 public class PendingAcksMapTest {
 
+    private record Key(long ledger, long entry) { }
+    private record Ack(Key key, int remaining, int hash) { }
+
+    private static final Comparator<Key> KEY_ORDER =
+            Comparator.comparingLong(Key::ledger).thenComparingLong(Key::entry);
+
     @Test
     public void mixedOperationsAgreeWithPendingAckModel() {
-        record Key(long ledger, long entry) { }
-        record Ack(Key key, int remaining, int hash) { }
-
-        Comparator<Key> order = Comparator.comparingLong(Key::ledger).thenComparingLong(Key::entry);
         long[] ledgers = {0, 1, 2, 1L << 32, (1L << 32) + 1};
         long[] entries = {0, 1, 2, 63, 64, 65, (1L << 32) - 1, 1L << 32, Long.MAX_VALUE};
         Consumer consumer = createMockConsumer("model");
         for (long seed : new long[]{1L, 42L, 0x5eedL, 20261226L}) {
             Random random = new Random(seed);
             PendingAcksMap acks = new PendingAcksMap(consumer, () -> null, () -> null);
-            TreeMap<Key, Ack> model = new TreeMap<>(order);
+            NavigableMap<Key, Ack> model = new TreeMap<>(KEY_ORDER);
             for (int step = 0; step < 1000; step++) {
                 Key key = new Key(ledgers[random.nextInt(ledgers.length)], entries[random.nextInt(entries.length)]);
                 if (!model.isEmpty() && random.nextInt(3) == 0) {
@@ -80,18 +84,10 @@ public class PendingAcksMapTest {
                         }
                     }
                     case 7 -> assertEquals(acks.remove(ledger, entry), model.remove(key) != null, context);
-                    case 8, 9 -> {
-                        List<Ack> removed = new ArrayList<>();
-                        acks.removeAllUpTo(ledger, entry, (l, e, n, h) -> removed.add(new Ack(new Key(l, e), n, h)));
-                        assertEquals(removed, new ArrayList<>(model.headMap(key, true).values()), context);
-                        model.headMap(key, true).clear();
-                    }
+                    case 8, 9 -> removePrefixAndCheckCallbacks(acks, model, key, context);
                     default -> throw new AssertionError(context);
                 }
-                List<Ack> actual = new ArrayList<>();
-                acks.forEach((l, e, n, h) -> actual.add(new Ack(new Key(l, e), n, h)));
-                assertEquals(acks.size(), (long) model.size(), context);
-                assertEquals(actual, new ArrayList<>(model.values()), context);
+                assertContents(acks, model, context);
                 Ack after = model.get(key);
                 assertEquals(acks.contains(ledger, entry), after != null, context);
                 assertEquals(acks.getRemainingUnacked(ledger, entry),
@@ -103,6 +99,63 @@ public class PendingAcksMapTest {
             assertEquals(acks.size(), 0L);
             assertFalse(acks.addPendingAckIfAllowed(0, 1, 1, 1));
         }
+    }
+
+    @Test
+    public void removeAllUpTo_AgreesWithModelAcrossBlockAndLedgerBoundaries() {
+        int block = PendingAcksLedgerMap.BLOCK_CAPACITY;
+        long[] ledgers = {1L, (1L << 32) + 1};
+        for (boolean shuffled : new boolean[]{false, true}) {
+            PendingAcksMap acks = new PendingAcksMap(createMockConsumer("dense"), () -> null, () -> null);
+            NavigableMap<Key, Ack> model = new TreeMap<>(KEY_ORDER);
+            for (long ledger : ledgers) {
+                for (int entry = 0; entry < 3 * block; entry++) {
+                    Key key = new Key(ledger, entry);
+                    model.put(key, new Ack(key, 1 + entry % 8, model.size() + 1));
+                }
+            }
+            // Appends fill consecutive blocks. Out-of-order inserts also force full blocks to split.
+            List<Ack> additions = new ArrayList<>(model.values());
+            if (shuffled) {
+                Collections.shuffle(additions, new Random(42));
+            }
+            for (Ack ack : additions) {
+                assertTrue(acks.addPendingAckIfAllowed(ack.key().ledger(), ack.key().entry(),
+                        ack.remaining(), ack.hash()), "shuffled=" + shuffled + ", adding=" + ack.key());
+            }
+
+            // The first cutoff in the second ledger also removes the surviving tail of the first ledger.
+            for (long ledger : ledgers) {
+                for (int entry : new int[]{block - 1, block, 2 * block - 1, 2 * block}) {
+                    Key cutoff = new Key(ledger, entry);
+                    String context = "shuffled=" + shuffled + ", cutoff=" + cutoff;
+                    removePrefixAndCheckCallbacks(acks, model, cutoff, context);
+                    assertContents(acks, model, context);
+                    assertFalse(acks.contains(ledger, entry), context);
+                    for (Ack ack : model.values()) {
+                        assertEquals(acks.getRemainingUnacked(ack.key().ledger(), ack.key().entry()),
+                                ack.remaining(), context);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void removePrefixAndCheckCallbacks(PendingAcksMap acks, NavigableMap<Key, Ack> model,
+                                                      Key cutoff, String context) {
+        List<Ack> removed = new ArrayList<>();
+        acks.removeAllUpTo(cutoff.ledger(), cutoff.entry(),
+                (ledger, entry, remaining, hash) -> removed.add(new Ack(new Key(ledger, entry), remaining, hash)));
+        var prefix = model.headMap(cutoff, true);
+        assertEquals(removed, new ArrayList<>(prefix.values()), context);
+        prefix.clear();
+    }
+
+    private static void assertContents(PendingAcksMap acks, NavigableMap<Key, Ack> model, String context) {
+        List<Ack> actual = new ArrayList<>();
+        acks.forEach((l, e, n, h) -> actual.add(new Ack(new Key(l, e), n, h)));
+        assertEquals(acks.size(), (long) model.size(), context);
+        assertEquals(actual, new ArrayList<>(model.values()), context);
     }
 
     @Test
