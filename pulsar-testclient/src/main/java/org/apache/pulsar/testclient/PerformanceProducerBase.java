@@ -418,7 +418,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         }
     }
 
-    // The returned stage is only awaited for transactions; it must not be cancelled before accounting runs.
+    // Wait for accounting to finish before checking the message limit or ending a transaction.
     CompletableFuture<Void> trackSendCompletion(CompletableFuture<?> sendFuture, byte[] payloadData,
                                                 AtomicLong totalSent, long sendTime, long warmupEndTime) {
         return sendFuture.handle((messageId, sendError) -> {
@@ -540,7 +540,10 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             }
             // Send messages on all topics/producers
             AtomicLong totalSent = new AtomicLong(0);
-            // Messages handed to the client so far; totalSent only counts the acknowledged ones.
+            // Count in-flight sends against the limit. Keep one completion signal per round,
+            // so even a large -m does not require retaining every send future.
+            AtomicLong remaining = new AtomicLong(numMessages);
+            CompletableFuture<Void> drained = new CompletableFuture<>();
             long totalIssued = 0;
             AtomicLong numMessageSend = new AtomicLong(0);
             Semaphore numMsgPerTxnLimit = new Semaphore(arguments.numMessagesPerTransaction);
@@ -611,9 +614,40 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                     CompletableFuture<?> sendFuture = trackSendCompletion(
                             sendMessage(producer, payloadData, transaction, messageKey, deliverAfterSeconds),
                             payloadData, totalSent, sendTime, warmupEndTime);
-                    totalIssued++;
                     if (arguments.isEnableTransaction) {
                         pendingTxnSends.add(sendFuture);
+                    }
+                    if (numMessages > 0) {
+                        CompletableFuture<Void> round = drained;
+                        sendFuture.whenComplete((ignored, error) -> {
+                            if (remaining.decrementAndGet() == 0) {
+                                round.complete(null);
+                            }
+                        });
+                        if (++totalIssued == numMessages) {
+                            if (arguments.isEnableTransaction) {
+                                awaitTransactionWork(List.of(round), "sends");
+                            } else if (arguments.testTime > 0) {
+                                try {
+                                    round.get(Math.max(0, testEndTime - System.nanoTime()), NANOSECONDS);
+                                } catch (TimeoutException e) {
+                                    produceEnough = true;
+                                    break;
+                                }
+                            } else {
+                                round.get();
+                            }
+                            if (!round.isDone()) {
+                                produceEnough = true;
+                                break;
+                            }
+                            // Only failed sends free slots for another round.
+                            totalIssued = totalSent.get();
+                            if (totalIssued < numMessages) {
+                                remaining.set(numMessages - totalIssued);
+                                drained = new CompletableFuture<>();
+                            }
+                        }
                     }
                     if (arguments.isEnableTransaction
                             && numMessageSend.incrementAndGet() == arguments.numMessagesPerTransaction) {
@@ -628,10 +662,6 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                                     Thread.currentThread().interrupt();
                                 }
                             }
-                        } else if (numMessages > 0 && totalIssued >= numMessages) {
-                            // This transaction holds the run's last message. Await its sends, once
-                            // per run, so the check below knows whether they all made it.
-                            awaitTransactionWork(pendingTxnSends, "sends");
                         }
                         pendingTxnSends.clear();
                         pendingTxnEnds.removeIf(CompletableFuture::isDone);

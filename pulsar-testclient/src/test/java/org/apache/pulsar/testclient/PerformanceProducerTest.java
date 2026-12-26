@@ -74,6 +74,24 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(timeOut = 60000)
+    public void testMessageLimit() throws Exception {
+        for (String api : new String[]{"v4", "v5"}) {
+            String topic = testTopic + UUID.randomUUID();
+            try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("limit")
+                    .subscribe()) {
+                String args = String.format("%s --client-api %s -r 10000 -u %s -m 1000 -threads 4",
+                        topic, api, pulsar.getBrokerServiceUrl());
+                new PerformanceProducer().run(args.split(" "));
+                long stored = 0;
+                while (consumer.receive(1, TimeUnit.SECONDS) != null) {
+                    stored++;
+                }
+                Assert.assertEquals(stored, 1000L, api);
+            }
+        }
+    }
+
     @Test(timeOut = 20000)
     public void testMsgKey() throws Exception {
         String argString = "%s -r 10 -u %s -m 500";
