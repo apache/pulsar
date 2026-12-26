@@ -21,7 +21,9 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import com.google.common.collect.Range;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -81,7 +83,19 @@ public class PositionRangeSetPropertyTest {
                 actual.resetDirtyKeys();
                 dirty.clear();
             }
-            case 2, 3, 4 -> {
+            case 2 -> {
+                // Recover from independent bitmap words, including trailing zero padding, then keep mutating.
+                Map<Long, long[]> snapshot = new HashMap<>();
+                for (int i = 0; i < acknowledged.length; i++) {
+                    if (!acknowledged[i].isEmpty()) {
+                        long[] words = acknowledged[i].toLongArray();
+                        snapshot.put((long) i, Arrays.copyOf(words, words.length + 1));
+                    }
+                }
+                actual.build(snapshot);
+                dirty.clear();
+            }
+            case 3, 4 -> {
                 int through = endpoint(random);
                 actual.removeAtMost(ledger, through);
                 for (int i = 0; i < ledger; i++) {
@@ -165,6 +179,67 @@ public class PositionRangeSetPropertyTest {
         if (ledger == lastLedger) {
             assertThat(actual.containsAny(ledger, entry, lastEntry)).isEqualTo(count > 0);
         }
+    }
+
+    @Test
+    public void testRangeVisitorsStopAtEveryPrefix() {
+        PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, true);
+        List<Range<Position>> ranges = new ArrayList<>();
+        for (long ledger : new long[]{1, 5, 9}) {
+            for (long start : new long[]{0, 63, 127}) {
+                actual.addOpenClosed(ledger, start - 1, ledger, start + 1);
+                ranges.add(Range.openClosed(PositionFactory.create(ledger, start - 1),
+                        PositionFactory.create(ledger, start + 1)));
+            }
+        }
+        // Stop both within a ledger and at its last range. A false return must stop all later ledgers too.
+        for (int count = 1; count <= ranges.size(); count++) {
+            List<Range<Position>> prefix = ranges.subList(0, count);
+            List<Range<Position>> visited = new ArrayList<>();
+            actual.forEachRawRange((lowerLedger, lowerEntry, upperLedger, upperEntry) -> {
+                visited.add(Range.openClosed(PositionFactory.create(lowerLedger, lowerEntry),
+                        PositionFactory.create(upperLedger, upperEntry)));
+                return visited.size() < prefix.size();
+            });
+            assertThat(visited).as("raw prefix of %d ranges", count).isEqualTo(prefix);
+            visited.clear();
+            actual.forEach(range -> {
+                visited.add(range);
+                return visited.size() < prefix.size();
+            });
+            assertThat(visited).as("position prefix of %d ranges", count).isEqualTo(prefix);
+        }
+        assertThat(actual.asRanges()).isEqualTo(ranges);
+    }
+
+    @Test
+    public void testSparseRangesAcrossLargePositionBoundaries() {
+        // These ledger IDs share the same low 32 bits. Only the entry IDs are bitmap indexes.
+        long first = 1;
+        long last = (1L << 32) + first;
+        long boundary = 1L << 16;
+        long max = Integer.MAX_VALUE;
+        PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, true);
+        actual.addOpenClosed(last, max - 3, last, max);
+        actual.addIfAbsent(first, boundary + 1);
+        actual.addOpenClosed(first, boundary - 2, first, boundary);
+
+        assertThat(actual.rangeContaining(first, boundary)).isEqualTo(Range.closed(
+                PositionFactory.create(first, boundary - 1), PositionFactory.create(first, boundary + 1)));
+        assertThat(actual.rangeContaining(last, max)).isEqualTo(Range.closed(
+                PositionFactory.create(last, max - 2), PositionFactory.create(last, max)));
+        assertThat(actual.cardinality(first, boundary, last, max)).isEqualTo(5);
+        assertThat(actual.contains(first, max)).isFalse();
+        assertThat(actual.contains(last, boundary)).isFalse();
+
+        actual.removeAtMost(first, boundary);
+        assertThat(actual.firstRange()).isEqualTo(Range.openClosed(
+                PositionFactory.create(first, boundary), PositionFactory.create(first, boundary + 1)));
+        actual.removeAtMost(last, max - 1);
+        assertThat(actual.asRanges()).containsExactly(Range.openClosed(
+                PositionFactory.create(last, max - 1), PositionFactory.create(last, max)));
+        actual.removeAtMost(last, max);
+        assertThat(actual.isEmpty()).isTrue();
     }
 
     @Test
