@@ -21,6 +21,8 @@ package org.apache.pulsar.broker.namespace;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -29,7 +31,9 @@ import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.policies.data.BookieAffinityGroupData;
+import org.apache.pulsar.common.policies.data.BundlesData;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -61,6 +65,27 @@ public class NamespaceCreateBundlesTest extends BrokerTestBase {
         Policies policies = admin.namespaces().getPolicies(namespaceName);
         assertEquals(policies.bundles.getNumBundles(), 16);
         assertEquals(policies.bundles.getBoundaries().size(), 17);
+    }
+
+    @Test
+    public void testQuotaGetBeforeNamespaceCreationDoesNotKeepDefaultBundles() throws Exception {
+        String namespaceName = "prop/" + UUID.randomUUID();
+        String topicName = "persistent://" + namespaceName + "/my-topic";
+
+        admin.resourceQuotas().getNamespaceBundleResourceQuota(namespaceName,
+                NamespaceBundleFactory.getDefaultBundleRange());
+        admin.namespaces().createNamespace(namespaceName, 4);
+
+        BundlesData bundlesData = admin.namespaces().getBundles(namespaceName);
+        assertEquals(bundlesData.getNumBundles(), 4);
+        List<String> expectedRanges = new ArrayList<>();
+        List<String> boundaries = bundlesData.getBoundaries();
+        for (int i = 0; i < boundaries.size() - 1; i++) {
+            expectedRanges.add(boundaries.get(i) + "_" + boundaries.get(i + 1));
+        }
+        String bundleRange = admin.lookups().getBundleRange(topicName);
+        assertTrue(expectedRanges.contains(bundleRange),
+                "Lookup returned bundle range " + bundleRange + ", expected one of " + expectedRanges);
     }
 
     @Test

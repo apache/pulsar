@@ -172,7 +172,9 @@ public class NamespaceBundleFactory implements AutoCloseable {
         return pulsar.getPulsarResources().getNamespaceResources().getPoliciesAsync(namespace)
                 .thenCompose(optPolicies -> {
                     if (!optPolicies.isPresent()) {
-                        return CompletableFuture.completedFuture(getBundles(namespace, Optional.empty()));
+                        // Complete without bundles so the cache drops the entry instead of keeping a default layout
+                        // for a namespace that does not exist yet.
+                        return CompletableFuture.completedFuture(null);
                     }
 
                     Policies policies = optPolicies.get();
@@ -210,7 +212,8 @@ public class NamespaceBundleFactory implements AutoCloseable {
     }
 
     public CompletableFuture<NamespaceBundles> getBundlesAsync(NamespaceName nsname) {
-        return bundlesCache.get(nsname);
+        return bundlesCache.get(nsname)
+                .thenApply(bundles -> bundles != null ? bundles : getBundles(nsname, Optional.empty()));
     }
 
     public NamespaceBundle getBundleWithHighestTopics(NamespaceName nsname) {
@@ -225,7 +228,7 @@ public class NamespaceBundleFactory implements AutoCloseable {
 
     public CompletableFuture<NamespaceBundle> getBundleWithHighestTopicsAsync(NamespaceName nsname) {
         return pulsar.getPulsarResources().getTopicResources().listPersistentTopicsAsync(nsname).thenCompose(topics -> {
-            return bundlesCache.get(nsname).handle((bundles, e) -> {
+            return getBundlesAsync(nsname).handle((bundles, e) -> {
                 Map<String, Integer> countMap = new HashMap<>();
                 NamespaceBundle resultBundle = null;
                 int maxCount = 0;
@@ -245,8 +248,7 @@ public class NamespaceBundleFactory implements AutoCloseable {
     }
 
     public NamespaceBundle getBundle(TopicName topic) {
-        NamespaceBundles bundles = bundlesCache.synchronous().get(topic.getNamespaceObject());
-        return bundles != null ? bundles.findBundle(topic) : null;
+        return getBundles(topic.getNamespaceObject()).findBundle(topic);
     }
 
     public CompletableFuture<NamespaceBundle> getBundleWithHighestThroughputAsync(NamespaceName nsName) {
@@ -277,7 +279,8 @@ public class NamespaceBundleFactory implements AutoCloseable {
     }
 
     public NamespaceBundles getBundles(NamespaceName nsname) {
-        return bundlesCache.synchronous().get(nsname);
+        NamespaceBundles bundles = bundlesCache.synchronous().get(nsname);
+        return bundles != null ? bundles : getBundles(nsname, Optional.empty());
     }
 
     public Optional<NamespaceBundles> getBundlesIfPresent(NamespaceName nsname) {
@@ -298,11 +301,11 @@ public class NamespaceBundleFactory implements AutoCloseable {
     }
 
     public NamespaceBundle getFullBundle(NamespaceName fqnn) throws Exception {
-        return bundlesCache.synchronous().get(fqnn).getFullBundle();
+        return getBundles(fqnn).getFullBundle();
     }
 
     public CompletableFuture<NamespaceBundle> getFullBundleAsync(NamespaceName fqnn) {
-        return bundlesCache.get(fqnn).thenApply(NamespaceBundles::getFullBundle);
+        return getBundlesAsync(fqnn).thenApply(NamespaceBundles::getFullBundle);
     }
 
     public long getLongHashCode(String name) {
@@ -348,7 +351,7 @@ public class NamespaceBundleFactory implements AutoCloseable {
 
         final int numBundles = argNumBundles;
 
-        return bundlesCache.get(nsname).thenApply(sourceBundle -> {
+        return getBundlesAsync(nsname).thenApply(sourceBundle -> {
             final int lastIndex = sourceBundle.partitions.length - 1;
 
             final long[] partitions = new long[sourceBundle.partitions.length + (numBundles - 1)];
