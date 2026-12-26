@@ -231,9 +231,11 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         writeLock.lock();
         UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId);
         try {
-            boolean removed = removeFromPartition(redeliveryMessageIdPartitionMap, messageIdWrapper);
+            // A later message from the same batch can put the entry back in a partition during backoff.
+            boolean removedFromPartition = removeFromPartition(redeliveryMessageIdPartitionMap, messageIdWrapper);
+            boolean removedFromBackoff = ackTimeoutMessages.remove(messageId) != null;
             localRedeliveryCounts.remove(messageId);
-            return removed || ackTimeoutMessages.remove(messageId) != null;
+            return removedFromPartition || removedFromBackoff;
         } finally {
             messageIdWrapper.recycle();
             writeLock.unlock();
