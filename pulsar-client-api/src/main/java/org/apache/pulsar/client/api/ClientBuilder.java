@@ -258,7 +258,7 @@ public interface ClientBuilder extends Serializable, Cloneable {
      * operation will be marked as failed
      *
      * @param operationTimeout
-     *            operation timeout
+     *            operation timeout, must be greater than 0
      * @param unit
      *            time unit for {@code operationTimeout}
      * @return the client builder instance

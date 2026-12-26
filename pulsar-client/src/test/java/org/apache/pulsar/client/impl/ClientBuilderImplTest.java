@@ -494,4 +494,38 @@ public class ClientBuilderImplTest {
         }
     }
 
+    @Test
+    public void testNonPositiveOperationTimeoutIsRejected() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+
+        for (int timeout : new int[] {0, -1}) {
+            assertThatThrownBy(() -> builder.operationTimeout(timeout, TimeUnit.SECONDS))
+                    .as("operation timeout of %s seconds", timeout)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("operationTimeout needs to be > 0");
+        }
+    }
+
+    @Test
+    public void testPositiveSubMillisecondOperationTimeoutIsNotStoredAsZero() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+
+        builder.operationTimeout(500, TimeUnit.MICROSECONDS);
+
+        assertThat(builder.getClientConfigurationData().getOperationTimeoutMs()).isEqualTo(1);
+    }
+
+    @Test
+    public void testLoadConfRejectsNonPositiveOperationTimeout() {
+        ClientBuilderImpl builder = new ClientBuilderImpl();
+        builder.loadConf(Map.of("operationTimeoutMs", 1));
+
+        for (int timeoutMs : new int[] {0, -1}) {
+            assertThatThrownBy(() -> builder.loadConf(Map.of("operationTimeoutMs", timeoutMs)))
+                    .as("operationTimeoutMs of %s", timeoutMs)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("operationTimeout needs to be > 0");
+        }
+        assertThat(builder.getClientConfigurationData().getOperationTimeoutMs()).isEqualTo(1);
+    }
 }
