@@ -322,6 +322,12 @@ public class Producer {
                         "Checksum failed on the broker");
                 cnx.completedSendOperation(isNonPersistentTopic, headersAndPayload.readableBytes());
             });
+            if (topic.isDeduplicationEnabled()) {
+                // The client resends all unanswered messages after a checksum error. Fence the producer so the
+                // messages behind the corrupted one are not published and cannot advance the deduplication
+                // sequence past it, which would make the resend of the corrupted message look like a duplicate.
+                fence();
+            }
             return false;
         }
 
