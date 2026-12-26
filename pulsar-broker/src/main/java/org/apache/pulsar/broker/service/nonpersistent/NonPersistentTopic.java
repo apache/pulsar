@@ -183,13 +183,18 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                         isAllowAutoUpdateSchemaWithReplicator =
                                 policies.is_allow_auto_update_schema_with_replicator;
                     }
-                    updatePublishRateLimiter();
-                    updateResourceGroupLimiter(policies);
-                    return updateClusterMigrated();
-                }, getPoliciesNotifyThread())
-                // Load the topic's initial policies (global and local) and register the policy listener, so a
-                // non-persistent topic applies its own policies on load, the same as a persistent topic does.
-                .thenCompose(ignore -> initTopicPolicy());
+                    return updateClusterMigrated()
+                            // Load the topic's initial policies (global and local) and register the policy listener,
+                            // so a non-persistent topic applies its own policies on load, the same as a persistent
+                            // topic does.
+                            .thenCompose(ignore -> initTopicPolicy())
+                            // Update the limiters after the topic-level policies are loaded so that the effective
+                            // publish rate includes them.
+                            .thenRun(() -> {
+                                updatePublishRateLimiter();
+                                updateResourceGroupLimiter(policies);
+                            });
+                }, getPoliciesNotifyThread());
     }
 
     @Override
@@ -1235,6 +1240,9 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         isAllowAutoUpdateSchema = data.is_allow_auto_update_schema;
         isAllowAutoUpdateSchemaWithReplicator = data.is_allow_auto_update_schema_with_replicator;
 
+        updatePublishRateLimiter();
+        updateResourceGroupLimiter(data);
+
         List<CompletableFuture<Void>> producerCheckFutures = new ArrayList<>(producers.size());
         producers.values().forEach(producer -> producerCheckFutures.add(
                 producer.checkPermissionsAsync().thenRun(producer::checkEncryption)));
@@ -1263,6 +1271,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             return;
         }
         updateTopicPolicy(data);
+        updatePublishRateLimiter();
     }
 
     /**
