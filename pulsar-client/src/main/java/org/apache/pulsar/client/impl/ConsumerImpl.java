@@ -555,12 +555,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public int minReceiverQueueSize() {
-        int size = Math.min(INITIAL_RECEIVER_QUEUE_SIZE, maxReceiverQueueSize);
+        int size = INITIAL_RECEIVER_QUEUE_SIZE;
         if (batchReceivePolicy.getMaxNumMessages() > 0) {
             // consumerImpl may store (half-1) permits locally.
             size = Math.max(size, 2 * batchReceivePolicy.getMaxNumMessages() - 2);
         }
-        return size;
+        return Math.min(size, maxReceiverQueueSize);
     }
 
     @Override
@@ -657,6 +657,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 expectMoreIncomingMessages();
                 OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
                 pendingBatchReceives.add(opBatchReceive);
+                flushBatchReceivePermits();
                 triggerBatchReceiveTimeoutTask();
                 cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
             }
@@ -2201,9 +2202,32 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
     }
 
+    @Override
+    protected void completePendingBatchReceive(CompletableFuture<Messages<T>> future, Messages<T> messages) {
+        flushBatchReceivePermits();
+        super.completePendingBatchReceive(future, messages);
+    }
+
+    private void flushBatchReceivePermits() {
+        if (batchReceiveNeedsPermits(getAvailablePermits())) {
+            synchronized (this) {
+                if (isConnected()) {
+                    flushAvailablePermitsToBroker(cnx());
+                }
+            }
+        }
+    }
+
+    private boolean batchReceiveNeedsPermits(int available) {
+        // A capped queue may not fit a full batch while we hold back permits below the usual threshold.
+        return available > 0 && conf.isAutoScaledReceiverQueueSizeEnabled()
+                && batchReceivePolicy.getMaxNumMessages() > maxReceiverQueueSize - available
+                && !drainingBatch && hasPendingBatchReceive();
+    }
+
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
         int available = addAvailablePermits(delta);
-        while (available >= getCurrentReceiverQueueSize() / 2 && !paused) {
+        while (!paused && (available >= getCurrentReceiverQueueSize() / 2 || batchReceiveNeedsPermits(available))) {
             if (AVAILABLE_PERMITS_UPDATER.compareAndSet(this, available, 0)) {
                 if (log.isDebugEnabled()) {
                     log.debug("[{}] Sending permit-cmd to broker with available permits = {}", topic, available);
