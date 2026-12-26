@@ -1246,6 +1246,101 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @DataProvider
+    public Object[][] pendingUnsubscribeDeadLetterCases() {
+        return new Object[][] {
+                {false, MAX_REDELIVERIES}, {false, MAX_REDELIVERIES + 1},
+                {true, MAX_REDELIVERIES}, {true, MAX_REDELIVERIES + 1}
+        };
+    }
+
+    @Test(dataProvider = "pendingUnsubscribeDeadLetterCases", timeOut = 30000)
+    public void testRejectedUnsubscribeKeepsDeadLetterEntry(boolean batch, int redeliveryCount) throws Exception {
+        try (Fixture fixture = new Fixture(batch)) {
+            CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+            fixture.unsubscribeResponse = unsubscribeResponse;
+            CompletableFuture<Void> unsubscribeFuture = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribeFuture).isNotDone();
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Closing);
+
+            ByteBuf frame = fixture.deliver(redeliveryCount);
+            int chargedPermits = batch ? 2 : 1;
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages())
+                    .containsKey(ORIGINAL_ID);
+            if (redeliveryCount == MAX_REDELIVERIES) {
+                assertThat(fixture.redeliveries).isZero();
+                assertThat(fixture.consumer.numMessagesInQueue()).isEqualTo(chargedPermits);
+            } else {
+                assertThat(fixture.redeliveries).isZero();
+                assertThat(fixture.consumer.getAvailablePermits()).isEqualTo(chargedPermits);
+                assertThat(fixture.sends).isEmpty();
+            }
+
+            unsubscribeResponse.completeExceptionally(
+                    new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThatThrownBy(() -> unsubscribeFuture.get(1, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.class);
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Ready);
+
+            int[] batchIndexes = batch ? new int[] {0, 1} : new int[] {0};
+            if (redeliveryCount == MAX_REDELIVERIES) {
+                fixture.releaseApplicationMessages();
+                fixture.forwardCachedCandidates(batchIndexes);
+            } else {
+                assertThat(fixture.sends).hasSize(chargedPermits);
+                fixture.assertSentMetadata(batchIndexes);
+                for (int index = 0; index < chargedPermits; index++) {
+                    fixture.completeSend(index, SendCompletion.SUCCESS);
+                }
+                assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            }
+            assertThat(frame.refCnt()).isZero();
+        }
+    }
+
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testSuccessfulUnsubscribeClearsDeadLetterEntry(boolean batch) throws Exception {
+        try (Fixture fixture = new Fixture(batch)) {
+            CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+            fixture.unsubscribeResponse = unsubscribeResponse;
+            CompletableFuture<Void> unsubscribeFuture = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribeFuture).isNotDone();
+            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).containsKey(ORIGINAL_ID);
+            assertThat(fixture.consumer.numMessagesInQueue()).isEqualTo(batch ? 2 : 1);
+
+            unsubscribeResponse.complete(null);
+            unsubscribeFuture.get(1, TimeUnit.SECONDS);
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Closed);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(fixture.sends).isEmpty();
+            assertThat(frame.refCnt()).isZero();
+        }
+    }
+
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testDeliveryDuringPendingCloseDoesNotCacheDeadLetterMessages(boolean batch) throws Exception {
+        try (Fixture fixture = new Fixture(batch)) {
+            CompletableFuture<ProducerResponse> closeResponse = new CompletableFuture<>();
+            fixture.closeResponse = closeResponse;
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture).isNotDone();
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Closing);
+
+            ByteBuf frame = fixture.deliver(MAX_REDELIVERIES);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(fixture.sends).isEmpty();
+            assertThat(fixture.acknowledgments).isEmpty();
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(frame.refCnt()).isZero();
+
+            closeResponse.complete(null);
+            closeFuture.get(1, TimeUnit.SECONDS);
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Closed);
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testRejectedUnsubscribeAllowsSubsequentDeadLetterProducerCreation() throws Exception {
         AtomicInteger customizations = new AtomicInteger();
@@ -1406,6 +1501,7 @@ public class ConsumerDeadLetterProcessingTest {
         private Throwable messageCreationFailure;
         private CompletableFuture<Producer<byte[]>> pendingProducerCreation;
         private CompletableFuture<ProducerResponse> unsubscribeResponse;
+        private CompletableFuture<ProducerResponse> closeResponse;
         private Runnable onSchedule;
         private Runnable onTimeout;
         private Timeout lastTimeout;
@@ -1829,6 +1925,9 @@ public class ConsumerDeadLetterProcessingTest {
                         BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER, BaseCommand.Type.UNSUBSCRIBE);
                 if (command.getType() == BaseCommand.Type.UNSUBSCRIBE && unsubscribeResponse != null) {
                     return unsubscribeResponse;
+                }
+                if (command.getType() == BaseCommand.Type.CLOSE_CONSUMER && closeResponse != null) {
+                    return closeResponse;
                 }
                 return CompletableFuture.<ProducerResponse>completedFuture(null);
             });
