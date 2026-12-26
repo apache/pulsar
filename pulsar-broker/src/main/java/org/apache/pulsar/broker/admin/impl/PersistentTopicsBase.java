@@ -4690,6 +4690,12 @@ public class PersistentTopicsBase extends AdminResource {
                     return;
                 }
 
+                Position requestedPosition = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+                if (requestedPosition.compareTo(topic.getManagedLedger().getLastConfirmedEntry()) > 0) {
+                    throw new RestException(Status.CONFLICT, "Expire message by position not issued on topic "
+                            + topicName + " for subscription " + subName
+                            + " due to invalid message position provided.");
+                }
                 CompletableFuture<Integer> batchSizeFuture = new CompletableFuture<>();
                 getEntryBatchSize(batchSizeFuture, topic, messageId, batchIndex);
 

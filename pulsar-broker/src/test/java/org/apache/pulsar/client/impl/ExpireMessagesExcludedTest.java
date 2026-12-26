@@ -19,12 +19,14 @@
 package org.apache.pulsar.client.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
@@ -34,6 +36,28 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker-impl")
 public class ExpireMessagesExcludedTest extends SharedPulsarBaseTest {
+    @Test
+    public void testExpireByPositionPastEndRejected() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            ids.add(producer.send("m" + i));
+        }
+        MessageIdImpl last = (MessageIdImpl) ids.get(4);
+        MessageIdImpl nextEntry = new MessageIdImpl(last.getLedgerId(), last.getEntryId() + 1, -1);
+        MessageIdImpl laterLedger = new MessageIdImpl(last.getLedgerId() + 1, 0, -1);
+        for (MessageIdImpl position : new MessageIdImpl[]{nextEntry, laterLedger}) {
+            PulsarAdminException error = expectThrows(PulsarAdminException.class,
+                    () -> admin.topics().expireMessages(topic, "sub", position, true));
+            assertEquals(error.getStatusCode(), 409);
+        }
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 5);
+    }
+
     @DataProvider
     public Object[][] expiryBoundaries() {
         return new Object[][] {
