@@ -128,20 +128,41 @@ public class WatchTcAssignmentsDiscoveryTest {
             CompletableFuture<Void> started = discovery.start();
             assertThat(session.get()).isNotNull();
             Map<Long, String[]> leaders = new LinkedHashMap<>();
-            if (!tls) {
+            List<InetSocketAddress> unusable = new ArrayList<>();
+            if (tls) {
+                // A plaintext-only coordinator or one with a blank TLS URL must be skipped by a TLS client.
+                leaders.put(1L, new String[] {"pulsar://plain-only.invalid:6650", null});
+                unusable.add(InetSocketAddress.createUnresolved("plain-only.invalid", 6650));
+                leaders.put(2L, new String[] {"pulsar://plain-only-blank.invalid:6650", "   "});
+                unusable.add(InetSocketAddress.createUnresolved("plain-only-blank.invalid", 6650));
+            } else {
                 // A TLS-only coordinator must not prevent the client from discovering the next coordinator.
                 leaders.put(1L, new String[] {null, "pulsar+ssl://tls-only.invalid:6651"});
+                unusable.add(InetSocketAddress.createUnresolved("tls-only.invalid", 6651));
             }
             leaders.put(0L, new String[] {"pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"});
             session.get().onSnapshot(leaders.size(), leaders);
             assertThat(discovery.handlerForCoordinator(1L)).isNull();
+            if (tls) {
+                assertThat(discovery.handlerForCoordinator(2L)).isNull();
+            }
+            TransactionMetaStoreHandler electedHandler = discovery.handlerForCoordinator(0L);
+            assertThat(electedHandler).isNotNull();
+            assertThat(discovery.nextHandler()).isSameAs(electedHandler);
+            assertThat(discovery.nextHandler()).isSameAs(electedHandler);
             started.get(5, TimeUnit.SECONDS);
             Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     verify(client).getConnection(eq(elected), eq(viaServiceUrl ? service : elected), anyInt()));
             if (viaServiceUrl) {
                 verify(client).getProxyConnection(eq(elected), anyInt());
+                for (InetSocketAddress address : unusable) {
+                    verify(client, never()).getProxyConnection(eq(address), anyInt());
+                }
             } else {
                 verify(client, never()).getProxyConnection(any(), anyInt());
+                for (InetSocketAddress address : unusable) {
+                    verify(client, never()).getConnection(eq(address), any(), anyInt());
+                }
                 verify(lookup, never()).resolveHost();
                 verify(client, never()).getAnyBrokerProxyConnection();
             }
