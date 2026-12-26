@@ -19,6 +19,7 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.merlimat.slog.Logger;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -304,6 +305,29 @@ public class PerfClientUtilsTest {
         } finally {
             Files.deleteIfExists(testConf);
         }
+    }
+
+    @Test
+    public void v5ClientBuilderRejectsZeroMaxConnections() {
+        final PerformanceBaseArguments args = new PerformanceArgumentsTestDefault("");
+        args.serviceURL = "pulsar://my-pulsar:6650";
+        args.maxConnections = 0;
+
+        assertThatThrownBy(() -> PerfClientUtils.createV5ClientBuilderFromArguments(args))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxConnections must be >= 1 when using the V5 client; 0 (no connection pooling) "
+                        + "is only supported by the v4 client");
+    }
+
+    @Test
+    public void v5ClientBuilderRejectsNegativeMaxConnections() {
+        final PerformanceBaseArguments args = new PerformanceArgumentsTestDefault("");
+        args.serviceURL = "pulsar://my-pulsar:6650";
+        args.maxConnections = -1;
+
+        assertThatThrownBy(() -> PerfClientUtils.createV5ClientBuilderFromArguments(args))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maxConnections must be >= 1");
     }
 
     @Test
