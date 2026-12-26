@@ -30,12 +30,14 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.EncryptionKeyInfo;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
@@ -205,6 +207,62 @@ public class ConsumerDecryptFailListenerTest extends SharedPulsarBaseTest {
                         .getSubscriptions().get("my-sub").getMsgBacklog()).isZero();
             });
             assertThat(received).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDecryptFailListenerDoesNotStallAfterBatches() throws Exception {
+        String topic = newTopicName();
+        int partitions = 2;
+        int batchSize = 10;
+        int batchesPerPartition = 10;
+        admin.topics().createPartitionedTopic(topic, partitions);
+        var failures = new ConcurrentLinkedQueue<Message<byte[]>>();
+        var received = new ConcurrentLinkedQueue<MessageId>();
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("my-sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .receiverQueueSize(batchSize)
+                .cryptoKeyReader(new EncKeyReader2())
+                .decryptFailListener((c, msg) -> {
+                    failures.add(msg);
+                    c.acknowledgeAsync(msg);
+                })
+                .messageListener((c, msg) -> {
+                    received.add(msg.getMessageId());
+                    c.acknowledgeAsync(msg);
+                })
+                .subscribe();
+             Producer<byte[]> plain = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            // Each batch consumes all the permits on its partition but yields only one listener callback.
+            for (String partition : pulsarClient.getPartitionsForTopic(topic, false).get()) {
+                try (Producer<byte[]> encrypted = pulsarClient.newProducer().topic(partition)
+                        .addEncryptionKey("client-rsa.pem").cryptoKeyReader(new EncKeyReader1())
+                        .enableBatching(true).batchingMaxMessages(batchSize)
+                        .batchingMaxPublishDelay(10, TimeUnit.SECONDS).create()) {
+                    for (int i = 0; i < batchesPerPartition * batchSize; i++) {
+                        encrypted.sendAsync(new byte[]{1});
+                    }
+                    encrypted.flush();
+                }
+            }
+            var sent = new ArrayList<MessageId>();
+            for (int i = 0; i < partitions * batchesPerPartition; i++) {
+                sent.add(plain.send(new byte[]{2}));
+            }
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(failures).as("Undecryptable batches (%d plaintext messages received)", received.size())
+                        .hasSize(partitions * batchesPerPartition);
+                assertThat(received).containsExactlyInAnyOrderElementsOf(sent);
+                assertThat(admin.topics().getPartitionedStats(topic, false)
+                        .getSubscriptions().get("my-sub").getMsgBacklog()).isZero();
+            });
+            assertThat(failures).extracting(Message::getMessageId).doesNotHaveDuplicates();
+            assertThat(failures).allSatisfy(msg -> {
+                var context = msg.getEncryptionCtx().orElseThrow();
+                assertThat(context.isEncrypted()).isTrue();
+                assertThat(context.getBatchSize()).contains(batchSize);
+            });
         }
     }
 
