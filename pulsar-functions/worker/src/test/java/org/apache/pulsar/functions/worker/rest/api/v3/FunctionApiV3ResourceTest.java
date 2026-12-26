@@ -38,6 +38,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -351,6 +353,72 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updated.getFunctionDetails().getParallelism()).isEqualTo(PARALLELISM + 1);
         assertThat(updated.getFunctionDetails().getBuiltin()).isEqualTo("exclamation");
         assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo("builtin://exclamation");
+    }
+
+    @DataProvider
+    public Object[][] schemePrefixedTenants() {
+        return new Object[][] {{"files"}, {"httpbin"}, {"httpsbin"}, {"builtin"}};
+    }
+
+    @Test(dataProvider = "schemePrefixedTenants")
+    public void testUpdateFunctionWithExistingBKPackageAndSchemePrefixedTenant(String tenant) throws Exception {
+        mockedWorkerService.getWorkerConfig().setFunctionsWorkerEnablePackageManagement(false);
+        namespaceList.add(tenant + "/" + NAMESPACE);
+        String packagePath = tenant + "/" + NAMESPACE + "/" + FUNCTION + "/package.nar";
+
+        FunctionMetaData existing = new FunctionMetaData();
+        existing.setFunctionDetails().copyFrom(createDefaultFunctionDetails());
+        existing.getFunctionDetails().setTenant(tenant);
+        existing.setPackageLocation().setPackagePath(packagePath);
+        when(mockedManager.containsFunction(eq(tenant), eq(NAMESPACE), eq(FUNCTION))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(tenant), eq(NAMESPACE), eq(FUNCTION))).thenReturn(existing);
+        mockWorkerUtils(ctx -> ctx.when(() -> WorkerUtils.downloadFromBookkeeper(
+                        any(Namespace.class), any(File.class), eq(packagePath)))
+                .thenAnswer(invocation -> {
+                    File target = invocation.getArgument(1);
+                    Files.copy(getPulsarApiExamplesJar().toPath(), target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                    return null;
+                }));
+
+        FunctionConfig update = createDefaultFunctionConfig();
+        update.setTenant(tenant);
+        update.setParallelism(PARALLELISM + 1);
+        updateFunction(tenant, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> updated = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(updated.capture(), eq(false));
+        assertThat(updated.getValue().getPackageLocation().getPackagePath()).isEqualTo(packagePath);
+    }
+
+    @Test(dataProvider = "schemePrefixedTenants")
+    public void testDownloadFunctionWithExistingBKPackageAndSchemePrefixedTenant(String tenant) throws Exception {
+        WorkerConfig workerConfig = mockedWorkerService.getWorkerConfig();
+        workerConfig.setFunctionsWorkerEnablePackageManagement(false);
+        workerConfig.setUploadBuiltinSinksSources(false);
+        String packagePath = tenant + "/" + NAMESPACE + "/" + FUNCTION + "/package.nar";
+
+        FunctionMetaData metaData = new FunctionMetaData();
+        metaData.setPackageLocation().setPackagePath(packagePath);
+        metaData.getFunctionDetails().setComponentType(FunctionDetails.ComponentType.FUNCTION);
+        when(mockedManager.containsFunction(eq(tenant), eq(NAMESPACE), eq(FUNCTION))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(tenant), eq(NAMESPACE), eq(FUNCTION))).thenReturn(metaData);
+        mockWorkerUtils(ctx -> ctx.when(() -> WorkerUtils.downloadFromBookkeeper(
+                        any(Namespace.class), any(OutputStream.class), eq(packagePath)))
+                .thenAnswer(invocation -> {
+                    OutputStream output = invocation.getArgument(1);
+                    Files.copy(getPulsarApiExamplesJar().toPath(), output);
+                    return null;
+                }));
+
+        StreamingOutput streamOutput = downloadFunction(tenant, NAMESPACE, FUNCTION,
+                AuthenticationParameters.builder().build(), false);
+        File pkgFile = File.createTempFile("testpkg", "nar");
+        try (OutputStream output = new FileOutputStream(pkgFile)) {
+            streamOutput.write(output);
+        }
+        assertThat(pkgFile.length()).isEqualTo(getPulsarApiExamplesJar().length());
+        pkgFile.delete();
     }
 
     @Test

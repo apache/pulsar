@@ -251,7 +251,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             updateRequest(null, functionMetaDataObj);
         } finally {
             if (componentPackageFile != null && componentPackageFile.exists()) {
-                if (functionPkgUrl == null || !functionPkgUrl.startsWith(Utils.FILE)) {
+                if (functionPkgUrl == null || !Utils.isFileUrl(functionPkgUrl)) {
                     componentPackageFile.delete();
                 }
             }
@@ -348,7 +348,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                         uploadedInputStream);
                 functionDetails = validateUpdateRequestParams(tenant, namespace, functionName,
                         mergedConfig, componentPackageFile);
-                if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
+                if (Utils.isBuiltinUrl(existingComponent.getPackageLocation().getPackagePath())
                         && !isFunctionCodeBuiltin(functionDetails)
                         && isBlank(functionPkgUrl)
                         && (componentPackageFile == null || fileDetail == null)) {
@@ -459,7 +459,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             updateRequest(existingComponent, functionMetaDataObj);
         } finally {
             if (componentPackageFile != null && componentPackageFile.exists()) {
-                if ((functionPkgUrl != null && !functionPkgUrl.startsWith(Utils.FILE)) || uploadedInputStream != null) {
+                if ((functionPkgUrl != null && !Utils.isFileUrl(functionPkgUrl)) || uploadedInputStream != null) {
                     componentPackageFile.delete();
                 }
             }
@@ -814,7 +814,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
         ValidatableFunctionPackage functionPackage = null;
         // check if function is builtin and extract classloader
         if (!StringUtils.isEmpty(archive)) {
-            if (archive.startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN)) {
+            if (Utils.isBuiltinUrl(archive)) {
                 archive = archive.replaceFirst("^builtin://", "");
 
                 FunctionsManager functionsManager = worker().getFunctionsManager();

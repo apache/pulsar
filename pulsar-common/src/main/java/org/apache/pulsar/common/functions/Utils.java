@@ -34,11 +34,28 @@ public class Utils {
     public static final String HTTP = "http";
     public static final String FILE = "file";
     public static final String BUILTIN = "builtin";
+    private static final String HTTP_SCHEME_PREFIX = HTTP + ":";
+    private static final String HTTPS_SCHEME_PREFIX = "https:";
+    private static final String FILE_SCHEME_PREFIX = FILE + ":";
+    private static final String BUILTIN_SCHEME_PREFIX = BUILTIN + ":";
 
     public static boolean isFunctionPackageUrlSupported(String functionPkgUrl) {
-        return isNotBlank(functionPkgUrl) && (functionPkgUrl.startsWith(HTTP)
-                || functionPkgUrl.startsWith(FILE)
+        return isNotBlank(functionPkgUrl) && (isHttpUrl(functionPkgUrl)
+                || isFileUrl(functionPkgUrl)
                 || hasPackageTypePrefix(functionPkgUrl));
+    }
+
+    public static boolean isHttpUrl(String url) {
+        return url != null
+                && (url.startsWith(HTTP_SCHEME_PREFIX) || url.startsWith(HTTPS_SCHEME_PREFIX));
+    }
+
+    public static boolean isFileUrl(String url) {
+        return url != null && url.startsWith(FILE_SCHEME_PREFIX);
+    }
+
+    public static boolean isBuiltinUrl(String url) {
+        return url != null && url.startsWith(BUILTIN_SCHEME_PREFIX);
     }
 
     public static boolean hasPackageTypePrefix(String destPkgUrl) {

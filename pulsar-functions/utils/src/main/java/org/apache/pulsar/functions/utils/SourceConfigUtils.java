@@ -40,6 +40,7 @@ import net.bytebuddy.description.type.TypeDescription;
 import net.bytebuddy.pool.TypePool;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.common.functions.Resources;
+import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.BatchSourceConfig;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SourceConfig;
@@ -70,8 +71,8 @@ public class SourceConfigUtils {
             throws IllegalArgumentException {
         FunctionDetails functionDetails = new FunctionDetails();
 
-        boolean isBuiltin = !StringUtils.isEmpty(sourceConfig.getArchive()) && sourceConfig.getArchive()
-                .startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN);
+        boolean isBuiltin = !StringUtils.isEmpty(sourceConfig.getArchive())
+                && Utils.isBuiltinUrl(sourceConfig.getArchive());
 
         if (sourceConfig.getTenant() != null) {
             functionDetails.setTenant(sourceConfig.getTenant());

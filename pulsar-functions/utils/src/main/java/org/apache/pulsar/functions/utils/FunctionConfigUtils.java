@@ -22,7 +22,6 @@ import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isEmpty;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.commons.lang3.StringUtils.isNotEmpty;
-import static org.apache.pulsar.common.functions.Utils.BUILTIN;
 import static org.apache.pulsar.functions.utils.FunctionCommon.convertFromCompressionType;
 import static org.apache.pulsar.functions.utils.FunctionCommon.convertFromFunctionDetailsCompressionType;
 import static org.apache.pulsar.functions.utils.FunctionCommon.convertFromFunctionDetailsSubscriptionPosition;
@@ -51,6 +50,7 @@ import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
+import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -104,7 +104,7 @@ public class FunctionConfigUtils {
              throws IllegalArgumentException {
 
         boolean isBuiltin = !StringUtils.isEmpty(functionConfig.getJar())
-                && functionConfig.getJar().startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN);
+                && Utils.isBuiltinUrl(functionConfig.getJar());
 
         FunctionDetails functionDetails = new FunctionDetails();
 
@@ -951,7 +951,7 @@ public class FunctionConfigUtils {
 
         if (!isEmpty(functionConfig.getPy()) && !org.apache.pulsar.common.functions.Utils
                 .isFunctionPackageUrlSupported(functionConfig.getPy())
-                && functionConfig.getPy().startsWith(BUILTIN)) {
+                && Utils.isBuiltinUrl(functionConfig.getPy())) {
             String filename = functionConfig.getPy();
             if (filename.contains("..")) {
                 throw new IllegalArgumentException("Invalid filename: " + filename);
@@ -963,7 +963,7 @@ public class FunctionConfigUtils {
         }
         if (!isEmpty(functionConfig.getGo()) && !org.apache.pulsar.common.functions.Utils
                 .isFunctionPackageUrlSupported(functionConfig.getGo())
-                && functionConfig.getGo().startsWith(BUILTIN)) {
+                && Utils.isBuiltinUrl(functionConfig.getGo())) {
             String filename = functionConfig.getGo();
             if (filename.contains("..")) {
                 throw new IllegalArgumentException("Invalid filename: " + filename);

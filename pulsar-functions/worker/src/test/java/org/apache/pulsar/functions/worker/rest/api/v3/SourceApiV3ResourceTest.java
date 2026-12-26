@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
@@ -36,6 +37,8 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.LinkedList;
 import java.util.List;
 import org.apache.distributedlog.api.namespace.Namespace;
@@ -59,8 +62,10 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SourcesImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -924,6 +929,39 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         }
     }
 
+    @Test(dataProvider = "schemePrefixedTenants")
+    public void testUpdateSourceWithExistingBKPackageAndSchemePrefixedTenant(String tenant) throws Exception {
+        mockStatic(ConnectorUtils.class, c -> {
+        });
+        mockStatic(ClassLoaderUtils.class, c -> {
+        });
+        String packagePath = tenant + "/" + NAMESPACE + "/" + source + "/package.nar";
+        SourceConfig sourceConfig = createDefaultSourceConfig();
+        sourceConfig.setTenant(tenant);
+        sourceConfig.setParallelism(PARALLELISM + 1);
+        FunctionDetails details = SourceConfigUtils.convert(sourceConfig,
+                new SourceConfigUtils.ExtractedSourceDetails(null, null));
+        FunctionMetaData metaData = new FunctionMetaData();
+        metaData.setFunctionDetails().copyFrom(details);
+        metaData.setPackageLocation().setPackagePath(packagePath);
+        when(mockedManager.containsFunction(eq(tenant), eq(NAMESPACE), eq(source))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(tenant), eq(NAMESPACE), eq(source))).thenReturn(metaData);
+        mockWorkerUtils(ctx -> ctx.when(() -> WorkerUtils.downloadFromBookkeeper(
+                        any(Namespace.class), any(File.class), eq(packagePath)))
+                .thenAnswer(invocation -> {
+                    File target = invocation.getArgument(1);
+                    Files.copy(getPulsarIODataGenNar().toPath(), target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                    return null;
+                }));
+
+        resource.updateSource(tenant, NAMESPACE, source, null, null, null, sourceConfig, null, null);
+
+        ArgumentCaptor<FunctionMetaData> updated = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(updated.capture(), eq(false));
+        assertEquals(updated.getValue().getPackageLocation().getPackagePath(), packagePath);
+    }
+
     @Test
     public void testUpdateSourceSuccess() throws Exception {
         mockWorkerUtils();
@@ -1223,6 +1261,29 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     WorkerUtils.deleteFromBookkeeper(any(), eq(packagePath));
                 }, times(0));
             }
+    }
+
+    @DataProvider
+    public Object[][] schemePrefixedTenants() {
+        return new Object[][] {{"files"}, {"httpbin"}, {"httpsbin"}, {"builtin"}};
+    }
+
+    @Test(dataProvider = "schemePrefixedTenants")
+    public void testDeregisterSchemePrefixedTenantBKPackageCleanup(String tenant) throws IOException {
+        String packagePath = tenant + "/" + NAMESPACE + "/" + source + "/package.nar";
+        try (final MockedStatic<WorkerUtils> ctx = Mockito.mockStatic(WorkerUtils.class)) {
+            when(mockedManager.containsFunction(eq(tenant), eq(NAMESPACE), eq(source))).thenReturn(true);
+
+            FunctionMetaData metaData = new FunctionMetaData();
+            metaData.setPackageLocation().setPackagePath(packagePath);
+            when(mockedManager.getFunctionMetaData(eq(tenant), eq(NAMESPACE), eq(source)))
+                    .thenReturn(metaData);
+
+            resource.deregisterFunction(tenant, NAMESPACE, source, null);
+            ctx.verify(() -> {
+                WorkerUtils.deleteFromBookkeeper(any(), eq(packagePath));
+            }, times(1));
+        }
     }
 
     //

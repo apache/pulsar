@@ -258,7 +258,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             updateRequest(null, functionMetaDataObj);
         } finally {
             if (componentPackageFile != null && componentPackageFile.exists()) {
-                if (sinkPkgUrl == null || !sinkPkgUrl.startsWith(Utils.FILE)) {
+                if (sinkPkgUrl == null || !Utils.isFileUrl(sinkPkgUrl)) {
                     componentPackageFile.delete();
                 }
             }
@@ -351,7 +351,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                 functionDetails = validateUpdateRequestParams(tenant, namespace, sinkName,
                         mergedConfig, componentPackageFile, existingComponent.hasTransformFunctionPackageLocation()
                                 ? existingComponent.getTransformFunctionPackageLocation().getPackagePath() : null);
-                if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
+                if (Utils.isBuiltinUrl(existingComponent.getPackageLocation().getPackagePath())
                         && !isFunctionCodeBuiltin(functionDetails)
                         && (componentPackageFile == null || fileDetail == null)) {
                         throw new IllegalArgumentException(
@@ -463,7 +463,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             updateRequest(existingComponent, functionMetaDataObj);
         } finally {
             if (componentPackageFile != null && componentPackageFile.exists()) {
-                if ((sinkPkgUrl != null && !sinkPkgUrl.startsWith(Utils.FILE)) || uploadedInputStream != null) {
+                if ((sinkPkgUrl != null && !Utils.isFileUrl(sinkPkgUrl)) || uploadedInputStream != null) {
                     componentPackageFile.delete();
                 }
             }
@@ -496,7 +496,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             throw new RestException(Response.Status.INTERNAL_SERVER_ERROR, e.getMessage());
         } finally {
             if (functionPackageFile != null && functionPackageFile.exists()) {
-                if (!transformFunction.startsWith(Utils.FILE)) {
+                if (!Utils.isFileUrl(transformFunction)) {
                     functionPackageFile.delete();
                 }
             }
@@ -775,7 +775,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
         // check if sink is builtin and extract classloader
         if (!StringUtils.isEmpty(sinkConfig.getArchive())) {
             String archive = sinkConfig.getArchive();
-            if (archive.startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN)) {
+            if (Utils.isBuiltinUrl(archive)) {
                 archive = archive.replaceFirst("^builtin://", "");
 
                 Connector connector = worker().getConnectorsManager().getConnector(archive);
@@ -841,7 +841,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                     log.error().exception(e).log("Failed to close transform function file");
                 }
             }
-            if (functionPackageFile != null && !transformPath.startsWith(Utils.FILE)) {
+            if (functionPackageFile != null && !Utils.isFileUrl(transformPath)) {
                 functionPackageFile.delete();
             }
         }

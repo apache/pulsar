@@ -531,7 +531,7 @@ public class CmdSources extends CmdBase {
             }
             org.apache.pulsar.common.functions.Utils.inferMissingArguments(sourceConfig);
             if (!Utils.isFunctionPackageUrlSupported(sourceConfig.getArchive())
-                    && !sourceConfig.getArchive().startsWith(Utils.BUILTIN)) {
+                    && !Utils.isBuiltinUrl(sourceConfig.getArchive())) {
                 if (!new File(sourceConfig.getArchive()).exists()) {
                     throw new IllegalArgumentException(String.format("Source Archive %s does not exist",
                             sourceConfig.getArchive()));
