@@ -239,12 +239,15 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         boolean activeConsumerChanged = readConsumer != currentConsumer
                 || readConsumerGeneration != getActiveConsumerGeneration();
-        if (currentConsumer == null || activeConsumerChanged || topic.isTransferring()) {
+        if (currentConsumer == null || !consumers.contains(currentConsumer)
+                || activeConsumerChanged || topic.isTransferring()) {
             readFailureBackoff.reduceToHalf();
             // Active consumer has changed since the read request has been issued, or the topic is being transferred to
             // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
             if (currentConsumer == null) {
                 log.debug("rewind because no available consumer found");
+            } else if (!consumers.contains(currentConsumer)) {
+                log.debug("rewind because consumer is no longer connected");
             } else if (activeConsumerChanged) {
                 log.debug("rewind because active consumer changed");
             } else {
@@ -252,7 +255,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
             entries.forEach(Entry::release);
             cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
-            if (currentConsumer != null) {
+            if (currentConsumer != null && consumers.contains(currentConsumer)) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
             }
@@ -424,6 +427,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                             .attr("activeConsumerName",
                                     activeConsumer != null ? activeConsumer.consumerName() : null)
                             .log("Cancel the readMoreEntries because consumer is no longer the active consumer");
+                    return;
+                }
+                if (!consumers.contains(consumer)) {
+                    log.info()
+                            .attr("consumerName", consumer.consumerName())
+                            .log("Cancel the readMoreEntries because consumer is no longer connected");
                     return;
                 }
                 if (havePendingRead) {
