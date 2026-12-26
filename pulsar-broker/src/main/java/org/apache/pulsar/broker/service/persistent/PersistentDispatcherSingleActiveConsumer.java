@@ -196,7 +196,6 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .log("Got messages");
 
         havePendingRead = false;
-        isFirstRead = false;
         if (originalLedgerReadPosition != null) {
             this.originalLedgerReadPosition = originalLedgerReadPosition;
         }
@@ -238,6 +237,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 readMoreEntries(currentConsumer);
             }
         } else {
+            isFirstRead = false;
             if (isKeyHashRangeFiltered) {
                 dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
             }
