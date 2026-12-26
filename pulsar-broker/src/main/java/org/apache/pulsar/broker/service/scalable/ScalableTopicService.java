@@ -22,6 +22,7 @@ import io.opentelemetry.api.OpenTelemetry;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.lang.ref.WeakReference;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -29,6 +30,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import lombok.CustomLog;
@@ -87,6 +89,9 @@ public class ScalableTopicService {
      */
     private final ConcurrentHashMap<String, CompletableFuture<ScalableTopicController>> controllers =
             new ConcurrentHashMap<>();
+
+    private final Map<WeakReference<PersistentTopic>, ScheduledFuture<?>> ownerChecks = new HashMap<>();
+    private boolean ownerChecksStopped;
 
     public ScalableTopicService(BrokerService brokerService,
                                 ScalableTopicResources resources,
@@ -156,6 +161,7 @@ public class ScalableTopicService {
     }
 
     public void close() {
+        stopControllerOwnerChecks();
         closeMetrics();
         log.info().attr("controllerCount", controllers.size())
                 .log("Closing ScalableTopicService, releasing controllers");
@@ -188,8 +194,18 @@ public class ScalableTopicService {
 
     // --- Controller management ---
 
+    /** Cancel delayed checks before the broker shuts down its shared executor. */
+    public synchronized void stopControllerOwnerChecks() {
+        ownerChecksStopped = true;
+        ownerChecks.values().forEach(check -> check.cancel(false));
+        ownerChecks.clear();
+    }
+
     /** Check once per successful segment load so a producer-only topic can acquire a controller. */
-    public void scheduleControllerOwnerCheck(TopicName segment, PersistentTopic loadedTopic) {
+    public synchronized void scheduleControllerOwnerCheck(TopicName segment, PersistentTopic loadedTopic) {
+        if (ownerChecksStopped) {
+            return;
+        }
         // A delayed task must not keep an unloaded topic alive or act on a later load of the same name.
         var reference = new WeakReference<>(loadedTopic);
         var pulsar = brokerService.getPulsar();
@@ -200,7 +216,13 @@ public class ScalableTopicService {
         };
         TopicName parent = SegmentTopicName.getParentTopicName(segment);
         try {
-            pulsar.getExecutor().schedule(() -> {
+            var check = pulsar.getExecutor().schedule(() -> {
+                synchronized (this) {
+                    ownerChecks.remove(reference);
+                    if (ownerChecksStopped) {
+                        return;
+                    }
+                }
                 if (stillLoaded.getAsBoolean()) {
                     checkControllerOwner(parent, stillLoaded).exceptionally(error -> {
                         log.warn().attr("segment", segment).attr("topic", parent).exceptionMessage(error)
@@ -209,6 +231,7 @@ public class ScalableTopicService {
                     });
                 }
             }, 5, TimeUnit.MINUTES);
+            ownerChecks.put(reference, check);
         } catch (RejectedExecutionException e) {
             log.debug().attr("segment", segment).exceptionMessage(e).log("Controller check was not scheduled");
         }
