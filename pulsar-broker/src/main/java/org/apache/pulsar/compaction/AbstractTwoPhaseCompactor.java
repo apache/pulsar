@@ -22,9 +22,13 @@ import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
@@ -45,6 +49,7 @@ import org.apache.pulsar.client.api.RawMessage;
 import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.RawBatchConverter;
+import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
@@ -68,6 +73,8 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
   @VisibleForTesting
   static BiFunction<RawReader, MessageId, CompletableFuture<Void>> injectionPhaseTwoSeek =
       RawReader::seekAsync;
+  private static final long CHUNK_EXPIRY_MILLIS =
+      new ConsumerConfigurationData<>().getExpireTimeOfIncompleteChunkedMessageMillis();
   protected static final int MAX_OUTSTANDING = 500;
   protected final Duration phaseOneLoopReadTimeout;
   protected final boolean topicCompactionRetainNullKey;
@@ -97,8 +104,10 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     return reader.hasMessageAvailableAsync()
         .thenCompose(available -> {
           if (available) {
-            return phaseOne(reader).thenCompose(
-                (r) -> phaseTwo(reader, r.from, r.to, r.lastReadId, toLatestMessageIdForKey(r.latestForKey), bk));
+            ChunkTracker chunks = new ChunkTracker();
+            return phaseOne(reader, chunks).thenCompose(
+                (r) -> phaseTwo(reader, r.from, r.to, r.lastReadId, toLatestMessageIdForKey(r.latestForKey),
+                    chunks, bk));
           } else {
             log.info().attr("topic", reader.getTopic()).log("Skip compaction of the empty topic");
             return CompletableFuture.completedFuture(-1L);
@@ -107,7 +116,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
   }
 
   @SuppressWarnings("unchecked")
-  private CompletableFuture<PhaseOneResult> phaseOne(RawReader reader) {
+  private CompletableFuture<PhaseOneResult> phaseOne(RawReader reader, ChunkTracker chunks) {
     Map<String, T> latestForKey = new HashMap<>();
     CompletableFuture<PhaseOneResult> loopPromise = new CompletableFuture<>();
 
@@ -122,7 +131,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           MessageIdImpl lastEntryMessageId = new MessageIdImpl(lastImpl.getLedgerId(),
               lastImpl.getEntryId(),
               lastImpl.getPartitionIndex());
-          phaseOneLoop(reader, Optional.empty(), Optional.empty(), lastEntryMessageId, latestForKey,
+          phaseOneLoop(reader, Optional.empty(), Optional.empty(), lastEntryMessageId, latestForKey, chunks,
               loopPromise);
         }).exceptionally(ex -> {
           loopPromise.completeExceptionally(ex);
@@ -137,7 +146,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
       Optional<MessageId> firstMessageId,
       Optional<MessageId> toMessageId,
       MessageId lastMessageId,
-      Map<String, T> latestForKey,
+      Map<String, T> latestForKey, ChunkTracker chunks,
       CompletableFuture<PhaseOneResult> loopPromise) {
     if (loopPromise.isDone()) {
       return;
@@ -158,8 +167,15 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           deletedMessage = true;
         } else if (RawBatchConverter.isReadableBatch(metadata)) {
           deletedMessage = compactBatchMessage(reader.getTopic(), latestForKey, m, metadata, id);
+        } else if (metadata.hasPartitionKey() && metadata.hasNumChunksFromMsg() && metadata.getNumChunksFromMsg() > 1) {
+          // Include prefixes in the seek range, but only a complete message can replace a value.
+          chunks.accept(reader.getTopic(), latestForKey, m, metadata, id);
         } else {
           deletedMessage = compactMessage(reader.getTopic(), latestForKey, m, metadata, id);
+          if (deletedMessage && !chunks.pending.isEmpty() && metadata.hasPartitionKey()
+              && metadata.hasNullValue() && metadata.isNullValue()) {
+            chunks.lastTombstone = id;
+          }
         }
         MessageId first = firstMessageId.orElse(deletedMessage ? null : id);
         MessageId to = deletedMessage ? toMessageId.orElse(null) : id;
@@ -171,7 +187,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
               Optional.ofNullable(first),
               Optional.ofNullable(to),
               lastMessageId,
-              latestForKey, loopPromise);
+              latestForKey, chunks, loopPromise);
         }
       }
     }, scheduler).exceptionally(ex -> {
@@ -180,9 +196,85 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     });
   }
 
-  private CompletableFuture<Long> phaseTwo(RawReader reader, MessageId from, MessageId to,
+  private record ChunkGroup(String key, int count, long publishTime, List<MessageId> ids) {
+  }
+
+  private final class ChunkTracker {
+    private MessageId lastTombstone;
+    private final Map<String, ChunkGroup> pending = new HashMap<>();
+    private final Map<String, List<MessageId>> completed = new HashMap<>();
+
+    void accept(String topic, Map<String, T> latestForKey, RawMessage message, MessageMetadata metadata,
+                MessageId id) {
+      if (!metadata.hasUuid() || !metadata.hasChunkId()) {
+        return;
+      }
+      String uuid = metadata.getUuid();
+      String key = metadata.getPartitionKey();
+      int index = metadata.getChunkId();
+      if (index == 0) {
+        pending.put(uuid, new ChunkGroup(key, metadata.getNumChunksFromMsg(), metadata.getPublishTime(),
+            new ArrayList<>()));
+      }
+      ChunkGroup group = pending.get(uuid);
+      if (group == null || !group.key.equals(key) || group.count != metadata.getNumChunksFromMsg()
+          || index < 0 || index > group.ids.size()) {
+        pending.remove(uuid);
+        return;
+      }
+      if (index < group.ids.size()) {
+        return;
+      }
+      group.ids.add(id);
+      if (group.ids.size() == group.count) {
+        pending.remove(uuid);
+        T previous = latestForKey.get(key);
+        compactMessage(topic, latestForKey, message, metadata, id);
+        // Event-time ordering may have rejected this message.
+        if (latestForKey.get(key) != previous) {
+          completed.put(key, group.ids);
+        }
+      }
+    }
+
+    MessageId lastPendingChunk() {
+      // Expire only unfinished groups after the scan. Old complete values must still be compacted.
+      long cutoff = System.currentTimeMillis() - CHUNK_EXPIRY_MILLIS;
+      pending.values().removeIf(group -> group.publishTime < cutoff);
+      return pending.values().stream().map(group -> group.ids.get(group.ids.size() - 1))
+          .max(MessageId::compareTo).orElse(null);
+    }
+
+    Set<MessageId> retainedIds(Map<String, MessageId> latestForKey) {
+      Set<MessageId> retained = new HashSet<>();
+      // A later compaction can finish a group that straddles this pass's last entry.
+      pending.values().forEach(group -> retained.addAll(group.ids));
+      completed.forEach((key, ids) -> {
+        if (ids.get(ids.size() - 1).equals(latestForKey.get(key))) {
+          retained.addAll(ids);
+        }
+      });
+      return retained;
+    }
+  }
+
+  private CompletableFuture<Long> phaseTwo(RawReader reader, MessageId from, MessageId lastValue,
       MessageId lastReadId,
-      Map<String, MessageId> latestForKey, BookKeeper bk) {
+      Map<String, MessageId> latestForKey, ChunkTracker chunks, BookKeeper bk) {
+    MessageId pending = chunks.lastPendingChunk();
+    MessageId to;
+    Set<MessageId> retained = chunks.retainedIds(latestForKey);
+    // TableView must be able to consume the final snapshot entry. Keep a later deletion if needed.
+    if (pending != null && latestForKey.values().stream().noneMatch(id -> id.compareTo(pending) > 0)) {
+      if (chunks.lastTombstone == null || chunks.lastTombstone.compareTo(pending) <= 0) {
+        // Leave the cursor untouched until the prefix completes or expires.
+        return CompletableFuture.completedFuture(-1L);
+      }
+      retained.add(chunks.lastTombstone);
+      to = chunks.lastTombstone.compareTo(lastValue) > 0 ? chunks.lastTombstone : lastValue;
+    } else {
+      to = lastValue;
+    }
     Map<String, byte[]> metadata =
         LedgerMetadataUtils.buildMetadataForCompactedLedger(reader.getTopic(), to.toByteArray());
     return createLedger(bk, metadata, reader.getTopic()).thenCompose((ledger) -> {
@@ -193,13 +285,14 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
               .attr("compactingCount", latestForKey.size())
               .attr("ledgerId", ledger.getId())
               .log("Commencing phase two of compaction");
-      return phaseTwoSeekThenLoop(reader, from, to, lastReadId, latestForKey, bk, ledger);
+      return phaseTwoSeekThenLoop(reader, from, to, lastReadId,
+          (key, id) -> id.equals(latestForKey.get(key)) || retained.contains(id), bk, ledger);
     });
   }
 
   private CompletableFuture<Long> phaseTwoSeekThenLoop(RawReader reader, MessageId from,
       MessageId to,
-      MessageId lastReadId, Map<String, MessageId> latestForKey, BookKeeper bk,
+      MessageId lastReadId, BiPredicate<String, MessageId> retain, BookKeeper bk,
       LedgerHandle ledger) {
     CompletableFuture<Long> promise = new CompletableFuture<>();
 
@@ -207,7 +300,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           injectionAfterSeekInPhaseTwo.run();
           Semaphore outstanding = new Semaphore(MAX_OUTSTANDING);
           CompletableFuture<Void> loopPromise = new CompletableFuture<>();
-          phaseTwoLoop(reader, to, latestForKey, ledger, outstanding, loopPromise, MessageId.earliest);
+          phaseTwoLoop(reader, to, retain, ledger, outstanding, loopPromise, MessageId.earliest);
           return loopPromise;
         }).thenCompose((v) -> closeLedger(ledger))
         .thenCompose((v) -> reader.acknowledgeCumulativeAsync(lastReadId,
@@ -279,7 +372,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     });
   }
 
-  private void phaseTwoLoop(RawReader reader, MessageId to, Map<String, MessageId> latestForKey,
+  private void phaseTwoLoop(RawReader reader, MessageId to, BiPredicate<String, MessageId> retain,
       LedgerHandle lh, Semaphore outstanding, CompletableFuture<Void> promise,
       MessageId lastCompactedMessageId) {
     if (promise.isDone()) {
@@ -293,7 +386,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
 
       if (m.getMessageId().compareTo(lastCompactedMessageId) <= 0) {
         m.close();
-        phaseTwoLoop(reader, to, latestForKey, lh, outstanding, promise, lastCompactedMessageId);
+        phaseTwoLoop(reader, to, retain, lh, outstanding, promise, lastCompactedMessageId);
         return;
       }
 
@@ -307,7 +400,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
         } else if (RawBatchConverter.isReadableBatch(metadata)) {
           try {
             messageToAdd = rebatchMessage(reader.getTopic(),
-                m, metadata, (key, subid) -> subid.equals(latestForKey.get(key)),
+                m, metadata, retain,
                 topicCompactionRetainNullKey);
           } catch (IOException ioe) {
             log.info()
@@ -318,12 +411,10 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           }
         } else {
           Pair<String, Integer> keyAndSize = extractKeyAndSize(m, metadata);
-          MessageId msg;
           if (keyAndSize == null) {
             messageToAdd = topicCompactionRetainNullKey ? Optional.of(m) : Optional.empty();
-          } else if ((msg = latestForKey.get(keyAndSize.getLeft())) != null
-              && msg.equals(id)) { // consider message only if present into latestForKey map
-            if (keyAndSize.getRight() <= 0) {
+          } else if (retain.test(keyAndSize.getLeft(), id)) {
+            if (keyAndSize.getRight() <= 0 && !(metadata.hasNullValue() && metadata.isNullValue())) {
               promise.completeExceptionally(new IllegalArgumentException(
                   "Compaction phase found empty record from sorted key-map"));
             }
@@ -373,7 +464,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           }
           return;
         }
-        phaseTwoLoop(reader, to, latestForKey, lh, outstanding, promise, m.getMessageId());
+        phaseTwoLoop(reader, to, retain, lh, outstanding, promise, m.getMessageId());
       } finally {
         m.close();
       }
