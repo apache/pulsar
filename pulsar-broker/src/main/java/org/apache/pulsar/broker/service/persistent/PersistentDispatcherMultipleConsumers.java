@@ -1608,7 +1608,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 && blockedDispatcherOnUnackedMsgs == TRUE) {
             // unblock dispatcher: if dispatcher is blocked due to broker-unackMsg limit and if it ack back enough
             // messages
-            if (totalUnackedMessages < (topic.getBrokerService().maxUnackedMsgsPerDispatcher / 2)) {
+            if (totalUnackedMessages == 0
+                    || totalUnackedMessages < (topic.getBrokerService().maxUnackedMsgsPerDispatcher / 2)) {
                 if (BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, TRUE, FALSE)) {
                     // it removes dispatcher from blocked list and unblocks dispatcher by scheduling read
                     topic.getBrokerService().unblockDispatchersOnUnAckMessages(Lists.newArrayList(this));
