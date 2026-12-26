@@ -615,10 +615,17 @@ public abstract class PersistentReplicator extends AbstractReplicator
             }
             boolean sent = replicateEntries(task.entries, task);
             synchronized (inFlightTasks) {
-                // Recovery decides when to resume. In particular, an immediately failed schema
-                // lookup must not turn this callback into another attempt in the same drain.
+                // A send receipt can arrive while the rest of the batch still counts as in flight, so its
+                // callback cannot request the next read on a non-writable connection. If no send remains in
+                // flight, no callback is left to resume reads.
+                boolean noSendInFlight = getInflightMessagesCount() == 0;
                 if (!task.skipReadResultDueToCursorRewind) {
-                    readRequested |= !sent || isWritable();
+                    readRequested |= !sent || isWritable() || noSendInFlight;
+                } else if (noSendInFlight && waitForCursorRewindingRefCnf == 0 && !readRetryScheduled) {
+                    // A failed send marks the batch for rewind without scheduling a retry when other entries
+                    // are still in submission. Resume reads once the rewind completes, unless a recovery
+                    // path already scheduled a retry or is waiting for a schema fetch.
+                    readRequested = true;
                 }
             }
         } finally {

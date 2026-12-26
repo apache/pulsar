@@ -388,6 +388,81 @@ public class PersistentReplicatorReadProcessingTest {
     }
 
     @Test
+    public void testReadsAgainWhenReceiptArrivesBeforeBatchSubmissionEndsOnBusyConnection() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        replicator.setWritableForTest(false);
+        ProducerImpl<?> producer = mock(ProducerImpl.class);
+        when(producer.isWritable()).thenReturn(false);
+        replicator.setProducerForTest(producer);
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            synchronized (requests) {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            }
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+        replicator.entryObserver = (entry, task, entries) -> {
+            if (entry == entries.get(0)) {
+                // The receipt arrives while the rest of the batch still counts as in flight.
+                PersistentReplicator.ProducerSendCallback.create(replicator, entry, null, task)
+                        .sendComplete(null, null);
+            } else {
+                // Entries not sent to the remote cluster, such as messages that came from there.
+                task.incCompletedEntries();
+            }
+        };
+
+        replicator.readMoreEntries();
+        ReadRequest read;
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+            read = requests.get(0);
+        }
+        read.callback.readEntriesComplete(List.of(entry(1), entry(2), entry(3)), read.context);
+        fixture.runQueuedWork();
+
+        // No send remains in flight, so its callbacks cannot resume reads on a non-writable connection.
+        assertThat(requests).hasSize(2);
+    }
+
+    @Test
+    public void testReadsAgainAfterAllSendsFailedDuringTheBatch() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        replicator.setWritableForTest(false);
+        ProducerImpl<?> producer = mock(ProducerImpl.class);
+        when(producer.isWritable()).thenReturn(false);
+        replicator.setProducerForTest(producer);
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+        replicator.entryObserver = (entry, task, entries) -> {
+            if (entry == entries.get(0)) {
+                PersistentReplicator.ProducerSendCallback.create(replicator, entry, null, task).sendComplete(
+                        new PulsarClientException.ProducerBlockedQuotaExceededException("quota exceeded"), null);
+            } else {
+                // GeoPersistentReplicator drops them, because the cursor is going to be rewound.
+                assertThat(task.isSkipReadResultDueToCursorRewind()).isTrue();
+                task.incCompletedEntries();
+            }
+        };
+
+        replicator.readMoreEntries();
+        ReadRequest read = requests.get(0);
+        read.callback.readEntriesComplete(List.of(entry(1), entry(2), entry(3)), read.context);
+        fixture.runQueuedWork();
+        while (!fixture.scheduledWork.isEmpty()) {
+            fixture.scheduledWork.remove().command.run();
+        }
+
+        verify(fixture.cursor).rewind();
+        assertThat(requests).hasSize(2);
+    }
+
+    @Test
     public void testDynamicDispatcherMaxReadSizeBytesUpdateReachesRunningReplicator() throws Exception {
         ServiceConfiguration configuration = new ServiceConfiguration();
         TestReplicatorFixture fixture = newTestReplicatorFixture(configuration);
@@ -1141,6 +1216,7 @@ public class PersistentReplicatorReadProcessingTest {
         private RuntimeException producerStartFailure;
         private Runnable producerStartAction;
         private Runnable beforeTerminateAction;
+        private boolean writable = true;
 
         private TestPersistentReplicator(PersistentTopic topic, ManagedCursor cursor, BrokerService brokerService,
                                          PulsarClientImpl replicationClient, PulsarAdmin replicationAdmin)
@@ -1176,7 +1252,11 @@ public class PersistentReplicatorReadProcessingTest {
 
         @Override
         protected boolean isWritable() {
-            return true;
+            return writable;
+        }
+
+        private void setWritableForTest(boolean writable) {
+            this.writable = writable;
         }
 
         @Override
