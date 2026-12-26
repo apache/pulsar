@@ -267,7 +267,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         this.messageAckRate += stats.messageAckRate;
         this.chunkedMessageRate += stats.chunkedMessageRate;
         this.msgBacklog += stats.msgBacklog;
-        this.backlogSize += stats.backlogSize;
+        this.backlogSize = mergeBacklogSize(this.backlogSize, stats.backlogSize, !hasAddedPartition);
         this.msgBacklogNoDelayed += stats.msgBacklogNoDelayed;
         this.msgDelayed += stats.msgDelayed;
         this.msgInReplay += stats.msgInReplay;
@@ -321,6 +321,17 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         });
 
         return this;
+    }
+
+    static long mergeBacklogSize(long current, long next, boolean firstPartition) {
+        // -1 means the backlog size was not requested. Keep it only when no partition reported a real size.
+        if (next < 0) {
+            return firstPartition && current == 0 ? next : current;
+        }
+        if (firstPartition && current == 0) {
+            return next;
+        }
+        return current < 0 ? next : current + next;
     }
 
     static long mergeEarliestBacklogTime(long current, long next, boolean firstPartition) {
