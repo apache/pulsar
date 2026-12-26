@@ -3684,7 +3684,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         CompletableFuture<PersistentTopicInternalStats> statFuture = new CompletableFuture<>();
 
         ledger.getManagedLedgerInternalStats(includeLedgerMetadata)
-            .thenCombine(getCompactedTopicContextAsync(), (ledgerInternalStats, compactedTopicContext) -> {
+            .thenCombine(getCompactedTopicContextAsync().exceptionally(ex -> {
+                log.warn().exception(ex).log("Skipping unavailable compacted ledger in internal stats");
+                return null;
+            }), (ledgerInternalStats, compactedTopicContext) -> {
                 PersistentTopicInternalStats stats = new PersistentTopicInternalStats();
                 stats.replicators = new TreeMap<>();
                 forEachConfiguredReplicationTarget(cluster -> stats.replicators.put(cluster, null));
