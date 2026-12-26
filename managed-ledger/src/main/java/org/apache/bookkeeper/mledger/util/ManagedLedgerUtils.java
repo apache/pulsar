@@ -20,14 +20,20 @@ package org.apache.bookkeeper.mledger.util;
 
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
+import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.common.classification.InterfaceStability;
 import org.jspecify.annotations.Nullable;
 
@@ -44,6 +50,7 @@ import org.jspecify.annotations.Nullable;
  * do not block a read-completion thread. Adapting a cursor read to a future does not serialize overlapping reads or
  * transfer responsibility for releasing the returned entries away from the caller.
  */
+@CustomLog
 @InterfaceStability.Evolving
 public class ManagedLedgerUtils {
 
@@ -120,5 +127,97 @@ public class ManagedLedgerUtils {
             }
         }, null);
         return future;
+    }
+
+    /**
+     * Reads the timestamp of the first entry after a position. After the mark-delete position of a cursor, it's the
+     * oldest entry in the backlog of the cursor.
+     *
+     * <p>If the data of that entry is lost and "autoSkipNonRecoverableData" is enabled, this takes the next entry that
+     * can be read: the first one of the next ledger when the ledger doesn't exist anymore, otherwise the one after the
+     * lost entry. The lost data stays in the backlog, since no cursor is moved.
+     *
+     * @return a future with the timestamp, which is empty if there is no entry to read after the position
+     */
+    public static CompletableFuture<OptionalLong> readFirstEntryTimestampAfter(ManagedLedger ml, Position position) {
+        return readFirstEntryTimestampAfter(ml, position, __ -> { });
+    }
+
+    /**
+     * Same as {@link #readFirstEntryTimestampAfter(ManagedLedger, Position)}, and also reports the data that is lost.
+     * A later read can start after the last reported position, so that it doesn't read all the lost entries again.
+     *
+     * @param lostDataListener called each time lost data is skipped, with a position up to which all the data after
+     *                         the given position is lost. It must not block.
+     */
+    public static CompletableFuture<OptionalLong> readFirstEntryTimestampAfter(ManagedLedger ml, Position position,
+                                                                               Consumer<Position> lostDataListener) {
+        final var future = new CompletableFuture<OptionalLong>();
+        try {
+            readFirstEntryTimestampFrom(ml, ml.getNextValidPosition(position), lostDataListener, future);
+        } catch (Throwable t) {
+            future.completeExceptionally(t);
+        }
+        return future;
+    }
+
+    private static void readFirstEntryTimestampFrom(ManagedLedger ml, Position position,
+                                                    Consumer<Position> lostDataListener,
+                                                    CompletableFuture<OptionalLong> future) {
+        if (position.compareTo(ml.getLastConfirmedEntry()) > 0) {
+            future.complete(OptionalLong.empty());
+            return;
+        }
+        ml.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
+            @Override
+            public void readEntryComplete(Entry entry, Object ctx) {
+                try {
+                    future.complete(OptionalLong.of(entry.getEntryTimestamp()));
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                } finally {
+                    entry.release();
+                }
+            }
+
+            @Override
+            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                try {
+                    if (!(exception instanceof NonRecoverableLedgerException)
+                            || !ml.getConfig().isAutoSkipNonRecoverableData()) {
+                        future.completeExceptionally(exception);
+                        return;
+                    }
+                    log.debug().attr("managedLedger", ml.getName()).attr("position", position)
+                            .exceptionMessage(exception)
+                            .log("Entry is lost, reading the timestamp of the next one");
+                    Position lastLostPosition = getLastLostPosition(ml, position, exception);
+                    lostDataListener.accept(lastLostPosition);
+                    readFirstEntryTimestampFrom(ml, ml.getNextValidPosition(lastLostPosition), lostDataListener,
+                            future);
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            }
+
+            @Override
+            public String toString() {
+                return String.format("ML [%s] read timestamp of the first entry from %s", ml.getName(), position);
+            }
+        }, null);
+    }
+
+    /**
+     * Returns the position up to which the data is lost: the lost entry, or the end of its ledger if that is lost.
+     */
+    private static Position getLastLostPosition(ManagedLedger ml, Position lostPosition,
+                                                ManagedLedgerException exception) {
+        if (!(exception instanceof LedgerNotExistException)) {
+            return lostPosition;
+        }
+        // Read before the ledgers: without a later ledger, it's in the lost one
+        Position lastConfirmedEntry = ml.getLastConfirmedEntry();
+        Long nextLedgerId = ml.getLedgersInfo().higherKey(lostPosition.getLedgerId());
+        return nextLedgerId == null ? lastConfirmedEntry : PositionFactory.create(nextLedgerId, -1);
     }
 }

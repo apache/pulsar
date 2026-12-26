@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -36,6 +37,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.client.admin.GetStatsOptions;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -44,6 +46,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -123,6 +126,32 @@ public class LedgerLostAndSkipNonRecoverableTest extends SharedPulsarBaseTest {
 
         // cleanup
         consumerAndReceivedMessages2.consumer.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testEarliestTimeInBacklogAfterOldestLedgerLost() throws Exception {
+        String topicName = newTopicName();
+        String subName = "sub";
+        // Deduplication has its own cursor: its reads would skip the lost ledger for all subscriptions
+        admin.namespaces().setDeduplicationStatus(getNamespace(), false);
+        admin.topics().createSubscription(topicName, subName, MessageId.earliest);
+        long lostLedgerId = sendManyMessages(topicName, 5).get(0).getLedgerId();
+        admin.topics().unload(topicName);
+        long secondLedgerStartTime = System.currentTimeMillis();
+        Assert.assertNotEquals(sendManyMessages(topicName, 5).get(0).getLedgerId(), lostLedgerId);
+
+        getTopic(topicName, false).get().get().close(false).get();
+        SharedPulsarCluster.get().getPulsarService().getBookKeeperClient().deleteLedger(lostLedgerId);
+
+        // No consumer moves the subscription past the lost ledger: the time is the one of the first message after it
+        TopicStats stats = admin.topics().getStats(topicName,
+                GetStatsOptions.builder().getEarliestTimeInBacklog(true).build());
+        assertThat(stats.getEarliestMsgPublishTimeInBacklogs())
+                .isBetween(secondLedgerStartTime, System.currentTimeMillis());
+        assertThat(stats.getSubscriptions().get(subName).getEarliestMsgPublishTimeInBacklog())
+                .isEqualTo(stats.getEarliestMsgPublishTimeInBacklogs());
+        assertThat(getCursor(topicName, subName).getMarkDeletedPosition().getLedgerId())
+                .as("reading the time doesn't move the subscription").isLessThanOrEqualTo(lostLedgerId);
     }
 
     private ManagedCursorImpl getCursor(String topicName, String subName) throws Exception {

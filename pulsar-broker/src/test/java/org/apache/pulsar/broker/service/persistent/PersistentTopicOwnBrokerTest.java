@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -64,11 +65,16 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
@@ -80,12 +86,14 @@ import org.apache.pulsar.broker.service.TopicFactory;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TopicPolicyListener;
 import org.apache.pulsar.broker.testinterceptor.BrokerTestInterceptor;
+import org.apache.pulsar.client.admin.GetStatsOptions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.ConflictException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotAuthorizedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -95,12 +103,14 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
+import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.utils.TestLogAppender;
@@ -764,6 +774,131 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
 
         subscribe.close();
         admin.topics().delete(topicName);
+    }
+
+    @Test
+    public void testBacklogAgeCheckReadsLostEntriesOnlyOnce() throws Exception {
+        conf.setPreciseTimeBasedBacklogQuotaCheck(true);
+        conf.setExposeSubscriptionBacklogAgeInPrometheus(true);
+        conf.setAutoSkipNonRecoverableData(true);
+        final int limitSeconds = 3600;
+        admin.namespaces().setBacklogQuota("prop/ns-abc",
+                BacklogQuota.builder().limitTime(limitSeconds)
+                        .retentionPolicy(BacklogQuota.RetentionPolicy.producer_exception).build(),
+                BacklogQuota.BacklogQuotaType.message_age);
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/lost-entries");
+        admin.topics().createNonPartitionedTopic(topicName);
+        List<Position> backlog = createBacklogInStorage(topicName, 6);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).get().get();
+        Awaitility.await().untilAsserted(() -> assertThat(
+                topic.getBacklogQuota(BacklogQuota.BacklogQuotaType.message_age).getLimitTime())
+                .isEqualTo(limitSeconds));
+        Position last = backlog.get(5);
+
+        // All the entries but the last one are lost, and the last one can't be read for now
+        List<Position> reads = failReads(backlog, position -> position.equals(last)
+                ? BKException.Code.BookieHandleNotAvailableException : BKException.Code.NoSuchEntryException);
+        assertThat(topic.checkTimeBacklogExceeded(true).get()).isFalse();
+        assertThat(reads).as("reads of the first check").containsExactlyElementsOf(backlog);
+        reads.clear();
+        assertThat(topic.checkTimeBacklogExceeded(true).get()).isFalse();
+        assertThat(reads).as("reads of the next check, after a failed one").containsExactly(last);
+
+        // The last entry is lost too: there is nothing left to read
+        reads = failReads(backlog, position -> BKException.Code.NoSuchEntryException);
+        assertThat(topic.checkTimeBacklogExceeded(true).get()).isFalse();
+        assertThat(reads).as("reads after another entry was lost").containsExactly(last);
+        reads.clear();
+        assertThat(topic.checkTimeBacklogExceeded(true).get()).isFalse();
+        topic.updateSubscriptionOldPositionInfo().get();
+        assertThat(reads).as("reads when all the entries are known to be lost").isEmpty();
+
+        // Without the setting, a lost entry isn't skipped, also when it's known to be lost
+        topic.getManagedLedger().getConfig().setAutoSkipNonRecoverableData(false);
+        assertThatThrownBy(() -> topic.updateOldPositionInfo().get())
+                .hasCauseInstanceOf(NonRecoverableLedgerException.class);
+        topic.getManagedLedger().getConfig().setAutoSkipNonRecoverableData(true);
+
+        // A new message is found after the lost ones
+        reads.clear();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create()) {
+            producer.send(new byte[1]);
+        }
+        topic.updateOldPositionInfo().get();
+        assertThat(topic.getBestEffortOldestUnacknowledgedMessageAgeSeconds()).isBetween(0L, 60L);
+        assertThat(reads).as("reads of lost entries").isEmpty();
+    }
+
+    @Test
+    public void testCreateProducerWithoutTimeQuotaDoesNotReadBacklog() throws Exception {
+        conf.setPreciseTimeBasedBacklogQuotaCheck(true);
+        conf.setAutoSkipNonRecoverableData(true);
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/no-time-quota");
+        admin.topics().createNonPartitionedTopic(topicName);
+        List<Position> backlog = createBacklogInStorage(topicName, 3);
+        pulsar.getBrokerService().getTopic(topicName, false).get();
+
+        List<Position> reads = failReads(backlog, position -> BKException.Code.NoSuchEntryException);
+        pulsarClient.newProducer().topic(topicName).create().close();
+
+        assertThat(reads).as("reads of the backlog").isEmpty();
+    }
+
+    @Test
+    public void testPartitionedStatsEarliestTimeInBacklogWhenBacklogOfOnePartitionIsLost() throws Exception {
+        conf.setAutoSkipNonRecoverableData(true);
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/partial-loss");
+        admin.topics().createPartitionedTopic(topicName, 2);
+        final String readablePartition = TopicName.get(topicName).getPartition(0).toString();
+        final String lostPartition = TopicName.get(topicName).getPartition(1).toString();
+        createBacklogInStorage(readablePartition, 3);
+        failReads(createBacklogInStorage(lostPartition, 3), position -> BKException.Code.NoSuchEntryException);
+        final var options = GetStatsOptions.builder().getEarliestTimeInBacklog(true).build();
+
+        long earliestTime = admin.topics().getStats(readablePartition, options).getEarliestMsgPublishTimeInBacklogs();
+        assertThat(earliestTime).as("time of the partition that can be read").isPositive();
+        TopicStats lostStats = admin.topics().getStats(lostPartition, options);
+        assertThat(lostStats.getEarliestMsgPublishTimeInBacklogs()).as("unknown time of the lost partition").isZero();
+        assertThat(lostStats.getSubscriptions().get("sub").getEarliestMsgPublishTimeInBacklog())
+                .as("unknown time of the subscription in the lost partition").isZero();
+
+        TopicStats stats = admin.topics().getPartitionedStats(topicName, false, options);
+        assertThat(stats.getEarliestMsgPublishTimeInBacklogs()).as("time of the topic").isEqualTo(earliestTime);
+        assertThat(stats.getSubscriptions().get("sub").getEarliestMsgPublishTimeInBacklog())
+                .as("time of the subscription").isEqualTo(earliestTime);
+    }
+
+    /**
+     * Publishes messages for a new subscription "sub", and unloads the topic, so that they are only in storage.
+     */
+    private List<Position> createBacklogInStorage(String topicName, int count) throws Exception {
+        admin.topics().createSubscription(topicName, "sub", MessageId.earliest);
+        List<Position> positions = new ArrayList<>();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create()) {
+            for (int i = 0; i < count; i++) {
+                MessageIdAdv messageId = (MessageIdAdv) producer.send(new byte[1]);
+                positions.add(PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId()));
+            }
+        }
+        admin.topics().unload(topicName);
+        return positions;
+    }
+
+    /**
+     * Lets the reads of the entries fail, and returns a list that records these reads.
+     */
+    private List<Position> failReads(List<Position> positions, Function<Position, Integer> bkErrorCode) {
+        List<Position> reads = new CopyOnWriteArrayList<>();
+        pulsarTestContext.getMockBookKeeper().setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            Position position = PositionFactory.create(ledgerId, firstEntry);
+            if (positions.contains(position)) {
+                reads.add(position);
+                entries.close();
+                return CompletableFuture.failedFuture(BKException.create(bkErrorCode.apply(position)));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+        return reads;
     }
 
     @Test

@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
@@ -102,6 +103,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.util.Futures;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.mutable.MutableBoolean;
@@ -363,6 +365,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             OldestPositionInfo.class,
             "oldestPositionInfo");
     private volatile Map<String, OldestPositionInfo> subscriptionOldestPositionInfos;
+    // The lost data that the last reads of the oldest message in a backlog skipped, so that the next ones start after
+    // it. Without this, each of them reads all the lost entries again as long as there is no message that can be read.
+    private volatile LostBacklogData lostBacklogData;
 
     @Value
     private static class OldestPositionInfo {
@@ -370,6 +375,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         String cursorName;
         long positionPublishTimestampInMillis;
         long dataVersion;
+    }
+
+    /** All the data after the start position, up to and including the end position, is lost. */
+    private record LostBacklogData(Position start, Position end) {
+        boolean includesFirstEntryAfter(Position position) {
+            return start.compareTo(position) <= 0 && end.compareTo(position) > 0;
+        }
     }
 
     @Value
@@ -4582,6 +4594,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     }
 
+    private void clearResultIfNewer(long dataVersion) {
+        TIME_BASED_BACKLOG_QUOTA_CHECK_RESULT_UPDATER.updateAndGet(this,
+                existingResult -> existingResult == null
+                        || ManagedCursorContainer.DataVersion.compareVersions(
+                                dataVersion, existingResult.getDataVersion()) >= 0 ? null : existingResult);
+    }
+
     private void updateSubscriptionResultIfNewer(String subscriptionName, OldestPositionInfo updatedResult) {
         getSubscriptionOldestPositionInfos().compute(subscriptionName,
                 (__, existingResult) -> {
@@ -4604,6 +4623,18 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 (__, existingResult) ->
                         ManagedCursorContainer.DataVersion.compareVersions(
                                 dataVersion, existingResult.getDataVersion()) >= 0 ? null : existingResult);
+    }
+
+    private CompletableFuture<OptionalLong> readOldestBacklogEntryTimestamp(Position markDeletePosition) {
+        LostBacklogData knownLostData = lostBacklogData;
+        // The setting can be disabled at runtime: a lost message must fail the read then
+        boolean skipKnownLostData = knownLostData != null
+                && knownLostData.includesFirstEntryAfter(markDeletePosition)
+                && ledger.getConfig().isAutoSkipNonRecoverableData();
+        Position lostDataStart = skipKnownLostData ? knownLostData.start() : markDeletePosition;
+        return ManagedLedgerUtils.readFirstEntryTimestampAfter(ledger,
+                skipKnownLostData ? knownLostData.end() : markDeletePosition,
+                lostDataEnd -> lostBacklogData = new LostBacklogData(lostDataStart, lostDataEnd));
     }
 
     private boolean isSubscriptionOldPositionInfoReusable(String subscriptionName, Position markDeletePosition) {
@@ -4701,45 +4732,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                                              long dataVersion,
                                                                              Set<String> failedSubscriptionNames,
                                                                              boolean preciseBacklogQuotaCheck) {
-        Position position = ledger.getNextValidPosition(markDeletePosition);
-        if (position.compareTo(ledger.getLastConfirmedEntry()) > 0) {
-            clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
-            return CompletableFuture.completedFuture(null);
-        }
-
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        ledger.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
-            @Override
-            public void readEntryComplete(Entry entry, Object ctx) {
-                try {
-                    if (isSubscriptionOldPositionInfoReadResultStillValid(
-                            subscriptionName, subscription, cursor, markDeletePosition, dataVersion,
-                            preciseBacklogQuotaCheck)) {
-                        updateSubscriptionResultIfNewer(subscriptionName,
-                                new OldestPositionInfo(
-                                        markDeletePosition,
-                                        cursor.getName(),
-                                        entry.getEntryTimestamp(),
-                                        dataVersion));
-                    }
-                    future.complete(null);
-                } catch (Exception e) {
-                    failedSubscriptionNames.add(subscriptionName);
-                    clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
-                    future.complete(null);
-                } finally {
-                    entry.release();
-                }
-            }
-
-            @Override
-            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                failedSubscriptionNames.add(subscriptionName);
+        return readOldestBacklogEntryTimestamp(markDeletePosition).thenAccept(timestamp -> {
+            if (timestamp.isEmpty()) {
                 clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
-                future.complete(null);
+            } else if (isSubscriptionOldPositionInfoReadResultStillValid(
+                    subscriptionName, subscription, cursor, markDeletePosition, dataVersion,
+                    preciseBacklogQuotaCheck)) {
+                updateSubscriptionResultIfNewer(subscriptionName,
+                        new OldestPositionInfo(
+                                markDeletePosition,
+                                cursor.getName(),
+                                timestamp.getAsLong(),
+                                dataVersion));
             }
-        }, null);
-        return future;
+        }).exceptionally(e -> {
+            failedSubscriptionNames.add(subscriptionName);
+            clearSubscriptionResultIfNewer(subscriptionName, dataVersion);
+            return null;
+        });
     }
 
     private boolean isSubscriptionOldPositionInfoReadResultStillValid(String subscriptionName,
@@ -4834,52 +4844,36 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return CompletableFuture.completedFuture(null);
         }
         if (preciseTimeBasedBacklogQuotaCheck) {
-            CompletableFuture<Void> future = new CompletableFuture<>();
             // Check if first unconsumed message(first message after mark delete position)
             // for slowest cursor's has expired.
-            Position position = ledger.getNextValidPosition(oldestMarkDeletePosition);
-            ledger.asyncReadEntry(position,
-                    new AsyncCallbacks.ReadEntryCallback() {
-                        @Override
-                        public void readEntryComplete(Entry entry, Object ctx) {
-                            try {
-                                long entryTimestamp = entry.getEntryTimestamp();
-                                updateResultIfNewer(
-                                        new OldestPositionInfo(
-                                                oldestMarkDeleteCursorInfo.getPosition(),
-                                                oldestMarkDeleteCursorInfo.getCursor().getName(),
-                                                entryTimestamp,
-                                                oldestMarkDeleteCursorInfo.getVersion()));
-                                log.debug()
-                                        .attr("name", oldestMarkDeleteCursorInfo.getCursor().getName())
-                                        .attr("position", position)
-                                        .attr("oldestMarkDeletePosition", oldestMarkDeletePosition)
-                                        .attr("entryTimestamp", entryTimestamp)
-                                        .log("Precise based update oldest position info. "
-                                                + "Oldest unacked entry read from BK. "
-                                                + "Oldest entry in cursor's backlog:. "
-                                                        + "Oldest mark-delete position:. "
-                                                        + "EntryTimestamp");
-                                future.complete(null);
-                            } catch (Exception e) {
-                                log.error()
-                                        .exceptionMessage(e)
-                                        .log("Error deserializing message for update old position");
-                                future.completeExceptionally(e);
-                            } finally {
-                                entry.release();
-                            }
+            return readOldestBacklogEntryTimestamp(oldestMarkDeletePosition)
+                    .thenAccept(timestamp -> {
+                        if (timestamp.isEmpty()) {
+                            clearResultIfNewer(oldestMarkDeleteCursorInfo.getVersion());
+                            return;
                         }
-
-                        @Override
-                        public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                        long entryTimestamp = timestamp.getAsLong();
+                        updateResultIfNewer(
+                                new OldestPositionInfo(
+                                        oldestMarkDeleteCursorInfo.getPosition(),
+                                        oldestMarkDeleteCursorInfo.getCursor().getName(),
+                                        entryTimestamp,
+                                        oldestMarkDeleteCursorInfo.getVersion()));
+                        log.debug()
+                                .attr("name", oldestMarkDeleteCursorInfo.getCursor().getName())
+                                .attr("oldestMarkDeletePosition", oldestMarkDeletePosition)
+                                .attr("entryTimestamp", entryTimestamp)
+                                .log("Precise based update oldest position info. "
+                                        + "Oldest unacked entry read from BK. "
+                                        + "Oldest mark-delete position:. "
+                                        + "EntryTimestamp");
+                    }).whenComplete((__, e) -> {
+                        if (e != null) {
                             log.error()
-                                    .exceptionMessage(exception)
+                                    .exceptionMessage(e)
                                     .log("Error reading entry for precise update old position");
-                            future.completeExceptionally(exception);
                         }
-                    }, null);
-            return future;
+                    });
         } else {
             try {
                 EstimateTimeBasedBacklogQuotaCheckResult checkResult =
@@ -4914,12 +4908,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         log.debug()
                 .attr("backlogQuotaLimitInSecond", backlogQuotaLimitInSecond)
                 .log("Time backlog quota =. Checking if exceeded.");
+        if (backlogQuotaLimitInSecond <= 0) {
+            // Don't let the caller, such as the creation of a producer, wait for a read that isn't needed
+            return CompletableFuture.completedFuture(false);
+        }
         CompletableFuture<Void> updateFuture = shouldUpdateOldPositionInfo ? updateOldPositionInfo()
                 : CompletableFuture.completedFuture(null);
         return updateFuture.thenCompose(__ -> {
-            if (backlogQuotaLimitInSecond <= 0) {
-                return CompletableFuture.completedFuture(false);
-            }
             if (oldestPositionInfo == null) {
                 return CompletableFuture.completedFuture(false);
             }
