@@ -306,6 +306,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         ShadowManagedLedgerImpl shadow = spy(openShadowManagedLedger("shadow_trim_missing", source.getName()));
         long missingRegularId = shadow.ledgers.firstKey();
         long missingOffloadedId = shadow.ledgers.higherKey(missingRegularId);
+        shadow.ledgers.get(missingRegularId).setTimestamp(0L);
         shadow.ledgers.get(missingOffloadedId)
                 .setTimestamp(shadow.getClock().millis()).setOffloadContext().setComplete(true);
 
@@ -321,11 +322,25 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             return needsDelete;
         }).when(shadow).isOffloadedNeedsDelete(any(), any());
 
+        long versionBefore = shadow.ledgersStat.getVersion();
         CompletableFuture<Void> trim = new CompletableFuture<>();
         shadow.internalTrimLedgers(false, trim);
         trim.get(5, TimeUnit.SECONDS);
         assertFalse(shadow.ledgers.containsKey(missingRegularId));
         assertFalse(shadow.ledgers.containsKey(missingOffloadedId));
+        assertEquals(shadow.ledgersStat.getVersion(), versionBefore);
+        assertTrue(shadow.metadataMutex.tryLock());
+        try {
+            assertFalse(shadow.metadataMutex.tryLock());
+        } finally {
+            shadow.metadataMutex.unlock();
+        }
+        assertTrue(shadow.trimmerMutex.tryLock());
+        try {
+            assertFalse(shadow.trimmerMutex.tryLock());
+        } finally {
+            shadow.trimmerMutex.unlock();
+        }
     }
 
     @Test(timeOut = 20000)
@@ -368,6 +383,42 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         }
         assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
         assertEquals(ledgerIds(shadow), ledgerIds(source));
+    }
+
+    @Test(timeOut = 20000)
+    public void testFailedShadowTrimDoesNotRestoreLedgersDeletedBySource() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_failure");
+        long lastLedger = source.ledgers.lastKey();
+        var store = spy(metadataStore);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow = (ShadowManagedLedgerImpl) shadowFactory.open("shadow_trim_failure", config);
+
+        CompletableFuture<Stat> write = new CompletableFuture<>();
+        doReturn(write).doCallRealMethod().when(store)
+                .put(eq("/managed-ledgers/" + shadow.getName()), any(byte[].class), any());
+        CompletableFuture<Void> shadowTrim = new CompletableFuture<>();
+        shadow.internalTrimLedgers(true, shadowTrim);
+        try {
+            assertFalse(shadowTrim.isDone());
+            assertEquals(ledgerIds(shadow), Set.of(lastLedger));
+            CompletableFuture<Void> sourceTrim = new CompletableFuture<>();
+            source.internalTrimLedgers(true, sourceTrim);
+            sourceTrim.get(5, TimeUnit.SECONDS);
+            assertEquals(ledgerIds(source), Set.of(lastLedger));
+            // Roll the source so the shadow observes a newer ledger list before its own write fails.
+            source.addEntry(new byte[10]);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> shadow.ledgers.lastKey() > lastLedger
+                    && ledgerIds(shadow).equals(ledgerIds(source)));
+        } finally {
+            write.completeExceptionally(new MetadataStoreException("shadow trim failed"));
+        }
+        assertThatThrownBy(() -> shadowTrim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+        shadow.setProperty("after-failure", "value");
+        assertEquals(shadowFactory.getManagedLedgerInfo(shadow.getName()).ledgers.stream()
+                .map(li -> li.ledgerId).collect(Collectors.toSet()), ledgerIds(source));
     }
 
     @Test

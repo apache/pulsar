@@ -51,7 +51,12 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
                     initializeCursorPosition(lastPositionCounter);
                     break;
                 case Earliest:
-                    initializeCursorPosition(ledger.getFirstPositionAndCounter());
+                    if (isReadCompacted) {
+                        recoverCursor(ledger.getPreviousPosition(ledger.getFirstPosition()));
+                        lastMarkDeleteEntry = new MarkDeleteEntry(markDeletePosition, getProperties(), null, null);
+                    } else {
+                        initializeCursorPosition(ledger.getFirstPositionAndCounter());
+                    }
                     break;
             }
         } else if (startCursorPosition.getLedgerId() == PositionFactory.EARLIEST.getLedgerId()) {
