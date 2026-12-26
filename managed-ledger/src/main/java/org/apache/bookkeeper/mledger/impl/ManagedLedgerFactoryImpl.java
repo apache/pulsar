@@ -1538,7 +1538,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         }
         OfflineBacklogProgress progress = new OfflineBacklogProgress(topicName.getPersistenceNamingEncoding());
         FutureUtil.completeAfter(computation,
-                readOfflineTopicBacklogAsync(topicName, digestType, password, computation, progress));
+                readOfflineTopicBacklogAsync(topicName, topicName, digestType, password, computation, progress));
         OfflineTopicBacklog result = computation.handle((backlog, error) ->
                 progress.resultOrPartialOnTimeout(backlog, error, Function.identity())).get();
         // A synchronous caller can perform the rare unconfirmed cursor reads on its own thread.
@@ -1550,17 +1550,28 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     @Override
     public CompletableFuture<Void> estimateUnloadedTopicBacklogAsync(PersistentOfflineTopicStats offlineTopicStats,
             TopicName topicName, boolean accurate, Object ctx, Executor blockingExecutor) {
-        return estimateUnloadedTopicBacklogAsync(offlineTopicStats, topicName, accurate, ctx, blockingExecutor,
-                META_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        return estimateUnloadedTopicBacklogAsync(offlineTopicStats, topicName, topicName, accurate, ctx,
+                blockingExecutor);
+    }
+
+    /**
+     * @param ledgersTopicName the topic to read the ledger list of: the source, if the caller knows that the topic is a
+     *                         shadow topic, otherwise the topic itself
+     */
+    CompletableFuture<Void> estimateUnloadedTopicBacklogAsync(PersistentOfflineTopicStats offlineTopicStats,
+            TopicName topicName, TopicName ledgersTopicName, boolean accurate, Object ctx, Executor blockingExecutor) {
+        return estimateUnloadedTopicBacklogAsync(offlineTopicStats, topicName, ledgersTopicName, accurate, ctx,
+                blockingExecutor, META_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     @VisibleForTesting
     CompletableFuture<Void> estimateUnloadedTopicBacklogAsync(PersistentOfflineTopicStats offlineTopicStats,
-            TopicName topicName, boolean accurate, Object ctx, Executor blockingExecutor,
+            TopicName topicName, TopicName ledgersTopicName, boolean accurate, Object ctx, Executor blockingExecutor,
             long timeout, TimeUnit timeoutUnit) {
         try {
             Objects.requireNonNull(offlineTopicStats, "offlineTopicStats");
             Objects.requireNonNull(topicName, "topicName");
+            Objects.requireNonNull(ledgersTopicName, "ledgersTopicName");
             Objects.requireNonNull(blockingExecutor, "blockingExecutor");
             List<?> credentials = (List<?>) ctx;
             BookKeeper.DigestType digestType = (BookKeeper.DigestType) credentials.get(0);
@@ -1570,8 +1581,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 computation.orTimeout(timeout, timeoutUnit);
             }
             OfflineBacklogProgress progress = new OfflineBacklogProgress(topicName.getPersistenceNamingEncoding());
-            FutureUtil.completeAfter(computation, readOfflineTopicBacklogAsync(topicName, digestType, password,
-                    computation, progress).thenCompose(result -> {
+            FutureUtil.completeAfter(computation, readOfflineTopicBacklogAsync(topicName, ledgersTopicName, digestType,
+                    password, computation, progress).thenCompose(result -> {
                         checkOfflineBacklogRequest(computation);
                         if (!accurate || result.cursors().stream().noneMatch(CursorBacklog::requiresRecovery)) {
                             return CompletableFuture.completedFuture(result);
@@ -1617,9 +1628,9 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     }
 
     private CompletableFuture<OfflineTopicBacklog> readOfflineTopicBacklogAsync(TopicName topicName,
-            BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request,
-            OfflineBacklogProgress progress) {
-        return getManagedLedgersInfoAsync(topicName, digestType, password, request)
+            TopicName ledgersTopicName, BookKeeper.DigestType digestType, byte[] password,
+            CompletableFuture<?> request, OfflineBacklogProgress progress) {
+        return getManagedLedgersInfoAsync(ledgersTopicName, digestType, password, request)
                 .thenCompose(ledgers -> {
                     progress.ledgers = ledgers;
                     return readCursorBacklogsAsync(topicName, ledgers, digestType, password, request, progress)
@@ -1627,8 +1638,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 });
     }
 
-    private CompletableFuture<NavigableMap<Long, LedgerInfo>> getManagedLedgersInfoAsync(
-            TopicName topicName, BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request) {
+    private CompletableFuture<ManagedLedgerInfo> readManagedLedgerInfoAsync(TopicName topicName,
+            CompletableFuture<?> request) {
         CompletableFuture<ManagedLedgerInfo> metadata = new CompletableFuture<>();
         try {
             checkOfflineBacklogRequest(request);
@@ -1653,7 +1664,29 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         } catch (Exception e) {
             metadata.completeExceptionally(e);
         }
-        return metadata.thenCompose(info -> {
+        return metadata;
+    }
+
+    /**
+     * Reads the info that has the current ledger list of the topic. A shadow topic uses the ledgers of its source and
+     * stores their list only when it is loaded, so for a shadow topic this is the info of the source.
+     */
+    private CompletableFuture<ManagedLedgerInfo> readLedgerListOwnerInfoAsync(TopicName topicName,
+            CompletableFuture<?> request) {
+        return readManagedLedgerInfoAsync(topicName, request).thenCompose(info -> {
+            for (int i = 0; i < info.getPropertiesCount(); i++) {
+                KeyValue property = info.getPropertyAt(i);
+                if (ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY.equals(property.getKey())) {
+                    return readManagedLedgerInfoAsync(TopicName.get(property.getValue()), request);
+                }
+            }
+            return CompletableFuture.completedFuture(info);
+        });
+    }
+
+    private CompletableFuture<NavigableMap<Long, LedgerInfo>> getManagedLedgersInfoAsync(
+            TopicName topicName, BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request) {
+        return readLedgerListOwnerInfoAsync(topicName, request).thenCompose(info -> {
             checkOfflineBacklogRequest(request);
             NavigableMap<Long, LedgerInfo> ledgers = new TreeMap<>();
             for (int i = 0; i < info.getLedgerInfosCount(); i++) {

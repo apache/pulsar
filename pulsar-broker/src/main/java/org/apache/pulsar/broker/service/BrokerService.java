@@ -2616,6 +2616,24 @@ public class BrokerService implements Closeable {
         });
     }
 
+    /**
+     * Resolves the topic whose ledgers a partition uses, without loading the partition: the source partition if the
+     * partitioned topic metadata has a shadow source, otherwise the partition itself. The source of a non-partitioned
+     * shadow topic is only in its managed ledger properties, so any non-partitioned topic resolves to itself.
+     */
+    public CompletableFuture<TopicName> resolvePartitionLedgersTopicAsync(TopicName topicName) {
+        if (!topicName.isPartitioned()) {
+            return CompletableFuture.completedFuture(topicName);
+        }
+        TopicName partitionedTopicName = TopicName.get(topicName.getPartitionedTopicName());
+        return fetchPartitionedTopicMetadataAsync(partitionedTopicName).thenApply(metadata -> {
+            int partitionIndex = topicName.getPartitionIndex();
+            String sourceTopic = partitionIndex < metadata.partitions
+                    ? MapUtils.getString(metadata.properties, PROPERTY_SOURCE_TOPIC_KEY) : null;
+            return sourceTopic == null ? topicName : TopicName.get(sourceTopic).getPartition(partitionIndex);
+        });
+    }
+
     /** Checks the shadow source in topic metadata without loading the topic. */
     public CompletableFuture<Boolean> isShadowTopicAsync(TopicName topicName) {
         if (!topicName.isPartitioned()) {
