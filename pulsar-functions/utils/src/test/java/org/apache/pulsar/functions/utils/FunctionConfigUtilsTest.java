@@ -50,6 +50,7 @@ import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.functions.WindowConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
@@ -636,6 +637,17 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        FunctionConfig newFunctionConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-function\","
+                        + "\"resources\":{\"cpu\":2}}", FunctionConfig.class);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(2.0, 2048L, 4096L));
     }
 
     @Test

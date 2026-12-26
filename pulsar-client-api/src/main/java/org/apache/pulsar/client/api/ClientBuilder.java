@@ -538,7 +538,7 @@ public interface ClientBuilder extends Serializable, Cloneable {
     /**
      * Number of concurrent lookup-requests allowed to send on each broker-connection to prevent overload on broker.
      * <i>(default: 5000)</i> It should be configured with higher value only in case of it requires to produce/subscribe
-     * on thousands of topic using created {@link PulsarClient}.
+     * on thousands of topic using created {@link PulsarClient}. It needs to be greater than 0.
      *
      * @param maxConcurrentLookupRequests
      * @return the client builder instance

@@ -38,7 +38,6 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.channel.DefaultEventLoop;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -48,7 +47,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -78,10 +76,9 @@ import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
-import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.impl.InMemoryPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
-import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -128,7 +125,7 @@ public class PersistentSubscriptionTest {
                 .configCustomizer(config -> {
                     config.setTransactionCoordinatorEnabled(true);
                     config.setTransactionPendingAckStoreProviderClassName(
-                            CustomTransactionPendingAckStoreProvider.class.getName());
+                            InMemoryPendingAckStoreProvider.class.getName());
                     config.setTransactionBufferProviderClassName(InMemTransactionBufferProvider.class.getName());
                 })
                 .useTestPulsarResources()
@@ -863,11 +860,17 @@ public class PersistentSubscriptionTest {
 
         try (var handles = mockConstruction(PendingAckHandleImpl.class)) {
             var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            var handle = handles.constructed().get(0);
+            var replay = new CompletableFuture<PendingAckHandle>();
+            doReturn(replay).when(handle).pendingAckHandleFuture();
             var failure = new IllegalStateException("Failed to rebuild pending acks");
-            doThrow(failure).doNothing().when(handles.constructed().get(0)).rebuildIndividualAckPositionsAfterReset();
+            doThrow(failure).doNothing().when(handle).rebuildIndividualAckPositionsAfterReset();
 
             Position target = PositionFactory.create(1, 20);
             CompletableFuture<Void> reset = subscription.resetCursor(target);
+            verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+            replay.complete(handle);
+            verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
             assertThat(reset).isNotDone();
             persisted.complete(null);
 
@@ -1159,6 +1162,36 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testClosedPendingAckHandleNotReplacedDuringCursorReset() throws Exception {
+        CompletableFuture<Boolean> closedHandleInit = new CompletableFuture<>();
+        TransactionPendingAckStoreProvider provider = mockPendingAckStoreProvider();
+        // The handle that replaces the closed one never finishes its recovery here.
+        doReturn(closedHandleInit, new CompletableFuture<Boolean>()).when(provider).checkInitializedBefore(any());
+        persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false);
+        PendingAckHandle closedHandle = persistentSubscription.getPendingAckHandle();
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> cursorReset = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            cursorReset.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        // A close of the topic fails while a reset waits for the handle to recover.
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        persistentSubscription.close(true, Optional.empty()).get(5, TimeUnit.SECONDS);
+        persistentSubscription.resumeAfterFence();
+
+        closedHandleInit.complete(false);
+        assertThat(cursorReset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.getPendingAckHandle()).as("handle while the cursor is being reset")
+                .isSameAs(closedHandle);
+
+        cursorReset.join().resetComplete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.getPendingAckHandle()).as("handle after the reset")
+                .isNotSameAs(closedHandle);
+    }
+
+    @Test
     public void testConsumerRejectedUntilClosedPendingAckHandleReplaced() throws Exception {
         TransactionPendingAckStoreProvider provider = mockPendingAckStoreProvider();
         doReturn(CompletableFuture.completedFuture(false)).when(provider).checkInitializedBefore(any());
@@ -1230,54 +1263,5 @@ public class PersistentSubscriptionTest {
         };
         doReturn(SubType.Exclusive).when(consumerMock).subType();
         return testDispatcher;
-    }
-
-    public static class CustomTransactionPendingAckStoreProvider implements TransactionPendingAckStoreProvider {
-        @Override
-        public CompletableFuture<PendingAckStore> newPendingAckStore(PersistentSubscription subscription) {
-            return CompletableFuture.completedFuture(new PendingAckStore() {
-                @Override
-                public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService executorService) {
-                    try {
-                        Field field = PendingAckHandleState.class.getDeclaredField("state");
-                        field.setAccessible(true);
-                        field.set(pendingAckHandle, PendingAckHandleState.State.Ready);
-                    } catch (NoSuchFieldException | IllegalAccessException e) {
-                        fail();
-                    }
-                }
-
-                @Override
-                public CompletableFuture<Void> closeAsync() {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendIndividualAck(TxnID txnID,
-                                                                   List<MutablePair<Position, Integer>> positions) {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendCumulativeAck(TxnID txnID, Position position) {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendCommitMark(TxnID txnID, AckType ackType) {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendAbortMark(TxnID txnID, AckType ackType) {
-                    return CompletableFuture.completedFuture(null);
-                }
-            });
-        }
-
-        @Override
-        public CompletableFuture<Boolean> checkInitializedBefore(PersistentSubscription subscription) {
-            return CompletableFuture.completedFuture(true);
-        }
     }
 }

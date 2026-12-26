@@ -1084,7 +1084,8 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
-    CompletableFuture<Void> getLastCursorResetFuture() {
+    /** The latest admitted reset, including after completion, or null if none was admitted. */
+    public CompletableFuture<Void> getLastCursorResetFuture() {
         return lastCursorResetFuture;
     }
 
@@ -1202,6 +1203,8 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
+                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
@@ -1525,6 +1528,13 @@ public class PersistentSubscription extends AbstractSubscription {
         // Don't open the store again while the topic or this subscription is being closed or deleted: nothing would
         // close it, and it could fence the store of the broker that takes over the topic.
         if (!needsNewPendingAckHandle() || topic.isClosingOrDeleting() || startedDeletions > 0) {
+            return;
+        }
+        // A cursor reset waits for the handle to recover, so that a replayed commit can't undo it. A new handle would
+        // replay while the cursor is being reset, so replace the handle after the reset.
+        CompletableFuture<Void> reset = lastCursorResetFuture;
+        if (reset != null && !reset.isDone()) {
+            reset.whenComplete((__, ___) -> replaceClosedPendingAckHandle());
             return;
         }
         PendingAckHandleImpl closedHandle = (PendingAckHandleImpl) pendingAckHandle;
