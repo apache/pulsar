@@ -62,6 +62,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.AutoScaleConfig;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicController;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
+import org.apache.pulsar.broker.service.scalable.SegmentNotFoundException;
 import org.apache.pulsar.broker.service.scalable.SegmentTopicStatsBuilder;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
@@ -1302,6 +1303,22 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof SegmentNotFoundException) {
+                        log.info().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .attr("reason", cause.getMessage()).log("Split rejected");
+                        asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, cause.getMessage()));
+                        return null;
+                    }
+                    if (cause instanceof IllegalArgumentException) {
+                        log.info().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .attr("reason", cause.getMessage()).log("Split rejected");
+                        asyncResponse.resume(new RestException(
+                                Response.Status.PRECONDITION_FAILED, cause.getMessage()));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId())
                                 .attr("segmentId", segmentId).attr("topic", tn)
@@ -1408,6 +1425,24 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof SegmentNotFoundException) {
+                        log.info().attr("clientAppId", clientAppId())
+                                .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
+                                .attr("topic", tn).attr("reason", cause.getMessage())
+                                .log("Merge rejected");
+                        asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, cause.getMessage()));
+                        return null;
+                    }
+                    if (cause instanceof IllegalArgumentException) {
+                        log.info().attr("clientAppId", clientAppId())
+                                .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
+                                .attr("topic", tn).attr("reason", cause.getMessage())
+                                .log("Merge rejected");
+                        asyncResponse.resume(new RestException(
+                                Response.Status.PRECONDITION_FAILED, cause.getMessage()));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId())
                                 .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
