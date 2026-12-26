@@ -31,10 +31,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -42,6 +44,8 @@ import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException.LockBusyException;
+import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
@@ -49,8 +53,10 @@ import org.apache.pulsar.metadata.api.coordination.LockManager;
 import org.apache.pulsar.metadata.api.coordination.ResourceLock;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -388,6 +394,161 @@ public class LockManagerTest extends BaseMetadataStoreTest {
             assertTrue(val.isPresent());
             assertFalse(lock.getLockExpiredFuture().isDone());
         });
+    }
+
+    @Test
+    public void locksDeletedWhileDisconnectedAreRevalidatedAfterReconnection() throws Exception {
+        // ZooKeeper doesn't replay the notifications that a client missed while it was disconnected, even if the client
+        // reconnects with the same session
+        AtomicBoolean connected = new AtomicBoolean(true);
+        Set<String> missedDeletions = ConcurrentHashMap.newKeySet();
+        @Cleanup
+        FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(new ZKMetadataStore(
+                zks.getConnectionString(), MetadataStoreConfig.builder().build(), true)) {
+            @Override
+            public Runnable registerCancellableListener(Consumer<Notification> listener) {
+                return super.registerCancellableListener(n -> {
+                    if (connected.get()) {
+                        listener.accept(n);
+                    } else if (n.getType() == NotificationType.Deleted) {
+                        missedDeletions.add(n.getPath());
+                    }
+                });
+            }
+        };
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(store);
+        @Cleanup
+        LockManager<String> lockManager = coordinationService.getLockManager(String.class);
+
+        @Cleanup
+        MetadataStoreExtended otherStore = MetadataStoreExtended.create(zks.getConnectionString(),
+                MetadataStoreConfig.builder().build());
+        @Cleanup
+        CoordinationService otherCoordinationService = new CoordinationServiceImpl(otherStore);
+        @Cleanup
+        LockManager<String> otherLockManager = otherCoordinationService.getLockManager(String.class);
+
+        String deletedKey = newKey();
+        ResourceLock<String> deletedLock = lockManager.acquireLock(deletedKey, "owner").join();
+        String takenKey = newKey();
+        ResourceLock<String> takenLock = lockManager.acquireLock(takenKey, "owner").join();
+
+        connected.set(false);
+        store.triggerSessionEvent(SessionEvent.ConnectionLost);
+        otherStore.delete(deletedKey, Optional.empty()).join();
+        otherStore.delete(takenKey, Optional.empty()).join();
+        ResourceLock<String> newLock = otherLockManager.acquireLock(takenKey, "new-owner").join();
+        Awaitility.await().untilAsserted(() -> assertEquals(missedDeletions, Set.of(deletedKey, takenKey)));
+
+        connected.set(true);
+        store.triggerSessionEvent(SessionEvent.Reconnected);
+
+        // The lock that nobody holds is acquired again
+        Awaitility.await().untilAsserted(() -> {
+            Optional<GetResult> res = store.get(deletedKey).join();
+            assertTrue(res.isPresent(), "the missing lock was not acquired again");
+            assertEquals(new String(res.get().getValue(), StandardCharsets.UTF_8), "\"owner\"");
+            assertTrue(res.get().getStat().isCreatedBySelf());
+        });
+        assertFalse(deletedLock.getLockExpiredFuture().isDone());
+
+        // The lock that was taken over is reported as expired, and left to its new owner
+        takenLock.getLockExpiredFuture().get(10, TimeUnit.SECONDS);
+        assertEquals(otherLockManager.readLock(takenKey).join(), Optional.of("new-owner"));
+        assertFalse(newLock.getLockExpiredFuture().isDone());
+    }
+
+    /** Doesn't implement equals(), like the load report that the simple load manager keeps in its lock. */
+    static class ValueWithoutEquals {
+        public String broker = "owner";
+    }
+
+    @Test
+    public void lockStillHeldIsNotRecreatedAfterReconnection() throws Exception {
+        AtomicBoolean revalidating = new AtomicBoolean();
+        @Cleanup
+        FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(new ZKMetadataStore(
+                zks.getConnectionString(), MetadataStoreConfig.builder().build(), true)) {
+            @Override
+            public CompletableFuture<Void> sync(String path) {
+                revalidating.set(true);
+                return super.sync(path);
+            }
+        };
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(store);
+        @Cleanup
+        LockManager<ValueWithoutEquals> lockManager = coordinationService.getLockManager(ValueWithoutEquals.class);
+
+        String key = newKey();
+        ResourceLock<ValueWithoutEquals> lock = lockManager.acquireLock(key, new ValueWithoutEquals()).join();
+        Stat stat = store.get(key).join().orElseThrow().getStat();
+
+        store.triggerSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().untilTrue(revalidating);
+        // Runs after the revalidation that the reconnection started
+        lock.validate().join();
+
+        assertEquals(store.get(key).join().orElseThrow().getStat(), stat);
+        assertFalse(lock.getLockExpiredFuture().isDone());
+    }
+
+    @Test
+    public void changedValueIsWrittenWithoutRecreatingTheLockAfterReconnection() throws Exception {
+        AtomicBoolean revalidating = new AtomicBoolean();
+        AtomicBoolean deleteBeforeNextPut = new AtomicBoolean();
+        @Cleanup
+        FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(new ZKMetadataStore(
+                zks.getConnectionString(), MetadataStoreConfig.builder().build(), true)) {
+            @Override
+            public CompletableFuture<Void> sync(String path) {
+                revalidating.set(true);
+                return super.sync(path);
+            }
+
+            @Override
+            public CompletableFuture<Stat> put(String path, byte[] value, Optional<Long> expectedVersion,
+                                               Set<Option> opts) {
+                if (deleteBeforeNextPut.compareAndSet(true, false)) {
+                    return delete(path, Optional.empty())
+                            .thenCompose(__ -> super.put(path, value, expectedVersion, opts));
+                }
+                return super.put(path, value, expectedVersion, opts);
+            }
+        };
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(store);
+        @Cleanup
+        LockManager<ValueWithoutEquals> lockManager = coordinationService.getLockManager(ValueWithoutEquals.class);
+
+        String key = newKey();
+        ValueWithoutEquals value = new ValueWithoutEquals();
+        ResourceLock<ValueWithoutEquals> lock = lockManager.acquireLock(key, value).join();
+        Stat stat = store.get(key).join().orElseThrow().getStat();
+
+        // The simple load manager changes parts of the load report that its lock still holds
+        value.broker = "changed";
+        store.triggerSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().untilTrue(revalidating);
+        // Runs after the revalidation that the reconnection started
+        lock.validate().join();
+
+        GetResult updated = store.get(key).join().orElseThrow();
+        assertEquals(new String(updated.getValue(), StandardCharsets.UTF_8), "{\"broker\":\"changed\"}");
+        // A recreated node would start at the first version again
+        assertEquals(updated.getStat().getVersion(), stat.getVersion() + 1);
+        assertEquals(updated.getStat().getCreationTimestamp(), stat.getCreationTimestamp());
+        assertFalse(lock.getLockExpiredFuture().isDone());
+
+        // If the node disappears between the read and the write, the lock is acquired again
+        value.broker = "changed again";
+        deleteBeforeNextPut.set(true);
+        lock.validate().join();
+        GetResult reacquired = store.get(key).join().orElseThrow();
+        assertEquals(new String(reacquired.getValue(), StandardCharsets.UTF_8), "{\"broker\":\"changed again\"}");
+        assertTrue(reacquired.getStat().isCreatedBySelf());
+        assertFalse(lock.getLockExpiredFuture().isDone());
     }
 
     @Test(dataProvider = "impl")
