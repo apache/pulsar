@@ -1077,6 +1077,9 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         }
 
         if (isTargetBroker(data.sourceBroker())) {
+            // The bundle was split: its topics stay open in the child bundles, which were reported as owned before.
+            pulsar.getNamespaceService()
+                    .onNamespaceBundleUnload(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             stateChangeListeners.notifyOnCompletion(
                             tombstoneAsync(serviceUnit), serviceUnit, data)
                     .whenComplete((__, e) -> log(e, serviceUnit, data, null));
@@ -1221,8 +1224,10 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     if (disconnectClients) {
                         // clean up topics that failed to unload from the broker ownership cache
                         pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                        // A multi-phase transfer closes the bundle twice, first without disconnecting the clients.
+                        // Only the second close ends the ownership, so only that one is reported to the listeners.
+                        pulsar.getNamespaceService().onNamespaceBundleUnload(bundle);
                     }
-                    pulsar.getNamespaceService().onNamespaceBundleUnload(bundle);
                     double unloadBundleTime = TimeUnit.NANOSECONDS
                             .toMillis((System.nanoTime() - startTime));
                     if (ex != null) {

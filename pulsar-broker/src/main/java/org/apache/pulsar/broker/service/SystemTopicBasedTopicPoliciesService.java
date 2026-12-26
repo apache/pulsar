@@ -43,7 +43,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import lombok.CustomLog;
 import org.apache.commons.lang3.concurrent.ConcurrentInitializer;
@@ -113,7 +112,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
 
     final Map<TopicName, TopicPolicies> globalPoliciesCache = new ConcurrentHashMap<>();
 
-    private final Map<NamespaceName, AtomicInteger> ownedBundlesCountPerNamespace = new ConcurrentHashMap<>();
+    // The bundles and not only their number: a bundle can be reported as loaded or unloaded more than once in a row,
+    // for example as loaded again when its transfer is aborted and this broker keeps it.
+    private final Map<NamespaceName, Set<NamespaceBundle>> ownedBundlesPerNamespace = new ConcurrentHashMap<>();
 
     private final Map<NamespaceName, CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>>
             readerCaches = new ConcurrentHashMap<>();
@@ -459,7 +460,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
 
     /** Whether this broker owns a bundle of {@code namespace}, which is when it can have topics of it loaded. */
     private boolean ownsBundleOf(@NonNull NamespaceName namespace) {
-        return ownedBundlesCountPerNamespace.containsKey(namespace);
+        return ownedBundlesPerNamespace.containsKey(namespace);
     }
 
     private record TopicsWithPoliciesBeforeReplacement(Set<TopicName> localTopics, Set<TopicName> globalTopics) {
@@ -815,10 +816,11 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         if (NamespaceService.isHeartbeatNamespace(namespace)) {
             return;
         }
-        AtomicInteger bundlesCount =
-                ownedBundlesCountPerNamespace.computeIfAbsent(namespace, k -> new AtomicInteger(0));
-        int previousCount = bundlesCount.getAndIncrement();
-        if (previousCount == 0) {
+        Set<NamespaceBundle> ownedBundles =
+                ownedBundlesPerNamespace.computeIfAbsent(namespace, k -> ConcurrentHashMap.newKeySet());
+        boolean isFirstBundle = ownedBundles.isEmpty();
+        ownedBundles.add(namespaceBundle);
+        if (isFirstBundle) {
             // initialize policies cache asynchronously on the first bundle load
             prepareInitPoliciesCacheAsync(namespace).exceptionally(t -> {
                 log.warn()
@@ -954,11 +956,14 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         if (NamespaceService.isHeartbeatNamespace(namespace)) {
             return;
         }
-        AtomicInteger bundlesCount = ownedBundlesCountPerNamespace.get(namespace);
-        if (bundlesCount == null || bundlesCount.decrementAndGet() <= 0) {
+        Set<NamespaceBundle> ownedBundles = ownedBundlesPerNamespace.get(namespace);
+        if (ownedBundles != null) {
+            ownedBundles.remove(namespaceBundle);
+        }
+        if (ownedBundles == null || ownedBundles.isEmpty()) {
             cleanPoliciesCacheInitMap(namespace);
             cleanWriterCache(namespace);
-            cleanOwnedBundlesCount(namespace);
+            cleanOwnedBundles(namespace);
         }
     }
 
@@ -1405,8 +1410,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         writerCaches.synchronous().invalidate(namespace);
     }
 
-    private void cleanOwnedBundlesCount(@NonNull NamespaceName namespace) {
-        ownedBundlesCountPerNamespace.remove(namespace);
+    private void cleanOwnedBundles(@NonNull NamespaceName namespace) {
+        ownedBundlesPerNamespace.remove(namespace);
     }
 
     /**
