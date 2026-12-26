@@ -226,10 +226,10 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doAnswer(invocationOnMock -> CompletableFuture.completedFuture(null))
                 .when(managedLedgerFactory).getManagedLedgerPropertiesAsync(any());
         doAnswer(invocation -> {
-            DeleteLedgerCallback deleteLedgerCallback = invocation.getArgument(1);
+            DeleteLedgerCallback deleteLedgerCallback = invocation.getArgument(2);
             deleteLedgerCallback.deleteLedgerComplete(null);
             return null;
-        }).when(managedLedgerFactory).asyncDelete(any(), any(), any());
+        }).when(managedLedgerFactory).asyncDelete(any(), any(), any(), any());
         // Mock serviceCnx.
         serverCnx = ownMock(spyWithClassAndConstructorArgsRecordingInvocations(ServerCnx.class,
                 pulsarTestContext.getPulsarService()));
@@ -2640,6 +2640,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         ManagedCursor mockCursor = ownMock(mock(ManagedCursorImpl.class));
         Position mockPosition = mock(Position.class);
         doReturn("test").when(mockCursor).getName();
+        doReturn(true).when(mockCursor).isDurable();
         doAnswer((Answer<Object>) invocationOnMock -> {
             ((AsyncCallbacks.FindEntryCallback) invocationOnMock.getArguments()[2]).findEntryComplete(mockPosition,
                     invocationOnMock.getArguments()[3]);

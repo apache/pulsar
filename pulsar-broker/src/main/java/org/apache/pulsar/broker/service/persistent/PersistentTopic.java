@@ -1525,71 +1525,76 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
      */
     @Override
     public CompletableFuture<Void> unsubscribe(String subscriptionName) {
+        return unsubscribe(subscriptionName, subscriptions.get(subscriptionName));
+    }
+
+    @VisibleForTesting
+    public CompletableFuture<Void> unsubscribe(String subscriptionName, PersistentSubscription expectedSubscription) {
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
 
         TopicName tn = TopicName.get(MLPendingAckStore
                 .getTransactionPendingAckStoreSuffix(topic, subscriptionName));
-        if (brokerService.pulsar().getConfiguration().isTransactionCoordinatorEnabled()) {
-            ManagedLedgerConfig topicConfig = ledger.getConfig();
-            // The pending ack store is a separate managed ledger that owns its ledgers. The config of a shadow
-            // topic carries its shadow source, so a config without topic properties is used in that case. The
-            // storage class and the offloader of the topic are kept, since new pending ack stores are created
-            // with the config of the topic.
-            CompletableFuture<ManagedLedgerConfig> pendingAckStoreConfigFuture = topicConfig.getShadowSource() == null
-                    ? CompletableFuture.completedFuture(topicConfig)
-                    : brokerService.getManagedLedgerConfig(tn).thenApply(pendingAckStoreConfig -> {
-                        pendingAckStoreConfig.setStorageClassName(topicConfig.getStorageClassName());
-                        pendingAckStoreConfig.setLedgerOffloader(topicConfig.getLedgerOffloader());
-                        return pendingAckStoreConfig;
-                    });
-            pendingAckStoreConfigFuture.thenAccept(managedLedgerConfig -> {
-                ManagedLedgerFactory managedLedgerFactory = getBrokerService()
-                        .getManagedLedgerFactoryForTopic(tn, managedLedgerConfig.getStorageClassName());
-                managedLedgerFactory.asyncDelete(tn.getPersistenceNamingEncoding(),
-                    CompletableFuture.completedFuture(managedLedgerConfig),
-                    new AsyncCallbacks.DeleteLedgerCallback() {
-                        @Override
-                        public void deleteLedgerComplete(Object ctx) {
-                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
+        // The subscription may have a pending ack store from before transactions were disabled.
+        ManagedLedgerConfig topicConfig = ledger.getConfig();
+        // The pending ack store is a separate managed ledger that owns its ledgers. The config of a shadow
+        // topic carries its shadow source, so a config without topic properties is used in that case. The
+        // storage class and the offloader of the topic are kept, since new pending ack stores are created
+        // with the config of the topic.
+        CompletableFuture<ManagedLedgerConfig> pendingAckStoreConfigFuture = topicConfig.getShadowSource() == null
+                ? CompletableFuture.completedFuture(topicConfig)
+                : brokerService.getManagedLedgerConfig(tn).thenApply(pendingAckStoreConfig -> {
+                    pendingAckStoreConfig.setStorageClassName(topicConfig.getStorageClassName());
+                    pendingAckStoreConfig.setLedgerOffloader(topicConfig.getLedgerOffloader());
+                    return pendingAckStoreConfig;
+                });
+        pendingAckStoreConfigFuture.thenAccept(managedLedgerConfig -> {
+            ManagedLedgerFactory managedLedgerFactory = getBrokerService()
+                    .getManagedLedgerFactoryForTopic(tn, managedLedgerConfig.getStorageClassName());
+            managedLedgerFactory.asyncDelete(tn.getPersistenceNamingEncoding(),
+                CompletableFuture.completedFuture(managedLedgerConfig),
+                new AsyncCallbacks.DeleteLedgerCallback() {
+                    @Override
+                    public void deleteLedgerComplete(Object ctx) {
+                        asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                                unsubscribeFuture);
+                    }
+
+                    @Override
+                    public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                        if (exception instanceof MetadataNotFoundException) {
+                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                                    unsubscribeFuture);
+                            return;
                         }
 
-                        @Override
-                        public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
-                            if (exception instanceof MetadataNotFoundException) {
-                                asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
-                                return;
-                            }
-
-                            unsubscribeFuture.completeExceptionally(exception);
-                            log.error()
-                                    .attr("subscription", subscriptionName)
-                                    .exception(exception)
-                                    .log("Error deleting subscription pending ack store");
-                        }
-                    }, null);
-            }).exceptionally(ex -> {
-                Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                unsubscribeFuture.completeExceptionally(cause);
-                log.error()
-                        .attr("subscription", subscriptionName)
-                        .exception(cause)
-                        .log("Error deleting subscription pending ack store");
-                return null;
-            });
-        } else {
-            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
-        }
+                        unsubscribeFuture.completeExceptionally(exception);
+                        log.error()
+                                .attr("subscription", subscriptionName)
+                                .exception(exception)
+                                .log("Error deleting subscription pending ack store");
+                    }
+                }, null);
+        }).exceptionally(ex -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+            unsubscribeFuture.completeExceptionally(cause);
+            log.error()
+                    .attr("subscription", subscriptionName)
+                    .exception(cause)
+                    .log("Error deleting subscription pending ack store");
+            return null;
+        });
 
         return unsubscribeFuture;
     }
 
     private void asyncDeleteCursorWithClearDelayedMessage(String subscriptionName,
+                                                          PersistentSubscription expectedSubscription,
                                                           CompletableFuture<Void> unsubscribeFuture) {
         PersistentSubscription persistentSubscription = subscriptions.get(subscriptionName);
-        if (persistentSubscription == null) {
-            log.warn()
+        if (persistentSubscription == null || persistentSubscription != expectedSubscription) {
+            log.debug()
                     .attr("subscription", subscriptionName)
-                    .log("Can't find subscription, skip delete cursor");
+                    .log("Subscription is already removed or replaced, skip delete cursor");
             unsubscribeFuture.complete(null);
             return;
         }
@@ -1621,8 +1626,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private void asyncDeleteCursorWithCleanCompactionLedger(PersistentSubscription subscription,
                                                             CompletableFuture<Void> unsubscribeFuture) {
         final String subscriptionName = subscription.getName();
+        if (!subscription.getCursor().isDurable()) {
+            removeNonDurableSubscription(subscriptionName, subscription).whenComplete((__, ex) -> {
+                if (ex != null) {
+                    unsubscribeFuture.completeExceptionally(ex);
+                } else {
+                    lastActive = System.nanoTime();
+                    unsubscribeFuture.complete(null);
+                }
+            });
+            return;
+        }
         if ((!isCompactionSubscription(subscriptionName)) || !(subscription instanceof PulsarCompactorSubscription)) {
-            asyncDeleteCursor(subscriptionName, unsubscribeFuture);
+            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
             return;
         }
 
@@ -1654,7 +1670,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     .log("Last compaction task failed, proceeding to delete the compaction cursor");
             return null;
         }).thenCompose(__ -> {
-            asyncDeleteCursor(subscriptionName, unsubscribeFuture);
+            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
             return unsubscribeFuture;
         }).thenAccept(__ -> {
             try {
@@ -1686,14 +1702,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         });
     }
 
-    private void asyncDeleteCursor(String subscriptionName, CompletableFuture<Void> unsubscribeFuture) {
+    private void asyncDeleteCursor(String subscriptionName, PersistentSubscription expectedSubscription,
+                                   CompletableFuture<Void> unsubscribeFuture) {
         ledger.asyncDeleteCursor(Codec.encode(subscriptionName), new DeleteCursorCallback() {
             @Override
             public void deleteCursorComplete(Object ctx) {
                 log.debug()
                         .attr("subscription", subscriptionName)
                         .log("Cursor deleted successfully");
-                removeSubscription(subscriptionName);
+                removeSubscription(subscriptionName, expectedSubscription);
                 unsubscribeFuture.complete(null);
                 lastActive = System.nanoTime();
             }
@@ -1706,7 +1723,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .log("Error deleting cursor for subscription");
                 if (exception instanceof ManagedLedgerException.ManagedLedgerNotFoundException
                         || exception instanceof ManagedLedgerException.CursorNotFoundException) {
-                    removeSubscription(subscriptionName);
+                    removeSubscription(subscriptionName, expectedSubscription);
                     unsubscribeFuture.complete(null);
                     lastActive = System.nanoTime();
                     return;
@@ -1941,7 +1958,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         deleteFuture.completeExceptionally(ex);
                                     } else {
                                         List<CompletableFuture<Void>> subsDeleteFutures = new ArrayList<>();
-                                        subscriptions.forEach((sub, p) -> subsDeleteFutures.add(unsubscribe(sub)));
+                                        subscriptions.forEach((sub, p) -> subsDeleteFutures.add(unsubscribe(sub, p)));
 
                                     FutureUtil.waitForAll(subsDeleteFutures).whenComplete((f, e) -> {
                                         if (e != null) {
