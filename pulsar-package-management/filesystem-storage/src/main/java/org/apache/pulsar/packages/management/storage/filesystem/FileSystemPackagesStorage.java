@@ -29,12 +29,15 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Arrays;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
@@ -151,12 +154,14 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<List<String>> listAsync(String path) {
         try {
-            String[] files = getPath(path).list();
-            if (files == null) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
-            } else {
-                return CompletableFuture.completedFuture(Arrays.asList(files));
+            Path target = getPath(path).toPath();
+            try (Stream<Path> entries = Files.list(target)) {
+                return CompletableFuture.completedFuture(entries
+                        .map(entry -> entry.getFileName().toString())
+                        .collect(Collectors.toList()));
             }
+        } catch (NoSuchFileException e) {
+            return CompletableFuture.completedFuture(Collections.emptyList());
         } catch (IOException e) {
             return CompletableFuture.failedFuture(e);
         }
@@ -165,7 +170,10 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Boolean> existAsync(String path) {
         try {
-            return CompletableFuture.completedFuture(getPath(path).exists());
+            Files.readAttributes(getPath(path).toPath(), BasicFileAttributes.class);
+            return CompletableFuture.completedFuture(true);
+        } catch (NoSuchFileException e) {
+            return CompletableFuture.completedFuture(false);
         } catch (IOException e) {
             return CompletableFuture.failedFuture(e);
         }

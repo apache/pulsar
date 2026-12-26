@@ -27,6 +27,8 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,6 +39,7 @@ import org.apache.distributedlog.DistributedLogConstants;
 import org.apache.distributedlog.api.DistributedLogManager;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.distributedlog.api.namespace.NamespaceBuilder;
+import org.apache.distributedlog.exceptions.LogNotFoundException;
 import org.apache.distributedlog.exceptions.ZKException;
 import org.apache.distributedlog.impl.metadata.BKDLConfig;
 import org.apache.distributedlog.metadata.DLMetadata;
@@ -193,29 +196,51 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Boolean> existAsync(String path) {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
-        namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path)
-            .whenComplete((uriOptional, throwable) -> {
-                if (throwable != null) {
-                    result.complete(false);
-                    return;
-                }
+        try {
+            namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path)
+                .whenComplete((uriOptional, throwable) -> {
+                    if (throwable != null) {
+                        completeExistResult(result, throwable);
+                        return;
+                    }
 
-                if (uriOptional.isPresent()) {
-                    namespace.getNamespaceDriver()
-                        .getLogStreamMetadataStore(NamespaceDriver.Role.WRITER)
-                        .logExists(uriOptional.get(), path)
-                        .whenComplete((ignore, e) -> {
-                            if (e != null) {
-                                result.complete(false);
-                            } else {
-                                result.complete(true);
-                            }
-                        });
-                } else {
-                    result.complete(false);
-                }
-            });
-        return result;    }
+                    if (uriOptional.isPresent()) {
+                        try {
+                            namespace.getNamespaceDriver()
+                                .getLogStreamMetadataStore(NamespaceDriver.Role.WRITER)
+                                .logExists(uriOptional.get(), path)
+                                .whenComplete((ignore, e) -> {
+                                    if (e != null) {
+                                        completeExistResult(result, e);
+                                    } else {
+                                        result.complete(true);
+                                    }
+                                });
+                        } catch (Throwable e) {
+                            completeExistResult(result, e);
+                        }
+                    } else {
+                        result.complete(false);
+                    }
+                });
+        } catch (Throwable e) {
+            completeExistResult(result, e);
+        }
+        return result;
+    }
+
+    private static void completeExistResult(CompletableFuture<Boolean> result, Throwable throwable) {
+        Throwable cause = throwable;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause instanceof LogNotFoundException) {
+            result.complete(false);
+        } else {
+            result.completeExceptionally(cause);
+        }
+    }
 
     @Override
     public synchronized CompletableFuture<Void> closeAsync() {

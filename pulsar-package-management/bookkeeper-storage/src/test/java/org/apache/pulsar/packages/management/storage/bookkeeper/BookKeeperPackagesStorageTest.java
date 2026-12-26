@@ -25,6 +25,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import org.apache.commons.lang3.RandomUtils;
@@ -34,6 +35,10 @@ import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageProvider;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
 import org.apache.pulsar.packages.management.storage.bookkeeper.bookkeeper.test.BookKeeperClusterTestCase;
+import org.apache.zookeeper.ZooDefs.Ids;
+import org.apache.zookeeper.ZooDefs.Perms;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.data.Stat;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -224,6 +229,32 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
 
         exist = storage.existAsync("test-path").get();
         assertTrue(exist);
+    }
+
+    @Test(timeOut = 60000)
+    public void testExistAsyncPropagatesStorageErrors() throws Exception {
+        String testPath = "test-exist-error";
+        storage.writeAsync(testPath, new ByteArrayInputStream("test".getBytes(StandardCharsets.UTF_8))).get();
+        assertTrue(storage.existAsync(testPath).get());
+
+        String ledgersPath = "/pulsar/packages/" + testPath + "/<default>/ledgers";
+        List<ACL> originalAcls = zkUtil.getZooKeeperClient().getACL(ledgersPath, new Stat());
+        try {
+            // Keep only ADMIN so the test client can restore the ACL, but deny READ checks.
+            zkUtil.getZooKeeperClient().setACL(ledgersPath,
+                    Collections.singletonList(new ACL(Perms.ADMIN, Ids.ANYONE_ID_UNSAFE)),
+                    -1);
+
+            try {
+                storage.existAsync(testPath).get();
+                fail("should throw exception");
+            } catch (ExecutionException e) {
+                assertTrue(e.getCause() instanceof ZKException, "Unexpected cause " + e.getCause());
+            }
+        } finally {
+            zkUtil.getZooKeeperClient().setACL(ledgersPath, originalAcls, -1);
+        }
+        assertTrue(storage.existAsync(testPath).get());
     }
 
     @Test(timeOut = 60000)
