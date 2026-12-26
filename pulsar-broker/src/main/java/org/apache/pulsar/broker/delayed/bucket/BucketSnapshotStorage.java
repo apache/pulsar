@@ -74,6 +74,16 @@ public interface BucketSnapshotStorage {
     CompletableFuture<Void> deleteBucketSnapshot(long bucketId);
 
     /**
+     * Release what the storage keeps open to read a bucket snapshot, such as a ledger handle. The snapshot is not
+     * deleted: reads that are still running complete, and a later read opens the snapshot again.
+     *
+     * @param bucketId the bucketId of snapshot
+     */
+    default void releaseBucketSnapshot(long bucketId) {
+        // Nothing to release for a storage that doesn't keep snapshots open
+    }
+
+    /**
      * Start the bucket snapshot storage service.
      */
     void start() throws Exception;

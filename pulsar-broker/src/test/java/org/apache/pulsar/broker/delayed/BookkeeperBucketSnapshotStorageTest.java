@@ -185,6 +185,31 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
     }
 
     @Test
+    public void testReleaseSnapshot() throws Exception {
+        PulsarMockBookKeeper mockBookKeeper = pulsarTestContext.getMockBookKeeper();
+        long bucketId = bucketSnapshotStorage.createBucketSnapshot(new SnapshotMetadata(), new ArrayList<>(),
+                UUID.randomUUID().toString(), TOPIC_NAME, CURSOR_NAME).get();
+        bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId).get();
+        // The write of the snapshot closes its ledger once. The handle that the read opened stays open.
+        AtomicInteger closeCount = mockBookKeeper.getLedgerMap().get(bucketId).getAsyncCloseCount();
+        assertEquals(closeCount.get(), 1);
+
+        bucketSnapshotStorage.releaseBucketSnapshot(bucketId);
+        Awaitility.await().untilAsserted(() -> assertEquals(closeCount.get(), 2));
+
+        // The snapshot is not deleted, and the next read opens it again.
+        assertNotNull(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId).get());
+
+        // Another broker deletes the snapshot: once it is released, a read doesn't use the stale handle.
+        mockBookKeeper.deleteLedger(bucketId);
+        bucketSnapshotStorage.releaseBucketSnapshot(bucketId);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BucketNotExistException.class);
+    }
+
+    @Test
     public void testGetBucketSnapshotLength() throws ExecutionException, InterruptedException {
         SnapshotSegmentMetadata segmentMetadata = new SnapshotSegmentMetadata();
         segmentMetadata.setMinScheduleTimestamp(System.currentTimeMillis());
