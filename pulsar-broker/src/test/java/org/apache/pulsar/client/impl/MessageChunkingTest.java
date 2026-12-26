@@ -69,6 +69,7 @@ import org.apache.pulsar.client.api.PulsarClientException.InvalidMessageExceptio
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SizeUnit;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.MessageImpl.SchemaState;
 import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsg;
 import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
@@ -661,6 +662,57 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
 
         // Ensure that the chunked message of uuid 0 is discarded.
         assertNull(consumer.receive(5, TimeUnit.SECONDS));
+    }
+
+    @Test(timeOut = 60_000)
+    public void testEvictedChunkedMessageIsRedeliveredWithoutAckTimeout() throws Exception {
+        verifyEvictedChunkedMessageRedelivery(false);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testEvictedChunkedMessageIsRedeliveredWithoutAckTimeoutOnMultiTopicConsumer() throws Exception {
+        verifyEvictedChunkedMessageRedelivery(true);
+    }
+
+    private void verifyEvictedChunkedMessageRedelivery(boolean multiTopic) throws Exception {
+        final String topicName = "persistent://" + getNamespace() + "/evictedChunkRedelivery-" + multiTopic;
+        final String otherTopicName = "persistent://" + getNamespace() + "/evictedChunkRedelivery-other-" + multiTopic;
+        ConsumerBuilder<String> consumerBuilder = client.newConsumer(Schema.STRING)
+                .subscriptionName("my-sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .maxPendingChunkedMessage(1)
+                .autoAckOldestChunkedMessageOnQueueFull(false)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .expireTimeOfIncompleteChunkedMessage(1, TimeUnit.HOURS);
+        if (multiTopic) {
+            consumerBuilder.topic(topicName, otherTopicName);
+        } else {
+            consumerBuilder.topic(topicName);
+        }
+        @Cleanup
+        Consumer<String> consumer = consumerBuilder.subscribe();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.STRING)
+                .topic(topicName)
+                .enableBatching(false)
+                .enableChunking(true)
+                .chunkMaxMessageSize(100)
+                .create();
+        if (multiTopic) {
+            assertThat(consumer).isInstanceOf(MultiTopicsConsumerImpl.class);
+        }
+
+        // "old" is evicted by "new" after its first chunk. Its remaining chunk arrives later through the unexpected
+        // chunk path. Neither chunk is delivered to the application, so neither may stay unacknowledged in the
+        // backlog: both must be requested for redelivery without ack timeout.
+        sendSingleChunk(producer, "old", 0, 2);
+        sendSingleChunk(producer, "new", 0, 2);
+        sendSingleChunk(producer, "old", 1, 2);
+
+        Message<String> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertNotNull(received, "evicted chunked message was not redelivered");
+        assertEquals(received.getValue(), "chunk-old-0|chunk-old-1|");
+        consumer.acknowledge(received);
     }
 
     /**
