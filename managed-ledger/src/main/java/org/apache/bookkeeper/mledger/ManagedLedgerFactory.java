@@ -285,6 +285,22 @@ public interface ManagedLedgerFactory {
         return CompletableFuture.completedFuture(Map.of());
     }
 
+    /**
+     * The properties stored with the last mark-delete position of a cursor of a managed ledger that isn't open: those
+     * that {@link ManagedCursor#getProperties()} returns once the cursor is recovered. Like that recovery, this closes
+     * the cursor ledger to further writes. If the cursor ledger can't be read, the result is the properties in the
+     * metadata of the cursor, which can be older. Empty if the cursor has none or doesn't exist. The default
+     * implementation, for a factory that doesn't read them, returns none.
+     *
+     * @param ledgerName the name of the managed ledger
+     * @param cursorName the name of the cursor
+     * @param config the config of the managed ledger, for the digest type and the password of the cursor ledger
+     */
+    default CompletableFuture<Map<String, Long>> recoverMarkDeletePropertiesAsync(String ledgerName, String cursorName,
+                                                                                  ManagedLedgerConfig config) {
+        return CompletableFuture.completedFuture(Map.of());
+    }
+
     Map<String, ManagedLedger> getManagedLedgers();
 
     ManagedLedgerFactoryMXBean getCacheStats();
