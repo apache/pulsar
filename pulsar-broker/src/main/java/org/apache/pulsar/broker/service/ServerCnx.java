@@ -4203,7 +4203,9 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         }
                     });
                 }).exceptionally(ex -> {
-                    commandSender.sendGetSchemaErrorResponse(requestId, ServerError.UnknownError, ex.getMessage());
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    commandSender.sendGetSchemaErrorResponse(requestId,
+                            BrokerServiceException.getClientErrorCode(cause), cause.getMessage());
                     return null;
                 });
     }

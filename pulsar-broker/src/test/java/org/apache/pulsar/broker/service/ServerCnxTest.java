@@ -6516,6 +6516,67 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    private void connectAsNonSuperUserWithPulsarAuthorization() throws Exception {
+        svcConfig.setAuthenticationEnabled(true);
+        svcConfig.setAuthorizationEnabled(true);
+        svcConfig.setAuthorizationProvider(PulsarAuthorizationProvider.class.getName());
+        AuthenticationService authenticationService = mock(AuthenticationService.class);
+        AuthenticationProvider authenticationProvider = new MockAuthenticationProvider();
+        String authMethod = authenticationProvider.getAuthMethodName();
+        when(brokerService.getAuthenticationService()).thenReturn(authenticationService);
+        when(authenticationService.getAuthenticationProvider(authMethod)).thenReturn(authenticationProvider);
+        AuthorizationService authorizationService =
+                new AuthorizationService(svcConfig, pulsarTestContext.getPulsarResources());
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+        resetChannel();
+        channel.writeInbound(Commands.newConnect(authMethod, "pass.client", "test"));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSchemaCommandsForMissingTenantReturnTopicNotFound() throws Exception {
+        connectAsNonSuperUserWithPulsarAuthorization();
+        String missingTenantTopic = "persistent://no-such-tenant/ns/topic";
+
+        channel.writeInbound(Commands.newGetSchema(1L, missingTenantTopic, Optional.empty()));
+        CommandGetSchemaResponse getSchemaResponse = (CommandGetSchemaResponse) getResponse();
+        assertEquals(getSchemaResponse.getErrorCode(), ServerError.TopicNotFound);
+
+        channel.writeInbound(Commands.newGetOrCreateSchema(2L, missingTenantTopic, "prod",
+                Schema.STRING.getSchemaInfo()));
+        CommandGetOrCreateSchemaResponse getOrCreateSchemaResponse =
+                (CommandGetOrCreateSchemaResponse) getResponse();
+        assertEquals(getOrCreateSchemaResponse.getErrorCode(), ServerError.TopicNotFound);
+
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testTransactionCommandsForMissingTenantReturnTopicNotFound() throws Exception {
+        TransactionMetadataStoreService txnStore = ownMock(mock(TransactionMetadataStoreService.class));
+        when(txnStore.verifyTxnOwnership(any(), any())).thenReturn(CompletableFuture.completedFuture(true));
+        when(pulsar.getTransactionMetadataStoreService()).thenReturn(txnStore);
+        svcConfig.setTransactionCoordinatorEnabled(true);
+        connectAsNonSuperUserWithPulsarAuthorization();
+        String missingTenantTopic = "persistent://no-such-tenant/ns/topic";
+
+        channel.writeInbound(Commands.newAddPartitionToTxn(89L, 1L, 12L, List.of(missingTenantTopic)));
+        CommandAddPartitionToTxnResponse addPartitionResponse = (CommandAddPartitionToTxnResponse) getResponse();
+        assertEquals(addPartitionResponse.getError(), ServerError.TopicNotFound);
+
+        Subscription sub = new Subscription();
+        sub.setTopic(missingTenantTopic);
+        sub.setSubscription("sub");
+        channel.writeInbound(Commands.newAddSubscriptionToTxn(90L, 1L, 12L, List.of(sub)));
+        CommandAddSubscriptionToTxnResponse addSubscriptionResponse =
+                (CommandAddSubscriptionToTxnResponse) getResponse();
+        assertEquals(addSubscriptionResponse.getError(), ServerError.TopicNotFound);
+
+        verify(txnStore, never()).addProducedPartitionToTxn(any(TxnID.class), any());
+        verify(txnStore, never()).addAckedPartitionToTxn(any(TxnID.class), any());
+        channel.finish();
+    }
+
     @Test(timeOut = 30000)
     public void sendEndTxnResponse() throws Exception {
         final TransactionMetadataStoreService txnStore = mock(TransactionMetadataStoreService.class);
