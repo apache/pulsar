@@ -77,14 +77,7 @@ public class FileSystemPackagesStorage implements PackagesStorage {
             throw new IOException("Invalid path: " + path);
         }
 
-        File f = resolvedPath.toFile();
-        File parent = f.getParentFile();
-        if (parent != null && !parent.exists()) {
-            if (!parent.mkdirs()) {
-                throw new RuntimeException("Failed to create parent dirs for " + path);
-            }
-        }
-        return f;
+        return resolvedPath.toFile();
     }
 
     @Override
@@ -102,6 +95,10 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     public CompletableFuture<Void> writeAsync(String path, InputStream inputStream) {
         try {
             File f = getPath(path);
+            File parent = f.getParentFile();
+            if (parent != null && !parent.isDirectory()) {
+                Files.createDirectories(parent.toPath());
+            }
 
             @Cleanup
             OutputStream os = new FileOutputStream(f);

@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -52,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
@@ -169,6 +171,39 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
         admin.topics().delete(topicName, false);
     }
 
+    @Test
+    public void testRetryAtOnceWhenOffloadReadHandleWasClosed() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        List<Long> retryDelaysMillis = new ArrayList<>();
+        PersistentDispatcherSingleActiveConsumer dispatcher =
+                new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                        CommandSubscribe.SubType.Exclusive, 0, topic, sub) {
+                    @Override
+                    protected void scheduleReadOnActiveConsumer() {
+                        // The test only drives the read-failure path; do not arm a real read.
+                    }
+
+                    @Override
+                    void scheduleReadEntriesWithDelay(Consumer consumer, long delayMillis) {
+                        retryDelaysMillis.add(delayMillis);
+                    }
+                };
+        Consumer consumer = mock(Consumer.class);
+        dispatcher.addConsumer(consumer).get();
+
+        // The managed ledger converts the failure of the read handle like this before it calls the dispatcher.
+        dispatcher.readEntriesFailed(ManagedLedgerImpl.createManagedLedgerException(
+                new CompletionException(new ManagedLedgerException.OffloadReadHandleClosedException())), consumer, 0);
+
+        assertThat(retryDelaysMillis).containsExactly(1L);
+        admin.topics().delete(topicName, false);
+    }
+
     @DataProvider
     public static Object[][] singleActiveConsumerTypes() {
         return new Object[][] {{CommandSubscribe.SubType.Exclusive}, {CommandSubscribe.SubType.Failover}};
@@ -230,12 +265,12 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
             for (int i = 0; i < 4; i++) {
                 dispatcher.completeRead(1, true);
             }
-            verify(cursor, times(4)).seek(PositionFactory.create(1, 1));
+            verify(cursor, times(4)).seek(PositionFactory.create(1, 1), false);
 
             // A successful retry halves the backoff for the next failure.
             dispatcher.completeRead(1, false);
             dispatcher.completeRead(2, true);
-            verify(cursor).seek(PositionFactory.create(1, 2));
+            verify(cursor).seek(PositionFactory.create(1, 2), false);
 
             long initial = getConfig().getDispatcherReadFailureBackoffInitialTimeInMs();
             long max = getConfig().getDispatcherReadFailureBackoffMaxTimeInMs();
