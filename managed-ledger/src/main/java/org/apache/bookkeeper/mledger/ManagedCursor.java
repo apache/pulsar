@@ -154,11 +154,12 @@ public interface ManagedCursor {
      * <p>On a durable cursor, even an unchanged update can advance the metadata version
      * or fail with {@link ManagedLedgerException.BadVersionException}. Callers should be
      * prepared to retry on a version conflict. After a failed write the cursor best-effort
-     * refreshes the cached snapshot from the store while it still owns the ledger, and completes
-     * the call successfully when the refresh finds the write committed, which it recognizes by the
-     * publication id the managed ledger's metadata store stamps on every cursor-info write. On a ledger
-     * without an ownership checker only the cursor's own committed write is adopted, so a
-     * conflict there is not refreshed. The refresh can itself fail or miss a write that commits
+     * refreshes the cached snapshot from the store, and completes the call successfully when the
+     * refresh finds the write committed, which it recognizes by the publication id the managed
+     * ledger's metadata store stamps on every cursor-info write. The cursor's own committed write
+     * is adopted even if the cursor no longer owns the ledger. Another writer's version is adopted
+     * only while the cursor still owns the ledger, so on a ledger without an ownership checker a
+     * conflict is not refreshed. The refresh can itself fail or miss a write that commits
      * after it, so a caller deciding from {@link #getCursorProperties()} after a failure treats
      * the outcome as unknown. The function must be side-effect free and must not retain the
      * passed map.
