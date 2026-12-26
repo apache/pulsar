@@ -2453,6 +2453,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 STATE_UPDATER.set(this, State.ClosingLedger);
                 op.setCloseWhenDone(true);
                 op.initiateAfterOpen(opened);
+                if (STATE_UPDATER.get(this) == State.LedgerOpened) {
+                    // The add failed before it was written and left the ledger open: go on with the next add
+                    continue;
+                }
                 if (log.isDebugEnabled()) {
                     log.debug("[{}] Stop writing into ledger {} queue={}", name, currentLedger.getId(),
                             pendingAddEntries.size());
