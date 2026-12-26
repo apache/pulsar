@@ -261,7 +261,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
         }
         if (firstUndispatchedPosition != null) {
-            cursor.seek(firstUndispatchedPosition);
+            // A compacted entry can precede the mark-delete position if its original ledger was trimmed.
+            cursor.seek(firstUndispatchedPosition, currentConsumer.readCompacted());
         }
         scheduleReadEntriesWithDelay(currentConsumer, readFailureBackoff.next().toMillis());
     }
