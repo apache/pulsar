@@ -911,6 +911,27 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test
+    public void testKeyedChunkCompactionIgnoresRetriedMiddleChunk() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/retried-chunk");
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
+        ledger.addEntry(chunk("a", 0, 3));
+        ledger.addEntry(chunk("a", 1, 3));
+        ledger.addEntry(chunk("a", 1, 3));
+        ledger.addEntry(chunk("a", 2, 3));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            var message = reader.readNext(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getData(), new byte[]{'a', 'a', 'a'});
+            assertFalse(reader.hasMessageAvailable());
+        }
+    }
+
     private static byte[] chunk(String uuid, int index, int count) {
         MessageMetadata metadata = new MessageMetadata().setPartitionKey("k").setProducerName(uuid)
                 .setSequenceId(0).setPublishTime(System.currentTimeMillis()).setUuid(uuid)

@@ -209,8 +209,11 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
       }
       ChunkGroup group = pending.get(uuid);
       if (group == null || !group.key.equals(key) || group.count != metadata.getNumChunksFromMsg()
-          || index != group.ids.size()) {
+          || index < 0 || index > group.ids.size()) {
         pending.remove(uuid);
+        return;
+      }
+      if (index < group.ids.size()) {
         return;
       }
       group.ids.add(id);
