@@ -91,7 +91,8 @@ public class ScalableTopicProducerOrderingTest {
     private static final String KEY_B = keyIn(0x8000, 0xffff);
 
     /** A message handed to a segment producer, with the future its result is delivered on. */
-    private record Sent(long segmentId, String key, String value, CompletableFuture<MessageId> result) {
+    private record Sent(long segmentId, String key, String value, Map<String, String> properties,
+                        CompletableFuture<MessageId> result) {
     }
 
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
@@ -158,6 +159,33 @@ public class ScalableTopicProducerOrderingTest {
             dispatchExecutor.runAll();
         }
         completionExecutor.shutdown();
+    }
+
+    @Test
+    public void reusingAsyncMessageBuilderKeepsEachSendsProperties() {
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        create(L0);
+
+        var builder = producer.async().newMessage();
+        var a = builder.value("a").property("n", "1").send();
+        var b = builder.value("b").properties(Map.of("n", "2", "extra", "x")).send();
+        var c = builder.value("c").property("extra", "y").send();
+
+        // The sends are pending on the segment producer creation; mutating the reused builder
+        // after each send must not change the metadata already handed to that send.
+        creation.complete(segmentProducer(0));
+        dispatchExecutor.runAll();
+
+        assertThat(sent).hasSize(3);
+        assertThat(sent.get(0).properties()).containsExactly(Map.entry("n", "1"));
+        assertThat(sent.get(1).properties()).containsExactlyInAnyOrderEntriesOf(
+                Map.of("n", "2", "extra", "x"));
+        assertThat(sent.get(2).properties()).containsExactlyInAnyOrderEntriesOf(
+                Map.of("n", "2", "extra", "y"));
+        completeAll();
+        assertThat(List.of(a, b, c)).allSatisfy(send -> assertThat(send).isCompleted());
+        assertThat(memory.currentUsage()).isZero();
     }
 
     @Test
@@ -641,8 +669,14 @@ public class ScalableTopicProducerOrderingTest {
             TypedMessageBuilderImpl<String> builder = mock(TypedMessageBuilderImpl.class, RETURNS_SELF);
             String[] key = new String[1];
             String[] value = new String[1];
+            Map<String, String> properties = new HashMap<>();
             when(builder.key(anyString())).thenAnswer(invocation -> {
                 key[0] = invocation.getArgument(0);
+                return builder;
+            });
+            when(builder.properties(any())).thenAnswer(invocation -> {
+                properties.clear();
+                properties.putAll(invocation.getArgument(0));
                 return builder;
             });
             when(builder.encodedValue(any())).thenAnswer(invocation -> {
@@ -654,7 +688,7 @@ public class ScalableTopicProducerOrderingTest {
                     return CompletableFuture.failedFuture(new AlreadyClosedException("closed"));
                 }
                 CompletableFuture<MessageId> result = new CompletableFuture<>();
-                sent.add(new Sent(segmentId, key[0], value[0], result));
+                sent.add(new Sent(segmentId, key[0], value[0], new HashMap<>(properties), result));
                 return result;
             });
             return builder;
