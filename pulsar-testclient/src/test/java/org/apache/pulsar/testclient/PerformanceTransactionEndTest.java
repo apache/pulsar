@@ -166,6 +166,50 @@ public class PerformanceTransactionEndTest {
         assertThat(exitCodes).containsExactly(0);
     }
 
+    @Test(timeOut = 10000)
+    public void stopsAtTheTestDurationWhenNoMessagesArrive() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(5), () -> later(50));
+        workers.standbyConsumer = 0;
+        workers.rejectInterruptedCommit = true;
+        workers.arguments.testTime = 1;
+        workers.arguments.transactionTimeout = 30;
+
+        long start = System.nanoTime();
+        workers.run();
+
+        assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(1));
+        assertThat(workers.ended).containsExactly(1);
+        assertThat(workers.violations).isEmpty();
+        assertThat(workers.endsCountedWhenClientClosed).isEqualTo(1);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 15000)
+    public void failsWhenNoWorkerFinishesSetupBeforeTheTestDuration() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(5), () -> later(50));
+        workers.blockProducerSetup = true;
+        workers.arguments.testTime = 1;
+
+        workers.run();
+
+        assertThat(workers.opened).isEmpty();
+        assertThat(exitCodes).containsExactly(1);
+    }
+
+    @Test(timeOut = 15000)
+    public void doesNotInterruptBusyTransactionAtTheDeadline() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(2), () -> later(5));
+        workers.newTransactionDelayMillis = 400;
+        workers.arguments.testTime = 1;
+        workers.arguments.numTestThreads = 2;
+
+        workers.run();
+
+        assertThat(workers.violations).isEmpty();
+        assertThat(workers.ended).containsExactlyInAnyOrderElementsOf(workers.opened);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
     /**
      * With a Failover subscription, the second test thread's consumer is a standby that never
      * receives a message, so it never finishes its transaction. The run must still stop once the
@@ -236,6 +280,9 @@ public class PerformanceTransactionEndTest {
         private final List<String> violations = new CopyOnWriteArrayList<>();
         private volatile long endsCountedWhenClientClosed = -1;
         private volatile int standbyConsumer = -1;
+        private volatile boolean rejectInterruptedCommit;
+        private volatile boolean blockProducerSetup;
+        private volatile long newTransactionDelayMillis;
 
         FakeTransactionalWorkers(boolean awaitSends, Supplier<CompletableFuture<?>> sends,
                                  Supplier<CompletableFuture<Void>> ends) {
@@ -257,6 +304,9 @@ public class PerformanceTransactionEndTest {
 
         @Override
         protected CompletableFuture<Integer> createProducerAsync(Object client, String topic) {
+            if (blockProducerSetup) {
+                return new CompletableFuture<>();
+            }
             return CompletableFuture.completedFuture(nextProducer.getAndIncrement());
         }
 
@@ -266,7 +316,15 @@ public class PerformanceTransactionEndTest {
         }
 
         @Override
-        protected Integer newTransaction(Object client) {
+        protected Integer newTransaction(Object client) throws Exception {
+            if (newTransactionDelayMillis > 0) {
+                try {
+                    Thread.sleep(newTransactionDelayMillis);
+                } catch (InterruptedException e) {
+                    violations.add("newTransaction interrupted");
+                    throw e;
+                }
+            }
             int transaction = nextTransaction.incrementAndGet();
             opened.add(transaction);
             return transaction;
@@ -274,6 +332,10 @@ public class PerformanceTransactionEndTest {
 
         @Override
         protected CompletableFuture<Void> commitTransaction(Integer transaction) {
+            if (rejectInterruptedCommit && Thread.currentThread().isInterrupted()) {
+                violations.add("commit called with interrupt flag set for transaction " + transaction);
+                return CompletableFuture.failedFuture(new IllegalStateException("interrupted"));
+            }
             ended.add(transaction);
             endedSet.add(transaction);
             return ends.get();
