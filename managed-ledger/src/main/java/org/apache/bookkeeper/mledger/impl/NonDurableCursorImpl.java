@@ -34,10 +34,15 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     private final boolean readCompacted;
     // A seek recreates the subscription but reuses this cursor when the reader reconnects.
-    private volatile boolean resetByTimestamp;
+    // Null until the first successful reset, false for a message ID and true for a timestamp.
+    private volatile Boolean resetByTimestamp;
+
+    public boolean hasBeenReset() {
+        return resetByTimestamp != null;
+    }
 
     public boolean isResetByTimestamp() {
-        return resetByTimestamp;
+        return Boolean.TRUE.equals(resetByTimestamp);
     }
 
     public void setResetByTimestamp(boolean resetByTimestamp) {

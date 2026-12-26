@@ -100,6 +100,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer.CursorInfo;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.commons.collections4.CollectionUtils;
@@ -1461,7 +1462,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
 
             final PersistentSubscription finalSubscription = subscription;
-            if (startMessageRollbackDurationSec > 0) {
+            // Older readers resend the initial rollback when reattaching after an explicit seek.
+            boolean resumeCompactedReader = isReadCompacted
+                    && subscription.getCursor() instanceof NonDurableCursorImpl reader && reader.hasBeenReset();
+            if (startMessageRollbackDurationSec > 0 && !resumeCompactedReader) {
                 initPropertiesFuture.whenComplete((__, ex) -> {
                     if (ex != null) {
                         subscriptionFuture.completeExceptionally(ex);

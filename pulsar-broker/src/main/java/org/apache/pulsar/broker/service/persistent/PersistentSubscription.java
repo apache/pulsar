@@ -1139,7 +1139,11 @@ public class PersistentSubscription extends AbstractSubscription {
                                 if (error != null) {
                                     failCursorReset(future, error);
                                 } else {
-                                    resetCursorInternal(start != null ? start : finalPosition, future, true);
+                                    // Producer time in the snapshot must not skip retained entries
+                                    // that qualified by broker time.
+                                    Position target = start != null && start.compareTo(finalPosition) < 0
+                                            ? start : finalPosition;
+                                    resetCursorInternal(target, future, true);
                                 }
                             });
                     return;

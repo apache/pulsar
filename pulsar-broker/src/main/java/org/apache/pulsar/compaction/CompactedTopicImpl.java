@@ -297,16 +297,21 @@ public class CompactedTopicImpl implements CompactedTopic {
             LedgerHandle lh = compactedTopicContext.getLedger();
             CompletableFuture<Long> promise = new CompletableFuture<>();
             findFirstMatchIndexLoop(predicate, 0L, lh.getLastAddConfirmed(), promise, null, lh);
-            return promise.thenCompose(index -> readEntries(lh, index, index).thenApply(entries -> {
-                if (entries.size() != 1) {
-                    for (final var entry : entries) {
-                        entry.release();
-                    }
-                    throw new IllegalStateException("Read " + entries.size() + " entries from the compacted ledger "
-                            + lh + " entry " + index);
+            return promise.thenCompose(index -> {
+                if (index == null) {
+                    return CompletableFuture.completedFuture(null);
                 }
-                return entries.get(0);
-            }));
+                return readEntries(lh, index, index).thenApply(entries -> {
+                    if (entries.size() != 1) {
+                        for (final var entry : entries) {
+                            entry.release();
+                        }
+                        throw new IllegalStateException("Read " + entries.size() + " entries from the compacted ledger "
+                                + lh + " entry " + index);
+                    }
+                    return entries.get(0);
+                });
+            });
         });
     }
     private static void findFirstMatchIndexLoop(final Predicate<Entry> predicate,

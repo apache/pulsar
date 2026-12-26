@@ -44,9 +44,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
@@ -68,6 +71,8 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.intercept.AppendBrokerTimestampMetadataInterceptor;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
@@ -210,6 +215,72 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     public void testReadMessageWithBatching() throws Exception {
         String topic = "persistent://my-property/my-ns/my-reader-topic-with-batching";
         testReadMessages(topic, true);
+    }
+
+    @Test
+    public void testCompactedTimeStartWithBrokerTimestamp() throws Exception {
+        String topic = "persistent://my-property/my-ns/broker-time";
+        var interceptors = pulsar.getBrokerService().getBrokerEntryMetadataInterceptors();
+        var interceptor = new AppendBrokerTimestampMetadataInterceptor();
+        interceptors.add(interceptor);
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            long timestamp = System.currentTimeMillis();
+            sendOldKey(producer);
+            producer.newMessage().key("fresh").value(new byte[]{2}).send();
+            ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor().compact(topic).get();
+            try (Reader<byte[]> reader = pulsarClient.newReader().topic(topic).readCompacted(true)
+                    .startMessageId(MessageId.latest).create()) {
+                reader.seek(timestamp);
+                assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
+                assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "fresh");
+            }
+        } finally {
+            interceptors.remove(interceptor);
+        }
+    }
+
+    private void sendOldKey(Producer<byte[]> producer) throws Exception {
+        TypedMessageBuilderImpl<byte[]> message = (TypedMessageBuilderImpl<byte[]>) producer.newMessage()
+                .key("k0").value(new byte[]{1});
+        message.getMetadataBuilder().setPublishTime(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(5))
+                .setProducerName(producer.getProducerName()).setSequenceId(0).setReplicatedFrom("us-west1");
+        message.send();
+    }
+
+    @Test
+    public void testCompactedTimeStartLegacyRollback() throws Exception {
+        String topic = "persistent://my-property/my-ns/legacy-rollback";
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        sendOldKey(producer);
+        producer.newMessage().key("fresh").value(new byte[]{2}).send();
+        ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor().compact(topic).get();
+        PersistentTopic persistent = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().get();
+        // A seek leaves the reset cursor cached while the reader resubscribes.
+        var cursor = persistent.getManagedLedger().newNonDurableCursor(PositionFactory.LATEST, subscription,
+                InitialPosition.Latest, true);
+        new PersistentSubscription(persistent, subscription, cursor, false).resetCursor(PositionFactory.EARLIEST).get();
+        // Older clients send both earliest and the original rollback on this subscribe.
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader().topic(topic).subscriptionName(subscription)
+                .readCompacted(true).startMessageFromRollbackDuration(2, TimeUnit.HOURS).create();
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
+    }
+
+    @Test
+    public void testCompactedTimeStartEmptySnapshot() throws Exception {
+        String topic = "persistent://my-property/my-ns/empty-snapshot";
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        producer.newMessage().key("k").value(new byte[]{1}).send();
+        var compactor = ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor();
+        compactor.compact(topic).get();
+        PersistentTopic persistent = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().get();
+        var service = persistent.getTopicCompactionService();
+        long timestamp = service.getLastMessagePosition().get().publishTime();
+        producer.newMessage().key("k").value(null).send();
+        compactor.compact(topic).get();
+        assertNull(service.findEntryByPublishTime(timestamp).get());
     }
 
     @DataProvider
