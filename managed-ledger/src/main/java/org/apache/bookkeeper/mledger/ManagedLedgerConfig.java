@@ -52,7 +52,7 @@ public class ManagedLedgerConfig {
     private int maxUnackedRangesToPersistInMetadataStore = 1000;
     private int maxEntriesPerLedger = 50000;
     private int maxSizePerLedgerMb = 100;
-    private int minimumRolloverTimeMs = 0;
+    private long minimumRolloverTimeMs = 0;
     private long maximumRolloverTimeMs = TimeUnit.HOURS.toMillis(4);
     private int ensembleSize = 3;
     private int writeQuorumSize = 2;
@@ -83,7 +83,7 @@ public class ManagedLedgerConfig {
     private Logger loggerContext;
     private ManagedLedgerInterceptor managedLedgerInterceptor;
     private Map<String, String> properties;
-    private int inactiveLedgerRollOverTimeMs = 0;
+    private long inactiveLedgerRollOverTimeMs = 0;
     private long inactiveOffloadedLedgerEvictionTimeMs = 0;
     @Getter
     @Setter
@@ -232,7 +232,7 @@ public class ManagedLedgerConfig {
     /**
      * @return the minimum rollover time
      */
-    public int getMinimumRolloverTimeMs() {
+    public long getMinimumRolloverTimeMs() {
         return minimumRolloverTimeMs;
     }
 
@@ -249,7 +249,7 @@ public class ManagedLedgerConfig {
      *            the time unit
      */
     public void setMinimumRolloverTime(int minimumRolloverTime, TimeUnit unit) {
-        this.minimumRolloverTimeMs = (int) unit.toMillis(minimumRolloverTime);
+        this.minimumRolloverTimeMs = unit.toMillis(minimumRolloverTime);
         checkArgument(maximumRolloverTimeMs >= minimumRolloverTimeMs,
                 "Minimum rollover time needs to be less than maximum rollover time");
     }
@@ -868,7 +868,7 @@ public class ManagedLedgerConfig {
         this.managedLedgerInterceptor = managedLedgerInterceptor;
     }
 
-    public int getInactiveLedgerRollOverTimeMs() {
+    public long getInactiveLedgerRollOverTimeMs() {
         return inactiveLedgerRollOverTimeMs;
     }
 
@@ -879,7 +879,7 @@ public class ManagedLedgerConfig {
      * @param unit
      */
     public void setInactiveLedgerRollOverTime(int inactiveLedgerRollOverTimeMs, TimeUnit unit) {
-        this.inactiveLedgerRollOverTimeMs = (int) unit.toMillis(inactiveLedgerRollOverTimeMs);
+        this.inactiveLedgerRollOverTimeMs = unit.toMillis(inactiveLedgerRollOverTimeMs);
     }
 
     public long getInactiveOffloadedLedgerEvictionTimeMs() {
