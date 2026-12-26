@@ -113,6 +113,7 @@ import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.client.impl.OpenBuilderBase;
+import org.apache.bookkeeper.common.concurrent.FutureUtils;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
@@ -129,8 +130,10 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
+import org.apache.bookkeeper.mledger.NonRecoverableDataMetricsCallback;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
@@ -4800,8 +4803,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             positions.add(ledger.addEntry(new byte[1]));
         }
         @Cleanup ManagedCursor cursor = ledger.newNonDurableCursor(positions.getLast());
+        // Entries 0 and 1 are lost: every read that includes one of them fails
         bkc.setReadHandleInterceptor((ledgerId, first, last, entries) -> {
-            if (first == 0 && last == 1) {
+            if (first <= 1) {
                 entries.close();
                 return CompletableFuture.failedFuture(new BKException.BKNoSuchEntryException());
             }
@@ -11314,6 +11318,139 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
         c1 = ledger.openCursor("c1");
         assertEquals(c1.getProperties(), properties, "persisted cursor properties must survive resetCursor");
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadEntriesSkipsOnlyLostEntries() throws Exception {
+        AtomicLong skippedEntries = new AtomicLong();
+        ManagedLedgerConfig config = autoSkipConfig(true);
+        config.setNonRecoverableDataMetricsCallback(new NonRecoverableDataMetricsCallback() {
+            @Override
+            public void onSkipNonRecoverableLedger(long ledgerId) {
+            }
+
+            @Override
+            public void onSkipNonRecoverableEntries(long entryCount) {
+                skippedEntries.addAndGet(entryCount);
+            }
+        });
+        @Cleanup
+        ManagedLedger ledger = factory.open("read_skips_only_lost_entries", config);
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+        List<Position> positions = addUncachedEntries(ledger, cursor, 10);
+        // The first entry, two consecutive ones, and the last one
+        Set<Long> lostEntries = Set.of(0L, 3L, 4L, 9L);
+        failReadsOfEntries(lostEntries, BKException.Code.NoSuchEntryException);
+
+        assertThat(readAvailableEntryIds(cursor, 10)).containsExactly(1L, 2L, 5L, 6L, 7L, 8L);
+        for (Position position : positions) {
+            assertThat(cursor.isMessageDeleted(position)).as("%s is acknowledged", position)
+                    .isEqualTo(lostEntries.contains(position.getEntryId()));
+        }
+        assertThat(skippedEntries.get()).isEqualTo(lostEntries.size());
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(0));
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadEntriesContinuesAfterReadWithOnlyLostEntries() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("read_continues_after_lost_entries", autoSkipConfig(true));
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+        List<Position> positions = addUncachedEntries(ledger, cursor, 10);
+        failReadsOfEntries(Set.of(0L, 1L, 2L, 3L, 4L, 5L), BKException.Code.NoSuchEntryException);
+
+        assertThat(readAvailableEntryIds(cursor, 3)).containsExactly(6L, 7L, 8L, 9L);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(5));
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadEntriesDoesNotSkipEntryThatFailsForAnotherReason() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("read_keeps_entries_with_other_failures", autoSkipConfig(true));
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+        List<Position> positions = addUncachedEntries(ledger, cursor, 5);
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (firstEntry <= 1 && lastEntry >= 1) {
+                entries.close();
+                return FutureUtils.exception(BKException.create(BKException.Code.NoSuchEntryException));
+            }
+            if (firstEntry <= 3 && lastEntry >= 3) {
+                entries.close();
+                return FutureUtils.exception(BKException.create(BKException.Code.BookieHandleNotAvailableException));
+            }
+            return FutureUtils.value(entries);
+        });
+
+        assertThat(entryIds(cursor.readEntries(5))).containsExactly(0L, 2L);
+        assertThat(cursor.getReadPosition()).isEqualTo(positions.get(3));
+        assertThatThrownBy(() -> cursor.readEntries(5)).isInstanceOf(ManagedLedgerException.class);
+        assertThat(cursor.isMessageDeleted(positions.get(3))).isFalse();
+
+        // The entry can be read again: nothing is missing besides the lost entry
+        bkc.setReadHandleInterceptor(null);
+        assertThat(readAvailableEntryIds(cursor, 5)).containsExactly(3L, 4L);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadEntriesFailsOnLostEntryWithoutAutoSkip() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("read_fails_without_auto_skip", autoSkipConfig(false));
+        @Cleanup
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c");
+        List<Position> positions = addUncachedEntries(ledger, cursor, 3);
+        failReadsOfEntries(Set.of(1L), BKException.Code.NoSuchEntryException);
+
+        assertThatThrownBy(() -> cursor.readEntries(3)).isInstanceOf(NonRecoverableLedgerException.class);
+        assertThat(cursor.getReadPosition()).isEqualTo(positions.get(0));
+        assertThat(cursor.isMessageDeleted(positions.get(1))).isFalse();
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    private ManagedLedgerConfig autoSkipConfig(boolean autoSkipNonRecoverableData) {
+        ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig());
+        config.setAutoSkipNonRecoverableData(autoSkipNonRecoverableData);
+        return config;
+    }
+
+    private static List<Position> addUncachedEntries(ManagedLedger ledger, ManagedCursorImpl cursor, int count)
+            throws Exception {
+        cursor.setInactive(); // disable caching when adding entries, so that the reads go to storage
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        return positions;
+    }
+
+    /** Fails every storage read that includes one of the entries, as BookKeeper does. */
+    private void failReadsOfEntries(Set<Long> failedEntries, int bkErrorCode) {
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (failedEntries.stream().noneMatch(entryId -> firstEntry <= entryId && entryId <= lastEntry)) {
+                return FutureUtils.value(entries);
+            }
+            entries.close();
+            return FutureUtils.exception(BKException.create(bkErrorCode));
+        });
+    }
+
+    private static List<Long> readAvailableEntryIds(ManagedCursor cursor, int entriesPerRead) throws Exception {
+        List<Long> entryIds = new ArrayList<>();
+        while (cursor.hasMoreEntries()) {
+            entryIds.addAll(entryIds(cursor.readEntries(entriesPerRead)));
+        }
+        return entryIds;
+    }
+
+    private static List<Long> entryIds(List<Entry> entries) {
+        List<Long> entryIds = entries.stream().map(Entry::getEntryId).toList();
+        entries.forEach(Entry::release);
+        return entryIds;
     }
 
 }
