@@ -20,9 +20,11 @@ package org.apache.pulsar.packages.management.storage.bookkeeper;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +32,8 @@ import java.util.concurrent.ExecutionException;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.distributedlog.exceptions.LogNotFoundException;
 import org.apache.distributedlog.exceptions.ZKException;
+import org.apache.distributedlog.impl.metadata.BKDLConfig;
+import org.apache.distributedlog.metadata.DLMetadata;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageProvider;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
@@ -278,6 +282,75 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
         } finally {
             storage2.closeAsync().get();
         }
+    }
+
+    @Test(timeOut = 60000)
+    public void testInitializeWithMetadataStoreBookkeeperUri() throws Exception {
+        String zkConnect = zkUtil.getZooKeeperConnectString();
+        storage.closeAsync().get();
+        storage = null;
+        zkUtil.getZooKeeperClient().delete("/pulsar/packages", -1);
+
+        PackagesStorageProvider provider = PackagesStorageProvider
+                .newProvider(BookKeeperPackagesStorageProvider.class.getName());
+        DefaultPackagesStorageConfiguration configuration = new DefaultPackagesStorageConfiguration();
+        configuration.setProperty("metadataStoreUrl", zkConnect);
+        configuration.setProperty("bookkeeperMetadataServiceUri", "metadata-store:zk:" + zkConnect);
+        configuration.setProperty("packagesReplicas", "1");
+        configuration.setProperty("packagesManagementLedgerRootPath", "/ledgers");
+        storage = provider.getStorage(configuration);
+        storage.initialize();
+
+        URI dlogUri = URI.create("distributedlog://" + zkConnect + "/pulsar/packages");
+        byte[] metadata = zkUtil.getZooKeeperClient().getData("/pulsar/packages", false, null);
+        BKDLConfig bkdlConfig = (BKDLConfig) DLMetadata.deserialize(dlogUri, metadata).getDLConfig();
+        assertEquals(bkdlConfig.getBkZkServersForWriter(), zkConnect);
+        assertEquals(bkdlConfig.getBkLedgersPath(), "/ledgers");
+
+        String testData = "test-data";
+        storage.writeAsync("metadata-store", new ByteArrayInputStream(testData.getBytes(StandardCharsets.UTF_8))).get();
+        assertEquals(readString(storage, "metadata-store"), testData);
+    }
+
+    @Test(timeOut = 60000)
+    public void testInitializeWithMetadataStoreBookkeeperUriPath() throws Exception {
+        String zkConnect = zkUtil.getZooKeeperConnectString();
+        storage.closeAsync().get();
+        storage = null;
+        zkUtil.getZooKeeperClient().delete("/pulsar/packages", -1);
+
+        PackagesStorageProvider provider = PackagesStorageProvider
+                .newProvider(BookKeeperPackagesStorageProvider.class.getName());
+        DefaultPackagesStorageConfiguration configuration = new DefaultPackagesStorageConfiguration();
+        configuration.setProperty("metadataStoreUrl", zkConnect);
+        configuration.setProperty("bookkeeperMetadataServiceUri", "metadata-store:zk:" + zkConnect + "/ledgers");
+        configuration.setProperty("packagesReplicas", "1");
+        configuration.setProperty("packagesManagementLedgerRootPath", "/ledgers");
+        storage = provider.getStorage(configuration);
+        storage.initialize();
+
+        URI dlogUri = URI.create("distributedlog://" + zkConnect + "/pulsar/packages");
+        byte[] metadata = zkUtil.getZooKeeperClient().getData("/pulsar/packages", false, null);
+        BKDLConfig bkdlConfig = (BKDLConfig) DLMetadata.deserialize(dlogUri, metadata).getDLConfig();
+        assertEquals(bkdlConfig.getBkZkServersForWriter(), zkConnect);
+        assertEquals(bkdlConfig.getBkLedgersPath(), "/ledgers/ledgers");
+    }
+
+    @Test(timeOut = 60000)
+    public void testInitializeRejectsNonZooKeeperMetadataStoreUri() throws Exception {
+        String metadataServiceUri = "metadata-store:oxia://oxia-server:6648/bookkeeper";
+        PackagesStorageProvider provider = PackagesStorageProvider
+                .newProvider(BookKeeperPackagesStorageProvider.class.getName());
+        DefaultPackagesStorageConfiguration configuration = new DefaultPackagesStorageConfiguration();
+        configuration.setProperty("metadataStoreUrl", zkUtil.getZooKeeperConnectString());
+        configuration.setProperty("bookkeeperMetadataServiceUri", metadataServiceUri);
+        configuration.setProperty("packagesReplicas", "1");
+        configuration.setProperty("packagesManagementLedgerRootPath", "/ledgers");
+        PackagesStorage storage2 = provider.getStorage(configuration);
+
+        IllegalArgumentException error = expectThrows(IllegalArgumentException.class, storage2::initialize);
+        assertTrue(error.getMessage().contains(metadataServiceUri));
+        assertTrue(error.getMessage().contains("ZooKeeper"));
     }
 
 }

@@ -385,6 +385,37 @@ public class ClusterMetadataSetupTest {
     }
 
     @Test
+    public void testSetupWithMetadataStoreBkMetadataServiceUri() throws Exception {
+        String zkConnection = "127.0.0.1:" + localZkS.getZookeeperPort();
+        String chroot = "/metadata-store-bk/ledgers";
+        String metadataServiceUri = "metadata-store:zk:" + zkConnection + chroot;
+        String[] args = {
+                "--cluster", "testSetupWithMetadataStoreBkMetadataServiceUri-cluster",
+                "--zookeeper", zkConnection,
+                "--configuration-store", zkConnection,
+                "--existing-bk-metadata-service-uri", metadataServiceUri,
+                "--web-service-url", "http://127.0.0.1:8080",
+                "--web-service-url-tls", "https://127.0.0.1:8443",
+                "--broker-service-url", "pulsar://127.0.0.1:6650",
+                "--broker-service-url-tls", "pulsar+ssl://127.0.0.1:6651"
+        };
+
+        PulsarClusterMetadataSetup.main(args);
+
+        URI dlogUri = WorkerUtils.newDlogNamespaceURI(zkConnection + chroot);
+        @Cleanup
+        final org.apache.distributedlog.ZooKeeperClient zkc = ZooKeeperClientBuilder
+                .newBuilder()
+                .zkServers(zkConnection)
+                .sessionTimeoutMs(20000)
+                .zkAclId(null)
+                .build();
+        BKDLConfig bkdlConfig = BKDLConfig.resolveDLConfig(zkc, dlogUri);
+        assertEquals(bkdlConfig.getBkZkServersForWriter(), zkConnection);
+        assertEquals(bkdlConfig.getBkLedgersPath(), chroot + "/ledgers");
+    }
+
+    @Test
     public void testInitialNamespaceSetup() throws Exception {
         // missing arguments
         assertEquals(PulsarInitialNamespaceSetup.doMain(new String[]{}), 1);

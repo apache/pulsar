@@ -24,6 +24,7 @@ plugins {
 dependencies {
     implementation(libs.slog)
     api(project(":pulsar-package-management:pulsar-package-core"))
+    implementation(project(":pulsar-common"))
     implementation(libs.distributedlog.core)
 
     testImplementation(project(":managed-ledger"))
