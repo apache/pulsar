@@ -3532,13 +3532,16 @@ public class BrokerService implements Closeable {
 
     @VisibleForTesting
     CompletableFuture<Void> checkBacklogQuota(PersistentTopic topic) {
-        return FutureUtil.supplySafely(topic::updateOldPositionInfo).thenCompose(__ -> {
+        return FutureUtil.supplySafely(() -> {
+            // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
                 getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return CompletableFuture.completedFuture(null);
+                return topic.updateOldPositionInfo();
             }
-            return topic.checkTimeBacklogExceeded(false).thenAccept(isExceeded -> {
+            var timeQuotaExceeded = topic.updateOldPositionInfo()
+                    .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));
+            return timeQuotaExceeded.thenAccept(isExceeded -> {
                 if (isExceeded) {
                     getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                             BacklogQuota.BacklogQuotaType.message_age,

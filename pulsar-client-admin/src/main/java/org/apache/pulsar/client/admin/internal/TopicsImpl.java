@@ -1284,6 +1284,14 @@ public class TopicsImpl extends BaseResource implements Topics {
         return asyncGetRequest(path, new FutureCallback<LongRunningProcessStatus>(){});
     }
 
+    private static MessageId lastChunkPosition(MessageId messageId) {
+        if (messageId instanceof MessageIdAdv id && id.getFirstChunkMessageId() != null) {
+            // ChunkMessageIdImpl already points to the last chunk but refers to itself during JSON serialization.
+            return new MessageIdImpl(id.getLedgerId(), id.getEntryId(), id.getPartitionIndex());
+        }
+        return messageId;
+    }
+
     @Override
     public void triggerOffload(String topic, MessageId messageId) throws PulsarAdminException {
         sync(() -> triggerOffloadAsync(topic, messageId));
@@ -1295,8 +1303,8 @@ public class TopicsImpl extends BaseResource implements Topics {
         WebTarget path = topicPath(tn, "offload");
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            request(path).async().put(Entity.entity(messageId, MediaType.APPLICATION_JSON)
-                    , new InvocationCallback<MessageIdImpl>() {
+            request(path).async().put(Entity.entity(lastChunkPosition(messageId), MediaType.APPLICATION_JSON),
+                    new InvocationCallback<MessageIdImpl>() {
                         @Override
                         public void completed(MessageIdImpl response) {
                             future.complete(null);
@@ -1806,7 +1814,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
         final CompletableFuture<Long> future = new CompletableFuture<>();
         try {
-            request(path).async().put(Entity.entity(messageId, MediaType.APPLICATION_JSON),
+            request(path).async().put(Entity.entity(lastChunkPosition(messageId), MediaType.APPLICATION_JSON),
                     new InvocationCallback<Long>() {
 
                 @Override
