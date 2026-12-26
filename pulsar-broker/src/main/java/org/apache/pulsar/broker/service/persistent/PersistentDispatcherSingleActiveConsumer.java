@@ -42,6 +42,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -56,10 +58,12 @@ import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferEx
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.compaction.CompactedTopicUtils;
 import org.apache.pulsar.compaction.Compactor;
+import org.jspecify.annotations.Nullable;
 
 public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcherSingleActiveConsumer
         implements Dispatcher {
@@ -81,6 +85,17 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+
+    // These positions are only tracked for a non-durable consumer that reads compacted data with a key hash range, see
+    // acknowledgeDroppedEntries. Guarded by "this".
+    // The last entry that was sent to the consumer, or that was not sent and is not acknowledged either.
+    private Position lastSentEntry;
+    // The last entry that was dropped because it is outside of the range, until it is acknowledged.
+    private Position lastDroppedEntry;
+    // The last entry that the consumer acknowledged cumulatively. The cursor doesn't know it if the ledger was trimmed.
+    private Position lastCumulativeAck;
+    // Whether an entry filter rescheduled an entry that the consumer can only get after the next rewind of the cursor.
+    private boolean hasRescheduledEntry;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -108,6 +123,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
     protected synchronized void scheduleReadOnActiveConsumer() {
         cancelPendingRead();
+        resetSentAndDroppedEntries();
+        lastCumulativeAck = null;
 
         if (havePendingRead) {
             return;
@@ -232,18 +249,21 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 log.debug("rewind because topic is transferring");
             }
             entries.forEach(Entry::release);
+            resetSentAndDroppedEntries();
             cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
             if (currentConsumer != null) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
             }
         } else {
-            if (isKeyHashRangeFiltered) {
-                dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
-            }
+            Position droppedEntry = isKeyHashRangeFiltered
+                    ? dropEntriesOutsideOfKeyHashRange(entries, currentConsumer) : null;
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
+            // The filtering replaces the entries that are not sent with null
+            List<Position> positions = isTrackingDroppedEntries(currentConsumer)
+                    ? entries.stream().map(Entry::getPosition).toList() : null;
             try {
                 filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
                         currentConsumer);
@@ -261,8 +281,92 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
             // Filter failures retry with the same backoff as read failures.
             readFailureBackoff.reduceToHalf();
+            if (positions != null) {
+                trackSentAndDroppedEntries(entries, positions, droppedEntry);
+            }
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
         }
+    }
+
+    private boolean isTrackingDroppedEntries(Consumer consumer) {
+        return isKeyHashRangeFiltered && consumer.readCompacted() && !cursor.isDurable();
+    }
+
+    private void resetSentAndDroppedEntries() {
+        lastSentEntry = null;
+        lastDroppedEntry = null;
+        hasRescheduledEntry = false;
+    }
+
+    /**
+     * The cursor can't tell that the entry is still needed if its ledger was trimmed, because the entry is before the
+     * mark-delete position then. This is also called if the filtering fails for a later entry of the same read.
+     */
+    @Override
+    protected void onEntryRescheduled(@Nullable MessageMetadata msgMetadata, Consumer consumer) {
+        hasRescheduledEntry = true;
+    }
+
+    private void trackSentAndDroppedEntries(List<Entry> entries, List<Position> positions, Position droppedEntry) {
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            // An entry that is not sent can still be unacknowledged, for example if a transaction acknowledges it
+            if (entries.get(i) != null || !cursor.isMessageDeleted(positions.get(i))) {
+                lastSentEntry = positions.get(i);
+                break;
+            }
+        }
+        if (droppedEntry != null) {
+            lastDroppedEntry = droppedEntry;
+        }
+        acknowledgeDroppedEntries();
+    }
+
+    /**
+     * Acknowledge the entries outside of the key hash range that follow the last entry sent to the consumer, once the
+     * consumer has acknowledged that one. The consumer never gets them, so without this they stay in the backlog, and
+     * the end of a terminated topic is never reported.
+     * <p>
+     * They are acknowledged cumulatively, because the entries that compaction removed in between are in the backlog
+     * too. Waiting for the consumer is necessary because the backlog doesn't include the entries of trimmed ledgers,
+     * which are only left in the compacted ledger: the end could be reported before the consumer has read them.
+     * <p>
+     * Nothing is acknowledged while an entry that an entry filter rescheduled waits for its redelivery, or it would be
+     * skipped. The redelivery rewinds the cursor, and the dropped entries are read again.
+     */
+    private void acknowledgeDroppedEntries() {
+        if (lastDroppedEntry == null || hasRescheduledEntry) {
+            return;
+        }
+        if (lastSentEntry != null && (lastDroppedEntry.compareTo(lastSentEntry) < 0
+                || lastCumulativeAck == null || lastCumulativeAck.compareTo(lastSentEntry) < 0)) {
+            return;
+        }
+        Position position = lastDroppedEntry;
+        lastDroppedEntry = null;
+        subscription.acknowledgeMessageAsync(Collections.singletonList(position), AckType.Cumulative,
+                Collections.emptyMap());
+    }
+
+    /**
+     * Called for every cumulative acknowledgment, also for the ones of trimmed entries that the cursor ignores.
+     */
+    void cumulativeAckReceived(Position position) {
+        Consumer consumer = getActiveConsumer();
+        if (consumer == null || !isTrackingDroppedEntries(consumer)) {
+            return;
+        }
+        // If the batch is only acknowledged partially, the entry before it is the last one that is consumed
+        Position ackedEntry = AckSetStateUtil.hasAckSet(position)
+                ? PositionFactory.create(position.getLedgerId(), position.getEntryId() - 1) : position;
+        executor.execute(() -> {
+            synchronized (this) {
+                if (consumer == getActiveConsumer()
+                        && (lastCumulativeAck == null || lastCumulativeAck.compareTo(ackedEntry) < 0)) {
+                    lastCumulativeAck = ackedEntry;
+                    acknowledgeDroppedEntries();
+                }
+            }
+        });
     }
 
     /**
@@ -273,11 +377,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
      * acknowledged here, except for:
      * <ul>
      * <li>A durable cursor, because the next consumer of the subscription can have another range.
-     * <li>A consumer that reads compacted data, because the backlog doesn't count the compacted messages of trimmed
-     * ledgers. The end could be reported before the consumer has read them.
+     * <li>A consumer that reads compacted data, see {@link #acknowledgeDroppedEntries()}.
      * </ul>
+     *
+     * @return the position of the last dropped entry, or null if no entry was dropped
      */
-    private void dropEntriesOutsideOfKeyHashRange(List<Entry> entries, Consumer currentConsumer) {
+    private Position dropEntriesOutsideOfKeyHashRange(List<Entry> entries, Consumer currentConsumer) {
         List<Position> droppedPositions = new ArrayList<>();
         Iterator<Entry> iterator = entries.iterator();
         while (iterator.hasNext()) {
@@ -293,6 +398,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (!droppedPositions.isEmpty() && !cursor.isDurable() && !currentConsumer.readCompacted()) {
             subscription.acknowledgeMessageAsync(droppedPositions, AckType.Individual, Collections.emptyMap());
         }
+        return droppedPositions.isEmpty() ? null : droppedPositions.get(droppedPositions.size() - 1);
     }
 
     /**
@@ -396,6 +502,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
+        resetSentAndDroppedEntries();
         cursor.rewind(consumer.readCompacted());
         log.debug()
                 .attr("consumer", consumer)
