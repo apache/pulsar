@@ -794,7 +794,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .exception(e)
                                 .log("Error while updating ledger cursor properties");
                         // Read first: the ownership may move between the check and the read.
-                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+                        ledger.getStore()
+                                .asyncGetCursorInfoAfterSync(ledger.getName(), name, new MetaStoreCallback<>() {
                             @Override
                             public void operationComplete(ManagedCursorInfo current, Stat stat) {
                                 // The publication id identifies this attempt's own committed write.
@@ -4255,7 +4256,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                                  MetaStoreException originalError,
                                                  CursorLedgerPublicationCallback callback) {
         long expectedVersion = expectedStat != null ? expectedStat.getVersion() : -1L;
-        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+        ledger.getStore().asyncGetCursorInfoAfterSync(ledger.getName(), name, new MetaStoreCallback<>() {
             @Override
             public void operationComplete(ManagedCursorInfo current, Stat stat) {
                 boolean advancedSameNode = expectedStat != null && expectedStat.getCreationTimestamp() > 0
@@ -4475,7 +4476,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                             if (ledger.mlOwnershipChecker != null) {
                                 FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((hasOwnership, t) -> {
                                     if (t == null && Boolean.TRUE.equals(hasOwnership)) {
-                                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name,
+                                        ledger.getStore().asyncGetCursorInfoAfterSync(ledger.getName(), name,
                                                 new MetaStoreCallback<>() {
                                                     @Override
                                                     public void operationComplete(ManagedCursorInfo info, Stat stat) {

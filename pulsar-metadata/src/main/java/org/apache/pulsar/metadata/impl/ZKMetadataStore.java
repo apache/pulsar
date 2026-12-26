@@ -556,6 +556,28 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             result.completeExceptionally(new MetadataStoreException.AlreadyClosedException());
             return;
         }
+        try {
+            // A client that lost its connection may read from a server that has not applied the write yet.
+            // Sync first so that the read sees every write that committed before this call.
+            zkc.sync(path, (rc, __, ctx) -> safeExecuteCallback(() -> {
+                if (result.isDone()) {
+                    return;
+                }
+                Code code = Code.get(rc);
+                if (code == Code.OK) {
+                    getPublication(path, result, backoff);
+                } else if (isUncertainResult(code) || code == Code.THROTTLEDOP) {
+                    retryReadPublication(path, result, backoff);
+                } else {
+                    result.completeExceptionally(getException(code, path));
+                }
+            }, result), null);
+        } catch (RuntimeException e) {
+            result.completeExceptionally(new MetadataStoreException(e));
+        }
+    }
+
+    private void getPublication(String path, CompletableFuture<Optional<GetResult>> result, Backoff backoff) {
         // A single-node getData can read a valid znode even when its size exceeds the server's multiRead limit.
         try {
             zkc.getData(path, false, (rc, __, ctx, bytes, stat) -> safeExecuteCallback(() -> {
@@ -568,20 +590,24 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
                 } else if (code == Code.NONODE) {
                     result.complete(Optional.empty());
                 } else if (isUncertainResult(code) || code == Code.THROTTLEDOP) {
-                    // Keep the original publication pending so subsequent openCursor calls can join the same create.
-                    // Only the read is retried, even when the write itself lost its response.
-                    try {
-                        scheduleDelayedTask(backoff.next().toMillis(), TimeUnit.MILLISECONDS,
-                                () -> readPublication(path, result, backoff));
-                    } catch (RejectedExecutionException closed) {
-                        result.completeExceptionally(new MetadataStoreException.AlreadyClosedException(closed));
-                    }
+                    retryReadPublication(path, result, backoff);
                 } else {
                     result.completeExceptionally(getException(code, path));
                 }
             }, result), null);
         } catch (RuntimeException e) {
             result.completeExceptionally(new MetadataStoreException(e));
+        }
+    }
+
+    private void retryReadPublication(String path, CompletableFuture<Optional<GetResult>> result, Backoff backoff) {
+        // Keep the original publication pending so subsequent openCursor calls can join the same create.
+        // Only the read is retried, even when the write itself lost its response.
+        try {
+            scheduleDelayedTask(backoff.next().toMillis(), TimeUnit.MILLISECONDS,
+                    () -> readPublication(path, result, backoff));
+        } catch (RejectedExecutionException closed) {
+            result.completeExceptionally(new MetadataStoreException.AlreadyClosedException(closed));
         }
     }
 

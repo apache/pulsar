@@ -32,8 +32,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.metadata.TestZKServer;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -43,6 +45,7 @@ import org.apache.zookeeper.AsyncCallback.DataCallback;
 import org.apache.zookeeper.AsyncCallback.MultiCallback;
 import org.apache.zookeeper.AsyncCallback.StatCallback;
 import org.apache.zookeeper.AsyncCallback.StringCallback;
+import org.apache.zookeeper.AsyncCallback.VoidCallback;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.KeeperException.Code;
 import org.apache.zookeeper.MockZooKeeper;
@@ -194,6 +197,69 @@ public class ZKMetadataStoreTest {
             var confirmed = publication.writeTo(second, path, -1).join();
             assertThat(confirmed).isEqualTo(second.get(path).join().orElseThrow().getStat());
             assertThat(confirmed.isCreatedBySelf()).isFalse();
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void confirmPublicationAfterSyncMakesTheReadBackFresh() throws Exception {
+        try (MockZooKeeper server = MockZooKeeper.newInstance()) {
+            ZooKeeper client = mock(ZooKeeper.class, delegatesTo(server));
+            try (ZKMetadataStore store = new ZKMetadataStore(client, false)) {
+                String path = "/publication";
+                Value initial = new Value("initial");
+                initial.writeTo(store, path, -1).join();
+                GetResult stale = store.get(path).join().orElseThrow();
+                org.apache.zookeeper.data.Stat staleZkStat = new org.apache.zookeeper.data.Stat();
+                staleZkStat.setVersion((int) stale.getStat().getVersion());
+                staleZkStat.setCtime(stale.getStat().getCreationTimestamp());
+                staleZkStat.setMtime(stale.getStat().getModificationTimestamp());
+                staleZkStat.setEphemeralOwner(0L);
+
+                AtomicBoolean synced = new AtomicBoolean();
+                doAnswer(invocation -> {
+                    synced.set(true);
+                    server.sync(invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2));
+                    return null;
+                }).when(client).sync(eq(path), any(VoidCallback.class), any());
+                doAnswer(invocation -> {
+                    DataCallback callback = invocation.getArgument(2);
+                    if (!synced.get()) {
+                        callback.processResult(Code.OK.intValue(), path, invocation.getArgument(3),
+                                stale.getValue(), staleZkStat);
+                    } else {
+                        server.getData(path, false, callback, invocation.getArgument(3));
+                    }
+                    return null;
+                }).when(client).getData(eq(path), eq(false), any(DataCallback.class), any());
+
+                Value update = new Value("updated");
+                loseNextMultiResponse(client, server);
+                assertThat(update.writeTo(store, path, 0).join().getVersion()).isOne();
+                assertThat(synced).as("the read-back must sync the cursor node first").isTrue();
+                assertThat(server.getData(path, false, null)).containsExactly(update.encode());
+            }
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void failedSyncLeavesTheCommittedPublicationUnconfirmed() throws Exception {
+        try (MockZooKeeper server = MockZooKeeper.newInstance()) {
+            ZooKeeper client = mock(ZooKeeper.class, delegatesTo(server));
+            try (ZKMetadataStore store = new ZKMetadataStore(client, false)) {
+                String path = "/publication";
+                new Value("initial").writeTo(store, path, -1).join();
+                doAnswer(invocation -> {
+                    VoidCallback callback = invocation.getArgument(1);
+                    callback.processResult(Code.NOAUTH.intValue(), path, invocation.getArgument(2));
+                    return null;
+                }).when(client).sync(eq(path), any(VoidCallback.class), any());
+
+                Value update = new Value("updated");
+                loseNextMultiResponse(client, server);
+                assertThatThrownBy(() -> update.writeTo(store, path, 0).join())
+                        .hasRootCauseInstanceOf(KeeperException.NoAuthException.class);
+                assertThat(server.getData(path, false, null)).containsExactly(update.encode());
+            }
         }
     }
 
