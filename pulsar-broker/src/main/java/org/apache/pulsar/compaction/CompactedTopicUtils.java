@@ -77,8 +77,11 @@ public class CompactedTopicUtils {
         }
 
         // Fall back to the compacted ledger only if retention removed unread entries.
-        final Position originalLedgerLimit = originalLedgerReadPosition != null
-                && isRetained(cursor, originalLedgerReadPosition) ? originalLedgerReadPosition : null;
+        Position reached = originalLedgerReadPosition;
+        if (reached != null && readPosition.compareTo(reached) > 0) {
+            reached = readPosition;
+        }
+        final Position originalLedgerLimit = reached != null && isRetained(cursor, reached) ? reached : null;
         if (originalLedgerLimit != null && readPosition.compareTo(originalLedgerLimit) >= 0) {
             return readOriginalLedger(cursor, maxEntries, bytesToRead, maxReadPosition, wait);
         }
