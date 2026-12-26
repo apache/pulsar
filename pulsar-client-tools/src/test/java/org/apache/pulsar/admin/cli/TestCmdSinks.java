@@ -455,6 +455,28 @@ public class TestCmdSinks {
 
 
     @Test
+    public void testSinkInputSpecsAcceptsRegexPattern() throws Exception {
+        assertSinkInputSpecsRegexPattern("regexPattern");
+    }
+
+    @Test
+    public void testSinkInputSpecsAcceptsIsRegexPatternAlias() throws Exception {
+        assertSinkInputSpecsRegexPattern("isRegexPattern");
+    }
+
+    private void assertSinkInputSpecsRegexPattern(String property) throws Exception {
+        createSink.tenant = TENANT;
+        createSink.namespace = NAMESPACE;
+        createSink.name = NAME;
+        createSink.className = CLASS_NAME;
+        createSink.inputs = INPUTS;
+        createSink.archive = jarFilePath;
+        createSink.inputSpecs = "{\"test-src1\":{\"" + property + "\":true}}";
+        createSink.processArguments();
+        Assert.assertTrue(createSink.sinkConfig.getInputSpecs().get("test-src1").isRegexPattern());
+    }
+
+    @Test
     public void testCmdSinkConfigFileCorrect() throws Exception {
         SinkConfig sinkConfig = getSinkConfig();
         testCmdSinkConfigFile(sinkConfig, sinkConfig);
