@@ -122,11 +122,20 @@ public class ActiveManagedCursorContainerNavigableSetImpl implements ActiveManag
 
     @Override
     public Pair<Position, Position> cursorUpdated(ManagedCursor cursor, Position newPosition) {
-        requireNonNull(cursor);
+        return updatePosition(cursor, newPosition, null);
+    }
 
+    @Override
+    public Pair<Position, Position> refreshReadPosition(ManagedCursorImpl cursor) {
+        return updatePosition(cursor, null, cursor);
+    }
+
+    private Pair<Position, Position> updatePosition(ManagedCursor cursor, Position newPosition,
+                                                     ManagedCursorImpl readCursor) {
+        String name = requireNonNull(cursor).getName();
         long stamp = rwLock.writeLock();
         try {
-            Item item = cursors.get(cursor.getName());
+            Item item = cursors.get(name);
             if (item == null || item.cursor != cursor) {
                 return null;
             }
@@ -136,10 +145,10 @@ public class ActiveManagedCursorContainerNavigableSetImpl implements ActiveManag
             if (item.position != null) {
                 sortedByPosition.remove(item);
             }
-            item.position = newPosition;
+            item.position = readCursor != null ? readCursor.readPosition : newPosition;
             // if the new position is not null, we add it back to the sorted set
             // to maintain the order of cursors by position
-            if (newPosition != null) {
+            if (item.position != null) {
                 sortedByPosition.add(item);
             }
             Position newSlowestConsumer = internalSlowestReaderPosition();
@@ -235,7 +244,7 @@ public class ActiveManagedCursorContainerNavigableSetImpl implements ActiveManag
         long stamp = rwLock.readLock();
         try {
             Item item = cursors.get(cursor.getName());
-            if (item == null || item.position == null) {
+            if (item == null || item.cursor != cursor || item.position == null) {
                 return 0;
             } else {
                 int count = 0;
