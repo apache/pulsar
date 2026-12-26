@@ -22,6 +22,8 @@ import static org.apache.pulsar.broker.BrokerTestUtil.createMockConsumer;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -29,6 +31,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
@@ -395,6 +398,160 @@ public class PendingAcksMapTest {
         verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, false);
         verify(removeHandler).handleRemoving(consumer, 1L, 2L, 124, false);
         verify(removeHandler, never()).handleRemoving(consumer, 2L, 1L, 125, false);
+    }
+
+    @Test
+    public void removeAllUpTo_NotifiesOnceWhenTheCallbackRemovesTheCurrentEntry() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksRemoveHandler removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 2L, 1, 124);
+
+        pendingAcksMap.removeAllUpTo(1L, 2L, (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+            if (entryId == 1L) {
+                assertTrue(pendingAcksMap.remove(ledgerId, entryId));
+            }
+        });
+
+        assertEquals(pendingAcksMap.size(), 0L);
+        var order = inOrder(removeHandler);
+        order.verify(removeHandler).startBatch();
+        order.verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, false);
+        order.verify(removeHandler).handleRemoving(consumer, 1L, 2L, 124, false);
+        order.verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
+    }
+
+    @Test
+    public void removeAllUpTo_DoesNotNotifyForAnEntryRetainedAfterCallbackFailure() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksRemoveHandler removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+
+        assertThrows(IllegalStateException.class, () -> pendingAcksMap.removeAllUpTo(1L, 1L,
+                (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+                    throw new IllegalStateException("failing callback");
+                }));
+
+        assertEquals(pendingAcksMap.size(), 1L);
+        assertTrue(pendingAcksMap.contains(1L, 1L));
+        verify(removeHandler).startBatch();
+        verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
+    }
+
+    @Test
+    public void removeAllUpTo_RetainsTheCurrentEntryWhenTheHandlerThrows() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksRemoveHandler removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        doThrow(new IllegalStateException("failing handler")).when(removeHandler)
+                .handleRemoving(consumer, 1L, 1L, 123, false);
+
+        assertThrows(IllegalStateException.class, () -> pendingAcksMap.removeAllUpTo(1L, 1L, null));
+
+        assertEquals(pendingAcksMap.size(), 1L);
+        assertTrue(pendingAcksMap.contains(1L, 1L));
+        verify(removeHandler).endBatch();
+    }
+
+    @Test
+    public void removeAllUpTo_DoesNotNotifyTwiceWhenTheCallbackClearsTheMap() {
+        verifyNestedDrain(false);
+    }
+
+    @Test
+    public void removeAllUpTo_DoesNotNotifyTwiceWhenTheCallbackClosesTheMap() {
+        verifyNestedDrain(true);
+    }
+
+    private void verifyNestedDrain(boolean close) {
+        Consumer owner = createMockConsumer("consumer1");
+        var handler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(owner, () -> null, () -> handler);
+        assertTrue(map.addPendingAckIfAllowed(1L, 1L, 1, 123));
+        assertTrue(map.addPendingAckIfAllowed(2L, 2L, 1, 124));
+        List<Long> drained = new ArrayList<>();
+        map.removeAllUpTo(2L, 2L, (ledger, entry, count, hash) -> {
+            PendingAcksMap.PendingAcksConsumer record = (l, e, n, h) -> drained.add(e);
+            if (close) {
+                map.forEachAndClose(record);
+            } else {
+                map.forEachAndClear(record);
+            }
+        });
+
+        assertEquals(drained, List.of(1L, 2L));
+        verify(handler).handleRemoving(owner, 1L, 1L, 123, close);
+        verify(handler).handleRemoving(owner, 2L, 2L, 124, close);
+        assertFalse(map.contains(1L, 1L));
+        assertFalse(map.contains(2L, 2L));
+        assertEquals(map.size(), 0L);
+    }
+
+    @Test
+    public void removeAllUpTo_ReportsOnlyLiveEntriesAfterTheCallbackClearsAndRefillsTheLedger() {
+        Consumer owner = createMockConsumer("consumer1");
+        var handler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(owner, () -> null, () -> handler);
+        assertTrue(map.addPendingAckIfAllowed(1L, 1L, 1, 123));
+        List<Long> visited = new ArrayList<>();
+        map.removeAllUpTo(1L, 2L, (ledger, entry, count, hash) -> {
+            visited.add(entry);
+            if (entry == 1L) {
+                map.forEachAndClear((l, e, n, h) -> assertEquals(e, 1L));
+                assertTrue(map.addPendingAckIfAllowed(1L, 2L, 1, 124));
+                assertTrue(map.addPendingAckIfAllowed(1L, 3L, 1, 125));
+            }
+        });
+
+        assertEquals(visited, List.of(1L, 2L));
+        verify(handler).handleRemoving(owner, 1L, 1L, 123, false);
+        verify(handler).handleRemoving(owner, 1L, 2L, 124, false);
+        verify(handler, never()).handleRemoving(owner, 1L, 3L, 125, false);
+        assertEquals(map.size(), 1L);
+        assertTrue(map.contains(1L, 3L));
+    }
+
+    @Test
+    public void removeAllUpTo_PreservesTheNextLedgerRefilledAfterANestedClear() {
+        Consumer owner = createMockConsumer("consumer1");
+        var handler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(owner, () -> null, () -> handler);
+        assertTrue(map.addPendingAckIfAllowed(1L, 1L, 1, 123));
+        assertTrue(map.addPendingAckIfAllowed(2L, 1L, 1, 124));
+
+        map.removeAllUpTo(2L, 1L, (ledger, entry, count, hash) -> {
+            assertEquals(ledger, 1L);
+            map.forEachAndClear((l, e, n, h) -> assertEquals(e, 1L));
+            assertTrue(map.addPendingAckIfAllowed(2L, 2L, 1, 125));
+        });
+
+        verify(handler).handleRemoving(owner, 1L, 1L, 123, false);
+        verify(handler).handleRemoving(owner, 2L, 1L, 124, false);
+        verify(handler, never()).handleRemoving(owner, 2L, 2L, 125, false);
+        assertEquals(map.size(), 1L);
+        assertTrue(map.contains(2L, 2L));
+    }
+
+    @Test
+    public void removeAllUpTo_NotifiesWithTheHashOfTheEntryReplacedByTheCallback() {
+        Consumer owner = createMockConsumer("consumer1");
+        var handler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(owner, () -> null, () -> handler);
+        assertTrue(map.addPendingAckIfAllowed(1L, 1L, 1, 123));
+
+        map.removeAllUpTo(1L, 1L, (ledger, entry, count, hash) -> {
+            assertEquals(hash, 123);
+            assertTrue(map.addPendingAckIfAllowed(ledger, entry, count, 124));
+        });
+
+        verify(handler).handleRemoving(owner, 1L, 1L, 124, false);
+        verify(handler, never()).handleRemoving(owner, 1L, 1L, 123, false);
+        assertEquals(map.size(), 0L);
     }
 
     @Test

@@ -349,6 +349,29 @@ public class PendingAcksLedgerMapTest {
     }
 
     @Test
+    public void clearDropsTheSpareBlockAndStopsAnActiveTraversal() {
+        PendingAcksLedgerMap map = new PendingAcksLedgerMap();
+        int blockSize = PendingAcksLedgerMap.BLOCK_CAPACITY;
+        for (int i = 0; i < 3 * blockSize; i++) {
+            map.put(i, value(i));
+        }
+        // Empty one block so the two remaining blocks have a full-capacity spare.
+        for (int i = 0; i < blockSize; i++) {
+            map.removeFirst();
+        }
+
+        List<Long> visited = new ArrayList<>();
+        map.forEach((entry, packed) -> {
+            visited.add(entry);
+            map.clear();
+        });
+
+        assertThat(visited).containsExactly((long) blockSize);
+        assertThat(map.isEmpty()).isTrue();
+        map.checkInvariants();
+    }
+
+    @Test
     public void reusesTheLastEmptiedBlockForAWindowThatMoves() {
         // a consumer's window of pending acks moving through a ledger: acks remove the oldest entries and dispatches
         // append new ones
