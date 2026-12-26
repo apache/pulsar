@@ -124,6 +124,7 @@ public class FunctionConfigUtils {
             functionConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serdeClassName)
+                        .clearSchemaType()
                         .setIsRegexPattern(false);
             });
         }
@@ -133,6 +134,7 @@ public class FunctionConfigUtils {
                     ConsumerConfig consumerConfig = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
                     ConsumerSpec cs = sourceSpec.putInputSpecs(topicName)
                             .setSchemaType(consumerConfig.getSchemaType())
+                            .clearSerdeClassName()
                             .setIsRegexPattern(false);
                     if (consumerConfig.getSchemaProperties() != null) {
                         consumerConfig.getSchemaProperties().forEach(cs::putSchemaProperties);
@@ -148,12 +150,18 @@ public class FunctionConfigUtils {
         }
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, consumerConf) -> {
-                ConsumerSpec bldr = sourceSpec.putInputSpecs(topicName)
-                        .setIsRegexPattern(consumerConf.isRegexPattern());
-                if (isNotBlank(consumerConf.getSchemaType())) {
-                    bldr.setSchemaType(consumerConf.getSchemaType());
-                } else if (isNotBlank(consumerConf.getSerdeClassName())) {
-                    bldr.setSerdeClassName(consumerConf.getSerdeClassName());
+                boolean hasCustomEncoding = (functionConfig.getCustomSerdeInputs() != null
+                        && functionConfig.getCustomSerdeInputs().containsKey(topicName))
+                        || (functionConfig.getCustomSchemaInputs() != null
+                        && functionConfig.getCustomSchemaInputs().containsKey(topicName));
+                ConsumerSpec bldr = sourceSpec.putInputSpecs(topicName);
+                if (!hasCustomEncoding) {
+                    bldr.setIsRegexPattern(consumerConf.isRegexPattern());
+                    if (isNotBlank(consumerConf.getSchemaType())) {
+                        bldr.setSchemaType(consumerConf.getSchemaType());
+                    } else if (isNotBlank(consumerConf.getSerdeClassName())) {
+                        bldr.setSerdeClassName(consumerConf.getSerdeClassName());
+                    }
                 }
                 if (consumerConf.getReceiverQueueSize() != null) {
                     bldr.setReceiverQueueSize().setValue(consumerConf.getReceiverQueueSize());

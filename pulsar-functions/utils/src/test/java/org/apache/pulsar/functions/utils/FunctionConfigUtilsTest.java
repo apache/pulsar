@@ -56,6 +56,7 @@ import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
 import org.apache.pulsar.functions.api.WindowFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
+import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.CryptoSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
@@ -426,6 +427,67 @@ public class FunctionConfigUtilsTest {
         newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
 
         FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+    }
+
+    @Test
+    public void testConvertCustomSerdeTakesPrecedenceOverInputSpecSchema() {
+        FunctionConfig config = createFunctionConfig();
+        config.setInputSpecs(new HashMap<>(Map.of("test-input",
+                ConsumerConfig.builder().schemaType("STRING").receiverQueueSize(20).build())));
+        config.setCustomSerdeInputs(Map.of("test-input", "test-serde"));
+
+        FunctionDetails details = FunctionConfigUtils.convert(config);
+        ConsumerSpec spec = details.getSource().getInputSpecs("test-input");
+        assertThat(spec.getSerdeClassName()).isEqualTo("test-serde");
+        assertThat(spec.getSchemaType()).isEmpty();
+        assertThat(spec.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(spec.isIsRegexPattern()).isFalse();
+
+        FunctionConfig converted = FunctionConfigUtils.convertFromDetails(details);
+        FunctionConfig update = new FunctionConfig();
+        update.setTenant(config.getTenant());
+        update.setNamespace(config.getNamespace());
+        update.setName(config.getName());
+        update.setParallelism(2);
+        FunctionConfig merged = FunctionConfigUtils.validateUpdate(converted, update);
+        assertThat(merged.getInputSpecs().get("test-input").getSerdeClassName()).isEqualTo("test-serde");
+        assertThat(merged.getInputSpecs().get("test-input").getSchemaType()).isNull();
+
+        FunctionConfig repeated = FunctionConfigUtils.validateUpdate(converted, config);
+        assertThat(repeated.getInputSpecs().get("test-input").getSerdeClassName()).isEqualTo("test-serde");
+        assertThat(repeated.getInputSpecs().get("test-input").getSchemaType()).isNull();
+    }
+
+    @Test
+    public void testConvertCustomSchemaTakesPrecedenceOverInputSpec() {
+        FunctionConfig config = createFunctionConfig();
+        config.setInputSpecs(new HashMap<>(Map.of("test-input",
+                ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(20).build())));
+        config.setCustomSchemaInputs(Map.of("test-input", "{\"schemaType\":\"AVRO\"}"));
+
+        FunctionDetails details = FunctionConfigUtils.convert(config);
+        ConsumerSpec spec = details.getSource().getInputSpecs("test-input");
+        assertThat(spec.getSchemaType()).isEqualTo("AVRO");
+        assertThat(spec.getSerdeClassName()).isEmpty();
+        assertThat(spec.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(spec.isIsRegexPattern()).isFalse();
+
+        FunctionConfig converted = FunctionConfigUtils.convertFromDetails(details);
+        FunctionConfig merged = FunctionConfigUtils.validateUpdate(converted, config);
+        assertThat(merged.getInputSpecs().get("test-input").getSchemaType()).isEqualTo("AVRO");
+        assertThat(merged.getInputSpecs().get("test-input").getSerdeClassName()).isNull();
+    }
+
+    @Test
+    public void testConvertCustomEncodingMapsClearOtherEncoding() {
+        FunctionConfig config = createFunctionConfig();
+        config.setInputSpecs(new HashMap<>());
+        config.setCustomSerdeInputs(Map.of("test-input", "test-serde"));
+        config.setCustomSchemaInputs(Map.of("test-input", "{\"schemaType\":\"AVRO\"}"));
+
+        ConsumerSpec spec = FunctionConfigUtils.convert(config).getSource().getInputSpecs("test-input");
+        assertThat(spec.getSchemaType()).isEqualTo("AVRO");
+        assertThat(spec.getSerdeClassName()).isEmpty();
     }
 
     @Test

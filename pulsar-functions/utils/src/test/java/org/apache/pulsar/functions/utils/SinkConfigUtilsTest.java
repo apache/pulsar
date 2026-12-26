@@ -409,6 +409,71 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testConvertTopicToSerdeTakesPrecedenceOverInputSpecSchema() throws IOException {
+        SinkConfig sinkConfig = createSinkConfig();
+        sinkConfig.setInputSpecs(new HashMap<>(Map.of("test-input",
+                ConsumerConfig.builder().schemaType("STRING").receiverQueueSize(20).build())));
+        sinkConfig.setTopicToSerdeClassName(Map.of("test-input", "test-serde"));
+
+        FunctionDetails details = SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+        ConsumerSpec spec = details.getSource().getInputSpecs("test-input");
+        assertThat(spec.getSerdeClassName()).isEqualTo("test-serde");
+        assertThat(spec.getSchemaType()).isEmpty();
+        assertThat(spec.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(spec.isIsRegexPattern()).isFalse();
+
+        SinkConfig converted = SinkConfigUtils.convertFromDetails(details);
+        SinkConfig update = new SinkConfig();
+        update.setTenant(sinkConfig.getTenant());
+        update.setNamespace(sinkConfig.getNamespace());
+        update.setName(sinkConfig.getName());
+        update.setParallelism(2);
+        SinkConfig merged = SinkConfigUtils.validateUpdate(converted, update);
+        assertThat(merged.getInputSpecs().get("test-input").getSerdeClassName()).isEqualTo("test-serde");
+        assertThat(merged.getInputSpecs().get("test-input").getSchemaType()).isNull();
+
+        SinkConfig repeated = SinkConfigUtils.validateUpdate(converted, sinkConfig);
+        assertThat(repeated.getInputSpecs().get("test-input").getSerdeClassName()).isEqualTo("test-serde");
+        assertThat(repeated.getInputSpecs().get("test-input").getSchemaType()).isNull();
+    }
+
+    @Test
+    public void testConvertTopicToSchemaTakesPrecedenceOverInputSpec() throws IOException {
+        SinkConfig sinkConfig = createSinkConfig();
+        sinkConfig.setInputSpecs(new HashMap<>(Map.of("test-input",
+                ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(20).build())));
+        sinkConfig.setTopicToSchemaType(Map.of("test-input", "AVRO"));
+
+        FunctionDetails details = SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+        ConsumerSpec spec = details.getSource().getInputSpecs("test-input");
+        assertThat(spec.getSchemaType()).isEqualTo("AVRO");
+        assertThat(spec.getSerdeClassName()).isEmpty();
+        assertThat(spec.getReceiverQueueSize().getValue()).isEqualTo(20);
+        assertThat(spec.isIsRegexPattern()).isFalse();
+
+        SinkConfig converted = SinkConfigUtils.convertFromDetails(details);
+        SinkConfig merged = SinkConfigUtils.validateUpdate(converted, sinkConfig);
+        assertThat(merged.getInputSpecs().get("test-input").getSchemaType()).isEqualTo("AVRO");
+        assertThat(merged.getInputSpecs().get("test-input").getSerdeClassName()).isNull();
+    }
+
+    @Test
+    public void testConvertTopicEncodingMapsClearOtherEncoding() throws IOException {
+        SinkConfig sinkConfig = createSinkConfig();
+        sinkConfig.setInputSpecs(new HashMap<>());
+        sinkConfig.setTopicToSerdeClassName(Map.of("test-input", "test-serde"));
+        sinkConfig.setTopicToSchemaType(Map.of("test-input", "AVRO"));
+
+        ConsumerSpec spec = SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null))
+                .getSource().getInputSpecs("test-input");
+        assertThat(spec.getSchemaType()).isEqualTo("AVRO");
+        assertThat(spec.getSerdeClassName()).isEmpty();
+    }
+
+    @Test
     public void testMergeDifferentInputSpec() {
         SinkConfig sinkConfig = createSinkConfig();
         sinkConfig.getInputSpecs().put("test-input", ConsumerConfig.builder().isRegexPattern(true)
