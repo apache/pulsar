@@ -52,6 +52,7 @@ import org.apache.pulsar.client.api.RegexSubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.common.naming.TopicName;
 
 @Data
 @NoArgsConstructor
@@ -430,10 +431,21 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
     private List<TopicConsumerConfigurationData> topicConfigurations = new ArrayList<>();
 
     public TopicConsumerConfigurationData getMatchingTopicConfiguration(String topicName) {
+        String partitionedTopicName = getPartitionedTopicName(topicName);
         return topicConfigurations.stream()
-                .filter(topicConf -> topicConf.getTopicNameMatcher().matches(topicName))
+                .filter(topicConf -> topicConf.getTopicNameMatcher().matches(topicName)
+                        || (!partitionedTopicName.equals(topicName)
+                                && topicConf.getTopicNameMatcher().matches(partitionedTopicName)))
                 .findFirst()
                 .orElseGet(() -> TopicConsumerConfigurationData.ofTopicName(topicName, this));
+    }
+
+    private static String getPartitionedTopicName(String topicName) {
+        try {
+            return TopicName.get(topicName).getPartitionedTopicName();
+        } catch (IllegalArgumentException e) {
+            return topicName;
+        }
     }
 
     public void setTopicConfigurations(List<TopicConsumerConfigurationData> topicConfigurations) {

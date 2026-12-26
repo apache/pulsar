@@ -82,7 +82,18 @@ public class TopicConsumerConfigurationData implements Serializable {
 
             @Override
             public boolean matches(String topicName) {
-                return this.topicName.equals(topicName);
+                if (topicName == null) {
+                    return false;
+                }
+                if (this.topicName.equals(topicName)) {
+                    return true;
+                }
+                try {
+                    return org.apache.pulsar.common.naming.TopicName.get(this.topicName)
+                            .equals(org.apache.pulsar.common.naming.TopicName.get(topicName));
+                } catch (IllegalArgumentException e) {
+                    return false;
+                }
             }
         }
     }
