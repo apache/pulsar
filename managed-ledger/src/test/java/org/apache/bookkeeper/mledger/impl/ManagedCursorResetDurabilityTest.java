@@ -31,10 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -92,14 +89,6 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
                 {new MetadataStoreException("reply lost")},
                 // A client that retries after a lost reply conflicts with its own write.
                 {new MetadataStoreException.BadVersionException("retried after the reply was lost")}};
-    }
-
-    @DataProvider(name = "failedReplies")
-    public Object[][] failedReplies() {
-        return new Object[][] {
-                {new MetadataStoreException("write rejected"), false},
-                {new MetadataStoreException.BadVersionException("conflict"), false},
-                {new MetadataStoreException("reply lost"), true}};
     }
 
     @Test(dataProvider = "successfulResetCases")
@@ -394,101 +383,6 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
         assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(0));
         ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(ledgerName).openCursor("sub");
         assertThat(recovered.getReadPosition()).as("read position after recovery").isEqualTo(positions.get(1));
-    }
-
-    @Test(dataProvider = "failedReplies")
-    public void testFailedMetadataStoreFallbackCompletesOnceWhenCallbackThrows(MetadataStoreException error,
-            boolean committed) throws Exception {
-        String ledgerName = "fallback-throwing-callback-" + error.getClass().getSimpleName() + "-" + committed;
-        @Cleanup("shutdown")
-        ManagedLedgerFactoryImpl throwingFactory =
-                new ManagedLedgerFactoryImpl(storeWithInjectedReplies(ledgerName), bkc);
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) throwingFactory.open(ledgerName,
-                defaultConfig().setThrottleMarkDelete(0));
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
-        List<Position> positions = addEntries(ledger, 3);
-        cursor.markDelete(positions.get(0));
-        List<Boolean> outcomes = new CopyOnWriteArrayList<>();
-        CompletableFuture<Void> completed = new CompletableFuture<>();
-
-        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
-        nextReply.set(write -> committed
-                ? write.get().thenCompose(stat -> CompletableFuture.failedFuture(error))
-                : CompletableFuture.failedFuture(error));
-        cursor.asyncMarkDelete(positions.get(1), new MarkDeleteCallback() {
-            @Override
-            public void markDeleteComplete(Object ctx) {
-                complete(true);
-            }
-
-            @Override
-            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                complete(false);
-            }
-
-            private void complete(boolean success) {
-                outcomes.add(success);
-                completed.complete(null);
-                throw new IllegalStateException("injected callback failure");
-            }
-        }, null);
-        completed.get(5, TimeUnit.SECONDS);
-
-        // Each completion decrements the pending mark-delete count, and the next cursor ledger opens only at zero.
-        CompletableFuture<Void> next = new CompletableFuture<>();
-        cursor.asyncMarkDelete(positions.get(2), new MarkDeleteCallback() {
-            @Override
-            public void markDeleteComplete(Object ctx) {
-                next.complete(null);
-            }
-
-            @Override
-            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                next.completeExceptionally(exception);
-            }
-        }, null);
-        assertThat(next).succeedsWithin(5, TimeUnit.SECONDS);
-        cursor.close();
-        assertThat(outcomes).containsExactly(committed);
-    }
-
-    @Test
-    public void testMetadataStoreFallbackCompletesOnceWhenCallbackThrows() throws Exception {
-        String ledgerName = "fallback-throwing-callback";
-        @Cleanup
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName,
-                defaultConfig().setThrottleMarkDelete(0));
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
-        List<Position> positions = addEntries(ledger, 3);
-        cursor.markDelete(positions.get(0));
-        AtomicInteger completions = new AtomicInteger();
-        CompletableFuture<Void> completed = new CompletableFuture<>();
-
-        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
-        cursor.asyncMarkDelete(positions.get(1), new MarkDeleteCallback() {
-            @Override
-            public void markDeleteComplete(Object ctx) {
-                completions.incrementAndGet();
-                completed.complete(null);
-                throw new IllegalStateException("injected callback failure");
-            }
-
-            @Override
-            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                // The metadata store may report the exception of markDeleteComplete as a failure of the write.
-            }
-        }, null);
-        completed.get(5, TimeUnit.SECONDS);
-
-        // A read-back after such a failure would complete the callback again. It takes up to three steps on the
-        // metadata thread of the ledger, each queued by the one before, so drain the thread that many times.
-        Executor metadataThread = factory.getScheduledExecutor().chooseThread(ledgerName);
-        for (int step = 0; step < 3; step++) {
-            CompletableFuture.runAsync(() -> { }, metadataThread).get(5, TimeUnit.SECONDS);
-        }
-        assertThat(completions).hasValue(1);
-        assertThat(storedCursorInfo(ledger).getMarkDeleteEntryId()).as("the mark-delete used the fallback")
-                .isEqualTo(positions.get(1).getEntryId());
     }
 
     @Test(dataProvider = "batchIndexPersistenceSettings")

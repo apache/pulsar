@@ -154,13 +154,13 @@ public class ManagedCursorDeleteWhileReadsInFlightTest extends MockedBookKeeperT
         ClearBacklogResult clearBacklog = new ClearBacklogResult();
         queueClearBacklogsBehindInFlightRead("failed-delete-cursor-with-queued-clear-backlog", clearBacklog);
 
-        // Fail the removal of the cursor metadata, which leaves the cursor in DeletingFailed
+        // Fail the removal of the cursor metadata, which puts the cursor back into service
         metadataStore.failConditional(new MetadataStoreException("injected cursor removal failure"),
                 (operation, path) -> operation == FaultInjectionMetadataStore.OperationType.DELETE
                         && path.endsWith("/c1"));
         assertThatThrownBy(() -> ledger.deleteCursor(cursor.getName()))
                 .isInstanceOf(ManagedLedgerException.MetaStoreException.class);
-        assertThat(cursor.getState()).isEqualTo("DeletingFailed");
+        assertThat(cursor.isClosed()).isFalse();
 
         releaseInFlightRead();
 

@@ -159,7 +159,7 @@ public class ManagedCursorContainerImpl implements ManagedCursorContainer, Activ
         long stamp = rwLock.writeLock();
         try {
             Item item = cursors.get(cursor.getName());
-            if (item == null || item.idx == -1) {
+            if (item == null || item.cursor != cursor || item.idx == -1) {
                 return null;
             }
 
