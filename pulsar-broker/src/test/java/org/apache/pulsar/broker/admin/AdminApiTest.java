@@ -4192,6 +4192,18 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
                     .retentionPolicy(RetentionPolicy.producer_request_hold).build());
         });
 
+        // A large retention time must not overflow when converted from minutes to seconds.
+        admin.namespaces().setBacklogQuota(namespace, BacklogQuota.builder().limitTime(9 * 60)
+                .retentionPolicy(RetentionPolicy.producer_request_hold).build());
+        RetentionPolicies largeRetention = new RetentionPolicies(52_560_000, -1);
+        admin.namespaces().setRetention(namespace, largeRetention);
+        assertEquals(admin.namespaces().getRetention(namespace), largeRetention);
+
+        BacklogQuota largeRetentionQuota = BacklogQuota.builder().limitTime(10 * 60)
+                .retentionPolicy(RetentionPolicy.producer_request_hold).build();
+        admin.namespaces().setBacklogQuota(namespace, largeRetentionQuota);
+        assertEquals(admin.namespaces().getBacklogQuotaMap(namespace)
+                .get(BacklogQuota.BacklogQuotaType.destination_storage), largeRetentionQuota);
     }
 
     @Test
