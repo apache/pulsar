@@ -38,6 +38,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.http.AsyncHttpRequestExecutor;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.packages.management.core.common.PackageMetadata;
 import org.apache.pulsar.packages.management.core.common.PackageName;
 import org.asynchttpclient.AsyncCompletionHandlerBase;
@@ -98,8 +99,8 @@ public class PackagesImpl extends ComponentResource implements Packages {
                 .post(packages.path(PackageName.get(packageName).toRestPath()).getUri().toASCIIString())
                 .addBodyPart(new FilePart("file", new File(path), MediaType.APPLICATION_OCTET_STREAM))
                 .addBodyPart(new StringPart("metadata", new Gson().toJson(metadata), MediaType.APPLICATION_JSON));
-            asyncHttpRequestExecutor.executeRequest(addAuthHeaders(packages, builder).build())
-                .toCompletableFuture()
+            addAuthHeaders(packages, builder)
+                .thenCompose(request -> asyncHttpRequestExecutor.executeRequest(request.build()))
                 .thenAccept(response -> {
                     if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
                         future.completeExceptionally(
@@ -112,11 +113,11 @@ public class PackagesImpl extends ComponentResource implements Packages {
                     }
                 })
                 .exceptionally(throwable -> {
-                    future.completeExceptionally(getApiException(throwable));
+                    future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
                     return null;
                 });
-        } catch (PulsarAdminException e) {
-            future.completeExceptionally(e);
+        } catch (Exception e) {
+            future.completeExceptionally(getApiException(e));
         }
         return future;    }
 
@@ -130,58 +131,65 @@ public class PackagesImpl extends ComponentResource implements Packages {
         WebTarget webTarget = packages.path(PackageName.get(packageName).toRestPath());
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            // build the request before opening the file: adding the auth headers can fail
-            Request request = addAuthHeaders(webTarget, get(webTarget.getUri().toASCIIString())).build();
-            Path destinyPath = Paths.get(path);
-            if (destinyPath.getParent() != null) {
-                Files.createDirectories(destinyPath.getParent());
-            }
+            // add the auth headers before opening the file: adding them can fail
+            addAuthHeaders(webTarget, get(webTarget.getUri().toASCIIString()))
+                    .thenCompose(builder -> {
+                        Request request = builder.build();
+                        FileChannel os;
+                        try {
+                            Path destinyPath = Paths.get(path);
+                            if (destinyPath.getParent() != null) {
+                                Files.createDirectories(destinyPath.getParent());
+                            }
+                            os = new FileOutputStream(destinyPath.toFile()).getChannel();
+                        } catch (IOException e) {
+                            return CompletableFuture.failedFuture(e);
+                        }
 
-            FileChannel os = new FileOutputStream(destinyPath.toFile()).getChannel();
+                        CompletableFuture<org.asynchttpclient.Response> responseFuture;
+                        try {
+                            responseFuture = asyncHttpRequestExecutor.executeRequest(request,
+                                    () -> new AsyncCompletionHandlerBase() {
 
-            CompletableFuture<org.asynchttpclient.Response> responseFuture;
-            try {
-                responseFuture = asyncHttpRequestExecutor.executeRequest(request,
-                        () -> new AsyncCompletionHandlerBase() {
-
-                            @Override
-                            public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
-                                os.write(bodyPart.getBodyByteBuffer());
-                                return State.CONTINUE;
+                                        @Override
+                                        public State onBodyPartReceived(HttpResponseBodyPart bodyPart)
+                                                throws Exception {
+                                            os.write(bodyPart.getBodyByteBuffer());
+                                            return State.CONTINUE;
+                                        }
+                                    });
+                        } catch (Exception e) {
+                            // the response future, which closes the file, does not exist: close it here
+                            try {
+                                os.close();
+                            } catch (IOException closeException) {
+                                e.addSuppressed(closeException);
+                            }
+                            return CompletableFuture.failedFuture(e);
+                        }
+                        return responseFuture.whenComplete((response, throwable) -> {
+                            try {
+                                os.close();
+                            } catch (IOException e) {
+                                future.completeExceptionally(getApiException(throwable));
                             }
                         });
-            } catch (Exception e) {
-                // the response future, which closes the file, does not exist: close it here
-                try {
-                    os.close();
-                } catch (IOException closeException) {
-                    e.addSuppressed(closeException);
-                }
-                throw e;
-            }
-            responseFuture
-                .whenComplete((response, throwable) -> {
-                    try {
-                        os.close();
-                    } catch (IOException e) {
-                        future.completeExceptionally(getApiException(throwable));
-                    }
-                })
-                .thenAccept(response -> {
-                    if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
-                        future.completeExceptionally(
-                            getApiException(Response
-                                .status(response.getStatusCode())
-                                .entity(response.getStatusText())
-                                .build()));
-                    } else {
-                        future.complete(null);
-                    }
-                })
-                .exceptionally(throwable -> {
-                    future.completeExceptionally(getApiException(throwable));
-                    return null;
-                });
+                    })
+                    .thenAccept(response -> {
+                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
+                            future.completeExceptionally(
+                                    getApiException(Response
+                                            .status(response.getStatusCode())
+                                            .entity(response.getStatusText())
+                                            .build()));
+                        } else {
+                            future.complete(null);
+                        }
+                    })
+                    .exceptionally(throwable -> {
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
+                        return null;
+                    });
         } catch (Exception e) {
             future.completeExceptionally(getApiException(e));
         }
