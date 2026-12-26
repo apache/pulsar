@@ -87,6 +87,7 @@ public class Segments extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Segment topic created successfully"),
             @ApiResponse(responseCode = "401", description = "This operation requires super-user access"),
             @ApiResponse(responseCode = "403", description = "This operation requires super-user access"),
+            @ApiResponse(responseCode = "404", description = "Namespace does not exist"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void createSegment(
             @Suspended final AsyncResponse asyncResponse,
@@ -106,7 +107,13 @@ public class Segments extends AdminResource {
         TopicName segmentTopic = segmentTopicName(tenant, namespace, encodedTopic, descriptor);
 
         validateSuperUserAccessAsync()
-                .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
+                .thenCompose(__ -> namespaceResources().refreshAndGetPoliciesAsync(segmentTopic.getNamespaceObject()))
+                .thenCompose(policies -> {
+                    if (policies.isEmpty() || policies.get().deleted) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                    }
+                    return validateTopicOwnershipAsync(segmentTopic, authoritative);
+                })
                 // Explicit create — segments don't go through the auto-create policy
                 // (BrokerService.isAllowAutoTopicCreationAsync forbids segment auto-create).
                 .thenCompose(__ -> pulsar().getBrokerService()
