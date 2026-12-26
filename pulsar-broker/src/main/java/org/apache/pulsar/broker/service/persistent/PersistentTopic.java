@@ -1083,7 +1083,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
 
             try {
-                if (!SystemTopicNames.isTopicPoliciesSystemTopic(topic)
+                if (!isSystemTopic()
+                        && !isCompactionSubscription(subscriptionName)
                         && !checkSubscriptionTypesEnable(subType)) {
                     return FutureUtil.failedFuture(
                             new NotAllowedException("Topic[{" + topic + "}] doesn't support "

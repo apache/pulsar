@@ -124,6 +124,7 @@ import org.apache.pulsar.client.impl.RawMessageImpl;
 import org.apache.pulsar.client.impl.ReaderImpl;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
@@ -283,6 +284,37 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             compactor.compact(topic).get(30, TimeUnit.SECONDS);
         } finally {
             admin.namespaces().removeSubscribeRate(namespace);
+        }
+    }
+
+    @Test(timeOut = 60_000)
+    public void testCompactionWithSubscriptionTypesEnabledRestricted() throws Exception {
+        String namespace = "my-tenant/my-ns";
+        String topic = "persistent://" + namespace + "/compaction-with-subscription-types-restricted";
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            for (int i = 0; i < 10; i++) {
+                producer.newMessage().key("key" + (i % 2)).value(("my-message-" + i).getBytes()).send();
+            }
+        }
+        try {
+            admin.namespaces().setSubscriptionTypesEnabled(namespace, Set.of(SubscriptionType.Shared));
+            Awaitility.await().untilAsserted(() -> {
+                PersistentTopic persistentTopic =
+                        (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+                assertFalse(persistentTopic.checkSubscriptionTypesEnable(CommandSubscribe.SubType.Exclusive));
+                assertTrue(persistentTopic.checkSubscriptionTypesEnable(CommandSubscribe.SubType.Shared));
+            });
+            assertThrows(PulsarClientException.NotAllowedException.class, () -> pulsarClient.newConsumer()
+                    .topic(topic).subscriptionName("exclusive-sub").subscriptionType(SubscriptionType.Exclusive)
+                    .subscribe().close());
+            compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        } finally {
+            admin.namespaces().removeSubscriptionTypesEnabled(namespace);
+            Awaitility.await().untilAsserted(() -> {
+                PersistentTopic persistentTopic =
+                        (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+                assertTrue(persistentTopic.checkSubscriptionTypesEnable(CommandSubscribe.SubType.Exclusive));
+            });
         }
     }
 

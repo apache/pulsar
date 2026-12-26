@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.broker.service.HealthChecker.HEALTH_CHECK_TOPIC_SUFFIX;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -114,6 +115,22 @@ public class AdminApiHealthCheckTest extends MockedPulsarServiceBaseTest {
                         .collect(Collectors.toList())
                         .isEmpty())
         );
+    }
+
+    @Test(timeOut = 60_000)
+    public void testHealthCheckWithSubscriptionTypesEnabledRestricted() throws Exception {
+        try {
+            admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared");
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(pulsar.getConfiguration().getSubscriptionTypesEnabled(), Set.of("Shared")));
+            admin.brokers().healthcheck();
+        } finally {
+            admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled",
+                    "Exclusive,Shared,Failover,Key_Shared");
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    pulsar.getConfiguration().getSubscriptionTypesEnabled(),
+                    Set.of("Exclusive", "Shared", "Failover", "Key_Shared")));
+        }
     }
 
     @Test(expectedExceptions = PulsarAdminException.class, expectedExceptionsMessageRegExp =
