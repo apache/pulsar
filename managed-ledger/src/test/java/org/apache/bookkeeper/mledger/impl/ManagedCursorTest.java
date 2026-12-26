@@ -127,6 +127,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
@@ -1939,14 +1940,29 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     void testFailedDeletionKeepsCursorClosedOnFencedLedger() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cursor_failed_deletion_fenced", defaultConfig());
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        metadataStore.failConditional(new MetadataStoreException("error"), (op, path) -> {
+            if (op != FaultInjectionMetadataStore.OperationType.DELETE
+                    || !path.equals("/managed-ledgers/cursor_failed_deletion_fenced/c1")) {
+                return false;
+            }
+            // The delete has already been admitted. A failure must not reopen the cursor after fencing.
+            ledger.setFenced();
+            return true;
+        });
+        expectThrows(MetaStoreException.class, () -> ledger.deleteCursor("c1"));
+        assertThat(cursor.getState()).isEqualTo("DeletingFailed");
+    }
+
+    @Test(timeOut = 20000)
+    void testFencedLedgerRejectsCursorDeletionBeforeSubmission() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cursor_deletion_after_fence", defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        String initialState = cursor.getState();
         ledger.setFenced();
 
-        metadataStore.failConditional(new MetadataStoreException("error"), (op, path) ->
-                path.equals("/managed-ledgers/cursor_failed_deletion_fenced/c1")
-                        && op == FaultInjectionMetadataStore.OperationType.DELETE
-        );
-        expectThrows(ManagedLedgerException.MetaStoreException.class, () -> ledger.deleteCursor("c1"));
-        assertThat(cursor.getState()).isEqualTo("DeletingFailed");
+        expectThrows(ManagedLedgerFencedException.class, () -> ledger.deleteCursor("c1"));
+        assertThat(cursor.getState()).isEqualTo(initialState);
+        assertThat(metadataStore.get("/managed-ledgers/cursor_deletion_after_fence/c1").get()).isPresent();
     }
 
     @Test(timeOut = 20000)
@@ -2681,7 +2697,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @Test(dataProvider = "implicitCheckpoints", timeOut = 20000)
     public void testLateAckUpdatesPropertiesOfHigherImplicitCheckpoint(ImplicitCheckpoint checkpoint) throws Exception {
-        ManagedLedger ledger = factory.open("late-ack-after-clear", defaultConfig().setThrottleMarkDelete(0));
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("late-ack-after-clear",
+                defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         Position first = ledger.addEntry(new byte[] {1});
         Position second = ledger.addEntry(new byte[] {2});
@@ -2693,10 +2710,15 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
         AsyncCallbacks.ClearBacklogCallback clear = mock(AsyncCallbacks.ClearBacklogCallback.class);
         CompletableFuture<Void> gate = checkpoint == ImplicitCheckpoint.IN_PROGRESS ? bkc.addEntryResponseGate() : null;
+        CompletableFuture<Void> lateAck = new CompletableFuture<>();
         try {
-            FutureTask<Void> lateAck;
+            FutureTask<Void> submission;
             synchronized (cursor.pendingMarkDeleteOps) {
-                lateAck = pauseAckBeforePublication(cursor, second);
+                submission = pauseAckBeforePublication(() -> {
+                    FutureUtil.completeAfter(lateAck, ManagedLedgerUtils.markDelete(cursor, second,
+                            Map.of("version", 3L)));
+                    return null;
+                });
                 cursor.asyncClearBacklog(clear, null);
                 if (checkpoint == ImplicitCheckpoint.FLUSHED) {
                     assertThat(cursor.isDirty()).isTrue();
@@ -2710,12 +2732,18 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                             .until(() -> third.equals(cursor.getPersistentMarkDeletedPosition()));
                 }
             }
-            lateAck.get(5, TimeUnit.SECONDS);
+            submission.get(5, TimeUnit.SECONDS);
+            if (gate != null) {
+                // Drain any completion scheduled at admission. The late ACK must wait for the higher write.
+                CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(5, TimeUnit.SECONDS);
+                assertThat(lateAck).isNotDone();
+            }
         } finally {
             if (gate != null) {
                 gate.complete(null);
             }
         }
+        lateAck.get(5, TimeUnit.SECONDS);
         verify(clear, Mockito.timeout(5000)).clearBacklogComplete(null);
         ledger.addEntry(new byte[] {4});
         // Third covers the position of the late ACK, but it still carries the properties from first.
