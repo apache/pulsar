@@ -558,7 +558,19 @@ public class MLPendingAckStore implements PendingAckStore {
             if (readFailure != null && lastConfirmedEntry.compareTo(currentLoadPosition) > 0) {
                 // A read failed before the replay caught up. If it had already caught up, the failure of a
                 // read beyond the last confirmed entry does not matter.
-                if (readFailure instanceof ManagedLedgerException.NonRecoverableLedgerException
+                boolean nonRecoverable = readFailure instanceof ManagedLedgerException.NonRecoverableLedgerException;
+                // BookKeeper read failures without a specific managed ledger exception have no cause.
+                // Throttling has its own exception type, and executor rejections retain their cause.
+                if (managedLedger.getConfig().isLedgerForceRecovery() && !cursor.isClosed()
+                        && (nonRecoverable || (readFailure.getClass() == ManagedLedgerException.class
+                        && readFailure.getCause() == null))) {
+                    log.warn()
+                            .exception(readFailure)
+                            .attr("currentLoadPosition", currentLoadPosition)
+                            .attr("lastConfirmedEntry", lastConfirmedEntry)
+                            .log("Skipping the rest of the pending ack log because managedLedgerForceRecovery is "
+                                    + "enabled. Messages acknowledged only in the skipped entries may be redelivered");
+                } else if (nonRecoverable
                         || readFailure.getCause() instanceof RejectedExecutionException) {
                     // A non-recoverable failure means autoSkipNonRecoverableData is disabled (otherwise the
                     // replay was completed), so the read position cannot move and retrying can never succeed.
@@ -567,9 +579,10 @@ public class MLPendingAckStore implements PendingAckStore {
                     // would skip them.
                     failReplay(readFailure);
                     return;
+                } else {
+                    retryReadLater(readFailure);
+                    return;
                 }
-                retryReadLater(readFailure);
-                return;
             }
             stopReplay();
             pendingAckReplyCallBack.replayComplete();
