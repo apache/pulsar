@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -77,6 +78,7 @@ import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.common.policies.data.SegmentTopicStats;
@@ -121,6 +123,7 @@ public class ScalableTopicServiceTest {
     private ScalableTopics scalableTopicsAdmin;
 
     private ScalableTopicService service;
+    private NamespaceResources namespaceResources;
     private String clusterName;
 
     @BeforeMethod
@@ -155,8 +158,13 @@ public class ScalableTopicServiceTest {
         // Segment topics are mocked out, and so are their managed ledgers.
         PulsarResources pulsarResources = mock(PulsarResources.class);
         TopicResources topicResources = mock(TopicResources.class);
+        namespaceResources = mock(NamespaceResources.class);
         when(pulsar.getPulsarResources()).thenReturn(pulsarResources);
         when(pulsarResources.getTopicResources()).thenReturn(topicResources);
+        when(pulsarResources.getNamespaceResources()).thenReturn(namespaceResources);
+        when(namespaceResources.namespaceExistsAsync(any())).thenReturn(CompletableFuture.completedFuture(true));
+        when(namespaceResources.getPoliciesAsync(any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(new Policies())));
         when(topicResources.getManagedLedgerCursorsFromStoreAsync(any(TopicName.class)))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         when(pulsar.getBrokerId()).thenReturn(BROKER_ID);
@@ -459,6 +467,39 @@ public class ScalableTopicServiceTest {
             assertTrue(cause instanceof IllegalArgumentException,
                     "expected IllegalArgumentException, got " + cause);
         }
+    }
+
+    @Test
+    public void testCreateScalableTopicRejectsMissingNamespace() {
+        TopicName tn = scalableTopic("t-missing-ns");
+        when(namespaceResources.namespaceExistsAsync(tn.getNamespaceObject()))
+                .thenReturn(CompletableFuture.completedFuture(false));
+        assertCreateRejectedForMissingNamespace(tn);
+        verifyNoInteractions(scalableTopicsAdmin);
+    }
+
+    @Test
+    public void testCreateScalableTopicRejectsDeletedNamespace() {
+        TopicName tn = scalableTopic("t-deleted-ns");
+        Policies policies = new Policies();
+        policies.deleted = true;
+        when(namespaceResources.getPoliciesAsync(tn.getNamespaceObject()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
+        assertCreateRejectedForMissingNamespace(tn);
+        verifyNoInteractions(scalableTopicsAdmin);
+    }
+
+    private void assertCreateRejectedForMissingNamespace(TopicName topic) {
+        try {
+            service.createScalableTopic(topic, 1).get();
+            fail("expected namespace rejection");
+        } catch (Exception e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            assertTrue(cause instanceof IllegalArgumentException,
+                    "expected IllegalArgumentException, got " + cause);
+            assertEquals(cause.getMessage(), "Namespace not found");
+        }
+        assertTrue(resources.getScalableTopicMetadataAsync(topic).join().isEmpty());
     }
 
     // --- getOrCreateController ---

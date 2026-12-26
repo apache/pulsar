@@ -21,11 +21,24 @@ package org.apache.pulsar.client.api.v5;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
+import org.apache.pulsar.common.api.proto.ServerError;
+import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
+import org.apache.pulsar.common.protocol.Commands;
 import org.testng.annotations.Test;
 
 /**
@@ -108,5 +121,78 @@ public class V5ScalableTopicAutoCreateTest extends V5ClientBaseTest {
         } finally {
             admin.namespaces().removeAutoTopicCreation(getNamespace());
         }
+    }
+
+    @Test
+    public void testLookupDoesNotAutoCreateInMissingNamespace() throws Exception {
+        String namespace = SharedPulsarCluster.TENANT_NAME + "/missing-"
+                + UUID.randomUUID().toString().substring(0, 8);
+        String topic = "topic://" + namespace + "/t1";
+
+        assertLookupNotFound(topic, "Namespace not found");
+
+        admin.namespaces().createNamespace(namespace, Set.of(SharedPulsarCluster.CLUSTER_NAME));
+        try {
+            assertTrue(admin.scalableTopics().listScalableTopics(namespace).isEmpty());
+        } finally {
+            admin.namespaces().deleteNamespace(namespace, true);
+        }
+    }
+
+    @Test
+    public void testLookupDoesNotAutoCreateInMissingTenant() throws Exception {
+        String tenant = "missing-" + UUID.randomUUID().toString().substring(0, 8);
+        assertLookupNotFound("topic://" + tenant + "/ns/t1", "Namespace not found");
+    }
+
+    @Test
+    public void testLookupDoesNotAutoCreateInDeletedNamespace() throws Exception {
+        String namespace = createNewNamespace();
+        getPulsar().getPulsarResources().getNamespaceResources().setPolicies(NamespaceName.get(namespace),
+                policies -> {
+                    policies.deleted = true;
+                    return policies;
+                });
+
+        assertLookupNotFound("topic://" + namespace + "/t1", "Scalable topic not found");
+    }
+
+    private void assertLookupNotFound(String topic, String expectedMessagePart) throws Exception {
+        @Cleanup
+        PulsarClientImpl client = (PulsarClientImpl) newPulsarClient();
+        ClientCnx cnx = client.getConnectionToServiceUrl().get(10, TimeUnit.SECONDS);
+        long sessionId = ThreadLocalRandom.current().nextLong();
+        CompletableFuture<LookupOutcome> outcome = new CompletableFuture<>();
+        cnx.registerDagWatchSession(sessionId, new org.apache.pulsar.client.impl.DagWatchSession() {
+            @Override
+            public void onUpdate(ScalableTopicDAG dag, String resolvedTopicName) {
+                outcome.complete(new LookupOutcome(null, null));
+            }
+
+            @Override
+            public void onError(ServerError error, String message) {
+                outcome.complete(new LookupOutcome(error, message));
+            }
+
+            @Override
+            public void connectionClosed() {
+                outcome.completeExceptionally(new IllegalStateException("connection closed"));
+            }
+        });
+        try {
+            cnx.ctx().writeAndFlush(Commands.newScalableTopicLookup(sessionId, topic, true)).sync();
+            LookupOutcome result = outcome.get(10, TimeUnit.SECONDS);
+            assertEquals(result.error(), ServerError.TopicNotFound, "lookup outcome of " + topic);
+            assertNotNull(result.message());
+            assertTrue(result.message().contains(expectedMessagePart), result.message());
+        } finally {
+            cnx.removeDagWatchSession(sessionId);
+        }
+        assertTrue(getPulsar().getPulsarResources().getScalableTopicResources()
+                .getScalableTopicMetadataAsync(TopicName.get(topic)).get().isEmpty(),
+                "scalable topic metadata must not be created for " + topic);
+    }
+
+    private record LookupOutcome(ServerError error, String message) {
     }
 }
