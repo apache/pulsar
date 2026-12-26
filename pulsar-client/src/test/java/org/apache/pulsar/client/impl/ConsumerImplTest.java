@@ -163,9 +163,16 @@ public class ConsumerImplTest {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private void createConsumer(ConsumerConfigurationData consumerConf, String topicName,
                                 ConsumerInterceptor<byte[]> interceptor, Schema<byte[]> schema) {
+        createConsumer(consumerConf, topicName, interceptor, schema, Executors.newSingleThreadScheduledExecutor());
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private void createConsumer(ConsumerConfigurationData consumerConf, String topicName,
+                                ConsumerInterceptor<byte[]> interceptor, Schema<byte[]> schema,
+                                ExecutorService internalExecutor) {
         cleanup();
         executorProvider = new ExecutorProvider(1, "ConsumerImplTest");
-        internalExecutor = Executors.newSingleThreadScheduledExecutor();
+        this.internalExecutor = internalExecutor;
 
         PulsarClientImpl client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
         ClientConfigurationData clientConf = client.getConfiguration();
@@ -1743,6 +1750,49 @@ public class ConsumerImplTest {
     }
 
     @DataProvider
+    public static Object[][] payloadProcessors() {
+        return new Object[][] {{null}, {MessagePayloadProcessor.DEFAULT}};
+    }
+
+    @Test(dataProvider = "payloadProcessors")
+    public void testCompactedOutMessagesAreClearedFromAckSetBeforeDelivery(MessagePayloadProcessor payloadProcessor) {
+        // The application may acknowledge a message as soon as it arrives. If a message of the batch that compaction
+        // dropped still counted as unacknowledged then, the batch would never be acknowledged completely.
+        List<BitSet> ackSetsOnArrival = new ArrayList<>();
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        when(interceptor.onArrival(any(), any())).thenAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            ackSetsOnArrival.add((BitSet) ((MessageIdAdv) message.getMessageId()).getAckSet().clone());
+            return message;
+        });
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReadCompacted(true);
+        conf.setPayloadProcessor(payloadProcessor);
+        // Deliver in the receiving thread, so that each message arrives as early as it can
+        createConsumer(conf, PERSISTENT_TOPIC, interceptor, null, MoreExecutors.newDirectExecutorService());
+
+        ByteBuf batch = Unpooled.buffer();
+        for (boolean compactedOut : new boolean[] {false, true, false, true}) {
+            Commands.serializeSingleMessageInBatchWithPayload(new SingleMessageMetadata().setCompactedOut(compactedOut),
+                    compactedOut ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(new byte[] {1}), batch);
+        }
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                .setNumMessagesInBatch(4).setUncompressedSize(batch.readableBytes());
+        ByteBuf headersAndPayload =
+                Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, messageMetadata, batch);
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, ClientTestFixtures.mockClientCnx());
+        } finally {
+            headersAndPayload.release();
+            batch.release();
+        }
+
+        BitSet deliveredMessages = BitSet.valueOf(new long[] {0b0101});
+        assertThat(ackSetsOnArrival).containsExactly(deliveredMessages, deliveredMessages);
+    }
+
+    @DataProvider
     public static Object[][] numMessagesInBatchMetadata() {
         return new Object[][] {{null}, {2}, {5}};
     }
@@ -3310,6 +3360,63 @@ public class ConsumerImplTest {
                 .hasSize(commandsBeforeAppAck + 1);
         assertThat(writtenCommands.get(commandsBeforeAppAck).getType()).isEqualTo(BaseCommand.Type.ACK);
         assertWholeEntryIndividualAck(writtenCommands.get(commandsBeforeAppAck).getAck(), 15L, 60L);
+    }
+
+    @Test(dataProvider = "truncatedBatchModes", timeOut = 10000)
+    public void testTruncatedBatchWithReadCompactedPreservesHeldBackMessagesAndPermits(
+            String description, MessagePayloadProcessor payloadProcessor, boolean batchIndexAckEnabled)
+            throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReadCompacted(true);
+        conf.setReceiverQueueSize(100);
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setBatchIndexAckEnabled(batchIndexAckEnabled);
+        conf.setAcknowledgementsGroupTimeMicros(0);
+        setupDirectConsumer(PERSISTENT_TOPIC, conf, SubscriptionType.Exclusive);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        int initialPermits = consumer.getAvailablePermits();
+
+        // Four-message batch (4 permits charged): indexes 0 and 2 kept, index 1 compacted out, index 3 truncated.
+        // Compacted reads hold the kept messages back until parsing ends. They must still count as delivered when the
+        // rest of the batch is discarded.
+        byte[] payload = concatByteArrays(
+                serializeSingleBatchEntry("first"),
+                serializeSingleBatchEntry("compacted", true),
+                serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(cnx, 32L, 220L, 4, payload, description);
+
+        if (batchIndexAckEnabled) {
+            assertThat(writtenCommands).as("partial discard ack keeps indexes 0 and 2 outstanding (%s)", description)
+                    .extracting(BaseCommand::getType)
+                    .containsExactly(BaseCommand.Type.ACK);
+            assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 32L, 220L, 0x05L);
+        } else {
+            assertThat(writtenCommands)
+                    .as("whole-entry ack deferred until the kept messages are acknowledged (%s)", description)
+                    .isEmpty();
+        }
+        assertThat(consumer.getAvailablePermits() - initialPermits)
+                .as("only the permits of compacted index 1 and truncated index 3 are returned (%s)", description)
+                .isEqualTo(2);
+
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        Message<byte[]> second = receiveAndAssertPayload("second", description);
+        try {
+            assertThat(consumer.getAvailablePermits() - initialPermits)
+                    .as("total permits returned equals 4 charged permits (%s)", description)
+                    .isEqualTo(4);
+            consumer.acknowledge(first);
+            consumer.acknowledge(second);
+        } finally {
+            first.release();
+            second.release();
+        }
+        assertThat(writtenCommands).as("acknowledging the kept messages completes the entry (%s)", description)
+                .isNotEmpty();
+        BaseCommand lastCommand = writtenCommands.get(writtenCommands.size() - 1);
+        assertThat(lastCommand.getType()).isEqualTo(BaseCommand.Type.ACK);
+        assertWholeEntryIndividualAck(lastCommand.getAck(), 32L, 220L);
     }
 
     @Test(timeOut = 10000)

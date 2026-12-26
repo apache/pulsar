@@ -55,6 +55,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private BitSet ackSetInMessageId;
     private boolean ackSetSizedByProcessor;
     private DiscardedBatchIndexes discardedBatchIndexes;
+    private BitSet compactedOutIndexes;
     private BitSetRecyclable ackBitSet;
     private long consumerEpoch;
 
@@ -102,6 +103,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         ackSetInMessageId = null;
         ackSetSizedByProcessor = false;
         discardedBatchIndexes = null;
+        compactedOutIndexes = null;
         if (ackBitSet != null) {
             ackBitSet.recycle();
             ackBitSet = null;
@@ -137,6 +139,13 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         return discardedBatchIndexes;
     }
 
+    /**
+     * @return the indexes of the messages that compaction dropped from the batch, or null if there are none
+     */
+    BitSet getCompactedOutIndexes() {
+        return compactedOutIndexes;
+    }
+
     @Override
     public boolean isBatch() {
         return consumer.isBatch(messageMetadata);
@@ -161,7 +170,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
-            return consumer.newSingleMessage(index,
+            final Message<T> message = consumer.newSingleMessage(index,
                     numMessages,
                     brokerEntryMetadata,
                     messageMetadata,
@@ -176,6 +185,13 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                     redeliveryCount,
                     consumerEpoch,
                     false);
+            if (message == null && singleMessageMetadata.isCompactedOut()) {
+                if (compactedOutIndexes == null) {
+                    compactedOutIndexes = new BitSet();
+                }
+                compactedOutIndexes.set(index);
+            }
+            return message;
         } finally {
             payloadBuffer.release();
         }
