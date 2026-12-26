@@ -1494,10 +1494,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     // it has been sent to the client before the user calls redeliverUnacknowledgedMessages, this message is invalid.
     // so we should release this message and receive again
     protected boolean isValidConsumerEpoch(MessageImpl<T> message) {
-        if ((getSubType() == CommandSubscribe.SubType.Failover
-                || getSubType() == CommandSubscribe.SubType.Exclusive)
-                && message.getConsumerEpoch() != DEFAULT_CONSUMER_EPOCH
-                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this)) {
+        if (!isValidConsumerEpoch(message.getConsumerEpoch())) {
             log.info().attr("messageId", message.getMessageId())
                     .attr("messageConsumerEpoch", message.getConsumerEpoch())
                     .attr("consumerEpoch", consumerEpoch)
@@ -1506,6 +1503,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             return false;
         }
         return true;
+    }
+
+    protected boolean isValidConsumerEpoch(long messageConsumerEpoch) {
+        return !((getSubType() == CommandSubscribe.SubType.Failover
+                || getSubType() == CommandSubscribe.SubType.Exclusive)
+                && messageConsumerEpoch != DEFAULT_CONSUMER_EPOCH
+                && messageConsumerEpoch < CONSUMER_EPOCH.get(this));
     }
 
     protected boolean isSingleMessageAcked(BitSetRecyclable ackBitSet, int batchIndex) {

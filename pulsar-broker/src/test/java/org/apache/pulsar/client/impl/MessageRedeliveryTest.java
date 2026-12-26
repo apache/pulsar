@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -28,6 +29,7 @@ import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -44,6 +46,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageListener;
@@ -700,5 +703,103 @@ public class MessageRedeliveryTest extends SharedPulsarBaseTest {
 
         latch.await(10, TimeUnit.SECONDS);
         assertEquals(ids.size(), totalMessages);
+    }
+
+    @DataProvider(name = "epochSubscriptionTypes")
+    public static Object[][] epochSubscriptionTypes() {
+        return new Object[][] { { SubscriptionType.Exclusive }, { SubscriptionType.Failover } };
+    }
+
+    @Test(dataProvider = "epochSubscriptionTypes", timeOut = 30000)
+    public void testSingleConsumerPendingReceiveAsyncFiltersInFlightOldEpochMessage(
+            SubscriptionType subscriptionType) throws Exception {
+        final String topic = newTopicName();
+        final String subName = "my-sub";
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean releaseTimedOut = new AtomicBoolean(false);
+        ConsumerInterceptor<String> interceptor = new ConsumerInterceptor<>() {
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public Message<String> onArrival(Consumer<String> consumer, Message<String> message) {
+                if ("1".equals(message.getValue()) && arrived.getCount() > 0) {
+                    arrived.countDown();
+                    try {
+                        if (!release.await(10, TimeUnit.SECONDS)) {
+                            releaseTimedOut.set(true);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        releaseTimedOut.set(true);
+                    }
+                }
+                return message;
+            }
+
+            @Override
+            public Message<String> beforeConsume(Consumer<String> consumer, Message<String> message) {
+                return message;
+            }
+
+            @Override
+            public void onAcknowledge(Consumer<String> consumer, MessageId messageId, Throwable exception) {
+            }
+
+            @Override
+            public void onAcknowledgeCumulative(Consumer<String> consumer, MessageId messageId, Throwable exception) {
+            }
+
+            @Override
+            public void onNegativeAcksSend(Consumer<String> consumer, Set<MessageId> messageIds) {
+            }
+
+            @Override
+            public void onAckTimeoutSend(Consumer<String> consumer, Set<MessageId> messageIds) {
+            }
+        };
+
+        @Cleanup
+        ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionType(subscriptionType)
+                .intercept(interceptor)
+                .subscribe();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+
+        producer.send("0");
+        assertEquals(consumer.receive(5, TimeUnit.SECONDS).getValue(), "0");
+
+        CompletableFuture<Message<String>> pending = consumer.receiveAsync();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(consumer::hasNextPendingReceive);
+
+        producer.send("1");
+        assertTrue(arrived.await(10, TimeUnit.SECONDS));
+        try {
+            consumer.redeliverUnacknowledgedMessages();
+        } finally {
+            release.countDown();
+        }
+
+        Message<String> first = pending.get(5, TimeUnit.SECONDS);
+        assertFalse(releaseTimedOut.get());
+        assertEquals(first.getValue(), "0");
+        assertEquals(((MessageImpl<String>) first).getConsumerEpoch(), 1);
+
+        Message<String> second = consumer.receive(5, TimeUnit.SECONDS);
+        assertNotNull(second);
+        assertEquals(second.getValue(), "1");
+        assertEquals(((MessageImpl<String>) second).getConsumerEpoch(), 1);
+        consumer.acknowledgeCumulative(second);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(admin.topics().getStats(topic).getSubscriptions().get(subName).getMsgBacklog(), 0));
     }
 }
