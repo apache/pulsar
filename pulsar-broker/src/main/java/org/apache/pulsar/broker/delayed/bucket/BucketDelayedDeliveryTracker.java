@@ -389,10 +389,13 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             return true;
         }
 
-        boolean existBucket = findImmutableBucket(ledgerId).isPresent();
+        // Replay can fill gaps before recovered buckets. Keep those messages in the shared queue
+        // so sealing the mutable bucket cannot overwrite a recovered range.
+        boolean afterLastBucket = immutableBuckets.asMapOfRanges().isEmpty()
+                || ledgerId > immutableBuckets.span().upperEndpoint();
 
         // Create bucket snapshot
-        if (!existBucket && ledgerId > lastMutableBucket.endLedgerId
+        if (afterLastBucket && ledgerId > lastMutableBucket.endLedgerId
                 && lastMutableBucket.size() >= minIndexCountPerBucket
                 && !lastMutableBucket.isEmpty()) {
             long createStartTime = System.currentTimeMillis();
@@ -417,7 +420,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             }
         }
 
-        if (ledgerId >= lastMutableBucket.endLedgerId && !existBucket) {
+        if (ledgerId >= lastMutableBucket.endLedgerId && afterLastBucket) {
             lastMutableBucket.addMessage(ledgerId, entryId, deliverAt);
         } else {
             // Message index belongs to previous bucket range or the current mutable bucket range,
