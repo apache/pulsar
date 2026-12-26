@@ -52,6 +52,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -490,6 +491,52 @@ public class PersistentTopicTest extends BrokerTestBase {
                 // Two types future list: wait client close or not.
                 assertTrue(list.size() >= 9 && list.size() <= 10);
             }
+        }
+    }
+
+    @Test
+    public void testCloseCompletesItsOwnFuturesWhenOverlappedByAnotherClose() throws Exception {
+        final String ns = "prop/ns-" + UUID.randomUUID();
+        final String topicName = "persistent://" + ns + "/overlappedClose";
+        admin.namespaces().createNamespace(ns, 1);
+        admin.topics().createNonPartitionedTopic(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+
+        CountDownLatch firstCloseBlocked = new CountDownLatch(1);
+        CountDownLatch releaseFirstClose = new CountDownLatch(1);
+        AtomicInteger terminateCalls = new AtomicInteger();
+        Replicator blockingReplicator = mock(Replicator.class);
+        doAnswer(invocation -> {
+            if (terminateCalls.getAndIncrement() == 0) {
+                firstCloseBlocked.countDown();
+                assertTrue(releaseFirstClose.await(10, TimeUnit.SECONDS));
+            }
+            return CompletableFuture.completedFuture(null);
+        }).when(blockingReplicator).terminate();
+        topic.getReplicators().put("blocking", blockingReplicator);
+
+        AtomicReference<CompletableFuture<Void>> firstCloseFuture = new AtomicReference<>();
+        Thread firstCloseThread = new Thread(() -> {
+            try {
+                firstCloseFuture.set(topic.close(false, false));
+            } catch (Throwable t) {
+                firstCloseFuture.set(FutureUtil.failedFuture(t));
+            }
+        });
+        firstCloseThread.start();
+        try {
+            assertTrue(firstCloseBlocked.await(10, TimeUnit.SECONDS),
+                    "the first close should reach the replicator after releasing the write lock");
+            CompletableFuture<Void> secondCloseFuture = topic.close(true, false);
+            releaseFirstClose.countDown();
+            firstCloseThread.join(10_000);
+            assertNotNull(firstCloseFuture.get());
+            firstCloseFuture.get().get(10, TimeUnit.SECONDS);
+            secondCloseFuture.get(10, TimeUnit.SECONDS);
+        } finally {
+            releaseFirstClose.countDown();
+            firstCloseThread.join(10_000);
+            topic.getReplicators().remove("blocking", blockingReplicator);
         }
     }
 
