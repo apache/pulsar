@@ -29,6 +29,7 @@ import static org.apache.pulsar.functions.utils.FunctionCommon.convertFromFuncti
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 import java.io.File;
 import java.lang.reflect.Type;
@@ -37,6 +38,7 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import lombok.AllArgsConstructor;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -81,6 +83,7 @@ public class FunctionConfigUtils {
     static final Boolean FORWARD_SOURCE_MESSAGE_PROPERTY_DEFAULT = Boolean.TRUE;
 
     private static final ObjectMapper OBJECT_MAPPER = ObjectMapperFactory.create();
+    private static final Gson CUSTOM_SCHEMA_OUTPUT_GSON = new GsonBuilder().disableHtmlEscaping().create();
 
     public static FunctionDetails convert(FunctionConfig functionConfig) {
         return convert(functionConfig, (ValidatableFunctionPackage) null);
@@ -240,22 +243,13 @@ public class FunctionConfigUtils {
         if (functionConfig.getForwardSourceMessageProperty() == Boolean.TRUE) {
             sinkSpec.setForwardSourceMessageProperty(functionConfig.getForwardSourceMessageProperty());
         }
-        if (functionConfig.getCustomSchemaOutputs() != null && functionConfig.getOutput() != null) {
-            String conf = functionConfig.getCustomSchemaOutputs().get(functionConfig.getOutput());
-            try {
-                if (StringUtils.isNotEmpty(conf)) {
-                    ConsumerConfig consumerConfig = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
-                    if (consumerConfig.getSchemaProperties() != null) {
-                        consumerConfig.getSchemaProperties().forEach(sinkSpec::putSchemaProperties);
-                    }
-                    if (consumerConfig.getConsumerProperties() != null) {
-                        consumerConfig.getConsumerProperties().forEach(sinkSpec::putConsumerProperties);
-                    }
-                }
-            } catch (JsonProcessingException e) {
-                throw new IllegalArgumentException(
-                        String.format("Incorrect custom schema outputs,Topic %s ", functionConfig.getOutput()));
-            }
+        ConsumerConfig customSchemaOutput =
+                decodeCustomSchemaOutput(functionConfig.getCustomSchemaOutputs(), functionConfig.getOutput());
+        if (customSchemaOutput.getSchemaProperties() != null) {
+            customSchemaOutput.getSchemaProperties().forEach(sinkSpec::putSchemaProperties);
+        }
+        if (customSchemaOutput.getConsumerProperties() != null) {
+            customSchemaOutput.getConsumerProperties().forEach(sinkSpec::putConsumerProperties);
         }
         if (extractedDetails.getTypeArg1() != null) {
             sinkSpec.setTypeClassName(extractedDetails.getTypeArg1());
@@ -498,6 +492,12 @@ public class FunctionConfigUtils {
         if (!isEmpty(functionDetails.getSink().getTypeClassName())) {
             functionConfig.setOutputTypeClassName(functionDetails.getSink().getTypeClassName());
         }
+        Map<String, String> outputSchemaProps = new HashMap<>();
+        functionDetails.getSink().forEachSchemaProperties(outputSchemaProps::put);
+        Map<String, String> outputConsumerProps = new HashMap<>();
+        functionDetails.getSink().forEachConsumerProperties(outputConsumerProps::put);
+        functionConfig.setCustomSchemaOutputs(encodeCustomSchemaOutput(
+                functionConfig.getOutput(), outputSchemaProps, outputConsumerProps));
         functionConfig.setProducerConfig(
                 convertProducerSpecToProducerConfig(functionDetails.getSink().getProducerSpec()));
         if (!isEmpty(functionDetails.getLogTopic())) {
@@ -1142,6 +1142,14 @@ public class FunctionConfigUtils {
         if (!StringUtils.isEmpty(newConfig.getOutput())) {
             mergedConfig.setOutput(newConfig.getOutput());
         }
+        ConsumerConfig existingSchemaOutput =
+                decodeCustomSchemaOutput(existingConfig.getCustomSchemaOutputs(), existingConfig.getOutput());
+        ConsumerConfig newSchemaOutput =
+                decodeCustomSchemaOutput(newConfig.getCustomSchemaOutputs(), mergedConfig.getOutput());
+        mergedConfig.setCustomSchemaOutputs(encodeCustomSchemaOutput(mergedConfig.getOutput(),
+                mergeProperties(existingSchemaOutput.getSchemaProperties(), newSchemaOutput.getSchemaProperties()),
+                mergeProperties(existingSchemaOutput.getConsumerProperties(),
+                        newSchemaOutput.getConsumerProperties())));
         if (newConfig.getUserConfig() != null) {
             mergedConfig.setUserConfig(newConfig.getUserConfig());
         }
@@ -1232,6 +1240,56 @@ public class FunctionConfigUtils {
             consumerConfig.setConsumerProperties(parsed.getConsumerProperties());
         }
         return consumerConfig;
+    }
+
+    /**
+     * Decodes the custom schema output of the output topic. The result has no properties if there is none.
+     */
+    private static ConsumerConfig decodeCustomSchemaOutput(Map<String, String> customSchemaOutputs, String output) {
+        String conf = customSchemaOutputs == null || output == null ? null : customSchemaOutputs.get(output);
+        ConsumerConfig decoded = null;
+        if (isNotEmpty(conf)) {
+            try {
+                decoded = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
+            } catch (JsonProcessingException e) {
+                throw new IllegalArgumentException(
+                        String.format("Incorrect custom schema outputs,Topic %s ", output));
+            }
+        }
+        if (decoded == null) {
+            return new ConsumerConfig();
+        }
+        rejectNullProperties(output, decoded.getSchemaProperties());
+        rejectNullProperties(output, decoded.getConsumerProperties());
+        return decoded;
+    }
+
+    private static void rejectNullProperties(String output, Map<String, String> properties) {
+        if (properties == null) {
+            return;
+        }
+        properties.forEach((key, value) -> {
+            if (value == null) {
+                throw new IllegalArgumentException(String.format(
+                        "Incorrect custom schema outputs,Topic %s : property %s must not be null", output, key));
+            }
+        });
+    }
+
+    /**
+     * Encodes the properties of the output topic as custom schema outputs, or returns null if there are none.
+     * The keys are sorted, so that equal properties give equal configs when an update is checked for changes.
+     */
+    private static Map<String, String> encodeCustomSchemaOutput(String output, Map<String, String> schemaProperties,
+                                                                Map<String, String> consumerProperties) {
+        Map<String, Map<String, String>> conf = new TreeMap<>();
+        if (schemaProperties != null && !schemaProperties.isEmpty()) {
+            conf.put("schemaProperties", new TreeMap<>(schemaProperties));
+        }
+        if (consumerProperties != null && !consumerProperties.isEmpty()) {
+            conf.put("consumerProperties", new TreeMap<>(consumerProperties));
+        }
+        return isEmpty(output) || conf.isEmpty() ? null : Map.of(output, CUSTOM_SCHEMA_OUTPUT_GSON.toJson(conf));
     }
 
     private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {
