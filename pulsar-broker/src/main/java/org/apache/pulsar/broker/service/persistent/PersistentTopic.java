@@ -1875,6 +1875,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .append(" ").append(replicatorCount).append(" replicators.");
                     return FutureUtil.failedFuture(new TopicBusyException(errorMsg.toString()));
                 }
+                if ((failIfHasSubscriptions || failIfHasBacklogs) && isReplicationBacklogExist()) {
+                    return FutureUtil.failedFuture(new TopicBusyException("Topic has replication backlog"));
+                }
             }
 
             fenceTopicToCloseOrDelete(); // Avoid clients reconnections while deleting
@@ -3895,7 +3898,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 break;
         }
         // no local producers
-        return hasProducersActive() || hasActiveReplicators();
+        return hasProducersActive() || hasActiveReplicators() || isReplicationBacklogExist();
     }
 
     private boolean hasBacklogs(boolean getPreciseBacklog) {
