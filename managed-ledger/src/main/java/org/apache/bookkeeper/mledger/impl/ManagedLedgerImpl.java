@@ -708,8 +708,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
                     log.debug().attr("ledgerId", id).log("Opening ledger");
                     mbean.startDataLedgerOpenOp();
+                    // Recovery fences the ledger and closes it in the metadata. The source managed ledger can still be
+                    // writing to the last ledger of a shadow. A managed ledger that is opened without a shadow source
+                    // writes its own ledgers and has to recover the last one, even if its stored properties still
+                    // contain a shadow source.
                     bookKeeper.newOpenLedgerOp()
-                            .withRecovery(true)
+                            .withRecovery(config.getShadowSource() == null)
                             .withLedgerId(id)
                             .withDigestType(config.getDigestType())
                             .withPassword(config.getPassword())
