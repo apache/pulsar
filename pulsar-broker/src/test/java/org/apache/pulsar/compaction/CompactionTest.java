@@ -1389,6 +1389,92 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testCompactEncryptedBatchFollowedByTombstones() throws Exception {
+        String topic = "persistent://my-tenant/my-ns/compact-encrypted-batch-followed-by-tombstones";
+        String valueSuffix = "-value";
+
+        pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
+            .readCompacted(true).subscribe().close();
+
+        ProducerBuilder<byte[]> encryptedBuilder = pulsarClient.newProducer().topic(topic)
+                .maxPendingMessages(3)
+                .blockIfQueueFull(true)
+                .enableBatching(true)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .addEncryptionKey("client-ecdsa.pem")
+                .cryptoKeyReader(new EncKeyReader());
+        try (Producer<byte[]> producer = encryptedBuilder.create()) {
+            // Single-key batch followed by a tombstone for that key.
+            for (int i = 0; i < 3; i++) {
+                producer.newMessage().key("A").value(("A" + i + valueSuffix).getBytes(StandardCharsets.UTF_8))
+                        .sendAsync();
+            }
+            producer.flush();
+            // Batch starting with the deleted key and containing other keys.
+            producer.newMessage().key("B").value(("B0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("C").value(("C0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("D").value(("D0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flush();
+            // Batch whose deleted key is not its first message.
+            producer.newMessage().key("E").value(("E0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("F").value(("F0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("G").value(("G0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flush();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("A").send();
+            producer.newMessage().key("B").send();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .maxPendingMessages(2)
+                .blockIfQueueFull(true)
+                .enableBatching(true)
+                .batchingMaxMessages(2)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create()) {
+            // The tombstone for F shares a readable batch with a value.
+            producer.newMessage().key("F").sendAsync();
+            producer.newMessage().key("H").value(("H0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flush();
+        }
+
+        compact(topic, new EncKeyReader());
+
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("Z").value(("Z0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).send();
+        }
+        // The tombstones must survive another compaction of the compacted messages.
+        compact(topic, new EncKeyReader());
+
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
+                .readCompacted(true).subscribe()) {
+            List<String> received = receiveUntilMarker(consumer).stream()
+                    .map(message -> message.getKey() + ":"
+                            + (message.getData() == null ? "null"
+                            : new String(message.getData(), StandardCharsets.UTF_8)))
+                    .toList();
+            assertThat(received).containsExactlyInAnyOrder(
+                    "A:A0" + valueSuffix, "A:A1" + valueSuffix, "A:A2" + valueSuffix, "A:null",
+                    "B:B0" + valueSuffix, "C:C0" + valueSuffix, "D:D0" + valueSuffix, "B:null",
+                    "E:E0" + valueSuffix, "F:F0" + valueSuffix, "G:G0" + valueSuffix, "F:null",
+                    "H:H0" + valueSuffix, "Z:Z0" + valueSuffix);
+            for (String key : List.of("A", "B", "F")) {
+                int tombstone = received.indexOf(key + ":null");
+                assertThat(tombstone).isGreaterThan(-1);
+                int lastValue = -1;
+                for (int i = 0; i < received.size(); i++) {
+                    if (received.get(i).startsWith(key + ":") && !received.get(i).endsWith(":null")) {
+                        lastValue = i;
+                    }
+                }
+                assertThat(tombstone).isGreaterThan(lastValue);
+            }
+        }
+    }
+
+    @Test
     public void testCompactEncryptedAndCompressedNoBatch() throws Exception {
         String topic = "persistent://my-tenant/my-ns/compact-encrypted-and-compressed-no-batch";
 

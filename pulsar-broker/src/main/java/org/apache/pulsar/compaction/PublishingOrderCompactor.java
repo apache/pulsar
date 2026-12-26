@@ -49,7 +49,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
 
     @Override
     protected boolean compactMessage(String topic, Map<String, MessageId> latestForKey,
-        RawMessage m, MessageMetadata metadata, MessageId id) {
+        RawMessage m, MessageMetadata metadata, MessageId id, CompactionContext context) {
         boolean deletedMessage = false;
         boolean replaceMessage = false;
         Pair<String, Integer> keyAndSize = extractKeyAndSize(m, metadata);
@@ -60,6 +60,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
             } else {
                 deletedMessage = true;
                 latestForKey.remove(keyAndSize.getLeft());
+                context.tombstones.add(id);
             }
         } else {
             if (!topicCompactionRetainNullKey) {
@@ -74,7 +75,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
 
     @Override
     protected boolean compactBatchMessage(String topic, Map<String, MessageId> latestForKey,
-        RawMessage m, MessageMetadata metadata, MessageId id) {
+        RawMessage m, MessageMetadata metadata, MessageId id, CompactionContext context) {
         boolean deletedMessage = false;
         try {
             int numMessagesInBatch = metadata.getNumMessagesInBatch();
@@ -98,6 +99,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                     } else {
                         latestForKey.remove(e.getMiddle());
                         deleteCnt++;
+                        context.tombstones.add(e.getLeft());
                         mxBean.addCompactionRemovedEvent(topic);
                     }
                 }
@@ -106,6 +108,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                 deletedMessage = true;
             }
         } catch (IOException ioe) {
+            context.unreadableBatch = true;
             log.info()
                     .attr("message", id)
                     .exception(ioe)
