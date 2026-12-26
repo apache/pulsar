@@ -647,6 +647,30 @@ public interface ManagedCursor {
     void seek(Position newReadPosition, boolean force);
 
     /**
+     * Move the cursor to a different read position, keeping it after the current mark-delete position when that
+     * position changed since {@code expectedMarkDeletePosition} was observed.
+     *
+     * <p/>If the mark-delete position is no longer the expected one, the seek is treated as non-forced so that a read
+     * issued before a concurrent mark-delete, skip, or clear backlog cannot move the read position back behind it. The
+     * default implementation is a non-atomic fallback; implementations should compare and seek atomically.
+     *
+     * @param newReadPosition
+     *            the position where to move the cursor
+     * @param force
+     *            whether to allow moving before the mark-delete position when it has not changed
+     * @param expectedMarkDeletePosition
+     *            the mark-delete position observed before the operation, or {@code null} to keep the given force
+     */
+    default void seek(Position newReadPosition, boolean force, Position expectedMarkDeletePosition) {
+        if (force && expectedMarkDeletePosition != null
+                && getMarkDeletedPosition().compareTo(expectedMarkDeletePosition) != 0) {
+            seek(newReadPosition);
+        } else {
+            seek(newReadPosition, force);
+        }
+    }
+
+    /**
      * Clear the cursor backlog.
      *
      * <p/>Consume all the entries for this cursor.

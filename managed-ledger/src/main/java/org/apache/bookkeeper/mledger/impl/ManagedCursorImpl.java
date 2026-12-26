@@ -4056,11 +4056,18 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void seek(Position newReadPositionInt, boolean force) {
+        seek(newReadPositionInt, force, null);
+    }
+
+    @Override
+    public void seek(Position newReadPositionInt, boolean force, Position expectedMarkDeletePosition) {
         Position newReadPosition = newReadPositionInt;
 
         lock.writeLock().lock();
         try {
-            if (!force && newReadPosition.compareTo(markDeletePosition) <= 0) {
+            boolean markDeleteChanged = expectedMarkDeletePosition != null
+                    && markDeletePosition.compareTo(expectedMarkDeletePosition) != 0;
+            if ((!force || markDeleteChanged) && newReadPosition.compareTo(markDeletePosition) <= 0) {
                 // Make sure the newReadPosition comes after the mark delete position
                 newReadPosition = ledger.getNextValidPosition(markDeletePosition);
             }
