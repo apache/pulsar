@@ -19,7 +19,9 @@
 package org.apache.pulsar.broker.service.persistent;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -28,6 +30,7 @@ import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -64,10 +67,7 @@ public class DelayedDeliveryTrackerFactoryChangeTest extends ProducerConsumerBas
         String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testUnsubscribeDeletesSnapshots");
         createBucketSnapshots(topic, "sub", "other-sub");
 
-        restartBroker(config -> config.setDelayedDeliveryTrackerFactoryClassName(
-                InMemoryDelayedDeliveryTrackerFactory.class.getName()));
-        // The restarted broker owns the topic only after a lookup
-        admin.lookups().lookupTopic(topic);
+        restartBrokerWithInMemoryTracker(topic);
 
         Set<Long> snapshots = getBucketSnapshots(topic, "sub");
         Set<Long> snapshotsOfOtherSubscription = getBucketSnapshots(topic, "other-sub");
@@ -80,6 +80,39 @@ public class DelayedDeliveryTrackerFactoryChangeTest extends ProducerConsumerBas
 
         assertThat(pulsarTestContext.getMockBookKeeper().getLedgers()).as("ledgers after unsubscribing")
                 .doesNotContainAnyElementsOf(snapshots).containsAll(snapshotsOfOtherSubscription);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testDelayedUnsubscribeKeepsSubscriptionCreatedAgain() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testDelayedUnsubscribe");
+        createBucketSnapshots(topic, "sub", "other-sub");
+        restartBrokerWithInMemoryTracker(topic);
+
+        // Hold the first delete of the subscription while it reads the metadata of one of its snapshots
+        long snapshot = getBucketSnapshots(topic, "sub").iterator().next();
+        CompletableFuture<Void> readStarted = new CompletableFuture<>();
+        CompletableFuture<Void> readReleased = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            CompletableFuture<?> metadata = (CompletableFuture<?>) invocation.callRealMethod();
+            readStarted.complete(null);
+            return readReleased.thenCompose(__ -> metadata);
+        }).doCallRealMethod().when(pulsarTestContext.getMockBookKeeper()).getLedgerMetadata(snapshot);
+        CompletableFuture<Void> delayedDelete = admin.topics().deleteSubscriptionAsync(topic, "sub");
+        readStarted.get();
+
+        admin.topics().deleteSubscription(topic, "sub");
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        readReleased.complete(null);
+        delayedDelete.get();
+
+        assertThat(admin.topics().getSubscriptions(topic)).containsExactlyInAnyOrder("sub", "other-sub");
+    }
+
+    private void restartBrokerWithInMemoryTracker(String topic) throws Exception {
+        restartBroker(config -> config.setDelayedDeliveryTrackerFactoryClassName(
+                InMemoryDelayedDeliveryTrackerFactory.class.getName()));
+        // The restarted broker owns the topic only after a lookup
+        admin.lookups().lookupTopic(topic);
     }
 
     private void createBucketSnapshots(String topic, String subscription, String otherSubscription) throws Exception {

@@ -1603,6 +1603,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     persistentSubscription.getCursor().getCursorProperties()).whenComplete((__, ex) -> {
                         if (ex != null) {
                             unsubscribeFuture.completeExceptionally(ex);
+                            return;
+                        }
+                        // The cursor is deleted by name. Another call can have deleted the subscription while this one
+                        // waited, and a subscription of the same name can have been created since: keep that one.
+                        PersistentSubscription current = subscriptions.get(subscriptionName);
+                        if (current == null || current.getCursor() != persistentSubscription.getCursor()) {
+                            unsubscribeFuture.complete(null);
                         } else {
                             asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
                         }
