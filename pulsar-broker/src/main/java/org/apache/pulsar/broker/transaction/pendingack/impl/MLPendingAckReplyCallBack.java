@@ -102,8 +102,21 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
                 if (ackType == AckType.Cumulative) {
                     PendingAckMetadata pendingAckMetadata =
                             pendingAckMetadataEntry.getPendingAckMetadatasList().get(0);
-                    pendingAckHandle.handleCumulativeAckRecover(txnID,
-                            PositionFactory.create(pendingAckMetadata.getLedgerId(), pendingAckMetadata.getEntryId()));
+                    Position position;
+                    if (pendingAckMetadata.getAckSetsCount() == 0) {
+                        position = PositionFactory.create(pendingAckMetadata.getLedgerId(),
+                                pendingAckMetadata.getEntryId());
+                    } else {
+                        // Only a part of the batch was acknowledged. A position without the ack set stands for the
+                        // whole entry, so the commit would also acknowledge the other messages of the batch.
+                        long[] ackSet = new long[pendingAckMetadata.getAckSetsCount()];
+                        for (int i = 0; i < ackSet.length; i++) {
+                            ackSet[i] = pendingAckMetadata.getAckSetAt(i);
+                        }
+                        position = AckSetStateUtil.createPositionWithAckSet(pendingAckMetadata.getLedgerId(),
+                                pendingAckMetadata.getEntryId(), ackSet);
+                    }
+                    pendingAckHandle.handleCumulativeAckRecover(txnID, position);
                 } else {
                     List<MutablePair<Position, Integer>> positions = new ArrayList<>();
                     pendingAckMetadataEntry.getPendingAckMetadatasList().forEach(pendingAckMetadata -> {
