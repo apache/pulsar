@@ -48,6 +48,7 @@ import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TableView;
 import org.apache.pulsar.client.api.TopicMessageId;
+import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.topics.TopicCompactionStrategy;
@@ -278,23 +279,40 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
         }
     }
 
+    /**
+     * The position that covers the whole message. An undecryptable batch is delivered as one message whose id has
+     * no batch index, while the broker last message id has the last index of the batch. Covering the whole batch
+     * lets a refresh count it as read once it has been handled.
+     */
+    private static MessageId messagePosition(Message<?> msg) {
+        int encryptedBatchSize = msg.getEncryptionCtx().filter(EncryptionContext::isEncrypted)
+                .flatMap(EncryptionContext::getBatchSize).orElse(0);
+        if (encryptedBatchSize > 1) {
+            MessageIdAdv id = (MessageIdAdv) msg.getMessageId();
+            return new BatchMessageIdImpl(id.getLedgerId(), id.getEntryId(), id.getPartitionIndex(),
+                    encryptedBatchSize - 1);
+        }
+        return msg.getMessageId();
+    }
+
     private void handleMessage(Message<T> msg) {
+        MessageId position = messagePosition(msg);
         try {
             try {
                 if (msg.hasKey()) {
-                    handleKeyedMessage(msg);
+                    handleKeyedMessage(msg, position);
                 } else {
                     // Keyless messages also advance the refresh position.
-                    lastReadPositions.put(msg.getTopicName(), msg.getMessageId());
+                    lastReadPositions.put(msg.getTopicName(), position);
                 }
             } catch (Throwable t) {
                 // The message is skipped, so it is processed as far as a refresh is concerned: one waiting for it
                 // completes now instead of waiting for the next message, which may never come on a quiet topic.
-                lastReadPositions.put(msg.getTopicName(), msg.getMessageId());
-                checkAllFreshTask(msg);
+                lastReadPositions.put(msg.getTopicName(), position);
+                checkAllFreshTask(msg.getTopicName(), position);
                 throw t;
             }
-            checkAllFreshTask(msg);
+            checkAllFreshTask(msg.getTopicName(), position);
         } finally {
             if (poolMessages) {
                 msg.release();
@@ -302,7 +320,7 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
         }
     }
 
-    private void handleKeyedMessage(Message<T> msg) {
+    private void handleKeyedMessage(Message<T> msg, MessageId position) {
         String key = msg.getKey();
         V cur;
         try {
@@ -310,7 +328,7 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
         } catch (Throwable t) {
             // The key keeps its previous value. A refresh must still observe this message as processed,
             // including when refreshAsync() is called from the error callback.
-            lastReadPositions.put(msg.getTopicName(), msg.getMessageId());
+            lastReadPositions.put(msg.getTopicName(), position);
             if (!onMappingError(msg, t)) {
                 log.error().attr("key", key)
                         .attr("messageId", msg.getMessageId())
@@ -333,7 +351,7 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
                         .attr("prev", prev)
                         .log("Skipped the message");
                 // The retained value is current before notifying the skipped-message callback.
-                lastReadPositions.put(msg.getTopicName(), msg.getMessageId());
+                lastReadPositions.put(msg.getTopicName(), position);
                 compactionStrategy.handleSkippedMessage(key, cur);
             }
         }
@@ -348,7 +366,7 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
                 }
 
                 // Refresh must see the updated table, including when called from a listener.
-                lastReadPositions.put(msg.getTopicName(), msg.getMessageId());
+                lastReadPositions.put(msg.getTopicName(), position);
                 for (BiConsumer<String, V> listener : listeners) {
                     try {
                         listener.accept(key, cur);
@@ -512,10 +530,8 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
         }
     }
 
-    private void checkAllFreshTask(Message<T> msg) {
+    private void checkAllFreshTask(String topicName, MessageId messageId) {
         pendingRefreshRequests.forEach((future, maxMessageIds) -> {
-            String topicName = msg.getTopicName();
-            MessageId messageId = msg.getMessageId();
             if (checkFreshTask(maxMessageIds, future, messageId, topicName)) {
                 pendingRefreshRequests.remove(future);
             }
@@ -531,7 +547,8 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
                                .thenAccept(msg -> {
                                   messagesRead.incrementAndGet();
                                   String topicName = msg.getTopicName();
-                                  MessageId messageId = msg.getMessageId();
+                                  // Taken first: a pooled message is released once handled.
+                                  MessageId messageId = messagePosition(msg);
                                   handleMessage(msg);
                                   if (!checkFreshTask(maxMessageIds, future, messageId, topicName)) {
                                       readAllExistingMessages(reader, future, startTime,
