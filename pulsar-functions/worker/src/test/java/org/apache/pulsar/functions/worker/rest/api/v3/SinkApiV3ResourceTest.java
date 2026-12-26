@@ -26,6 +26,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -38,6 +39,8 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -996,6 +999,40 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         SinkConfig update = new SinkConfig();
         update.setTopicsPattern("test_src");
         resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+    }
+
+    @DataProvider
+    public Object[][] schemePrefixedTenants() {
+        return new Object[][] {{"files"}, {"httpbin"}, {"httpsbin"}, {"builtin"}};
+    }
+
+    @Test(dataProvider = "schemePrefixedTenants")
+    public void testUpdateSinkWithExistingBKPackageAndSchemePrefixedTenant(String tenant) throws Exception {
+        String packagePath = tenant + "/" + NAMESPACE + "/" + sink + "/package.nar";
+        SinkConfig sinkConfig = createDefaultSinkConfig();
+        sinkConfig.setTenant(tenant);
+        sinkConfig.setParallelism(PARALLELISM + 1);
+        FunctionDetails details = SinkConfigUtils.convert(sinkConfig,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
+        FunctionMetaData metaData = new FunctionMetaData();
+        metaData.setFunctionDetails().copyFrom(details);
+        metaData.setPackageLocation().setPackagePath(packagePath);
+        when(mockedManager.containsFunction(eq(tenant), eq(NAMESPACE), eq(sink))).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(eq(tenant), eq(NAMESPACE), eq(sink))).thenReturn(metaData);
+        mockWorkerUtils(ctx -> ctx.when(() -> WorkerUtils.downloadFromBookkeeper(
+                        any(Namespace.class), any(File.class), eq(packagePath)))
+                .thenAnswer(invocation -> {
+                    File target = invocation.getArgument(1);
+                    Files.copy(getPulsarIODataGenNar().toPath(), target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                    return null;
+                }));
+
+        resource.updateSink(tenant, NAMESPACE, sink, null, null, null, sinkConfig, null, null);
+
+        ArgumentCaptor<FunctionMetaData> updated = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(updated.capture(), eq(false));
+        assertEquals(updated.getValue().getPackageLocation().getPackagePath(), packagePath);
     }
 
     @Test

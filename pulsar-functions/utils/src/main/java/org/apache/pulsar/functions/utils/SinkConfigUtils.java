@@ -49,6 +49,7 @@ import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.Resources;
+import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SinkConfig;
 import org.apache.pulsar.common.naming.TopicName;
@@ -82,8 +83,8 @@ public class SinkConfigUtils {
         FunctionDetails functionDetails = new FunctionDetails();
 
         boolean isBuiltin =
-                !org.apache.commons.lang3.StringUtils.isEmpty(sinkConfig.getArchive()) && sinkConfig.getArchive()
-                        .startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN);
+                !org.apache.commons.lang3.StringUtils.isEmpty(sinkConfig.getArchive())
+                        && Utils.isBuiltinUrl(sinkConfig.getArchive());
 
         if (sinkConfig.getTenant() != null) {
             functionDetails.setTenant(sinkConfig.getTenant());
@@ -244,7 +245,7 @@ public class SinkConfigUtils {
         }
 
         if (!isEmpty(sinkConfig.getTransformFunction())
-                && sinkConfig.getTransformFunction().startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN)) {
+                && Utils.isBuiltinUrl(sinkConfig.getTransformFunction())) {
             functionDetails.setBuiltin(sinkConfig.getTransformFunction().replaceFirst("^builtin://", ""));
         }
 

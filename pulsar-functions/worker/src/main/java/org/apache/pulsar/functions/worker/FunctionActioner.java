@@ -20,10 +20,10 @@ package org.apache.pulsar.functions.worker;
 
 import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isEmpty;
-import static org.apache.pulsar.common.functions.Utils.FILE;
-import static org.apache.pulsar.common.functions.Utils.HTTP;
 import static org.apache.pulsar.common.functions.Utils.hasPackageTypePrefix;
+import static org.apache.pulsar.common.functions.Utils.isFileUrl;
 import static org.apache.pulsar.common.functions.Utils.isFunctionPackageUrlSupported;
+import static org.apache.pulsar.common.functions.Utils.isHttpUrl;
 import static org.apache.pulsar.functions.auth.FunctionAuthUtils.getFunctionAuthData;
 import static org.apache.pulsar.functions.utils.FunctionCommon.getSinkType;
 import static org.apache.pulsar.functions.utils.FunctionCommon.getSourceType;
@@ -172,7 +172,7 @@ public class FunctionActioner {
         String packagePath = pkgLocation.getPackagePath();
         boolean isPkgUrlProvided = isFunctionPackageUrlSupported(packagePath);
         String packageFile;
-        if (isPkgUrlProvided && packagePath.startsWith(FILE)) {
+        if (isPkgUrlProvided && isFileUrl(packagePath)) {
             if (!packageUrlValidator.isValidPackageUrl(componentType, packagePath)) {
                 throw new IllegalArgumentException("Package URL " + packagePath + " is not valid");
             }
@@ -275,7 +275,7 @@ public class FunctionActioner {
                     pkgFile.getName() + "." + instanceId + "." + UUID.randomUUID());
         } while (tempPkgFile.exists() || !tempPkgFile.createNewFile());
         String pkgLocationPath = pkgLocation.getPackagePath();
-        boolean downloadFromHttp = isPkgUrlProvided && pkgLocationPath.startsWith(HTTP);
+        boolean downloadFromHttp = isPkgUrlProvided && isHttpUrl(pkgLocationPath);
         boolean downloadFromPackageManagementService = isPkgUrlProvided && hasPackageTypePrefix(pkgLocationPath);
         log.info().attr("tenant", details.getTenant())
                 .attr("namespace", details.getNamespace())

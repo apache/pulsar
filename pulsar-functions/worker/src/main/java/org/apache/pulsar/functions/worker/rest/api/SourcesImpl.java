@@ -249,7 +249,7 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
             updateRequest(null, functionMetaDataObj);
         } finally {
             if (componentPackageFile != null && componentPackageFile.exists()) {
-                if (sourcePkgUrl == null || !sourcePkgUrl.startsWith(Utils.FILE)) {
+                if (sourcePkgUrl == null || !Utils.isFileUrl(sourcePkgUrl)) {
                     componentPackageFile.delete();
                 }
             }
@@ -339,7 +339,7 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
                         uploadedInputStream);
                 functionDetails = validateUpdateRequestParams(tenant, namespace, sourceName,
                         mergedConfig, componentPackageFile);
-                if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
+                if (Utils.isBuiltinUrl(existingComponent.getPackageLocation().getPackagePath())
                         && !isFunctionCodeBuiltin(functionDetails)
                         && (componentPackageFile == null || fileDetail == null)) {
                     throw new IllegalArgumentException(ComponentTypeUtils.toString(componentType)
@@ -438,7 +438,7 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
             updateRequest(existingComponent, functionMetaDataObj);
         } finally {
             if (componentPackageFile != null && componentPackageFile.exists()) {
-                if ((sourcePkgUrl != null && !sourcePkgUrl.startsWith(Utils.FILE)) || uploadedInputStream != null) {
+                if ((sourcePkgUrl != null && !Utils.isFileUrl(sourcePkgUrl)) || uploadedInputStream != null) {
                     componentPackageFile.delete();
                 }
             }
@@ -715,7 +715,7 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
         // check if source is builtin and extract classloader
         if (!StringUtils.isEmpty(sourceConfig.getArchive())) {
             String archive = sourceConfig.getArchive();
-            if (archive.startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN)) {
+            if (Utils.isBuiltinUrl(archive)) {
                 archive = archive.replaceFirst("^builtin://", "");
 
                 Connector connector = worker().getConnectorsManager().getConnector(archive);

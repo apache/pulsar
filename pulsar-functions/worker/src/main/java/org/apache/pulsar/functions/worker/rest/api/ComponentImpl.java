@@ -378,8 +378,8 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                         .attr("packagePath", packageLocationMetaDataBuilder.getPackagePath())
 
                         .log("Uploading package to");
-            } else if (functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.HTTP)
-                    || functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.FILE)) {
+            } else if (Utils.isHttpUrl(functionMetaData.getPackageLocation().getPackagePath())
+                    || Utils.isFileUrl(functionMetaData.getPackageLocation().getPackagePath())) {
                 // Package URLs may not be strict URIs; keep URL(String)'s lenient parsing.
                 @SuppressWarnings("deprecation")
                 String fileName =
@@ -424,8 +424,8 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 packageLocationMetaDataBuilder.setPackagePath("builtin://" + builtin);
             } else if (isPkgUrlProvided) {
                 packageLocationMetaDataBuilder.setPackagePath(functionPkgUrl);
-            } else if (functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.HTTP)
-                    || functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.FILE)) {
+            } else if (Utils.isHttpUrl(functionMetaData.getPackageLocation().getPackagePath())
+                    || Utils.isFileUrl(functionMetaData.getPackageLocation().getPackagePath())) {
                 packageLocationMetaDataBuilder.setPackagePath(functionMetaData.getPackageLocation().getPackagePath());
             } else {
                 packageLocationMetaDataBuilder.setOriginalFileName(fileDetail.getFileName());
@@ -525,9 +525,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
 
     private void deleteComponentFromStorage(String tenant, String namespace, String componentName,
                                             String functionPackagePath) {
-        if (!functionPackagePath.startsWith(Utils.HTTP)
-                && !functionPackagePath.startsWith(Utils.FILE)
-                && !functionPackagePath.startsWith(Utils.BUILTIN)
+        if (!Utils.isHttpUrl(functionPackagePath)
+                && !Utils.isFileUrl(functionPackagePath)
+                && !Utils.isBuiltinUrl(functionPackagePath)
                 && !worker().getWorkerConfig().isFunctionsWorkerEnablePackageManagement()) {
             try {
                 WorkerUtils.deleteFromBookkeeper(worker().getDlogNamespace(), functionPackagePath);
@@ -1473,7 +1473,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
 
     private StreamingOutput getStreamingOutput(String pkgPath, FunctionDetails.ComponentType componentType) {
         return output -> {
-            if (pkgPath.startsWith(Utils.HTTP)) {
+            if (Utils.isHttpUrl(pkgPath)) {
                 if (!worker().getPackageUrlValidator().isValidPackageUrl(componentType, pkgPath)) {
                     throw new IllegalArgumentException("Invalid package url: " + pkgPath);
                 }
@@ -1481,14 +1481,14 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 try (InputStream inputStream = url.openStream()) {
                     IOUtils.copy(inputStream, output);
                 }
-            } else if (pkgPath.startsWith(Utils.FILE)) {
+            } else if (Utils.isFileUrl(pkgPath)) {
                 if (!worker().getPackageUrlValidator().isValidPackageUrl(componentType, pkgPath)) {
                     throw new IllegalArgumentException("Invalid package url: " + pkgPath);
                 }
                 URI url = URI.create(pkgPath);
                 File file = new File(url.getPath());
                 Files.copy(file.toPath(), output);
-            } else if (pkgPath.startsWith(Utils.BUILTIN)
+            } else if (Utils.isBuiltinUrl(pkgPath)
                     && !worker().getWorkerConfig().getUploadBuiltinSinksSources()) {
                 Path narPath = getBuiltinArchivePath(pkgPath, componentType);
                 log.info().attr("pkgPath", pkgPath).attr("narPath", narPath).log("Loading from");
@@ -2070,7 +2070,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
         File componentPackageFile = null;
         if (isNotBlank(functionPkgUrl)) {
             componentPackageFile = getPackageFile(componentType, functionPkgUrl);
-        } else if (existingPackagePath.startsWith(Utils.FILE) || existingPackagePath.startsWith(Utils.HTTP)) {
+        } else if (Utils.isFileUrl(existingPackagePath) || Utils.isHttpUrl(existingPackagePath)) {
             if (!worker().getPackageUrlValidator().isValidPackageUrl(componentType, existingPackagePath)) {
                 throw new IllegalArgumentException("Function Package url is not valid."
                         + "supported url (http/https/file)");
@@ -2086,7 +2086,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             componentPackageFile = getPackageFile(componentType, existingPackagePath);
         } else if (uploadedInputStream != null) {
             componentPackageFile = WorkerUtils.dumpToTmpFile(uploadedInputStream);
-        } else if (!existingPackagePath.startsWith(Utils.BUILTIN)) {
+        } else if (!Utils.isBuiltinUrl(existingPackagePath)) {
             componentPackageFile = FunctionCommon.createPkgTempFile();
             componentPackageFile.deleteOnExit();
             if (worker().getWorkerConfig().isFunctionsWorkerEnablePackageManagement()) {
@@ -2126,7 +2126,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
 
     protected ValidatableFunctionPackage getBuiltinFunctionPackage(String archive) {
         if (!StringUtils.isEmpty(archive)) {
-            if (archive.startsWith(org.apache.pulsar.common.functions.Utils.BUILTIN)) {
+            if (Utils.isBuiltinUrl(archive)) {
                 archive = archive.replaceFirst("^builtin://", "");
 
                 FunctionArchive function = worker().getFunctionsManager().getFunction(archive);

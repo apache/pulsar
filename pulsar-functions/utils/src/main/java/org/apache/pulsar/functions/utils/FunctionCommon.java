@@ -272,7 +272,7 @@ public class FunctionCommon {
     }
 
     public static File extractFileFromPkgURL(String destPkgUrl) throws IOException, URISyntaxException {
-        if (destPkgUrl.startsWith(Utils.FILE)) {
+        if (Utils.isFileUrl(destPkgUrl)) {
             // Package URLs may not be strict URIs; keep URL(String)'s lenient parsing.
             @SuppressWarnings("deprecation")
             URL url = new URL(destPkgUrl);
@@ -281,7 +281,7 @@ public class FunctionCommon {
                 throw new IOException(destPkgUrl + " does not exists locally");
             }
             return file;
-        } else if (destPkgUrl.startsWith("http")) {
+        } else if (Utils.isHttpUrl(destPkgUrl)) {
             File tempFile = createPkgTempFile();
             tempFile.deleteOnExit();
             downloadFromHttpUrl(destPkgUrl, tempFile);

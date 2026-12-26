@@ -62,6 +62,7 @@ import org.apache.pulsar.functions.runtime.RuntimeFactory;
 import org.apache.pulsar.functions.runtime.RuntimeSpawner;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -171,6 +172,56 @@ public class FunctionActionerTest {
         } catch (IllegalStateException ex) {
             assertEquals(ex.getMessage(), "StartupException");
         }
+    }
+
+    @DataProvider
+    public Object[][] schemePrefixedTenants() {
+        return new Object[][] {{"files"}, {"httpbin"}, {"httpsbin"}};
+    }
+
+    @Test(dataProvider = "schemePrefixedTenants")
+    @SuppressWarnings("unchecked")
+    public void testStartFunctionWithSchemePrefixedTenantPackagePath(String tenant) throws Exception {
+        WorkerConfig workerConfig = new WorkerConfig();
+        workerConfig.setWorkerId("worker-1");
+        workerConfig.setFunctionRuntimeFactoryClassName(ThreadRuntimeFactory.class.getName());
+        workerConfig.setFunctionRuntimeFactoryConfigs(
+                ObjectMapperFactory.getMapper().getObjectMapper().convertValue(
+                        new ThreadRuntimeFactoryConfig().setThreadGroupName("test"), Map.class));
+        workerConfig.setPulsarServiceUrl("pulsar://localhost:6650");
+        workerConfig.setStateStorageServiceUrl("foo");
+        workerConfig.setFunctionAssignmentTopicName("assignments");
+        String downloadDir = this.getClass().getProtectionDomain().getCodeSource().getLocation().getPath();
+        workerConfig.setDownloadDirectory(downloadDir);
+
+        RuntimeFactory factory = mock(RuntimeFactory.class);
+        Namespace dlogNamespace = mock(Namespace.class);
+        final String exceptionMsg = "dl namespace not-found";
+        doThrow(new IllegalArgumentException(exceptionMsg)).when(dlogNamespace).openLog(any());
+        PackageUrlValidator packageUrlValidator = mock(PackageUrlValidator.class);
+
+        @SuppressWarnings("resource")
+        FunctionActioner actioner = new FunctionActioner(workerConfig, factory, dlogNamespace,
+                new ConnectorsManager(workerConfig), new FunctionsManager(workerConfig), mock(PulsarAdmin.class),
+                packageUrlValidator);
+        FunctionMetaData function = new FunctionMetaData();
+        function.getFunctionDetails().setTenant(tenant)
+                .setNamespace("test-namespace").setName("func-1");
+        String packagePath = tenant + "/test-namespace/func-1/package.nar";
+        function.setPackageLocation().setPackagePath(packagePath);
+        function.getPackageLocation().setOriginalFileName("package.nar");
+        Instance instance = new Instance();
+        instance.setFunctionMetaData().copyFrom(function);
+        instance.setInstanceId(0);
+        FunctionRuntimeInfo functionRuntimeInfo = mock(FunctionRuntimeInfo.class);
+        doReturn(instance).when(functionRuntimeInfo).getFunctionInstance();
+
+        actioner.startFunction(functionRuntimeInfo);
+
+        ArgumentCaptor<Exception> exceptionCaptor = ArgumentCaptor.forClass(Exception.class);
+        verify(functionRuntimeInfo).setStartupException(exceptionCaptor.capture());
+        assertThat(exceptionCaptor.getValue()).hasMessage(exceptionMsg);
+        verify(packageUrlValidator, never()).isValidPackageUrl(any(), any());
     }
 
     private void startFunction(FunctionActioner actioner, String pkgPathLocation, String extraPkgPathLocation) {
