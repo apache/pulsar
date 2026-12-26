@@ -165,7 +165,7 @@ public class SegmentLayout {
     public SegmentLayout splitSegment(long segmentId, long nowMs) {
         SegmentInfo segment = allSegments.get(segmentId);
         if (segment == null) {
-            throw new IllegalArgumentException("Segment not found: " + segmentId);
+            throw new SegmentNotFoundException("Segment not found: " + segmentId);
         }
         if (!segment.isActive()) {
             throw new IllegalArgumentException("Cannot split non-active segment: " + segmentId);
@@ -217,7 +217,7 @@ public class SegmentLayout {
         SegmentInfo seg1 = allSegments.get(segmentId1);
         SegmentInfo seg2 = allSegments.get(segmentId2);
         if (seg1 == null || seg2 == null) {
-            throw new IllegalArgumentException("Segment not found");
+            throw new SegmentNotFoundException("Segment not found");
         }
         if (!seg1.isActive() || !seg2.isActive()) {
             throw new IllegalArgumentException("Both segments must be active");
