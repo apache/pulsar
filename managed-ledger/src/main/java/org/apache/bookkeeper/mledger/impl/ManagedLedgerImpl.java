@@ -2830,7 +2830,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (state == State.Terminated) {
             abortRolloverAfterTerminate(null);
         } else {
-            STATE_UPDATER.set(this, State.ClosedLedger);
+            // Like a failed ledger creation, require the ready signal only when pending writes failed
+            if (pendingAddEntries.isEmpty()) {
+                STATE_UPDATER.set(this, State.ClosedLedger);
+            } else {
+                STATE_UPDATER.set(this, State.WriteFailed);
+            }
             clearPendingAddEntries(error);
         }
     }
