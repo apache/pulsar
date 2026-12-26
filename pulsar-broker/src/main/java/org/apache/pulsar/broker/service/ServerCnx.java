@@ -3706,7 +3706,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                              partitionIndex,
                              requestId,
                              consumer.getSubscription().getName(),
-                             consumer.readCompacted());
+                             consumer.readCompacted(),
+                             true);
                     return null;
                  }).exceptionally(e -> {
                      log.warn()
@@ -3734,7 +3735,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             int partitionIndex,
             long requestId,
             String subscriptionName,
-            boolean readCompacted) {
+            boolean readCompacted,
+            boolean searchAgainIfLost) {
 
         PersistentTopic persistentTopic = (PersistentTopic) topic;
         ManagedLedger ml = persistentTopic.getManagedLedger();
@@ -3798,8 +3800,21 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
             batchSizeFuture.whenComplete((batchSize, e) -> {
                 if (e != null) {
-                    if (e.getCause() instanceof ManagedLedgerException.NonRecoverableLedgerException
-                            && readCompacted) {
+                    boolean dataLost = e.getCause() instanceof ManagedLedgerException.NonRecoverableLedgerException;
+                    if (dataLost && searchAgainIfLost && ml.getConfig().isAutoSkipNonRecoverableData()) {
+                        // The position was cached before its entry was lost: answer with the last message that can
+                        // still be read. If the search fails, the failure for the lost position is handled as usual.
+                        persistentTopic.replaceLostLastDispatchablePosition(lastPosition)
+                                .whenComplete((position, searchError) -> getLargestBatchIndexWhenPossible(
+                                        topic,
+                                        searchError == null ? position : lastPosition,
+                                        markDeletePosition,
+                                        partitionIndex,
+                                        requestId,
+                                        subscriptionName,
+                                        readCompacted,
+                                        false));
+                    } else if (dataLost && readCompacted) {
                         handleLastMessageIdFromCompactionService(persistentTopic, requestId, partitionIndex,
                                 markDeletePosition);
                     } else {
