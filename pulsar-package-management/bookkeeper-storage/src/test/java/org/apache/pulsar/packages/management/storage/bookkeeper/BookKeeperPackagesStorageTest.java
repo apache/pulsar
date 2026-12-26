@@ -27,12 +27,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import org.apache.bookkeeper.client.api.ListLedgersResult;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.distributedlog.exceptions.LogNotFoundException;
 import org.apache.distributedlog.exceptions.ZKException;
+import org.apache.pulsar.packages.management.core.PackagesManagement;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageProvider;
+import org.apache.pulsar.packages.management.core.common.PackageMetadata;
+import org.apache.pulsar.packages.management.core.common.PackageName;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
+import org.apache.pulsar.packages.management.core.impl.PackagesManagementImpl;
 import org.apache.pulsar.packages.management.storage.bookkeeper.bookkeeper.test.BookKeeperClusterTestCase;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -185,6 +190,52 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
         } catch (Exception e) {
             assertTrue(e.getCause() instanceof ZKException);
         }
+    }
+
+    @Test(timeOut = 60000)
+    public void testDeleteRemovesLedgers() throws Exception {
+        String testPath = "test-delete-ledgers";
+        storage.writeAsync(testPath, new ByteArrayInputStream("test-data".getBytes(StandardCharsets.UTF_8))).get();
+        assertEquals(listLedgers().size(), 1);
+
+        storage.deleteAsync(testPath).get();
+
+        List<Long> remainingLedgers = listLedgers();
+        assertTrue(remainingLedgers.isEmpty(), "Ledgers remained after delete: " + remainingLedgers);
+    }
+
+    @Test(timeOut = 60000)
+    public void testPackageUpdateAndDeleteRemoveLedgers() throws Exception {
+        PackagesManagement management = new PackagesManagementImpl();
+        management.initialize(storage);
+        PackageName packageName = PackageName.get("function://public/default/ledger-cleanup@v1");
+        byte[] content = "package-data".getBytes(StandardCharsets.UTF_8);
+        PackageMetadata metadata = PackageMetadata.builder().description("v1").build();
+
+        management.upload(packageName, metadata, new ByteArrayInputStream(content)).get();
+        assertEquals(listLedgers().size(), 2);
+
+        for (int i = 0; i < 3; i++) {
+            management.updateMeta(packageName, PackageMetadata.builder().description("v" + (i + 2)).build()).get();
+        }
+        List<Long> ledgersAfterUpdate = listLedgers();
+        assertEquals(ledgersAfterUpdate.size(), 2, "Ledgers remained after metadata updates: " + ledgersAfterUpdate);
+
+        ByteArrayOutputStream downloaded = new ByteArrayOutputStream();
+        management.download(packageName, downloaded).get();
+        assertEquals(downloaded.toByteArray(), content);
+
+        management.delete(packageName).get();
+        List<Long> ledgersAfterDelete = listLedgers();
+        assertTrue(ledgersAfterDelete.isEmpty(), "Ledgers remained after delete: " + ledgersAfterDelete);
+    }
+
+    private List<Long> listLedgers() throws Exception {
+        List<Long> ledgers = new ArrayList<>();
+        try (ListLedgersResult result = bkc.newListLedgersOp().execute().get()) {
+            result.toIterable().forEach(ledgers::add);
+        }
+        return ledgers;
     }
 
     @Test(timeOut = 60000)

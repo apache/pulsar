@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -255,6 +256,60 @@ public class PackagesManagementImplTest {
         Assert.assertEquals(metaPath, "function/public/default/test/v1/meta");
         dataPath = impl.packagePath(pn);
         Assert.assertEquals(dataPath, "function/public/default/test/v1/tmp");
+    }
+
+    @Test
+    public void testDeleteDeletesMetadataBeforeData() throws Exception {
+        List<String> deletedPaths = new ArrayList<>();
+        CompletableFuture<Void> metadataDelete = new CompletableFuture<>();
+        PackagesStorage orderingStorage = new PackagesStorage() {
+            @Override
+            public void initialize() {
+            }
+
+            @Override
+            public CompletableFuture<Void> writeAsync(String path, InputStream inputStream) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> readAsync(String path, OutputStream outputStream) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> deleteAsync(String path) {
+                deletedPaths.add(path);
+                return path.endsWith("/meta") ? metadataDelete : CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<List<String>> listAsync(String path) {
+                return CompletableFuture.completedFuture(List.of());
+            }
+
+            @Override
+            public CompletableFuture<Boolean> existAsync(String path) {
+                return CompletableFuture.completedFuture(false);
+            }
+
+            @Override
+            public CompletableFuture<Void> closeAsync() {
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        PackagesManagement management = new PackagesManagementImpl();
+        management.initialize(orderingStorage);
+        PackageName packageName = PackageName.get("function://public/default/ordering@v1");
+
+        CompletableFuture<Void> deleteFuture = management.delete(packageName);
+
+        Assert.assertEquals(deletedPaths, List.of("function/public/default/ordering/v1/meta"));
+        Assert.assertFalse(deleteFuture.isDone());
+        metadataDelete.complete(null);
+        deleteFuture.get();
+        Assert.assertEquals(deletedPaths,
+                List.of("function/public/default/ordering/v1/meta", "function/public/default/ordering/v1"));
     }
 
     @Test
