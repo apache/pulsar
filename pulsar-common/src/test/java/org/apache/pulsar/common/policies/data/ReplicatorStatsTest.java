@@ -18,7 +18,14 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentReplicatorStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -33,6 +40,44 @@ public class ReplicatorStatsTest {
         } catch (NullPointerException ne) {
             // ok
         }
+    }
+
+    @Test
+    public void testReplicatorCountersAcrossPartitions() throws Exception {
+        var partition = new TopicStatsImpl();
+        var replicator = new ReplicatorStatsImpl();
+        replicator.incrementPublishCount(3, 30);
+        replicator.incrementMsgOutCounter();
+        replicator.incrementBytesOutCounter(12);
+        partition.replication.put("remote", replicator);
+
+        var mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        var remote = mapper.readValue(mapper.writeValueAsBytes(partition), TopicStats.class);
+        assertThat(remote.getReplication().get("remote").getMsgInCount()).isEqualTo(3);
+
+        var aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partition);
+        aggregate.add(remote);
+        var total = aggregate.getReplication().get("remote");
+        assertThat(total.getMsgInCount()).isEqualTo(6);
+        assertThat(total.getBytesInCount()).isEqualTo(60);
+        assertThat(total.getMsgOutCount()).isEqualTo(2);
+        assertThat(total.getBytesOutCount()).isEqualTo(24);
+    }
+
+    @Test
+    public void testNonPersistentReplicatorDropsAcrossPartitions() throws Exception {
+        var partition = new NonPersistentTopicStatsImpl();
+        var replicator = new NonPersistentReplicatorStatsImpl();
+        replicator.incrementMsgDropCount();
+        partition.getReplication().put("remote", replicator);
+
+        var mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        var remote = mapper.readValue(mapper.writeValueAsBytes(partition), NonPersistentTopicStats.class);
+        var aggregate = new NonPersistentPartitionedTopicStatsImpl();
+        aggregate.add(partition);
+        aggregate.add(remote);
+        assertThat(aggregate.getReplication().get("remote").getMsgDropCount()).isEqualTo(2);
     }
 
     @Test

@@ -181,6 +181,7 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "401",
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission on the namespace"),
+            @ApiResponse(responseCode = "404", description = "Namespace does not exist"),
             @ApiResponse(responseCode = "409", description = "Scalable topic already exists, or is being created "
                     + "or migrated to"),
             @ApiResponse(responseCode = "412", description = "Invalid configuration, or a topic name ending with "
@@ -213,6 +214,12 @@ public class ScalableTopics extends AdminResource {
                     if (numInitialSegments < 1) {
                         throw new RestException(Response.Status.fromStatusCode(412),
                                 "numInitialSegments must be >= 1");
+                    }
+                    return namespaceResources().refreshAndGetPoliciesAsync(namespaceName);
+                })
+                .thenCompose(policies -> {
+                    if (policies.isEmpty() || policies.get().deleted) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
                     }
                     Map<String, String> props = properties != null ? properties : Map.of();
                     ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(
@@ -990,6 +997,7 @@ public class ScalableTopics extends AdminResource {
         // Served by the controller leader: the STREAM consumer sessions (connected state,
         // segment assignment) only exist in the leader's memory.
         validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn, svc -> svc.getStats(tn)))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
@@ -1101,6 +1109,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.SUBSCRIBE, subscription)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn,
                         svc -> svc.createSubscription(tn, subscription, type)))
                 .thenAccept(__ -> {
@@ -1144,6 +1153,7 @@ public class ScalableTopics extends AdminResource {
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.UNSUBSCRIBE, subscription)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn,
                         svc -> svc.deleteSubscription(tn, subscription)))
                 .thenAccept(__ -> {
@@ -1408,6 +1418,20 @@ public class ScalableTopics extends AdminResource {
     }
 
     // --- Internal helpers ---
+
+    private CompletableFuture<Void> checkScalableTopicExistsAsync(TopicName tn) {
+        var topicResources = resources();
+        // Another broker may have created the topic before the local cache received the notification.
+        return topicResources.getScalableTopicMetadataAsync(tn)
+                .thenCompose(record -> record.isEmpty()
+                        ? topicResources.getScalableTopicMetadataAsync(tn, true)
+                        : CompletableFuture.completedFuture(record))
+                .thenAccept(record -> {
+                    if (record.isEmpty()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Scalable topic not found: " + tn);
+                    }
+                });
+    }
 
     /**
      * Authorize a manual change of the segment layout (split, merge, rebucket) as the equivalent operation on a

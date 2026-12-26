@@ -31,12 +31,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -149,6 +151,25 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
         assertAcksAndPropertyRecovered();
     }
 
+    @Test(timeOut = 30000)
+    public void testDeletionDuringCloseReleasesPropertyUpdate() throws Exception {
+        openCursorWithThrottledAck(true);
+        CompletableFuture<Void> releaseReply = new CompletableFuture<>();
+        nextWrite.set(write -> write.get().thenCompose(stat -> releaseReply.thenApply(__ -> stat)));
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+        CompletableFuture<Void> closed = closeCursor();
+        // This update waits for the closing write, which the deletion makes unnecessary.
+        CompletableFuture<Void> laterUpdate = cursor.putCursorProperty("k2", "v2");
+        CompletableFuture<Void> deleted = deleteCursor();
+        releaseReply.complete(null);
+
+        assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(closed).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(deleted).succeedsWithin(10, TimeUnit.SECONDS);
+        // It fails because the cursor is gone. A timeout would mean that it still waits.
+        assertThat(laterUpdate).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class);
+    }
+
     /** Opens a cursor whose successful acknowledgment of entry 4 is only kept in memory until the cursor closes. */
     private void openCursorWithThrottledAck(boolean withOwnershipChecker) throws Exception {
         FaultInjectionMetadataStore store = spy(metadataStore);
@@ -202,6 +223,22 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
             }
         }, null);
         return closed;
+    }
+
+    private CompletableFuture<Void> deleteCursor() {
+        CompletableFuture<Void> deleted = new CompletableFuture<>();
+        ledger.asyncDeleteCursor(CURSOR_NAME, new DeleteCursorCallback() {
+            @Override
+            public void deleteCursorComplete(Object ctx) {
+                deleted.complete(null);
+            }
+
+            @Override
+            public void deleteCursorFailed(ManagedLedgerException exception, Object ctx) {
+                deleted.completeExceptionally(exception);
+            }
+        }, null);
+        return deleted;
     }
 
     /** Recovers the cursor like the next owner of the topic does. */

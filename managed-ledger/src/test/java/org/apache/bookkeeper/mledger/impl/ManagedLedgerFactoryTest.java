@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
@@ -33,6 +34,7 @@ import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -58,8 +60,13 @@ import org.apache.bookkeeper.mledger.ManagedLedgerInfo.MessageRangeInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ReadOnlyManagedLedger;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.ManagedLedgerInitializeLedgerCallback;
+import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Option;
+import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
@@ -565,7 +572,61 @@ public class ManagedLedgerFactoryTest extends MockedBookKeeperTestCase {
                 assertThat(pendingLedger.getState()).isEqualTo(ManagedLedgerImpl.State.Closed));
     }
 
+    @Test(timeOut = 30000)
+    public void testReopenWaitsForAllCursorWritesEvenAfterOneCloseFails() throws Exception {
+        factory.shutdownAsync().get(5, TimeUnit.SECONDS);
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        factory = new ManagedLedgerFactoryImpl(store, bkc);
+        String name = "close-with-two-writes";
+        ManagedLedger ledger = factory.open(name, defaultConfig());
+        ManagedCursor first = ledger.openCursor("first");
+        ledger.openCursor("second");
+        CountDownLatch started = new CountDownLatch(2);
+        CompletableFuture<Stat> failing = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> {
+            started.countDown();
+            return failing;
+        }).doCallRealMethod().when(store).put(eq("/managed-ledgers/" + name + "/first"),
+                any(byte[].class), any(), anySet());
+        doAnswer(inv -> {
+            Set<Option> options = inv.getArgument(3);
+            CompletableFuture<Stat> write = metadataStore.put(inv.getArgument(0), inv.getArgument(1),
+                    inv.getArgument(2), options);
+            started.countDown();
+            return write.thenCompose(stat -> release.thenApply(__ -> stat));
+        }).doCallRealMethod().when(store).put(eq("/managed-ledgers/" + name + "/second"),
+                any(byte[].class), any(), anySet());
+
+        Futures.CloseFuture closing = new Futures.CloseFuture();
+        CompletableFuture<ManagedLedger> reopened;
+        try {
+            ledger.asyncClose(closing, null);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            Futures.CloseFuture firstClose = new Futures.CloseFuture();
+            first.asyncClose(firstClose, null);
+            failing.completeExceptionally(new MetadataStoreException("first cursor write failed"));
+            assertThatThrownBy(() -> firstClose.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.MetaStoreException.class);
+            reopened = openAsync(name, defaultConfig());
+            assertThat(closing).isNotDone();
+            assertThat(reopened).isNotDone();
+            assertThat(factory.ledgers.get(name).getNow(null)).isSameAs(ledger);
+        } finally {
+            failing.completeExceptionally(new MetadataStoreException("release failed write"));
+            release.complete(null);
+        }
+        assertThatThrownBy(() -> closing.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerException.MetaStoreException.class);
+        assertThat(reopened.get(5, TimeUnit.SECONDS)).isNotSameAs(ledger);
+    }
+
     private CompletableFuture<ManagedLedger> openAsync(String name, ManagedLedgerConfig config) {
+        return openAsync(name, config, null);
+    }
+
+    private CompletableFuture<ManagedLedger> openAsync(String name, ManagedLedgerConfig config,
+                                                       Supplier<CompletableFuture<Boolean>> ownershipChecker) {
         CompletableFuture<ManagedLedger> future = new CompletableFuture<>();
         factory.asyncOpen(name, config, new OpenLedgerCallback() {
             @Override
@@ -577,7 +638,7 @@ public class ManagedLedgerFactoryTest extends MockedBookKeeperTestCase {
             public void openLedgerFailed(ManagedLedgerException exception, Object ctx) {
                 future.completeExceptionally(exception);
             }
-        }, null, null);
+        }, ownershipChecker, null);
         return future;
     }
 
@@ -650,4 +711,74 @@ public class ManagedLedgerFactoryTest extends MockedBookKeeperTestCase {
                 Assert.assertTrue(managedLedger.getState() == expectedStat));
     }
 
+    // The close PUT commits immediately. Only its callback is delayed.
+    private Futures.CloseFuture startDelayedClose(String name, CompletableFuture<Void> release) throws Exception {
+        factory.shutdownAsync().get(5, TimeUnit.SECONDS);
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        factory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedger ledger = factory.open(name, defaultConfig());
+        ledger.openCursor("sub");
+        ledger.addEntry("old".getBytes());
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        doAnswer(inv -> {
+            Set<Option> options = inv.getArgument(3);
+            return metadataStore.put(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2), options)
+                    .thenCompose(stat -> {
+                        committed.complete(null);
+                        return release.thenApply(__ -> stat);
+                    });
+        }).doCallRealMethod().when(store).put(eq("/managed-ledgers/" + name + "/sub"),
+                any(byte[].class), any(), anySet());
+        Futures.CloseFuture closing = new Futures.CloseFuture();
+        ledger.asyncClose(closing, null);
+        committed.get(5, TimeUnit.SECONDS);
+        assertThat(closing).isNotDone();
+        return closing;
+    }
+
+    @Test(timeOut = 30000)
+    public void testShutdownFailsReopenWaitingForClose() throws Exception {
+        String name = "reopen-during-shutdown";
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try {
+            startDelayedClose(name, release);
+            CompletableFuture<ManagedLedger> opened = openAsync(name, defaultConfig());
+            assertThat(opened).isNotDone();
+            factory.setShutdownLedgerCloseTimeoutMillis(100);
+            factory.shutdownAsync().get(5, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> opened.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerFactoryClosedException.class);
+        } finally {
+            release.complete(null);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testClosingLedgerDoesNotReplayOpenOrDeleteAfterHandoff() throws Exception {
+        String name = "close-before-handoff";
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        ManagedLedgerFactoryImpl next = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        try {
+            Futures.CloseFuture closing = startDelayedClose(name, release);
+            CompletableFuture<ManagedLedger> opening = openAsync(name, defaultConfig(),
+                    () -> CompletableFuture.completedFuture(true));
+            CompletableFuture<Void> deletion = deleteAsync(name);
+            assertThatThrownBy(() -> opening.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
+            assertThatThrownBy(() -> deletion.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
+
+            // The next owner can already be writing by the time the old close receives its reply.
+            ManagedLedger replacement = next.open(name, defaultConfig());
+            Position written = replacement.addEntry("new".getBytes());
+            release.complete(null);
+            closing.get(5, TimeUnit.SECONDS);
+            assertThat(factory.getManagedLedgers()).doesNotContainKey(name);
+            assertThat(metadataStore.exists("/managed-ledgers/" + name).get(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bkc.getLedgers()).contains(written.getLedgerId());
+        } finally {
+            release.complete(null);
+            next.shutdownAsync().get(10, TimeUnit.SECONDS);
+        }
+    }
 }
