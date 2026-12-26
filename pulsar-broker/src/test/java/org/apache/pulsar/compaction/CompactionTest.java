@@ -116,6 +116,7 @@ import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
@@ -3236,6 +3237,75 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         // A redelivery rewinds the cursor to the mark-delete position
         consumer.redeliverUnacknowledgedMessages();
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @Test(timeOut = 60000)
+    public void testLateIndividualAckAfterRewindKeepsCompactedEntries() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/late-ack-rewind-compacted");
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get().orElseThrow()).getManagedLedger();
+        ledger.getConfig().setRetentionTime(-1, TimeUnit.MINUTES);
+        ledger.getConfig().setRetentionSizeInMB(-1);
+        ledger.getConfig().setMaxEntriesPerLedger(2);
+        ledger.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        for (int i = 0; i < 4; i++) {
+            if (i == 3) {
+                // Keep the second ledger open so only the first one can be trimmed.
+                ledger.getConfig().setMaxEntriesPerLedger(3);
+            }
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(ledger.getLedgersInfo().size(), 2));
+
+        @Cleanup Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("sub").subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .readCompacted(true).receiverQueueSize(4)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).isAckReceiptEnabled(true)
+                .startPaused(true).subscribe();
+        triggerAndWaitCompaction(topic);
+        ledger.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ledger.getConfig().setRetentionSizeInMB(0);
+        Awaitility.await().untilAsserted(() -> {
+            CompletableFuture<Void> trimmed = new CompletableFuture<>();
+            ledger.trimConsumedLedgersInBackground(trimmed);
+            trimmed.get();
+            assertEquals(ledger.getLedgersInfo().size(), 1);
+        });
+
+        consumer.resume();
+        Awaitility.await().untilAsserted(() -> assertEquals(((ConsumerImpl<?>) consumer).numMessagesInQueue(), 4));
+        consumer.pause();
+
+        List<Message<String>> received = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "key-" + i);
+            received.add(message);
+        }
+        consumer.acknowledgeAsync(received.get(3)).get(10, TimeUnit.SECONDS);
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        PersistentSubscription subscription = persistentTopic.getSubscription("sub");
+        assertNotNull(subscription);
+        MessageIdAdv firstMessageId = (MessageIdAdv) received.get(0).getMessageId();
+        Position firstPosition = PositionFactory.create(firstMessageId.getLedgerId(),
+                firstMessageId.getEntryId());
+        consumer.redeliverUnacknowledgedMessages();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(subscription.getCursor().getReadPosition(), firstPosition));
+
+        consumer.acknowledgeAsync(received.get(0)).get(10, TimeUnit.SECONDS);
+        consumer.resume();
+        List<String> redelivered = new ArrayList<>();
+        for (Message<String> message : receiveUntilMarker(consumer, Schema.STRING, "marker")) {
+            redelivered.add(message.getKey());
+        }
+        assertEquals(redelivered, List.of("key-1", "key-2"));
     }
 
     @DataProvider(name = "truncatedBatchValidPrefixCases")
