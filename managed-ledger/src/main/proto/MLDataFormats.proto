@@ -70,6 +70,9 @@ message ManagedLedgerInfo {
     optional NestedPositionInfo terminatedPosition = 2;
 
     repeated KeyValue properties = 3;
+
+    // Unique to a trim write, used to confirm whether the write committed when its answer is lost.
+    optional string publication = 4;
 }
 
 message PositionInfo {
