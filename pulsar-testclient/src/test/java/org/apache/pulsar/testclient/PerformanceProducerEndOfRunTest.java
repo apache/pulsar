@@ -22,8 +22,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -94,6 +98,87 @@ public class PerformanceProducerEndOfRunTest {
         assertThat(producer.sends).hasValue(0);
     }
 
+    @DataProvider
+    public Object[][] messageLimits() {
+        // Below the number of test threads, and not a multiple of it.
+        return new Object[][] {{5, 10}, {10, 3}};
+    }
+
+    /** The threads' shares of {@code -m} add up to it, and no thread runs without a limit. */
+    @Test(dataProvider = "messageLimits", timeOut = 30000)
+    public void sendsTheConfiguredNumberOfMessages(int numMessages, int numTestThreads) throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = numMessages;
+        producer.arguments.numTestThreads = numTestThreads;
+        // Ends the test threads that do not stop at the message limit.
+        producer.arguments.testTime = 1;
+
+        producer.run();
+
+        assertThat(producer.sends).as("messages sent").hasValue(numMessages);
+    }
+
+    /** At 5 msg/s, each of the 10 threads sends its first message at once and its second one 2 s later. */
+    @Test(timeOut = 30000)
+    public void keepsToARateBelowTheNumberOfThreads() throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.msgRate = 5;
+        producer.arguments.numTestThreads = 10;
+        producer.arguments.numMessages = 20;
+
+        long elapsedMillis = timeRun(producer);
+
+        assertThat(producer.sends).as("messages sent").hasValue(20);
+        assertThat(elapsedMillis).as("run time in ms").isGreaterThanOrEqualTo(2000);
+    }
+
+    @DataProvider
+    public Object[][] runLimits() {
+        // The message limit and the test duration in seconds.
+        return new Object[][] {{10, 0}, {0, 1}};
+    }
+
+    /**
+     * At 1 msg/s, each of the 10 threads sends its first message at once and then waits 10 s for its second
+     * one. The run ends during that wait, without another message. The acknowledgements arrive after the
+     * wait has started, as from a real broker.
+     */
+    @Test(dataProvider = "runLimits", timeOut = 30000)
+    public void endsWhileTheThreadsWaitForTheirNextMessage(int numMessages, int testTime) throws Exception {
+        FakeProducer producer = lowRateProducer();
+        producer.arguments.numMessages = numMessages;
+        producer.arguments.testTime = testTime;
+
+        long elapsedMillis = timeRun(producer);
+
+        assertThat(producer.sends).as("messages sent").hasValue(10);
+        assertThat(elapsedMillis).as("run time in ms").isLessThan(5000);
+    }
+
+    /** Ctrl-C interrupts the test threads in the same way. */
+    @Test(timeOut = 30000)
+    public void stopsOnAnInterruptWhileTheThreadsWaitForTheirNextMessage() throws Exception {
+        FakeProducer producer = lowRateProducer();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            executor.submit(() -> timeRun(producer));
+            Awaitility.await().untilAsserted(() -> assertThat(producer.sends).hasValue(10));
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).as("run ended").isTrue();
+        assertThat(producer.sends).as("messages sent").hasValue(10);
+    }
+
+    private static FakeProducer lowRateProducer() {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.msgRate = 1;
+        producer.arguments.numTestThreads = 10;
+        producer.ackDelayMillis = 200;
+        return producer;
+    }
+
     private static long timeRun(FakeProducer producer) throws Exception {
         long start = System.nanoTime();
         producer.run();
@@ -110,6 +195,7 @@ public class PerformanceProducerEndOfRunTest {
         private final AtomicInteger closesInterrupted = new AtomicInteger();
         private Throwable firstProducerFailure;
         private boolean interruptDuringClientCreation;
+        private long ackDelayMillis;
 
         FakeProducer() {
             super(new PerformanceProducer());
@@ -165,7 +251,10 @@ public class PerformanceProducerEndOfRunTest {
         protected CompletableFuture<?> sendMessage(Object producer, byte[] payload, Void transaction,
                                                    String key, Long deliverAfterSeconds) {
             sends.incrementAndGet();
-            return CompletableFuture.completedFuture(null);
+            CompletableFuture<Object> ack = new CompletableFuture<>();
+            return ackDelayMillis > 0
+                    ? ack.completeOnTimeout(null, ackDelayMillis, TimeUnit.MILLISECONDS)
+                    : CompletableFuture.completedFuture(null);
         }
 
         @Override
