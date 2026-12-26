@@ -901,6 +901,24 @@ public class PersistentStickyKeyDispatcherMultipleConsumersTest {
                 .containsExactly(PositionFactory.create(1, 1));
     }
 
+    @DataProvider(name = "avgMessagesPerEntry")
+    public Object[][] avgMessagesPerEntry() {
+        return new Object[][] {{2}, {10}, {Integer.MAX_VALUE}};
+    }
+
+    @Test(dataProvider = "avgMessagesPerEntry", timeOut = 10000)
+    public void testDispatchDoesNotOverflowWithMaxUnackedMessagesAtIntMax(int avgMessagesPerEntry) throws Exception {
+        doReturn(Integer.MAX_VALUE).when(consumerMock).getMaxUnackedMessages();
+        doReturn(avgMessagesPerEntry).when(consumerMock).getAvgMessagesPerEntry();
+        persistentDispatcher.addConsumer(consumerMock).join();
+        String key = generateKeyForConsumer(persistentDispatcher.getSelector(), consumerMock);
+        persistentDispatcher.readEntriesComplete(new ArrayList<>(List.of(
+                        createEntry(1, 1, "msg", 1, key))),
+                PersistentDispatcherMultipleConsumers.ReadType.Normal);
+        verify(consumerMock).sendMessages(anyList(), any(), any(), anyInt(), anyLong(), anyLong(), any());
+        assertThat(persistentDispatcher.redeliveryMessages.size()).isZero();
+    }
+
     @Test(timeOut = 10000)
     public void testSlowWriteDoesNotBlockOtherConsumers() throws Exception {
         succeededFuture = ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);

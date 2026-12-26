@@ -949,11 +949,11 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
                 return 0;
             }
             // Estimate the remaining permits based on the average messages per entry
-            // add "avgMessagesPerEntry - 1" to round up the division to the next integer without the need to use
-            // floating point arithmetic
+            // maxAdditionalUnackedMessages is positive here, so subtracting 1 before dividing avoids overflow and
+            // rounds up the division to the next integer without the need to use floating point arithmetic
             int avgMessagesPerEntry = Math.max(c.getAvgMessagesPerEntry(), 1);
             int estimatedRemainingPermits =
-                    (maxAdditionalUnackedMessages + avgMessagesPerEntry - 1) / avgMessagesPerEntry;
+                    (maxAdditionalUnackedMessages - 1) / avgMessagesPerEntry + 1;
             // return the minimum of current available permits and estimated remaining permits
             return Math.min(availablePermits, estimatedRemainingPermits);
         } else {
