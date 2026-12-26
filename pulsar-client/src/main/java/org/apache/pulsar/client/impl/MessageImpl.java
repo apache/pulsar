@@ -314,6 +314,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         MessageImpl<byte[]> msg = (MessageImpl<byte[]>) RECYCLER.get();
         Commands.parseMessageMetadata(headersAndPayload, msg.msgMetadata);
         msg.payload = headersAndPayload;
+        msg.uncompressedSize = headersAndPayload.readableBytes();
         msg.messageId = null;
         msg.topic = null;
         msg.cnx = null;
@@ -340,6 +341,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
                 Commands.parseBrokerEntryMetadataIfExist(headersAndPayloadWithBrokerEntryMetadata);
         Commands.parseMessageMetadata(headersAndPayloadWithBrokerEntryMetadata, msg.msgMetadata);
         msg.payload = headersAndPayloadWithBrokerEntryMetadata;
+        msg.uncompressedSize = headersAndPayloadWithBrokerEntryMetadata.readableBytes();
         msg.messageId = null;
         msg.topic = null;
         msg.cnx = null;
@@ -352,6 +354,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
             ByteBuf headersAndPayloadWithBrokerEntryMetadata) throws IOException {
         MessageImpl<byte[]> msg = deserializeSkipBrokerEntryMetaData(headersAndPayloadWithBrokerEntryMetadata);
         msg.payload = Unpooled.EMPTY_BUFFER;
+        msg.uncompressedSize = 0;
         return msg;
     }
 
