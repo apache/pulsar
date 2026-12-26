@@ -2940,6 +2940,15 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         try {
             if (op.msg != null && isBatchMessagingEnabled()) {
                 batchMessageAndSend(false);
+                if (!batchMessageContainer.isEmpty()) {
+                    // A failed build retains the batch for retry. Do not send this message on its own ahead of it,
+                    // or its higher sequence ID would make the retried batch a duplicate when deduplication is on.
+                    maybeScheduleBatchFlushTask();
+                    failSendOp(op, new PulsarClientException(
+                            "Failed to flush the previous batch before sending a message that is not batched",
+                            op.sequenceId));
+                    return;
+                }
             }
             PulsarClientException.InvalidMessageException sizeError = getMessageSizeError(op);
             if (sizeError != null) {
