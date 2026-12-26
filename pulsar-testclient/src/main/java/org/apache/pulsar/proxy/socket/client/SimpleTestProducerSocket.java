@@ -51,8 +51,12 @@ public class SimpleTestProducerSocket {
 
     private final CountDownLatch closeLatch;
     private volatile Session session;
-    private ConcurrentHashMap<String, Long> startTimeMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingPublish> pendingPublishes = new ConcurrentHashMap<>();
+    private final Object pendingMonitor = new Object();
     private static final String CONTEXT = "context";
+    private static final String ERROR_MSG = "errorMsg";
+    private static final String RESULT = "result";
+    private static final String OK = "ok";
 
     public SimpleTestProducerSocket(Recorder recorder) {
         this.recorder = recorder;
@@ -66,6 +70,7 @@ public class SimpleTestProducerSocket {
     @OnWebSocketClose
     public void onClose(int statusCode, String reason) {
         log.info().attr("closed", statusCode).attr("reason", reason).log("Connection closed");
+        failPendingPublishes(new IOException("Connection closed before publish response"));
         this.session.close();
         this.closeLatch.countDown();
     }
@@ -78,14 +83,39 @@ public class SimpleTestProducerSocket {
 
     @OnWebSocketMessage
     public void onMessage(String msg) throws JsonParseException {
-        JsonObject json = new Gson().fromJson(msg, JsonObject.class);
-        long endTimeNs = System.nanoTime();
-        long startTime = endTimeNs;
-        if (startTimeMap.get(json.get(CONTEXT).getAsString()) != null) {
-            startTime = startTimeMap.get(json.get(CONTEXT).getAsString());
+        JsonObject json;
+        try {
+            json = new Gson().fromJson(msg, JsonObject.class);
+        } catch (JsonParseException e) {
+            log.warn().exception(e).log("Failed to parse publish response");
+            return;
         }
-        long latencyNs = endTimeNs - startTime;
-        recorder.recordValue(Math.min(NANOSECONDS.toMicros(latencyNs), MAX_LATENCY_MICROS));
+        if (json == null || !json.has(CONTEXT) || json.get(CONTEXT).isJsonNull()) {
+            log.warn().attr("response", msg).log("Publish response has no context");
+            return;
+        }
+        String context = json.get(CONTEXT).getAsString();
+        long endTimeNs = System.nanoTime();
+        synchronized (pendingMonitor) {
+            PendingPublish pending = pendingPublishes.remove(context);
+            if (pending == null) {
+                log.debug().attr("context", context).log("Ignoring publish response for unknown context");
+                return;
+            }
+            if (json.has(RESULT) && !json.get(RESULT).isJsonNull() && OK.equals(json.get(RESULT).getAsString())) {
+                long latencyNs = endTimeNs - pending.startTimeNs;
+                recorder.recordValue(Math.min(NANOSECONDS.toMicros(latencyNs), MAX_LATENCY_MICROS));
+                pending.response.complete(null);
+            } else {
+                String result = json.has(RESULT) && !json.get(RESULT).isJsonNull()
+                        ? json.get(RESULT).getAsString() : null;
+                String errorMsg = json.has(ERROR_MSG) && !json.get(ERROR_MSG).isJsonNull()
+                        ? json.get(ERROR_MSG).getAsString() : null;
+                pending.response.completeExceptionally(new IOException(
+                        "Publish failed: result=" + result + ", errorMsg=" + errorMsg));
+            }
+            pendingMonitor.notifyAll();
+        }
     }
 
     public Session getSession() {
@@ -94,18 +124,79 @@ public class SimpleTestProducerSocket {
 
     public void sendMsg(String context, byte[] payloadData)
             throws IOException, JsonParseException, InterruptedException, ExecutionException {
+        sendMsgAsync(context, payloadData);
+    }
+
+    CompletableFuture<Void> sendMsgAsync(String context, byte[] payloadData)
+            throws IOException, JsonParseException, InterruptedException, ExecutionException {
         String message = getEncoder().encodeToString(payloadData);
         String timeStamp = "{\"payload\": \"" + message + "\",\"context\": \"" + context + "\"}";
         String sampleMsg = new Gson().fromJson(timeStamp, JsonObject.class).toString();
         if (this.session != null && this.session.isOpen()) {
-            startTimeMap.put(context, System.nanoTime());
+            PendingPublish pending = new PendingPublish(System.nanoTime());
+            synchronized (pendingMonitor) {
+                pendingPublishes.put(context, pending);
+            }
             CompletableFuture<Void> sendFuture = new CompletableFuture<>();
             Callback callback = Callback.from(() -> sendFuture.complete(null), sendFuture::completeExceptionally);
-            this.session.sendText(sampleMsg, callback);
-            sendFuture.get();
+            try {
+                this.session.sendText(sampleMsg, callback);
+                sendFuture.get();
+            } catch (InterruptedException | ExecutionException | RuntimeException e) {
+                failPendingPublish(context, pending, e);
+                throw e;
+            }
+            return pending.response;
         } else {
             log.error("Session is already closed");
+            throw new IOException("Session is already closed");
         }
     }
 
+    boolean awaitOutstandingResponses(long timeout, TimeUnit unit) throws InterruptedException {
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
+        synchronized (pendingMonitor) {
+            while (!pendingPublishes.isEmpty()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    return false;
+                }
+                NANOSECONDS.timedWait(pendingMonitor, remaining);
+            }
+            return true;
+        }
+    }
+
+    int getOutstandingResponseCount() {
+        return pendingPublishes.size();
+    }
+
+    private void failPendingPublish(String context, PendingPublish pending, Throwable cause) {
+        synchronized (pendingMonitor) {
+            if (pendingPublishes.remove(context, pending)) {
+                pending.response.completeExceptionally(cause);
+                pendingMonitor.notifyAll();
+            }
+        }
+    }
+
+    private void failPendingPublishes(IOException cause) {
+        synchronized (pendingMonitor) {
+            if (pendingPublishes.isEmpty()) {
+                return;
+            }
+            pendingPublishes.values().forEach(pending -> pending.response.completeExceptionally(cause));
+            pendingPublishes.clear();
+            pendingMonitor.notifyAll();
+        }
+    }
+
+    private static final class PendingPublish {
+        private final long startTimeNs;
+        private final CompletableFuture<Void> response = new CompletableFuture<>();
+
+        private PendingPublish(long startTimeNs) {
+            this.startTimeNs = startTimeNs;
+        }
+    }
 }
