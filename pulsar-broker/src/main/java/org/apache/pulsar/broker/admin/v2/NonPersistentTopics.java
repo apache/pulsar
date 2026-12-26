@@ -73,6 +73,7 @@ import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 
 /**
  */
@@ -719,7 +720,11 @@ public class NonPersistentTopics extends PersistentTopics {
                     .get(config().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS)
                     .orElseThrow(() -> new RestException(Status.NOT_FOUND, "Topic not found"));
         } catch (ExecutionException e) {
-            throw new RestException(e.getCause());
+            Throwable cause = e.getCause();
+            if (cause instanceof MetadataStoreException.NotFoundException) {
+                throw new RestException(Status.NOT_FOUND, cause);
+            }
+            throw new RestException(cause);
         } catch (InterruptedException | TimeoutException e) {
             throw new RestException(e);
         }
