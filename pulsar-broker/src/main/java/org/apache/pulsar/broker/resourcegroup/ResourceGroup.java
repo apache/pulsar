@@ -400,14 +400,18 @@ public class ResourceGroup {
     protected void removeStaleRemoteBrokerUsage(ResourceGroupMonitoringClass monClass, long expiryMillis) {
         final PerMonitoringClassFields monEntity = this.monitoringClassFields[monClass.ordinal()];
         final long oldestValidReadTime = System.currentTimeMillis() - expiryMillis;
+        final String myBrokerId = this.rgs.getPulsar().getBrokerServiceUrl();
         monEntity.usageFromOtherBrokersLock.lock();
         try {
             monEntity.usageFromOtherBrokers.entrySet().removeIf(entry -> {
+                final String broker = entry.getKey();
+                if (myBrokerId != null && myBrokerId.equals(broker)) {
+                    return false;
+                }
                 final PerBrokerUsageStats brokerUsage = entry.getValue();
                 if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
                     return false;
                 }
-                final String broker = entry.getKey();
                 rgRemoteUsageReportsBytes.remove(this.ruConsumer.getID(), monClass.name(), broker);
                 rgRemoteUsageReportsMessages.remove(this.ruConsumer.getID(), monClass.name(), broker);
                 log.debug()
