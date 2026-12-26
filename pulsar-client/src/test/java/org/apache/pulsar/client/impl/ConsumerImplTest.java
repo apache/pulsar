@@ -1625,6 +1625,53 @@ public class ConsumerImplTest {
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
     }
 
+    @Test
+    public void testStartMessageRollbackIsSentUntilConsumerSeeks() {
+        consumerConf.setSubscriptionMode(SubscriptionMode.NonDurable);
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, consumerConf,
+                executorProvider, -1, false, false, new CompletableFuture<>(), MessageId.earliest, Schema.BYTES, null,
+                true, 3600);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        List<Long> sentRollbacks = new ArrayList<>();
+        AtomicReference<CompletableFuture<ProducerResponse>> seekResponse = new AtomicReference<>();
+        doAnswer(invocation -> {
+            ByteBuf frame = invocation.getArgument(0);
+            BaseCommand command = parseCommand(frame);
+            CompletableFuture<ProducerResponse> response = CompletableFuture.completedFuture(null);
+            if (command.getType() == BaseCommand.Type.SUBSCRIBE) {
+                sentRollbacks.add(command.getSubscribe().getStartMessageRollbackDurationSec());
+            } else if (command.getType() == BaseCommand.Type.SEEK) {
+                response = seekResponse.get();
+            }
+            frame.release();
+            return response;
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        subscriber.connectionOpened(cnx).join();
+        assertThat(sentRollbacks).containsExactly(3600L);
+
+        // A failed seek leaves the consumer at its initial position
+        seekResponse.set(CompletableFuture.failedFuture(new PulsarClientException("seek failed")));
+        assertThat(subscriber.seekAsync(1L)).isCompletedExceptionally();
+        reconnect(subscriber, cnx);
+        assertThat(sentRollbacks).containsExactly(3600L, 3600L);
+
+        // The broker closes the consumer while it handles the seek, so the consumer can reconnect before the response
+        seekResponse.set(new CompletableFuture<>());
+        CompletableFuture<Void> seek = subscriber.seekAsync(1L);
+        reconnect(subscriber, cnx);
+        assertThat(sentRollbacks).containsExactly(3600L, 3600L, 0L);
+
+        seekResponse.get().complete(null);
+        assertThat(seek).isCompleted();
+        reconnect(subscriber, cnx);
+        assertThat(sentRollbacks).containsExactly(3600L, 3600L, 0L, 0L);
+    }
+
+    private static void reconnect(ConsumerImpl<byte[]> consumer, ClientCnx cnx) {
+        consumer.connectionClosed(cnx, Optional.of(0L), Optional.empty());
+        consumer.connectionOpened(cnx).join();
+    }
+
     @Test(invocationTimeOut = 1000)
     public void testAutoGenerateConsumerName() {
         Pattern consumerNamePattern = Pattern.compile("[a-zA-Z0-9]{5}");
