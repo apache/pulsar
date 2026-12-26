@@ -53,6 +53,7 @@ import org.apache.pulsar.client.api.ProxyProtocol;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -487,6 +488,22 @@ public class PulsarClientToolTest extends BrokerTestBase {
         } catch (Exception e) {
             Assert.fail("consumer was unable to decrypt messages", e);
         }
+    }
+
+    @Test(timeOut = 60000)
+    public void testProduceWithChunking() throws Exception {
+        String topic = "topic://" + newTopicName();
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        admin.scalableTopics().createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        Properties properties = new Properties();
+        properties.setProperty("serviceUrl", pulsar.getBrokerServiceUrl());
+        @Cleanup("delete")
+        File payload = Files.createTempFile("chunking", ".bin").toFile();
+        Files.write(payload.toPath(), new byte[conf.getMaxMessageSize() + 1]);
+
+        String[] args = {"produce", "--chunking", "-f", payload.getAbsolutePath(), topic};
+        assertThat(new PulsarClientTool(properties).run(args)).isZero();
+        assertThat(admin.scalableTopics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog()).isEqualTo(2);
     }
 
     // Longer timeout than the other cases: this test forces an immediate burst of async sends

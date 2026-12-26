@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.cli;
 
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_MAX_MESSAGE_SIZE;
 import com.google.common.util.concurrent.RateLimiter;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -62,7 +63,7 @@ final class ProduceV5 {
             ValueSchema vs = buildValueSchema(cmd.valueSchema);
             ProducerBuilder<byte[]> producerBuilder = client.newProducer(vs.schema).topic(topic);
             if (cmd.chunkingAllowed) {
-                producerBuilder.chunkingPolicy(ChunkingPolicy.builder().enabled(true).build());
+                producerBuilder.chunkingPolicy(ChunkingPolicy.builder().chunkSize(DEFAULT_MAX_MESSAGE_SIZE).build());
                 producerBuilder.batchingPolicy(BatchingPolicy.ofDisabled());
             } else if (cmd.disableBatching) {
                 producerBuilder.batchingPolicy(BatchingPolicy.ofDisabled());

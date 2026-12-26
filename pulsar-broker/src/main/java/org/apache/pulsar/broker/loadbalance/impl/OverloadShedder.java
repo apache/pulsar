@@ -113,7 +113,7 @@ public class OverloadShedder implements LoadSheddingStrategy {
                     return Pair.of(bundle, throughput);
                 }).filter(e -> {
                     // Only consider bundles that were not already unloaded recently
-                    return !recentlyUnloadedBundles.containsKey(e.getLeft());
+                    return e.getRight() > 0 && !recentlyUnloadedBundles.containsKey(e.getLeft());
                 }).sorted((e1, e2) -> {
                     // Sort by throughput in reverse order
                     return Double.compare(e2.getRight(), e1.getRight());

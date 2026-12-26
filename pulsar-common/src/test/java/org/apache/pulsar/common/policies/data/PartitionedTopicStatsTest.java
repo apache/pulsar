@@ -75,6 +75,26 @@ public class PartitionedTopicStatsTest {
     }
 
     @Test
+    public void testConsumerChunkedMessageRateAndByteCountersAcrossPartitions() {
+        TopicStatsImpl first = partitionWithConsumer("c", 0, false);
+        first.subscriptions.get("sub").consumers.get(0).chunkedMessageRate = 0.25;
+        first.bytesOutInternalCounter = 10;
+        first.systemTopicBytesInCounter = 20;
+        TopicStatsImpl second = partitionWithConsumer("c", 0, false);
+        second.subscriptions.get("sub").consumers.get(0).chunkedMessageRate = 0.5;
+        second.bytesOutInternalCounter = 30;
+        second.systemTopicBytesInCounter = 40;
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        aggregate.add(second);
+
+        assertEquals(aggregate.subscriptions.get("sub").consumers.get(0).chunkedMessageRate, 0.75);
+        assertEquals(aggregate.bytesOutInternalCounter, 40L);
+        assertEquals(aggregate.systemTopicBytesInCounter, 60L);
+    }
+
+    @Test
     public void testMsgChunkPublishedAcrossPartitions() {
         PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
         aggregate.add(new TopicStatsImpl());
@@ -96,6 +116,8 @@ public class PartitionedTopicStatsTest {
         partitionedTopicStats.msgThroughputIn = 1;
         partitionedTopicStats.msgRateOut = 1;
         partitionedTopicStats.msgThroughputOut = 1;
+        partitionedTopicStats.bytesOutInternalCounter = 1;
+        partitionedTopicStats.systemTopicBytesInCounter = 1;
         partitionedTopicStats.averageMsgSize = 1;
         partitionedTopicStats.msgChunkPublished = true;
         partitionedTopicStats.storageSize = 1;
@@ -109,6 +131,8 @@ public class PartitionedTopicStatsTest {
         assertEquals(partitionedTopicStats.msgThroughputIn, 0.0);
         assertEquals(partitionedTopicStats.msgRateOut, 0.0);
         assertEquals(partitionedTopicStats.msgThroughputOut, 0.0);
+        assertEquals(partitionedTopicStats.bytesOutInternalCounter, 0L);
+        assertEquals(partitionedTopicStats.systemTopicBytesInCounter, 0L);
         assertEquals(partitionedTopicStats.averageMsgSize, 0.0);
         assertFalse(partitionedTopicStats.isMsgChunkPublished());
         assertEquals(partitionedTopicStats.storageSize, 0);
