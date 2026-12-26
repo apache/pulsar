@@ -212,11 +212,45 @@ public class PendingAckHandleImplThreadingTest {
             handle.handleCumulativeAckRecover(committed, first);
             handle.handleCumulativeAckRecover(rejected, PositionFactory.create(5, 5));
             handle.handleCommit(committed, AckType.Cumulative, Map.of());
-            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isEqualTo("5:5");
+            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
             handle.handleAbort(rejected, AckType.Individual);
         }).get(10, TimeUnit.SECONDS);
         assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
         assertThat(handle.getIndividualAckPositions()).isEmpty();
+    }
+
+    @Test
+    public void testReplayRejectedCumulativeAckClearedByIndividualCommit() throws Exception {
+        TxnID rejected = new TxnID(1, 2);
+        pinnedExecutor.submit(() -> {
+            handle.handleCumulativeAckRecover(rejected, PositionFactory.create(5, 5));
+            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isEqualTo("5:5");
+            handle.handleCommit(rejected, AckType.Individual, Map.of());
+        }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
+    }
+
+    @Test
+    public void testAbortRejectedCumulativeAckWritesCumulativeMark() throws Exception {
+        TxnID holder = new TxnID(1, 1);
+        TxnID rejected = new TxnID(1, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.cumulativeAcknowledgeMessage(holder, List.of(PositionFactory.create(5, 2)))
+                .get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(rejected, null, 0).get(10, TimeUnit.SECONDS);
+        verify(store).appendAbortMark(rejected, AckType.Cumulative);
+        assertThat(handle.getTransactionInPendingAckStats(holder).cumulativeAckPosition).isEqualTo("5:2");
+    }
+
+    @Test
+    public void testAbortWithNothingPendingWritesCumulativeMark() throws Exception {
+        TxnID txn = new TxnID(1, 3);
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.abortTxn(txn, null, 0).get(10, TimeUnit.SECONDS);
+        verify(store).appendAbortMark(txn, AckType.Cumulative);
     }
 
     @DataProvider

@@ -638,10 +638,13 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 abortFuture.completeExceptionally(e);
                 return null;
             });
-        } else if (individualAckOfTransaction != null || cumulativeAckOfTransaction != null) {
+        } else {
             // A conflicting cumulative ack is logged before it is rejected, so it still needs an abort mark.
+            // Older brokers only honor a Cumulative abort for a transaction with no individual acks.
+            AckType abortAckType = individualAckOfTransaction != null && individualAckOfTransaction.containsKey(txnId)
+                    ? AckType.Individual : AckType.Cumulative;
             pendingAckStoreFuture.thenAccept(pendingAckStore ->
-                    pendingAckStore.appendAbortMark(txnId, AckType.Individual).thenAcceptAsync(v -> {
+                    pendingAckStore.appendAbortMark(txnId, abortAckType).thenAcceptAsync(v -> {
                         synchronized (PendingAckHandleImpl.this) {
                             var pendingAckMessageForCurrentTxn = individualAckOfTransaction == null
                                     ? null : individualAckOfTransaction.get(txnId);
@@ -675,8 +678,6 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 abortFuture.completeExceptionally(e);
                 return null;
             });
-        } else {
-            abortFuture.complete(null);
         }
         return abortFuture.whenComplete((__, t) -> this.handleStats.recordAbortTxn(t == null));
     }
@@ -843,10 +844,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     }
 
     protected void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
-        if (ackType == AckType.Cumulative && holdsCumulativeAck(txnID)) {
-            persistentSubscription.acknowledgeMessageAsync(
-                    Collections.singletonList(this.cumulativeAckOfTransaction.getValue()),
-                    AckType.Cumulative, properties);
+        if (ackType == AckType.Cumulative) {
+            if (holdsCumulativeAck(txnID)) {
+                persistentSubscription.acknowledgeMessageAsync(
+                        Collections.singletonList(this.cumulativeAckOfTransaction.getValue()),
+                        AckType.Cumulative, properties);
+            }
             this.cumulativeAckOfTransaction = null;
         } else {
             if (this.individualAckOfTransaction != null) {
@@ -854,6 +857,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 if (pendingAckMessageForCurrentTxn != null) {
                     individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, null);
                 }
+            }
+            if (holdsCumulativeAck(txnID)) {
+                this.cumulativeAckOfTransaction = null;
             }
         }
     }
