@@ -326,6 +326,10 @@ class OpReadEntry implements ReadEntriesCallback {
         }
     }
 
+    Position getNextReadPosition() {
+        return nextReadPosition;
+    }
+
     void updateReadPosition(Position newReadPosition) {
         nextReadPosition = newReadPosition;
         cursor.setReadPosition(nextReadPosition);
@@ -355,6 +359,10 @@ class OpReadEntry implements ReadEntriesCallback {
 
     public int getNumberOfEntriesToRead() {
         return count - entries.size();
+    }
+
+    boolean hasReadEntries() {
+        return !entries.isEmpty();
     }
 
     private final Handle<OpReadEntry> recyclerHandle;

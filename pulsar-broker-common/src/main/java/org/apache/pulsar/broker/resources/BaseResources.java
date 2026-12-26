@@ -124,6 +124,10 @@ public class BaseResources<T> {
                 String childPath = path + "/" + child;
                 getChildrenRecursiveAsync(childPath, children, result, totalResults, child);
             }
+        }).exceptionally(ex -> {
+            // The listing is incomplete without this node, so the whole listing fails
+            result.completeExceptionally(ex);
+            return null;
         });
     }
 

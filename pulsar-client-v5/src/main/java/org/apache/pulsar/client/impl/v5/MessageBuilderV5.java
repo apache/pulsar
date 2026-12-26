@@ -107,12 +107,14 @@ final class MessageBuilderV5<T> implements MessageBuilder<T> {
     @Override
     public MessageBuilderV5<T> deliverAfter(Duration delay) {
         this.deliverAfter = delay;
+        this.deliverAt = null;
         return this;
     }
 
     @Override
     public MessageBuilderV5<T> deliverAt(Instant timestamp) {
         this.deliverAt = timestamp;
+        this.deliverAfter = null;
         return this;
     }
 

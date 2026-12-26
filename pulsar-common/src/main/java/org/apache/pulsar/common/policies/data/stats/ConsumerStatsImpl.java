@@ -142,6 +142,7 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         Objects.requireNonNull(stats);
         this.msgRateOut += stats.msgRateOut;
         this.messageAckRate += stats.messageAckRate;
+        this.chunkedMessageRate += stats.chunkedMessageRate;
         this.msgThroughputOut += stats.msgThroughputOut;
         this.bytesOutCounter += stats.bytesOutCounter;
         this.msgOutCounter += stats.msgOutCounter;

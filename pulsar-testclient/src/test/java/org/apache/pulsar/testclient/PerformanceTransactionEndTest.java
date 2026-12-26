@@ -19,6 +19,10 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+import com.google.common.util.concurrent.RateLimiter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -90,6 +94,61 @@ public class PerformanceTransactionEndTest {
         assertThat(exitCodes).containsExactly(0);
     }
 
+    @Test(timeOut = 60000)
+    public void acquiresPermitBeforeOpeningEachTransaction() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTransactions = 2;
+        workers.arguments.openTxnRate = 5;
+        List<Integer> openedAtAcquire = new ArrayList<>();
+        RateLimiter limiter = mock(RateLimiter.class);
+        when(limiter.tryAcquire()).thenAnswer(invocation -> {
+            openedAtAcquire.add(workers.opened.size());
+            return true;
+        });
+        try (var factory = mockStatic(RateLimiter.class)) {
+            factory.when(() -> RateLimiter.create(5)).thenReturn(limiter);
+            workers.run();
+        }
+
+        assertThat(openedAtAcquire).containsExactly(0, 1);
+        assertThat(workers.ended).containsExactly(1, 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void finishesAllTransactionsWhenPermitWaitsExceedTheTransactionTimeout() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTestThreads = 8;
+        workers.arguments.numTransactions = 6;
+        workers.arguments.openTxnRate = 2;
+        workers.arguments.transactionTimeout = 1;
+
+        workers.run();
+
+        assertThat(workers.opened).hasSize(6);
+        assertThat(workers.ended).containsExactlyInAnyOrderElementsOf(workers.opened);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 30000)
+    public void stopsWaitingForPermitsAtTheTestDeadline() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        workers.arguments.numTestThreads = 8;
+        workers.arguments.testTime = 1;
+        workers.arguments.openTxnRate = 1;
+        workers.arguments.transactionTimeout = 3;
+
+        long start = System.nanoTime();
+        workers.run();
+
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(4));
+        assertThat(workers.opened).hasSize(1);
+        assertThat(workers.ended).containsExactlyElementsOf(workers.opened);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
     /** When the test duration runs out, the transaction a test thread would run next is not opened. */
     @Test(timeOut = 60000)
     public void endsEveryTransactionWhenTheTestDurationRunsOut() throws Exception {
@@ -104,6 +163,50 @@ public class PerformanceTransactionEndTest {
         assertThat(workers.endsCountedWhenClientClosed)
                 .as("transaction ends counted when the client was closed")
                 .isEqualTo(workers.opened.size());
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 10000)
+    public void stopsAtTheTestDurationWhenNoMessagesArrive() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(5), () -> later(50));
+        workers.standbyConsumer = 0;
+        workers.rejectInterruptedCommit = true;
+        workers.arguments.testTime = 1;
+        workers.arguments.transactionTimeout = 30;
+
+        long start = System.nanoTime();
+        workers.run();
+
+        assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(1));
+        assertThat(workers.ended).containsExactly(1);
+        assertThat(workers.violations).isEmpty();
+        assertThat(workers.endsCountedWhenClientClosed).isEqualTo(1);
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(timeOut = 15000)
+    public void failsWhenNoWorkerFinishesSetupBeforeTheTestDuration() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(5), () -> later(50));
+        workers.blockProducerSetup = true;
+        workers.arguments.testTime = 1;
+
+        workers.run();
+
+        assertThat(workers.opened).isEmpty();
+        assertThat(exitCodes).containsExactly(1);
+    }
+
+    @Test(timeOut = 15000)
+    public void doesNotInterruptBusyTransactionAtTheDeadline() throws Exception {
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true, () -> later(2), () -> later(5));
+        workers.newTransactionDelayMillis = 400;
+        workers.arguments.testTime = 1;
+        workers.arguments.numTestThreads = 2;
+
+        workers.run();
+
+        assertThat(workers.violations).isEmpty();
+        assertThat(workers.ended).containsExactlyInAnyOrderElementsOf(workers.opened);
         assertThat(exitCodes).containsExactly(0);
     }
 
@@ -177,6 +280,9 @@ public class PerformanceTransactionEndTest {
         private final List<String> violations = new CopyOnWriteArrayList<>();
         private volatile long endsCountedWhenClientClosed = -1;
         private volatile int standbyConsumer = -1;
+        private volatile boolean rejectInterruptedCommit;
+        private volatile boolean blockProducerSetup;
+        private volatile long newTransactionDelayMillis;
 
         FakeTransactionalWorkers(boolean awaitSends, Supplier<CompletableFuture<?>> sends,
                                  Supplier<CompletableFuture<Void>> ends) {
@@ -198,6 +304,9 @@ public class PerformanceTransactionEndTest {
 
         @Override
         protected CompletableFuture<Integer> createProducerAsync(Object client, String topic) {
+            if (blockProducerSetup) {
+                return new CompletableFuture<>();
+            }
             return CompletableFuture.completedFuture(nextProducer.getAndIncrement());
         }
 
@@ -207,7 +316,15 @@ public class PerformanceTransactionEndTest {
         }
 
         @Override
-        protected Integer newTransaction(Object client) {
+        protected Integer newTransaction(Object client) throws Exception {
+            if (newTransactionDelayMillis > 0) {
+                try {
+                    Thread.sleep(newTransactionDelayMillis);
+                } catch (InterruptedException e) {
+                    violations.add("newTransaction interrupted");
+                    throw e;
+                }
+            }
             int transaction = nextTransaction.incrementAndGet();
             opened.add(transaction);
             return transaction;
@@ -215,6 +332,10 @@ public class PerformanceTransactionEndTest {
 
         @Override
         protected CompletableFuture<Void> commitTransaction(Integer transaction) {
+            if (rejectInterruptedCommit && Thread.currentThread().isInterrupted()) {
+                violations.add("commit called with interrupt flag set for transaction " + transaction);
+                return CompletableFuture.failedFuture(new IllegalStateException("interrupted"));
+            }
             ended.add(transaction);
             endedSet.add(transaction);
             return ends.get();
