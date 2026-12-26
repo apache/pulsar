@@ -82,6 +82,7 @@ import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.MetadataStoreFactoryImpl;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.metadata.impl.batching.MetadataOp;
+import org.apache.zookeeper.KeeperException;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.DataProvider;
@@ -1148,6 +1149,102 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         assertThat(store.get(lockPath).join()).isPresent();
         lum.releaseUnderreplicatedLedger(ledgerId);
         assertThat(store.get(lockPath).join()).as("A successful create in the new session must be tracked").isEmpty();
+    }
+
+    @Test(timeOut = 60000, dataProvider = "lockCleanup")
+    public void testLockIsHeldWhenReplyToItsCreationIsLost(boolean explicit, boolean sentAgain) throws Exception {
+        AtomicReference<String> lostReplyPath = new AtomicReference<>();
+        AtomicReference<String> staleReadPath = new AtomicReference<>();
+        AtomicBoolean syncFailed = new AtomicBoolean();
+        ZKMetadataStore zkStore = new ZKMetadataStore(zks.getConnectionString(),
+                MetadataStoreConfig.builder().build(), true);
+        methodSetup(new DualMetadataStore(zkStore, MetadataStoreConfig.builder().build()) {
+            @Override
+            public CompletableFuture<Stat> put(String path, byte[] data, Optional<Long> expectedVersion,
+                                               Set<Option> options) {
+                CompletableFuture<Stat> created = super.put(path, data, expectedVersion, options);
+                if (!path.equals(lostReplyPath.get())) {
+                    return created;
+                }
+                // When the connection drops before the reply arrives, ZKMetadataStore sends a batched create again,
+                // and reports the connection loss of a create that it has sent individually. In the second case, the
+                // client can reconnect to a server that hasn't applied the create yet.
+                return created.thenCompose(ignored -> {
+                    if (sentAgain) {
+                        return super.put(path, data, expectedVersion, options);
+                    }
+                    staleReadPath.set(path);
+                    return connectionLoss(path);
+                });
+            }
+
+            @Override
+            public CompletableFuture<Optional<GetResult>> get(String path, Set<Option> options) {
+                return path.equals(staleReadPath.get()) ? CompletableFuture.completedFuture(Optional.empty())
+                        : super.get(path, options);
+            }
+
+            @Override
+            public CompletableFuture<Void> sync(String path) {
+                // ZKMetadataStore doesn't send a sync again when the connection drops
+                return path.equals(staleReadPath.get()) && syncFailed.compareAndSet(false, true) ? connectionLoss(path)
+                        : super.sync(path).thenRun(() -> staleReadPath.compareAndSet(path, null));
+            }
+
+            private <T> CompletableFuture<T> connectionLoss(String path) {
+                return CompletableFuture.failedFuture(new MetadataStoreException(
+                        KeeperException.create(KeeperException.Code.CONNECTIONLOSS, path)));
+            }
+        });
+        long ledgerId = 123L;
+        lum.markLedgerUnderreplicated(ledgerId, "bookie:3181");
+        lostReplyPath.set(ledgerLockPath(ledgerId));
+
+        if (explicit) {
+            lum.acquireUnderreplicatedLedger(ledgerId);
+        } else {
+            assertThat(lum.pollLedgerToRereplicate()).as("Ledger locked by this manager").isEqualTo(ledgerId);
+        }
+
+        assertThat(lum.isLedgerBeingReplicated(ledgerId)).isTrue();
+        lum.releaseUnderreplicatedLedger(ledgerId);
+        try (var other = lmf.newLedgerUnderreplicationManager()) {
+            lostReplyPath.set(null);
+            assertThat(other.pollLedgerToRereplicate()).as("Released ledger").isEqualTo(ledgerId);
+        }
+    }
+
+    @Test(timeOut = 60000, dataProvider = "cleanupMethods")
+    public void testLockIsReleasedWhenCreatedAfterAcquisitionFailed(boolean interrupted) throws Exception {
+        methodSetup(zks::getConnectionString);
+        long ledgerId = 123L;
+        String lockPath = ledgerLockPath(ledgerId);
+        BlockingQueue<NotificationType> lockEvents = new LinkedBlockingQueue<>();
+        store.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(lockPath)) {
+                lockEvents.add(notification.getType());
+            }
+        });
+
+        // ZKMetadataStore keeps sending the create until ZooKeeper is back
+        zks.stop();
+        try {
+            var manager = (PulsarLedgerUnderreplicationManager) lum;
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            assertThatThrownBy(() -> manager.acquireUnderreplicatedLedger(ledgerId, 1, TimeUnit.SECONDS))
+                    .isInstanceOf(UnavailableException.class)
+                    .hasCauseInstanceOf(interrupted ? InterruptedException.class : TimeoutException.class);
+        } finally {
+            zks.start();
+        }
+
+        assertThat(lockEvents.poll(20, TimeUnit.SECONDS)).isEqualTo(NotificationType.Created);
+        assertThat(lockEvents.poll(20, TimeUnit.SECONDS)).as("Release of the lock that nobody waits for")
+                .isEqualTo(NotificationType.Deleted);
+        lum.acquireUnderreplicatedLedger(ledgerId);
+        lum.releaseUnderreplicatedLedger(ledgerId);
     }
 
     @Test(timeOut = 60000, dataProvider = "cleanupMethods")
