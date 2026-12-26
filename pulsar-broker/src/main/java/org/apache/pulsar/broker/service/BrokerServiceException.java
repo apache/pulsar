@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static jakarta.ws.rs.core.Response.Status.NOT_FOUND;
+import jakarta.ws.rs.WebApplicationException;
 import lombok.Getter;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
@@ -283,6 +285,9 @@ public class BrokerServiceException extends Exception {
                 || t instanceof SubscriptionFencedException) {
             return ServerError.ServiceNotReady;
         } else if (t instanceof TopicNotFoundException) {
+            return ServerError.TopicNotFound;
+        } else if (t instanceof WebApplicationException webApplicationException
+                && webApplicationException.getResponse().getStatus() == NOT_FOUND.getStatusCode()) {
             return ServerError.TopicNotFound;
         } else if (t instanceof SubscriptionNotFoundException) {
             return ServerError.SubscriptionNotFound;
