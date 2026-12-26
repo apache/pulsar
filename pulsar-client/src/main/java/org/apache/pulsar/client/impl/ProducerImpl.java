@@ -2276,6 +2276,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             }
             String producerName = response.getProducerName();
             long lastSequenceId = response.getLastSequenceId();
+            // A topic recreated while the producer was disconnected may not have the schemas that were
+            // registered before, so cached versions must not be reused.
+            schemaCache.clear();
             schemaVersion = Optional.ofNullable(response.getSchemaVersion());
             registeredWithoutSchemaForAutoProduceBytes = shouldRegisterWithoutSchemaForAutoProduceBytes;
             schemaVersion.ifPresent(v -> schemaCache.put(SchemaHash.of(schema), v));
@@ -3303,6 +3306,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     }
 
     void connectionClosed(ClientCnx cnx, Optional<Long> initialConnectionDelayMs, Optional<URI> hostUrl) {
+        schemaCache.clear();
         this.connectionHandler.connectionClosed(cnx, initialConnectionDelayMs, hostUrl);
     }
 
