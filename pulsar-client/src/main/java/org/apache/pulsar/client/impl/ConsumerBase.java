@@ -48,6 +48,7 @@ import java.util.function.Supplier;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.commons.lang3.RandomStringUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -73,6 +74,7 @@ import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -907,8 +909,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         // For retry topic, we always use Shared subscription
         // Because we will produce delayed messages to retry topic.
         DeadLetterPolicy deadLetterPolicy = conf.getDeadLetterPolicy();
-        if (deadLetterPolicy != null && topic.equals(deadLetterPolicy.getRetryLetterTopic())) {
-            return SubType.Shared;
+        if (deadLetterPolicy != null) {
+            String retryLetterTopic = deadLetterPolicy.getRetryLetterTopic();
+            if (StringUtils.isNotBlank(retryLetterTopic) && TopicName.isValid(retryLetterTopic)
+                    && TopicName.getPartitionedTopicName(topic)
+                            .equals(TopicName.getPartitionedTopicName(retryLetterTopic))) {
+                return SubType.Shared;
+            }
         }
 
         SubscriptionType type = conf.getSubscriptionType();

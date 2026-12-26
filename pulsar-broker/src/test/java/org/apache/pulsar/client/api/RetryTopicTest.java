@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -51,6 +52,7 @@ import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.util.RetryMessageUtil;
 import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
@@ -263,6 +265,57 @@ public class RetryTopicTest extends SharedPulsarBaseTest {
         long delay = System.currentTimeMillis() - timestamp;
         assertTrue(delay >= 2000);
         consumer.close();
+    }
+
+    @DataProvider
+    public static Object[][] retrySubscriptionTypeAndPartitioned() {
+        return new Object[][] {
+                {SubscriptionType.Exclusive, false},
+                {SubscriptionType.Exclusive, true},
+                {SubscriptionType.Failover, false},
+                {SubscriptionType.Failover, true},
+        };
+    }
+
+    @Test(dataProvider = "retrySubscriptionTypeAndPartitioned", timeOut = 30000)
+    public void testRetryTopicDelayWithShortAndPartitionedName(
+            SubscriptionType subscriptionType, boolean partitionedRetryTopic) throws Exception {
+        final String topic = newTopicName();
+        final String retryLetterTopic = partitionedRetryTopic
+                ? "persistent://" + getNamespace() + "/retry-" + UUID.randomUUID().toString().substring(0, 8)
+                : getNamespace() + "/retry-" + UUID.randomUUID().toString().substring(0, 8);
+        if (partitionedRetryTopic) {
+            admin.topics().createPartitionedTopic(retryLetterTopic, 2);
+        }
+
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+                .topic(topic)
+                .subscriptionName("my-subscription")
+                .subscriptionType(subscriptionType)
+                .enableRetry(true)
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(10)
+                        .retryLetterTopic(retryLetterTopic)
+                        .build())
+                .receiverQueueSize(100)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+             Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
+                     .topic(topic)
+                     .create()) {
+            producer.send("Hello Pulsar".getBytes());
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            long timestamp = System.currentTimeMillis();
+            consumer.reconsumeLater(message, 3, TimeUnit.SECONDS);
+            Message<byte[]> retried = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(retried);
+            long delay = System.currentTimeMillis() - timestamp;
+            assertTrue(delay >= 1500,
+                    subscriptionType + " consumer with retry letter topic " + retryLetterTopic
+                            + " redelivered in " + delay + " ms instead of about 3 s");
+            consumer.acknowledge(retried);
+        }
     }
 
     @Test(timeOut = 30000)
