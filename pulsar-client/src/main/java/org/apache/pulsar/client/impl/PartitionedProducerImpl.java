@@ -410,15 +410,16 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                         closeInterceptors();
                         if (closeFail.get() == null) {
                             setState(State.Closed);
-                            closeFuture.complete(null);
                             log.info("Closed Partitioned Producer");
                             client.cleanupProducer(this);
+                            closeFuture.complete(null);
                         } else {
                             setState(State.Failed);
-                            closeFuture.completeExceptionally(closeFail.get());
                             log.error()
                                     .exception(closeFail.get().getCause())
                                     .log("Could not close Partitioned Producer");
+                            client.cleanupProducer(this);
+                            closeFuture.completeExceptionally(closeFail.get());
                         }
                     }
 

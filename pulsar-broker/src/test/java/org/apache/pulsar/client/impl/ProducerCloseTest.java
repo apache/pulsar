@@ -19,10 +19,13 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import io.netty.channel.Channel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -146,6 +149,33 @@ public class ProducerCloseTest extends SharedPulsarBaseTest {
             assertThat(client.producersCount()).isZero();
             assertThat(client.getMemoryLimitController().currentUsage()).isZero();
             producer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testPartitionedProducerCloseTimeoutRemovesProducerFromClient() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        try (PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl()).operationTimeout(2, TimeUnit.SECONDS).build()) {
+            PartitionedProducerImpl<byte[]> producer = (PartitionedProducerImpl<byte[]>) client.newProducer()
+                    .topic(topic).enableBatching(false).create();
+            assertThat(client.producersCount()).isEqualTo(1);
+            // Withhold the partition close responses without disconnecting.
+            Set<ClientCnx> connections = new HashSet<>();
+            for (ProducerImpl<byte[]> partitionProducer : producer.getProducers()) {
+                connections.add(partitionProducer.getClientCnx());
+            }
+            for (ClientCnx cnx : connections) {
+                Channel channel = cnx.channel();
+                channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
+            }
+
+            assertThat(producer.closeAsync()).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.TimeoutException.class);
+            assertThat(producer.getState()).isEqualTo(HandlerState.State.Failed);
+            assertThat(client.producersCount()).isZero();
         }
     }
 
