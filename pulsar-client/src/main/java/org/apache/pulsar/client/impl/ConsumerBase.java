@@ -271,11 +271,22 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             return;
         }
         double usage = getMemoryLimitController().map(MemoryLimitController::currentUsagePercent).orElse(0d);
-        if (usage < MEMORY_THRESHOLD_FOR_RECEIVER_QUEUE_SIZE_EXPANSION
-                 && scaleReceiverQueueHint.compareAndSet(true, false)) {
+        if (usage >= MEMORY_THRESHOLD_FOR_RECEIVER_QUEUE_SIZE_EXPANSION) {
+            return;
+        }
+        while (scaleReceiverQueueHint.compareAndSet(true, false)) {
             int oldSize = getCurrentReceiverQueueSize();
             int newSize = Math.min(maxReceiverQueueSize, oldSize * 2);
+            if (newSize == oldSize) {
+                break;
+            }
             setCurrentReceiverQueueSize(newSize);
+            // A waiting batch receive takes nothing from the queue until it completes, so keep doubling
+            // while the queue is still full for it.
+            if (!hasPendingBatchReceive() || hasEnoughMessagesForBatchReceive()) {
+                break;
+            }
+            updateAutoScaleReceiverQueueHint();
         }
     }
 
@@ -1060,6 +1071,12 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                     // instance anymore, since for pooled messages, this instance was possibly already been released
                     // and recycled.
                     updateAutoScaleReceiverQueueHint();
+                    // A waiting batch receive does not call receive() again, so grow the queue when an incoming
+                    // message fills it and the batch still needs more messages.
+                    if (conf.isAutoScaledReceiverQueueSizeEnabled() && scaleReceiverQueueHint.get()
+                            && hasPendingBatchReceive() && !hasEnoughMessagesForBatchReceive()) {
+                        expectMoreIncomingMessages();
+                    }
                 } else {
                     INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, -messageSize);
                     memoryLimitController.ifPresent(limiter -> limiter.releaseMemory(messageSize));

@@ -31,7 +31,9 @@ import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -40,6 +42,7 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -193,6 +196,106 @@ public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
         }
         Assert.assertEquals(first.get(10, TimeUnit.SECONDS).size(), 9);
         Assert.assertEquals(second.get(10, TimeUnit.SECONDS).size(), 9);
+    }
+
+    @Test(timeOut = 20000)
+    public void testBatchReceiveMaxBytesOnlyGrowsQueue() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        for (int i = 0; i < 100; i++) {
+            producer.send(new byte[100]);
+        }
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(1000)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(1000).build())
+                .subscribe();
+
+        Messages<byte[]> batch = consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(batch.size(), 10);
+    }
+
+    @DataProvider(name = "multiTopicsConsumerType")
+    public Object[][] multiTopicsConsumerType() {
+        return new Object[][] {{"topics"}, {"partitioned"}, {"pattern"}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "multiTopicsConsumerType")
+    public void testMultiTopicsBatchReceiveMaxBytesOnlyGrowsQueue(String type) throws Exception {
+        String base = newTopicName();
+        List<String> topicsToPublish = new ArrayList<>();
+        ConsumerBuilder<byte[]> builder = pulsarClient.newConsumer()
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(1000)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(50000).build());
+        switch (type) {
+            case "topics":
+                String topic0 = base + "-0";
+                String topic1 = base + "-1";
+                topicsToPublish.add(topic0);
+                topicsToPublish.add(topic1);
+                builder.topic(topic0, topic1);
+                break;
+            case "partitioned":
+                admin.topics().createPartitionedTopic(base, 3);
+                topicsToPublish.add(base);
+                builder.topic(base);
+                break;
+            default:
+                String patternTopic0 = base + "-0";
+                String patternTopic1 = base + "-1";
+                topicsToPublish.add(patternTopic0);
+                topicsToPublish.add(patternTopic1);
+                builder.topicsPattern(base + ".*");
+                break;
+        }
+        for (String topic : topicsToPublish) {
+            try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+                for (int i = 0; i < 2000; i++) {
+                    producer.send(new byte[100]);
+                }
+            }
+        }
+        @Cleanup
+        Consumer<byte[]> consumer = builder.subscribe();
+
+        Messages<byte[]> batch = consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(batch.size(), 500);
+    }
+
+    @Test(timeOut = 20000)
+    public void testMultiTopicsBatchReceiveResumesPausedConsumerAfterQueueGrows() throws Exception {
+        String topic0 = newTopicName();
+        String topic1 = newTopicName();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic0).enableBatching(false).create()) {
+            for (int i = 0; i < 2000; i++) {
+                producer.send(new byte[100]);
+            }
+        }
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic0, topic1)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(1000)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(60000).build())
+                .subscribe();
+        // Let the child consumers hand over their first batches and pause before the batch receive starts.
+        MultiTopicsConsumerImpl<?> multiTopicsConsumer = (MultiTopicsConsumerImpl<?>) consumer;
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .until(() -> !multiTopicsConsumer.pausedConsumers.isEmpty()
+                        && multiTopicsConsumer.incomingMessages.size() >= 4);
+
+        Messages<byte[]> batch = consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(batch.size(), 600);
     }
 
     @Test
