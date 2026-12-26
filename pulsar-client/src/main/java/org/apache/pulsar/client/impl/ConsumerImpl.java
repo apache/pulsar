@@ -1899,6 +1899,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
+        if (isMessageUndecryptable && acknowledgmentsGroupingTracker.isDuplicate(msgId)) {
+            log.debug().attr("messageId", msgId)
+                    .log("Ignoring message as it was already being acked earlier by same consumer");
+
+            uncompressedPayload.release();
+            increaseAvailablePermits(cnx, ackSet.length > 0 ? LongArrayAckSets.cardinality(ackSet) : numMessages);
+            return;
+        }
+
         if (conf.getPayloadProcessor() != null) {
             // uncompressedPayload is released in this method so we don't need to call release() again
             processPayloadByProcessor(brokerEntryMetadata, msgMetadata,
