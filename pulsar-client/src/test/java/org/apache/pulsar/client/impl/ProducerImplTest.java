@@ -2183,6 +2183,64 @@ public class ProducerImplTest {
                 "the deferred payload must be released when the op is failed");
     }
 
+    @Test
+    public void testRecoverNotAllowedErrorFailsMatchingPendingOpAnywhere() throws Exception {
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setMaxPendingMessages(10);
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(1024 * 1024));
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(ProducerImpl.State.Ready);
+
+        SendCallback firstCallback = mock(SendCallback.class);
+        SendCallback rejectedCallback = mock(SendCallback.class);
+        SendCallback laterCallback = mock(SendCallback.class);
+        OpSendMsg first = OpSendMsg.create(LatencyHistogram.NOOP, newMessage("first"), null, 1L, firstCallback);
+        first.totalChunks = 1;
+        first.chunkId = 0;
+        first.numMessagesInBatch = 1;
+        OpSendMsg rejected = OpSendMsg.create(LatencyHistogram.NOOP, List.of(newMessage("rejected")),
+                null, 2L, 3L, rejectedCallback, 0);
+        rejected.totalChunks = 1;
+        rejected.chunkId = 0;
+        rejected.numMessagesInBatch = 2;
+        OpSendMsg later = OpSendMsg.create(LatencyHistogram.NOOP, newMessage("later"), null, 4L, laterCallback);
+        later.totalChunks = 1;
+        later.chunkId = 0;
+        later.numMessagesInBatch = 1;
+        producer.pendingMessages.add(first);
+        producer.pendingMessages.add(rejected);
+        producer.pendingMessages.add(later);
+
+        try {
+            producer.recoverNotAllowedError(99L, "already completed");
+            assertThat(producer.pendingMessages).containsExactly(first, rejected, later);
+
+            producer.recoverNotAllowedError(3L, "rejected by broker");
+
+            assertThat(producer.pendingMessages).containsExactly(first, later);
+            assertThat(producer.pendingMessages.messagesCount()).isEqualTo(2);
+            ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+            verify(rejectedCallback).sendComplete(failure.capture(), any());
+            assertThat(failure.getValue())
+                    .isInstanceOf(PulsarClientException.NotAllowedException.class)
+                    .hasMessage("rejected by broker");
+            verify(firstCallback, never()).sendComplete(any(), any());
+            verify(laterCallback, never()).sendComplete(any(), any());
+
+            producer.ackReceived(null, 1L, 1L, 1L, 0L);
+            producer.ackReceived(null, 4L, 4L, 1L, 1L);
+            ArgumentCaptor<Throwable> firstResult = ArgumentCaptor.forClass(Throwable.class);
+            verify(firstCallback).sendComplete(firstResult.capture(), any());
+            assertThat(firstResult.getValue()).isNull();
+            verify(laterCallback).sendComplete(any(), any());
+            assertThat(producer.pendingMessages).isEmpty();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
     private static MessageImpl<byte[]> newMessage(String content) {
         MessageMetadata metadata = new MessageMetadata();
         metadata.setPublishTime(System.currentTimeMillis());

@@ -1739,20 +1739,24 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     }
 
     protected synchronized void recoverNotAllowedError(long sequenceId, String errorMsg) {
-        OpSendMsg op = pendingMessages.peek();
-        if (op != null && sequenceId == getHighestSequenceId(op)) {
-            pendingMessages.remove();
-            releaseSemaphoreForSendOp(op);
-            try {
-                op.sendComplete(
-                        new PulsarClientException.NotAllowedException(errorMsg));
-            } catch (Throwable t) {
-                log.warn()
-                        .attr("msg", sequenceId)
-                        .exception(t)
-                        .log("Got exception while completing the callback for msg");
+        Iterator<OpSendMsg> iterator = pendingMessages.iterator();
+        while (iterator.hasNext()) {
+            OpSendMsg op = iterator.next();
+            if (sequenceId == getHighestSequenceId(op)) {
+                iterator.remove();
+                releaseSemaphoreForSendOp(op);
+                try {
+                    op.sendComplete(
+                            new PulsarClientException.NotAllowedException(errorMsg));
+                } catch (Throwable t) {
+                    log.warn()
+                            .attr("msg", sequenceId)
+                            .exception(t)
+                            .log("Got exception while completing the callback for msg");
+                }
+                releaseOpCmdAndRecycle(op);
+                return;
             }
-            releaseOpCmdAndRecycle(op);
         }
     }
 
