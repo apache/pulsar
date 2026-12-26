@@ -24,6 +24,7 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.AssertionsForInterfaceTypes.assertThat;
+import static org.assertj.core.groups.Tuple.tuple;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -136,6 +137,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
+import org.apache.bookkeeper.mledger.proto.LongListMap;
 import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
@@ -4508,9 +4510,17 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
                                              String context) throws Exception {
+        int prefix = model.acknowledgedPrefix();
+        List<Range<Position>> ranges = new ArrayList<>();
+        Position markDelete = cursor.processIndividuallyDeletedMessagesAndGetMarkDeletedPosition(ranges::add);
+        assertThat(ranges).as("%s: individual ACK ranges", context).isEqualTo(model.individualAckRanges(prefix));
+
         List<Position> expected = new ArrayList<>();
         for (int i = 0; i < model.size(); i++) {
             Position position = model.positions.get(i);
+            // The last entry of one ledger and the next ledger's -1 can represent the same prefix.
+            assertThat(position.compareTo(markDelete) <= 0).as("%s: cumulative ACK for entry %s", context, i)
+                    .isEqualTo(i < prefix);
             assertThat(cursor.isMessageDeleted(position)).as("%s: ACK for entry %s", context, i)
                     .isEqualTo(model.acknowledged.get(i));
             if (!model.acknowledged.get(i)) {
@@ -4579,6 +4589,25 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 prefix++;
             }
             return prefix;
+        }
+
+        List<Range<Position>> individualAckRanges(int prefix) {
+            List<Range<Position>> ranges = new ArrayList<>();
+            int i = prefix;
+            while (i < size()) {
+                if (!acknowledged.get(i)) {
+                    i++;
+                    continue;
+                }
+                Position first = positions.get(i++);
+                // A run of consecutive ACKs splits at every ledger boundary, even without a gap.
+                while (i < size() && acknowledged.get(i) && positions.get(i).getLedgerId() == first.getLedgerId()) {
+                    i++;
+                }
+                ranges.add(Range.openClosed(PositionFactory.create(first.getLedgerId(), first.getEntryId() - 1),
+                        positions.get(i - 1)));
+            }
+            return ranges;
         }
 
         void reset(int index) {
@@ -10738,13 +10767,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
 
-        List<Position> positions = new ArrayList<>();
-        for (int i = 0; i < totalEntries; i++) {
-            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
-        }
+        EntryModel model = new EntryModel();
+        appendEntries(ledger, model, totalEntries);
         // Ack alternating positions to create ack holes in the cursor.
-        for (int i = 1; i < positions.size(); i += 2) {
-            cursor.delete(positions.get(i));
+        for (int i = 1; i < model.size(); i += 2) {
+            cursor.delete(model.positions.get(i));
         }
 
         ledger.close();
@@ -10761,8 +10788,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
             ManagedLedgerImpl reopened = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
             ManagedCursorImpl recovered = (ManagedCursorImpl) reopened.openCursor("c1");
-            assertEquals(recovered.getIndividuallyDeletedMessagesSet().asRanges().size(), maxRanges,
+            assertEquals(recovered.getTotalNonContiguousDeletedMessagesRange(), maxRanges,
                     "persisted range count must equal maxRanges");
+            // Only the first maxRanges odd-numbered entries retain their ACKs after reopening.
+            for (int i = 0; i < maxRanges; i++) {
+                model.acknowledged.set(2 * i + 1, true);
+            }
+            assertStateAndReadAll(recovered, model, new Random(0), "recovered truncated ACKs");
         } else {
             assertEquals(truncationCount, 0L, "expected no truncation, was " + truncationCount);
         }
@@ -10809,6 +10841,97 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testRecoverIndividualAcksIgnoresEmptyBitmaps() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("recover-empty-ack-bitmaps", defaultConfig().setMaxEntriesPerLedger(2));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(new byte[]{(byte) i}));
+        }
+
+        // Only entry 1 in the middle ledger is acknowledged. Both a zero word and no words mean no ACKs.
+        PositionInfo snapshot = new PositionInfo().setLedgerId(positions.getFirst().getLedgerId()).setEntryId(-1);
+        snapshot.addIndividualDeletedMessageRange().setKey(positions.get(0).getLedgerId()).addValue(0L);
+        snapshot.addIndividualDeletedMessageRange().setKey(positions.get(2).getLedgerId()).addValue(0b10L);
+        snapshot.addIndividualDeletedMessageRange().setKey(positions.get(4).getLedgerId());
+        PositionInfo parsed = new PositionInfo();
+        parsed.parseFrom(snapshot.toByteArray());
+        cursor.recoverIndividualDeletedMessages(parsed);
+
+        Range<Position> onlyAck = Range.openClosed(positions.get(2), positions.get(3));
+        LongPairRangeSet<Position> recovered = cursor.getIndividuallyDeletedMessagesSet();
+        assertThat(recovered.asRanges()).containsExactly(onlyAck);
+        assertThat(recovered.firstRange()).isEqualTo(onlyAck);
+        assertThat(cursor.getLastIndividualDeletedRange()).isEqualTo(onlyAck);
+        assertThat(recovered.span()).isEqualTo(onlyAck);
+    }
+
+    private static PositionInfo lastPersistedCursorPosition(ManagedCursorImpl cursor) throws Exception {
+        LedgerHandle ledger = cursor.cursorLedger;
+        long lastEntry = ledger.getLastAddConfirmed();
+        PositionInfo persisted = new PositionInfo();
+        persisted.parseFrom(ledger.readEntries(lastEntry, lastEntry).nextElement().getEntry());
+        return persisted;
+    }
+
+    @Test(timeOut = 20000)
+    public void testAckSnapshotSwitchesBetweenBitmapAndTruncatedRanges() throws Exception {
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(4)
+                .setMaxUnackedRangesToPersist(2)
+                .setMaxUnackedRangesToPersistInMetadataStore(0)
+                .setPersistIndividualAckAsLongArray(true)
+                .setThrottleMarkDelete(0);
+        String ledgerName = "my-tenant/my-ns/persistent/ack-snapshot-switches-encoding";
+        ManagedLedger ledger = factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            positions.add(ledger.addEntry(new byte[]{(byte) i}));
+        }
+
+        // Leave entry 0 unacknowledged so later ACKs stay in the individual ranges.
+        cursor.delete(List.of(positions.get(1), positions.get(3)));
+        PositionInfo bitmap = lastPersistedCursorPosition(cursor);
+        assertThat(bitmap.getIndividualDeletedMessagesCount()).isZero();
+        assertThat(bitmap.getIndividualDeletedMessageRangesList())
+                .extracting(LongListMap::getKey, LongListMap::getValuesCount, range -> range.getValueAt(0))
+                .containsExactly(tuple(positions.get(1).getLedgerId(), 1, 0b1010L));
+        assertThat(cursor.isCursorDataFullyPersistable()).isTrue();
+
+        // The first entry of the next ledger creates a third range. Only the first two fit.
+        cursor.delete(positions.get(4));
+        PositionInfo truncated = lastPersistedCursorPosition(cursor);
+        assertThat(truncated.getIndividualDeletedMessageRangesCount()).isZero();
+        assertThat(truncated.getIndividualDeletedMessagesCount()).isEqualTo(2);
+        assertThat(truncated.getIndividualDeletedMessageAt(0).getUpperEndpoint().getEntryId()).isEqualTo(1);
+        assertThat(truncated.getIndividualDeletedMessageAt(1).getUpperEndpoint().getEntryId()).isEqualTo(3);
+        assertThat(cursor.isCursorDataFullyPersistable()).isFalse();
+
+        // Bridging the gap makes both ledgers fit. Old MessageRanges would take precedence on recovery.
+        cursor.delete(positions.get(2));
+        PositionInfo complete = lastPersistedCursorPosition(cursor);
+        assertThat(complete.getIndividualDeletedMessagesCount()).isZero();
+        // Check the actual words before close can write another snapshot.
+        assertThat(complete.getIndividualDeletedMessageRangesList())
+                .extracting(LongListMap::getKey, LongListMap::getValuesCount, range -> range.getValueAt(0))
+                .containsExactlyInAnyOrder(tuple(positions.get(1).getLedgerId(), 1, 0b1110L),
+                        tuple(positions.get(4).getLedgerId(), 1, 0b1L));
+        assertThat(cursor.isCursorDataFullyPersistable()).isTrue();
+        ledger.close();
+
+        @Cleanup
+        ManagedLedger reopened = factory.open(ledgerName, config);
+        ManagedCursorImpl recovered = (ManagedCursorImpl) reopened.openCursor("c1");
+        for (int i = 0; i < positions.size(); i++) {
+            assertThat(recovered.isMessageDeleted(positions.get(i))).as("ACK at %s", positions.get(i))
+                    .isEqualTo(i >= 1 && i <= 4);
+        }
+        assertThat(recovered.getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+    }
+
+    @Test(timeOut = 20000)
     public void testBitmapRangeBudgetPersistsAllAckRangesAndRecoversThem() throws Exception {
         String ledgerName = "bitmap_range_budget_preserves_all_ack_ranges";
         ManagedLedgerConfig config = defaultConfig()
@@ -10836,9 +10959,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertFalse(cursor.isMessageDeleted(positions.get(1)));
         assertTrue(cursor.isCursorDataFullyPersistable());
 
-        long lastCursorEntry = cursor.cursorLedger.getLastAddConfirmed();
-        PositionInfo persisted = new PositionInfo();
-        persisted.parseFrom(cursor.cursorLedger.readEntries(lastCursorEntry, lastCursorEntry).nextElement().getEntry());
+        PositionInfo persisted = lastPersistedCursorPosition(cursor);
         assertEquals(persisted.getIndividualDeletedMessagesCount(), 0,
                 "ACK ranges that fit the configured limit should use the complete bitmap snapshot");
         assertEquals(persisted.getIndividualDeletedMessageRangesCount(), 2,
