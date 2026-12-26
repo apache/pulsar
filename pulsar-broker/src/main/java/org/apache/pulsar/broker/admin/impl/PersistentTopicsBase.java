@@ -1981,6 +1981,29 @@ public class PersistentTopicsBase extends AdminResource {
                 });
     }
 
+    // A missing subscription or an operation already in progress must not mask another partition's failure.
+    private static CompletableFuture<Void> waitForPartitionOperations(List<CompletableFuture<Void>> futures) {
+        return FutureUtil.waitForAll(futures).exceptionallyCompose(error -> {
+            if (isNotFoundOrConflict(FutureUtil.unwrapCompletionException(error))) {
+                for (CompletableFuture<Void> future : futures) {
+                    Throwable failure = FutureUtil.getException(future).orElse(null);
+                    if (failure != null && !isNotFoundOrConflict(FutureUtil.unwrapCompletionException(failure))) {
+                        return CompletableFuture.failedFuture(failure);
+                    }
+                }
+            }
+            return CompletableFuture.failedFuture(error);
+        });
+    }
+
+    private static boolean isNotFoundOrConflict(Throwable cause) {
+        if (!(cause instanceof PulsarAdminException e)) {
+            return false;
+        }
+        int status = e.getStatusCode();
+        return status == Status.NOT_FOUND.getStatusCode() || status == Status.CONFLICT.getStatusCode();
+    }
+
     protected void internalSkipAllMessages(AsyncResponse asyncResponse, String subName, boolean authoritative) {
         CompletableFuture<Void> future = validateTopicOperationAsync(topicName, TopicOperation.SKIP, subName);
         future.thenCompose(__ -> {
@@ -2016,9 +2039,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        return FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        return waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     asyncResponse.resume(
                                         new RestException(Status.NOT_FOUND,
@@ -2203,7 +2226,7 @@ public class PersistentTopicsBase extends AdminResource {
                         }
                     }
 
-                    FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                    waitForPartitionOperations(futures).handle((result, exception) -> {
                         if (exception != null) {
                             Throwable t = FutureUtil.unwrapCompletionException(exception);
                             if (t instanceof PulsarAdminException) {
@@ -2334,7 +2357,7 @@ public class PersistentTopicsBase extends AdminResource {
         for (int i = 0; i < partitions; i++) {
             final String partition = topicName.getPartition(i).toString();
             futures.add(ignoreNotFound(admin.topics().getSubscriptionsAsync(partition), List.<String>of())
-                    .thenCompose(subNames -> FutureUtil.waitForAll(subNames.stream()
+                    .thenCompose(subNames -> waitForPartitionOperations(subNames.stream()
                             .filter(subName -> !subName.equals(Compactor.COMPACTION_SUBSCRIPTION))
                             .map(subName -> allowed.computeIfAbsent(subName, this::canExpireSubscriptionAsync)
                                     .thenCompose(canExpire -> canExpire
@@ -2343,7 +2366,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             : CompletableFuture.<Void>completedFuture(null)))
                             .toList())));
         }
-        return FutureUtil.waitForAll(futures);
+        return waitForPartitionOperations(futures);
     }
 
     protected CompletableFuture<Void> internalResetCursorAsync(String subName, long timestamp,
@@ -2376,6 +2399,7 @@ public class PersistentTopicsBase extends AdminResource {
                     final AtomicInteger count = new AtomicInteger(numPartitions);
                     final AtomicInteger failureCount = new AtomicInteger(0);
                     final AtomicReference<Throwable> partitionException = new AtomicReference<>();
+                    final AtomicReference<Throwable> deferredError = new AtomicReference<>();
 
                     for (int i = 0; i < numPartitions; i++) {
                         TopicName topicNamePartition = topicName.getPartition(i);
@@ -2384,11 +2408,14 @@ public class PersistentTopicsBase extends AdminResource {
                                 .resetCursorAsync(topicNamePartition.toString(),
                                     subName, timestamp).handle((r, ex) -> {
                                     if (ex != null) {
-                                        if (ex instanceof PreconditionFailedException) {
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PreconditionFailedException) {
                                             // throw the last exception if all partitions get this error
                                             // any other exception on partition is reported back to user
                                             failureCount.incrementAndGet();
-                                            partitionException.set(ex);
+                                            partitionException.set(cause);
+                                        } else if (isNotFoundOrConflict(cause)) {
+                                            deferredError.compareAndSet(null, ex);
                                         } else {
                                             log.warn("[{}] [{}] Failed to reset cursor on subscription {} to time {}",
                                                 clientAppId(), topicNamePartition, subName, timestamp, ex);
@@ -2398,7 +2425,11 @@ public class PersistentTopicsBase extends AdminResource {
                                     }
 
                                     if (count.decrementAndGet() == 0) {
-                                        future.complete(null);
+                                        if (deferredError.get() != null) {
+                                            future.completeExceptionally(deferredError.get());
+                                        } else {
+                                            future.complete(null);
+                                        }
                                     }
 
                                     return null;
@@ -2649,9 +2680,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                             getSubNotFoundErrorMessage(topicName.toString(), subName)));
@@ -4174,7 +4205,7 @@ public class PersistentTopicsBase extends AdminResource {
                                         }
                                     }
 
-                                    FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                                    waitForPartitionOperations(futures).handle((result, exception) -> {
                                         if (exception != null) {
                                             Throwable t = FutureUtil.unwrapCompletionException(exception);
                                             if (t instanceof NotFoundException) {
@@ -4455,9 +4486,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable th = exception.getCause();
+                                Throwable th = FutureUtil.unwrapCompletionException(exception);
                                 if (th instanceof NotFoundException) {
                                     asyncResponse.resume(new RestException(Status.NOT_FOUND, th.getMessage()));
                                     return null;
@@ -5268,7 +5299,7 @@ public class PersistentTopicsBase extends AdminResource {
                                 }
                             }
 
-                            FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                            waitForPartitionOperations(futures).handle((result, exception) -> {
                                 if (exception != null) {
                                     Throwable t = FutureUtil.unwrapCompletionException(exception);
                                     if (t instanceof NotFoundException) {
