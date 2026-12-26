@@ -192,6 +192,7 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
                 assertEquals(produceSocket.getBuffer(), consumeSocket2.getBuffer());
             }
             assertEquals(produceSocket.getBuffer(), readSocket.getBuffer());
+            assertFalse(readSocket.getMessages().get(0).has("encryptionContext"));
         } finally {
             stopWebSocketClient(consumeClient1, consumeClient2, readClient, produceClient);
         }
@@ -963,10 +964,13 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
         final String topic = "my-property/my-ns/encrypted" + UUID.randomUUID();
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
                 + "/ws/v2/consumer/persistent/" + topic + "/" + subscription + "?cryptoFailureAction=CONSUME";
+        final String readerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
+                + "/ws/v2/reader/persistent/" + topic + "?cryptoFailureAction=CONSUME";
         final int messages = 10;
 
         WebSocketClient consumerClient = new WebSocketClient();
         SimpleConsumerSocket consumeSocket = new SimpleConsumerSocket();
+        SimpleConsumerSocket readSocket = new SimpleConsumerSocket();
 
 
         final String rsaPublicKeyData = "data:application/x-pem-file;base64,LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQ"
@@ -1014,6 +1018,8 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
             consumerClient.start();
             ClientUpgradeRequest consumerRequest = new ClientUpgradeRequest(URI.create(consumerUri));
             Future<Session> consumerFuture = consumerClient.connect(consumeSocket, consumerRequest);
+            ClientUpgradeRequest readerRequest = new ClientUpgradeRequest(URI.create(readerUri));
+            assertTrue(consumerClient.connect(readSocket, readerRequest).get().isOpen());
 
             assertTrue(consumerFuture.get().isOpen());
             assertEquals(consumeSocket.getReceivedMessagesCount(), 0);
@@ -1024,12 +1030,16 @@ public class ProxyPublishConsumeTest extends ProducerConsumerBase {
 
             producer.flush();
             consumeSocket.sendPermits(messages);
-            Awaitility.await().untilAsserted(() ->
-                    assertEquals(consumeSocket.getReceivedMessagesCount(), messages));
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(consumeSocket.getMessages().size(), messages);
+                assertEquals(readSocket.getMessages().size(), messages);
+            });
 
-            for (JsonObject msg : consumeSocket.getMessages()) {
+            for (int i = 0; i < messages; i++) {
+                JsonObject msg = consumeSocket.getMessages().get(i);
                 assertTrue(msg.has("encryptionContext"));
                 JsonObject encryptionCtx = msg.getAsJsonObject("encryptionContext");
+                assertEquals(readSocket.getMessages().get(i).get("encryptionContext"), encryptionCtx);
                 JsonObject keys = encryptionCtx.getAsJsonObject("keys");
                 assertTrue(keys.has("ws-consumer-a"));
 
