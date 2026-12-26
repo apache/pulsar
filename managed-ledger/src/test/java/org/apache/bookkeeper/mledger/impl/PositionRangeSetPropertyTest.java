@@ -85,13 +85,11 @@ public class PositionRangeSetPropertyTest {
                 dirty.clear();
             }
             case 2 -> {
-                // Recover from independent bitmap words, including trailing zero padding, then keep mutating.
+                // Pad every ledger, including those with no ACKs, then keep mutating the recovered set.
                 Map<Long, long[]> snapshot = new HashMap<>();
                 for (int i = 0; i < acknowledged.length; i++) {
-                    if (!acknowledged[i].isEmpty()) {
-                        long[] words = acknowledged[i].toLongArray();
-                        snapshot.put((long) i, Arrays.copyOf(words, words.length + 1));
-                    }
+                    long[] words = acknowledged[i].toLongArray();
+                    snapshot.put((long) i, Arrays.copyOf(words, words.length + 1));
                 }
                 actual.build(snapshot);
                 dirty.clear();

@@ -10788,6 +10788,33 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         recoveredLedger.close();
     }
 
+    @Test(timeOut = 20000)
+    public void testRecoverIndividualAcksIgnoresEmptyBitmaps() throws Exception {
+        @Cleanup
+        ManagedLedger ledger = factory.open("recover-empty-ack-bitmaps", defaultConfig().setMaxEntriesPerLedger(2));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(new byte[]{(byte) i}));
+        }
+
+        // Only entry 1 in the middle ledger is acknowledged. Both a zero word and no words mean no ACKs.
+        PositionInfo snapshot = new PositionInfo().setLedgerId(positions.getFirst().getLedgerId()).setEntryId(-1);
+        snapshot.addIndividualDeletedMessageRange().setKey(positions.get(0).getLedgerId()).addValue(0L);
+        snapshot.addIndividualDeletedMessageRange().setKey(positions.get(2).getLedgerId()).addValue(0b10L);
+        snapshot.addIndividualDeletedMessageRange().setKey(positions.get(4).getLedgerId());
+        PositionInfo parsed = new PositionInfo();
+        parsed.parseFrom(snapshot.toByteArray());
+        cursor.recoverIndividualDeletedMessages(parsed);
+
+        Range<Position> onlyAck = Range.openClosed(positions.get(2), positions.get(3));
+        LongPairRangeSet<Position> recovered = cursor.getIndividuallyDeletedMessagesSet();
+        assertThat(recovered.asRanges()).containsExactly(onlyAck);
+        assertThat(recovered.firstRange()).isEqualTo(onlyAck);
+        assertThat(cursor.getLastIndividualDeletedRange()).isEqualTo(onlyAck);
+        assertThat(recovered.span()).isEqualTo(onlyAck);
+    }
+
     private static PositionInfo lastPersistedCursorPosition(ManagedCursorImpl cursor) throws Exception {
         LedgerHandle ledger = cursor.cursorLedger;
         long lastEntry = ledger.getLastAddConfirmed();
