@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.impl.EntryImpl.create;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.carrotsearch.hppc.ObjectObjectHashMap;
+import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -464,7 +465,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                     closeClientFuture.complete(null);
                 }).exceptionally(ex -> {
                     log.error().exception(ex).log("Error closing clients");
-                    isFenced = false;
+                    unfenceTopicToResume();
                     closeClientFuture.completeExceptionally(ex);
                     return null;
                 });
@@ -481,7 +482,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
 
                     if (failIfHasSubscriptions) {
                         if (!subscriptions.isEmpty()) {
-                            isFenced = false;
+                            unfenceTopicToResume();
                             deleteFuture.completeExceptionally(new TopicBusyException("Topic has subscriptions:"
                                     + subscriptions.keySet().stream().toList()));
                             return;
@@ -497,7 +498,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                     FutureUtil.waitForAll(futures).whenComplete((v, ex) -> {
                         if (ex != null) {
                             log.error().exception(ex).log("Error deleting topic");
-                            isFenced = false;
+                            unfenceTopicToResume();
                             deleteFuture.completeExceptionally(ex);
                         } else {
                             // topic GC iterates over topics map and removing from the map with the same thread creates
@@ -605,7 +606,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             });
         }).exceptionally(exception -> {
             log.error().exception(exception).log("Error closing topic");
-            isFenced = false;
+            unfenceTopicToResume();
             closeFuture.completeExceptionally(exception);
             return null;
         });
@@ -748,22 +749,43 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         return future;
     }
 
-    private CompletableFuture<Void> checkReplicationAndRetryOnFailure() {
+    private void unfenceTopicToResume() {
+        isFenced = false;
+        checkReplicationAndRetryOnFailure();
+    }
+
+    @VisibleForTesting
+    CompletableFuture<Void> checkReplicationAndRetryOnFailure() {
+        if (isFenced) {
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Void> result = new CompletableFuture<Void>();
         checkReplication().thenAccept(res -> {
             log.info("Policies updated successfully");
             result.complete(null);
         }).exceptionally(th -> {
-            log.error()
-                    .exceptionMessage(th)
-                    .attr("POLICY_UPDATE_FAILURE_RETRY_TIME_SECONDS", POLICY_UPDATE_FAILURE_RETRY_TIME_SECONDS)
-                    .log("Policies update failed, scheduled retry in seconds");
-            brokerService.executor().schedule(this::checkReplicationAndRetryOnFailure,
-                    POLICY_UPDATE_FAILURE_RETRY_TIME_SECONDS, TimeUnit.SECONDS);
+            if (!isFenced) {
+                log.error()
+                        .exceptionMessage(th)
+                        .attr("POLICY_UPDATE_FAILURE_RETRY_TIME_SECONDS",
+                                getPolicyUpdateFailureRetryDelaySeconds())
+                        .log("Policies update failed, scheduled retry in seconds");
+                brokerService.executor().schedule(this::checkReplicationAndRetryOnFailure,
+                        getPolicyUpdateFailureRetryDelaySeconds(), TimeUnit.SECONDS);
+            } else {
+                log.warn()
+                        .exceptionMessage(th)
+                        .log("Policies update failed, retry skipped because the topic is fenced");
+            }
             result.completeExceptionally(th);
             return null;
         });
         return result;
+    }
+
+    @VisibleForTesting
+    long getPolicyUpdateFailureRetryDelaySeconds() {
+        return POLICY_UPDATE_FAILURE_RETRY_TIME_SECONDS;
     }
 
     @Override
