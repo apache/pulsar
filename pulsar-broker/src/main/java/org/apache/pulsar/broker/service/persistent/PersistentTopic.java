@@ -252,7 +252,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private final Multimap<String, OpenCursorCallback> pendingDurableCursorOpens = HashMultimap.create();
 
     private final Map<String/*RemoteCluster*/, Replicator> replicators = new ConcurrentHashMap<>();
+    private final Map<String/*RemoteCluster*/, CompletableFuture<Void>> replicatorRemovals =
+            new ConcurrentHashMap<>();
     private final Map<String/*ShadowTopic*/, Replicator> shadowReplicators = new ConcurrentHashMap<>();
+    private final Object replicationCheckLock = new Object();
+    private CompletableFuture<Void> replicationCheckTail = CompletableFuture.completedFuture(null);
     @Getter
     private volatile List<String> shadowTopics;
     private final TopicName shadowSourceTopic;
@@ -2400,6 +2404,32 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private CompletableFuture<Void> internalCheckReplication() {
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+        final CompletableFuture<Void> previous;
+        synchronized (replicationCheckLock) {
+            previous = replicationCheckTail;
+            replicationCheckTail = future;
+        }
+        previous.whenComplete((ignored, previousError) -> {
+            final CompletableFuture<Void> checkFuture;
+            try {
+                checkFuture = doInternalCheckReplication();
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+                return;
+            }
+            checkFuture.whenComplete((result, ex) -> {
+                if (ex != null) {
+                    future.completeExceptionally(ex);
+                } else {
+                    future.complete(null);
+                }
+            });
+        });
+        return future;
+    }
+
+    private CompletableFuture<Void> doInternalCheckReplication() {
         TopicName name = TopicName.get(topic);
         if (!supportsGeoReplication()) {
             return CompletableFuture.completedFuture(null);
@@ -2419,6 +2449,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 return CompletableFuture.completedFuture(null);
             }
 
+            final List<String> latestConfiguredClusters = topicPolicies.getReplicationClusters().get();
+            if (CollectionUtils.isEmpty(latestConfiguredClusters)) {
+                log.warn().attr("name", name).log("No replication clusters configured");
+                return CompletableFuture.completedFuture(null);
+            }
+
             int newMessageTTLInSeconds = topicPolicies.getMessageTTLInSeconds().get();
 
             removeTerminatedReplicators(replicators);
@@ -2431,9 +2467,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             //
             // When a topic under the namespace is load in the cluster2, the `cluster1` may be identified as
             // remote cluster and start geo-replication. This check is to avoid the above case.
-            if (hasReplicationTargets(configuredClusters)) {
+            if (hasReplicationTargets(latestConfiguredClusters)) {
                 // Check for missing replicators
-                for (String cluster : configuredClusters) {
+                for (String cluster : latestConfiguredClusters) {
                     if (cluster.equals(localCluster)) {
                         continue;
                     }
@@ -2446,7 +2482,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     // Update message TTL
                     ((PersistentReplicator) replicator).updateMessageTTL(newMessageTTLInSeconds);
                     if (!cluster.equals(localCluster)) {
-                        if (!configuredClusters.contains(cluster)) {
+                        if (!latestConfiguredClusters.contains(cluster)) {
                             futures.add(removeReplicator(cluster));
                         }
                     }
@@ -2890,6 +2926,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     .log("Skip starting replicator on a scalable topic segment");
             return CompletableFuture.completedFuture(null);
         }
+        final CompletableFuture<Void> pendingRemoval = replicatorRemovals.get(remoteCluster);
+        if (pendingRemoval != null && !pendingRemoval.isDone()) {
+            return pendingRemoval.handle((__, ___) -> null).thenCompose(__ -> startReplicator(remoteCluster));
+        }
         log.info().attr("remoteCluster", remoteCluster).log("Starting replicator to remote");
         final CompletableFuture<Void> future = new CompletableFuture<>();
 
@@ -2979,17 +3019,60 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     CompletableFuture<Void> removeReplicator(String remoteCluster) {
+        final CompletableFuture<Void> existingRemoval = replicatorRemovals.get(remoteCluster);
+        if (existingRemoval != null) {
+            return existingRemoval;
+        }
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+        final CompletableFuture<Void> previousRemoval = replicatorRemovals.putIfAbsent(remoteCluster, future);
+        if (previousRemoval != null) {
+            return previousRemoval;
+        }
+        try {
+            doRemoveReplicator(remoteCluster).whenComplete((__, ex) -> {
+                replicatorRemovals.remove(remoteCluster, future);
+                if (ex != null) {
+                    future.completeExceptionally(ex);
+                } else {
+                    future.complete(null);
+                }
+            });
+        } catch (Throwable t) {
+            replicatorRemovals.remove(remoteCluster, future);
+            future.completeExceptionally(t);
+        }
+        return future;
+    }
+
+    private CompletableFuture<Void> doRemoveReplicator(String remoteCluster) {
         log.info().attr("remoteCluster", remoteCluster).log("Removing replicator to");
         final CompletableFuture<Void> future = new CompletableFuture<>();
 
         String name = PersistentReplicator.getReplicatorName(replicatorPrefix, remoteCluster);
+        final Replicator replicator = replicators.get(remoteCluster);
 
-        Optional.ofNullable(replicators.get(remoteCluster)).map(Replicator::terminate)
+        Optional.ofNullable(replicator).map(Replicator::terminate)
                 .orElse(CompletableFuture.completedFuture(null)).thenRun(() -> {
+            List<String> configuredClusters = topicPolicies.getReplicationClusters().get();
+            Replicator currentReplicator = replicators.get(remoteCluster);
+            if ((configuredClusters != null && configuredClusters.contains(remoteCluster))
+                    || (currentReplicator != null && currentReplicator != replicator)) {
+                log.info()
+                        .attr("remoteCluster", remoteCluster)
+                        .log("Skip deleting replicator cursor because the cluster is configured again"
+                                + " or a new replicator exists");
+                if (replicator != null) {
+                    replicators.remove(remoteCluster, replicator);
+                }
+                future.complete(null);
+                return;
+            }
             ledger.asyncDeleteCursor(name, new DeleteCursorCallback() {
                 @Override
                 public void deleteCursorComplete(Object ctx) {
-                    replicators.remove(remoteCluster);
+                    if (replicator != null) {
+                        replicators.remove(remoteCluster, replicator);
+                    }
                     future.complete(null);
                 }
 
