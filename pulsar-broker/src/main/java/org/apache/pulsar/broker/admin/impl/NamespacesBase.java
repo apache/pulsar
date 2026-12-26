@@ -587,7 +587,10 @@ public abstract class NamespacesBase extends AdminResource {
                 .thenCompose(ignore -> getLocalPolicies().deleteLocalPoliciesAsync(namespaceName))
                 // clear /loadbalance/bundle-data
                 .thenCompose(ignore ->
-                        loadBalanceResources().getBundleDataResources().deleteBundleDataAsync(namespaceName));
+                        loadBalanceResources().getBundleDataResources().deleteBundleDataAsync(namespaceName))
+                // clear /loadbalance/resource-quota
+                .thenCompose(ignore ->
+                        loadBalanceResources().getQuotaResources().deleteNamespaceQuotaAsync(namespaceName));
 
     }
 
