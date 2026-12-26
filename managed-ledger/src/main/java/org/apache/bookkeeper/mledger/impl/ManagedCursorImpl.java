@@ -2726,6 +2726,17 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     protected long getNumberOfEntries(Range<Position> range) {
         long allEntries = ledger.getNumberOfEntries(range);
+        Position lower = range.lowerEndpoint();
+        if (isTrimmedCompactedPosition(lower)) {
+            if (allEntries == 0) {
+                return 0;
+            }
+            // Retain old acknowledgments for redelivery filtering without counting them against retained entries.
+            Position firstRetained = ledger.getFirstPosition();
+            if (firstRetained != null && firstRetained.compareTo(lower) > 0) {
+                lower = firstRetained;
+            }
+        }
 
         log.debug().attr("range", range).attr("allEntries", allEntries).log("getNumberOfEntries");
 
@@ -2734,7 +2745,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         lock.readLock().lock();
         try {
             deletedEntriesCount = individualDeletedMessages.cardinality(
-                    range.lowerEndpoint().getLedgerId(), range.lowerEndpoint().getEntryId(),
+                    lower.getLedgerId(), lower.getEntryId(),
                     range.upperEndpoint().getLedgerId(), range.upperEndpoint().getEntryId());
         } finally {
             lock.readLock().unlock();
@@ -3026,7 +3037,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             // sometime ranges are connected but belongs to different ledgers so, they are placed sequentially
             // eg: (2:10..3:15] can be returned as (2:10..2:15],[3:0..3:15]. So, try to iterate over connected range and
             // found the last non-connected range which gives new markDeletePosition
-            while (positionAfterNewMarkDelete.compareTo(ledger.lastConfirmedEntry) <= 0) {
+            while (positionAfterNewMarkDelete.compareTo(ledger.lastConfirmedEntry) <= 0
+                    && !isTrimmedCompactedPosition(newMarkDeletePosition)) {
                 if (individualDeletedMessages.contains(positionAfterNewMarkDelete.getLedgerId(),
                         positionAfterNewMarkDelete.getEntryId())) {
                     Range<Position> rangeToBeMarkDeleted = individualDeletedMessages.rangeContaining(
@@ -3666,6 +3678,13 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    // Retained entry counts and the next valid ledger position cannot prove continuity after a trim.
+    // The compacted ledger may still contain unacknowledged entries after this position.
+    private boolean isTrimmedCompactedPosition(Position position) {
+        return this instanceof NonDurableCursorImpl cursor && cursor.isReadCompacted()
+                && ledger.getOptionalLedgerInfo(position.getLedgerId()).isEmpty();
+    }
+
     /**
      * Adds an entry acknowledged as a whole to the individually deleted messages, unless it was deleted. Called with
      * the write lock held.
@@ -3808,8 +3827,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
 
             // If the lowerBound is ahead of MarkDelete, verify if there are any entries in-between
-            if (range.lowerEndpoint().compareTo(markDeletePosition) <= 0 || ledger
-                    .getNumberOfEntries(Range.openClosed(markDeletePosition, range.lowerEndpoint())) <= 0) {
+            if (range.lowerEndpoint().compareTo(markDeletePosition) <= 0
+                    || (ledger.getNumberOfEntries(Range.openClosed(markDeletePosition, range.lowerEndpoint())) <= 0
+                    && !isTrimmedCompactedPosition(markDeletePosition))) {
 
                 log.debug().attr("range", range).log("Found a position range to mark delete");
 
