@@ -121,6 +121,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
             .maxBackoff(Duration.ofMinutes(1))
             .build();
 
+    private final Backoff sendFailureBackoff = Backoff.builder()
+            .initialDelay(Duration.ofSeconds(1))
+            .maxBackoff(Duration.ofMinutes(1))
+            .build();
+
     private final PersistentMessageExpiryMonitor expiryMonitor;
     // for connected subscriptions, message expiry will be checked if the backlog is greater than this threshold
     private static final int MINIMUM_BACKLOG_FOR_EXPIRY_CHECK = 1000;
@@ -147,6 +152,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private boolean cancelReadRequested;
     private boolean rewindRequested;
     private boolean readRetryScheduled;
+    private boolean sendFailureRetryPending;
+    private boolean producerRestartRequested;
 
     public PersistentReplicator(String localCluster, PersistentTopic localTopic, ManagedCursor cursor,
                                 String remoteCluster, String remoteTopic,
@@ -208,6 +215,10 @@ public abstract class PersistentReplicator extends AbstractReplicator
             diagnostics.producerStarted(producerImpl);
             log.info("Created replicator producer");
             backOff.reset();
+            synchronized (inFlightTasks) {
+                sendFailureBackoff.reset();
+                sendFailureRetryPending = false;
+            }
             // activate cursor: so, entries can be cached.
             this.cursor.setActive();
 
@@ -455,58 +466,75 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     /** Processes one read, result or recovery transition, with no callback invoked under the state lock. */
     private boolean processRead() {
-        InFlightTask task;
+        InFlightTask task = null;
         ReadLimits limits = null;
-        boolean cancel;
+        boolean cancel = false;
         boolean rewind = false;
+        boolean restartProducerNow = false;
         long retryDelayMillis = 0;
         synchronized (inFlightTasks) {
-            task = null;
-            for (InFlightTask candidate : inFlightTasks) {
-                if (!candidate.submissionComplete) {
-                    task = candidate;
-                    break;
+            if (producerRestartRequested) {
+                producerRestartRequested = false;
+                restartProducerNow = true;
+            } else {
+                for (InFlightTask candidate : inFlightTasks) {
+                    if (!candidate.submissionComplete) {
+                        task = candidate;
+                        break;
+                    }
                 }
-            }
-            cancel = cancelReadRequested;
-            cancelReadRequested = false;
-            if (cancel) {
-                // Cancellation belongs to the owner: a concurrent request may have arrived between
-                // registering a read and actually invoking the cursor.
-            } else if (task != null) {
-                if (task.entries == null) {
+                cancel = cancelReadRequested;
+                cancelReadRequested = false;
+                if (cancel) {
+                    // Cancellation belongs to the owner: a concurrent request may have arrived between
+                    // registering a read and actually invoking the cursor.
+                } else if (task != null) {
+                    if (task.entries == null) {
+                        processingReads = false;
+                        return false;
+                    }
+                    if (!task.skipReadResultDueToCursorRewind && task.readException == null
+                            && state != Started && state != Terminating && state != Terminated) {
+                        retryDelayMillis = Math.max(100, estimatedTimeStampProducerConnected
+                                - System.currentTimeMillis() + 100);
+                    }
+                } else if (rewindRequested) {
+                    rewindRequested = false;
+                    rewind = state != Terminating && state != Terminated;
+                } else if (!readRequested || state == Terminating || state == Terminated
+                        || waitForCursorRewindingRefCnf > 0) {
                     processingReads = false;
                     return false;
-                }
-                if (!task.skipReadResultDueToCursorRewind && task.readException == null
-                        && state != Started && state != Terminating && state != Terminated) {
-                    retryDelayMillis = Math.max(100, estimatedTimeStampProducerConnected
-                            - System.currentTimeMillis() + 100);
-                }
-            } else if (rewindRequested) {
-                rewindRequested = false;
-                rewind = state != Terminating && state != Terminated;
-            } else if (!readRequested || state == Terminating || state == Terminated
-                    || waitForCursorRewindingRefCnf > 0) {
-                processingReads = false;
-                return false;
-            } else if (state != Started) {
-                retryDelayMillis = MESSAGE_RATE_BACKOFF_MS;
-            } else {
-                int permits = getPermitsIfNoPendingRead();
-                if (permits > 0) {
-                    limits = getReadLimits(isWritable() ? permits : 1);
-                }
-                if (limits == null || !limits.isReadable()) {
-                    retryDelayMillis = MESSAGE_RATE_BACKOFF_MS;
+                } else if (state != Started) {
+                    retryDelayMillis = Math.max(MESSAGE_RATE_BACKOFF_MS,
+                            estimatedTimeStampProducerConnected - System.currentTimeMillis() + 100);
+                } else if (sendFailureRetryPending) {
+                    sendFailureRetryPending = false;
+                    retryDelayMillis = sendFailureBackoff.next().toMillis();
                 } else {
-                    readRequested = false;
-                    task = createOrRecycleInFlightTaskIntoQueue(cursor.getReadPosition(), limits.messages);
+                    int permits = getPermitsIfNoPendingRead();
+                    if (permits > 0) {
+                        limits = getReadLimits(isWritable() ? permits : 1);
+                    }
+                    if (limits == null || !limits.isReadable()) {
+                        retryDelayMillis = MESSAGE_RATE_BACKOFF_MS;
+                    } else {
+                        readRequested = false;
+                        task = createOrRecycleInFlightTaskIntoQueue(cursor.getReadPosition(), limits.messages);
+                    }
+                }
+                if (retryDelayMillis > 0) {
+                    processingReads = false;
                 }
             }
-            if (retryDelayMillis > 0) {
-                processingReads = false;
+        }
+        if (restartProducerNow) {
+            try {
+                restartProducer();
+            } catch (Throwable e) {
+                log.error().exception(e).log("Failed to restart replication producer");
             }
+            return true;
         }
         if (retryDelayMillis > 0) {
             try {
@@ -517,7 +545,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 handleReadRetrySchedulingFailure(e);
                 return false;
             }
-            if (state == Disconnected) {
+            if (state == Disconnected
+                    && System.currentTimeMillis() >= estimatedTimeStampProducerConnected) {
                 try {
                     startProducer();
                 } catch (Throwable e) {
@@ -670,15 +699,18 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     protected static final class ProducerSendCallback implements SendCallback {
         private PersistentReplicator replicator;
+        private ProducerImpl producer;
         private Entry entry;
         private MessageImpl msg;
         private InFlightTask inFlightTask;
 
         @Override
         public void sendComplete(Throwable exception, OpSendMsgStats opSendMsgStats) {
+            ProducerImpl sendProducer = producer;
             boolean failed = exception != null && !(exception instanceof PulsarClientException.InvalidMessageException);
             if (failed) {
                 replicator.recordPublishFailure(exception);
+                boolean closedOrTerminatedProducer = sendProducer != null && isClosedOrTerminated(exception);
                 int inFlightTaskCount;
                 synchronized (replicator.inFlightTasks) {
                     // Unlike asynchronous schema lookup, this recovery has no outstanding stage to wait for.
@@ -686,11 +718,17 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     replicator.inFlightTasks.forEach(task -> task.skipReadResultDueToCursorRewind = true);
                     replicator.cancelReadRequested = true;
                     replicator.rewindRequested = true;
+                    replicator.sendFailureRetryPending = true;
+                    if (closedOrTerminatedProducer && replicator.state == Started
+                            && replicator.producer == sendProducer) {
+                        replicator.producerRestartRequested = true;
+                    }
                     inFlightTaskCount = replicator.inFlightTasks.size();
                 }
                 replicator.log.error()
                         .attr("inFlightTaskCount", inFlightTaskCount)
-                        .attr("pendingQueueSize", replicator.producer.getPendingQueueSize())
+                        .attr("pendingQueueSize",
+                                sendProducer != null ? sendProducer.getPendingQueueSize() : -1)
                         .exception(exception)
                         .log("Error producing on remote broker");
                 // The failed send has completed from the producer queue perspective. The cursor rewind
@@ -715,17 +753,20 @@ public abstract class PersistentReplicator extends AbstractReplicator
             boolean pendingRead;
             int permits;
             synchronized (replicator.inFlightTasks) {
+                if (!failed) {
+                    replicator.sendFailureBackoff.reset();
+                }
                 pendingRead = replicator.hasPendingRead();
                 permits = pendingRead ? 0 : replicator.getPermitsIfNoPendingRead();
             }
             boolean requestRead = pendingRead;
             if (!pendingRead && replicator.producerQueueSize - permits < replicator.producerQueueThreshold) {
-                if (replicator.producerQueueSize == permits || replicator.producer.isWritable()) {
+                if (replicator.producerQueueSize == permits || replicator.isWritable()) {
                     requestRead = true;
                 } else {
                     replicator.log.debug()
                             .attr("pending", replicator.producerQueueSize - permits)
-                            .attr("isWritable", replicator.producer.isWritable())
+                            .attr("isWritable", false)
                             .log("Not resuming reads");
                 }
             }
@@ -736,6 +777,12 @@ public abstract class PersistentReplicator extends AbstractReplicator
             recycle();
         }
 
+        private static boolean isClosedOrTerminated(Throwable exception) {
+            Throwable cause = FutureUtil.unwrapCompletionException(exception);
+            return cause instanceof PulsarClientException.AlreadyClosedException
+                    || cause instanceof PulsarClientException.TopicTerminatedException;
+        }
+
         private final Handle<ProducerSendCallback> recyclerHandle;
 
         private ProducerSendCallback(Handle<ProducerSendCallback> recyclerHandle) {
@@ -744,8 +791,14 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         static ProducerSendCallback create(PersistentReplicator replicator, Entry entry, MessageImpl msg,
                                            InFlightTask inFlightTask) {
+            return create(replicator, replicator.producer, entry, msg, inFlightTask);
+        }
+
+        static ProducerSendCallback create(PersistentReplicator replicator, ProducerImpl producer, Entry entry,
+                                           MessageImpl msg, InFlightTask inFlightTask) {
             ProducerSendCallback sendCallback = RECYCLER.get();
             sendCallback.replicator = replicator;
+            sendCallback.producer = producer;
             sendCallback.entry = entry;
             sendCallback.msg = msg;
             sendCallback.inFlightTask = inFlightTask;
@@ -755,6 +808,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         private void recycle() {
             inFlightTask = null;
             replicator = null;
+            producer = null;
             entry = null; //already released and recycled on sendComplete
             if (msg != null) {
                 msg.recycle();

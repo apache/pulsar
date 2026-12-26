@@ -367,8 +367,19 @@ public abstract class AbstractReplicator implements Replicator {
     /**
      * This method only be used by {@link PersistentTopic#checkGC} now.
      */
-    @SuppressWarnings("unchecked")
     protected CompletableFuture<Void> closeProducerAsync(boolean closeTheStartingProducer) {
+        return closeProducerAsync(closeTheStartingProducer, false);
+    }
+
+    /**
+     * Close the current producer because it can no longer be used and start a new one after the backoff delay.
+     */
+    protected void restartProducer() {
+        closeProducerAsync(true, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Void> closeProducerAsync(boolean closeTheStartingProducer, boolean restartAfterClosed) {
         Pair<Boolean, State> setDisconnectingRes = compareSetAndGetState(State.Started, State.Disconnecting);
         if (!setDisconnectingRes.getLeft()) {
             if (setDisconnectingRes.getRight() == State.Starting) {
@@ -381,7 +392,7 @@ public abstract class AbstractReplicator implements Replicator {
                      *     creation and call "inProgressCreationFuture.thenApply(closeProducer())".
                      */
                     long waitTimeMs = backOff.next().toMillis();
-                    brokerService.executor().schedule(() -> closeProducerAsync(true),
+                    brokerService.executor().schedule(() -> closeProducerAsync(true, restartAfterClosed),
                             waitTimeMs, TimeUnit.MILLISECONDS);
                 } else {
                     log.info("Skip current producer closing since the previous producer has been closed "
@@ -400,9 +411,20 @@ public abstract class AbstractReplicator implements Replicator {
 
         // Close producer and update state.
         return doCloseProducerAsync(producer, () -> {
+            long waitTimeMs = 0;
+            if (restartAfterClosed) {
+                waitTimeMs = backOff.next().toMillis();
+                estimatedTimeStampProducerConnected = System.currentTimeMillis() + waitTimeMs;
+            }
             Pair<Boolean, State> setDisconnectedRes = compareSetAndGetState(State.Disconnecting, State.Disconnected);
             if (setDisconnectedRes.getLeft()) {
                 this.producer = null;
+                if (restartAfterClosed) {
+                    log.debug()
+                            .attr("waitTimeSec", waitTimeMs / 1000.0)
+                            .log("Restarting replication producer after the previous producer was closed");
+                    scheduleCheckTopicActiveAndStartProducer(waitTimeMs);
+                }
                 return;
             }
             if (setDisconnectedRes.getRight() == State.Terminating
