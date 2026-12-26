@@ -6143,6 +6143,20 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testDeleteFailsAfterAnotherOwnerUpdatesMetadata() throws Exception {
+        String name = "delete-stale-metadata";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name);
+        ledger.addEntry("entry".getBytes(UTF_8));
+        String path = "/managed-ledgers/" + name;
+        Stat stat = metadataStore.get(path).join().orElseThrow().getStat();
+        // Another broker changes the topic metadata, as when it takes the topic over.
+        metadataStore.put(path, ledger.getManagedLedgerInfo().toByteArray(), Optional.of(stat.getVersion())).join();
+
+        assertThatThrownBy(ledger::delete).isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        assertThat(metadataStore.exists(path).join()).isTrue();
+    }
+
+    @Test
     public void testFencedCloseReleasesReopenedTerminatedLedger() throws Exception {
         String name = "fenced-reopened-terminated";
         ManagedLedger created = factory.open(name);

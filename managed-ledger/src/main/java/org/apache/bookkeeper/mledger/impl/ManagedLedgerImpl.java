@@ -5970,7 +5970,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void deleteMetadata(DeleteLedgerCallback callback, Object ctx) {
-        store.removeManagedLedger(name, new MetaStoreCallback<Void>() {
+        store.removeManagedLedger(name, ledgersStat, new MetaStoreCallback<Void>() {
             @Override
             public void operationComplete(Void result, Stat stat) {
                 log.info("Successfully deleted managed ledger");
