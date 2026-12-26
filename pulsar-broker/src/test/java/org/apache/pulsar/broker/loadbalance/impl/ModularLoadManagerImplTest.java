@@ -409,6 +409,15 @@ public class ModularLoadManagerImplTest {
         return String.format("%d/%d/0x00000000_0xffffffff", i, i);
     }
 
+    private void mockSecondaryBrokerLoadData(LoadData loadData) {
+        final LocalBrokerData secondaryLocalBrokerData = new LocalBrokerData();
+        secondaryLocalBrokerData.setCpu(new ResourceUsage(10, 100));
+        secondaryLocalBrokerData.setLoadManagerClassName(pulsar1.getConfiguration().getLoadManagerClassName());
+        final BrokerData brokerDataSpy = spy(loadData.getBrokerData().get(secondaryBrokerId));
+        when(brokerDataSpy.getLocalData()).thenReturn(secondaryLocalBrokerData);
+        loadData.getBrokerData().put(secondaryBrokerId, brokerDataSpy);
+    }
+
     @Test
     public void testFollowerSkipsLoadShedding() {
         Awaitility.await().until(() -> pulsar1.getLeaderElectionService().isLeader()
@@ -957,6 +966,7 @@ public class ModularLoadManagerImplTest {
         final BrokerData brokerDataSpy1 = spy(brokerDataMap.get(primaryBrokerId));
         when(brokerDataSpy1.getLocalData()).thenReturn(localBrokerData);
         brokerDataMap.put(primaryBrokerId, brokerDataSpy1);
+        mockSecondaryBrokerLoadData(loadData);
         // Need to update all the bundle data for the shredder to see the spy.
         primaryLoadManagerSpy.handleDataNotification(new Notification(NotificationType.Created,
                 LoadManager.LOADBALANCE_BROKERS_ROOT + "/broker:8080"));
@@ -1104,6 +1114,7 @@ public class ModularLoadManagerImplTest {
         final BrokerData brokerDataSpy1 = spy(brokerDataMap.get(primaryBrokerId));
         when(brokerDataSpy1.getLocalData()).thenReturn(localBrokerData);
         brokerDataMap.put(primaryBrokerId, brokerDataSpy1);
+        mockSecondaryBrokerLoadData(loadData);
         // Need to update all the bundle data for the shredder to see the spy.
         primaryLoadManagerSpy.handleDataNotification(new Notification(NotificationType.Created,
                 LoadManager.LOADBALANCE_BROKERS_ROOT + "/broker:8080"));
