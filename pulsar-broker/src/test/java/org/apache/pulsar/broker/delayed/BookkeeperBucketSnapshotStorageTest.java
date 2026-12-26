@@ -46,6 +46,7 @@ import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
 import org.apache.pulsar.broker.delayed.bucket.BucketNotExistException;
+import org.apache.pulsar.broker.delayed.bucket.BucketSnapshotPersistenceException;
 import org.apache.pulsar.broker.delayed.proto.DelayedIndex;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
@@ -334,5 +335,34 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
                 .failsWithin(5, TimeUnit.SECONDS)
                 .withThrowableOfType(ExecutionException.class)
                 .withCauseInstanceOf(BucketNotExistException.class);
+    }
+
+    @Test
+    public void testReadMetadataMapsMissingEntryToBucketNotExist() throws Exception {
+        long bucketId = bucketSnapshotStorage.createBucketSnapshot(new SnapshotMetadata(), List.of(),
+                UUID.randomUUID().toString(), TOPIC_NAME, CURSOR_NAME).get();
+        // Warm the cached ledger handle so the programmed failure hits the metadata entry read.
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.NoSuchEntryException);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BucketNotExistException.class);
+    }
+
+    @Test
+    public void testReadMetadataKeepsTransientReadFailureAsPersistenceError() throws Exception {
+        long bucketId = bucketSnapshotStorage.createBucketSnapshot(new SnapshotMetadata(), List.of(),
+                UUID.randomUUID().toString(), TOPIC_NAME, CURSOR_NAME).get();
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.ReadException);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(bucketId))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BucketSnapshotPersistenceException.class);
     }
 }

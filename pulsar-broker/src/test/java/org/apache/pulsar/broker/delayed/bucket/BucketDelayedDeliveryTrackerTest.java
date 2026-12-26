@@ -1251,6 +1251,33 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         }
     }
 
+    private static class MissingBucketMetadataStorage extends MockBucketSnapshotStorage {
+        private final AtomicLong missingBucketId = new AtomicLong(-1);
+        private final Set<Long> deletedBucketIds = ConcurrentHashMap.newKeySet();
+
+        void setMissingBucketId(long bucketId) {
+            missingBucketId.set(bucketId);
+        }
+
+        @Override
+        public CompletableFuture<SnapshotMetadata> getBucketSnapshotMetadata(long bucketId) {
+            if (bucketId == missingBucketId.get()) {
+                return FutureUtil.failedFuture(
+                        new BucketNotExistException("Bucket " + bucketId + " metadata entry is missing"));
+            }
+            return super.getBucketSnapshotMetadata(bucketId);
+        }
+
+        @Override
+        public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+            return super.deleteBucketSnapshot(bucketId).whenComplete((__, ex) -> {
+                if (ex == null) {
+                    deletedBucketIds.add(bucketId);
+                }
+            });
+        }
+    }
+
     private ImmutableBucket createMergeableBucket(TrackerWithStorage trackerWithStorage, long startLedgerId,
                                                   long endLedgerId, List<Long> firstScheduleTimestamps) {
         ImmutableBucket bucket = new ImmutableBucket(trackerWithStorage.tracker.getCtx(), startLedgerId, endLedgerId);
@@ -1831,6 +1858,62 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                 Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                         assertFalse(cursor.getCursorProperties().containsKey(bucketKey)));
                 assertEquals(recovered.getImmutableBuckets().asMapOfRanges().size(), 0);
+            } finally {
+                recovered.close();
+            }
+        } finally {
+            storage.close();
+        }
+    }
+
+    @Test
+    public void testRecoveryDropsOnlyBucketWithMissingMetadata() throws Exception {
+        MissingBucketMetadataStorage storage = new MissingBucketMetadataStorage();
+        storage.start();
+        try {
+            ManagedCursor cursor = new MockManagedCursor("test_lost_metadata_cursor");
+            AbstractPersistentDispatcherMultipleConsumers testDispatcher =
+                    mock(AbstractPersistentDispatcherMultipleConsumers.class);
+            Clock testClock = mock(Clock.class);
+            AtomicLong testClockTime = new AtomicLong();
+            when(testClock.millis()).then(x -> testClockTime.get());
+            doReturn(cursor).when(testDispatcher).getCursor();
+            doReturn("persistent://public/default/testLostMetadata / " + cursor.getName())
+                    .when(testDispatcher).getName();
+
+            BucketDelayedDeliveryTracker producer = new BucketDelayedDeliveryTracker(
+                    testDispatcher, timer, 100000, testClock, true, storage,
+                    5, TimeUnit.MILLISECONDS.toMillis(10), -1, 50);
+            try {
+                for (int i = 1; i <= 11; i++) {
+                    producer.addMessage(i, i, 1000L * i);
+                }
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                        assertTrue(producer.getImmutableBuckets().asMapOfRanges().values().stream()
+                                .noneMatch(x -> x.merging || !x.getSnapshotCreateFuture().get().isDone())));
+            } finally {
+                producer.close();
+            }
+
+            String lostBucketKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_5";
+            String keptBucketKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_6_10";
+            long lostBucketId = Long.parseLong(cursor.getCursorProperties().get(lostBucketKey));
+            long keptBucketId = Long.parseLong(cursor.getCursorProperties().get(keptBucketKey));
+            assertTrue(lostBucketId != keptBucketId);
+            storage.setMissingBucketId(lostBucketId);
+
+            testClockTime.set(0);
+            BucketDelayedDeliveryTracker recovered = new BucketDelayedDeliveryTracker(
+                    testDispatcher, timer, 100000, testClock, true, storage,
+                    5, TimeUnit.MILLISECONDS.toMillis(10), -1, 50);
+            try {
+                assertEquals(recovered.getImmutableBuckets().asMapOfRanges().size(), 1);
+                assertTrue(recovered.getImmutableBuckets().asMapOfRanges().containsKey(Range.closed(6L, 10L)));
+                assertEquals(recovered.getNumberOfDelayedMessages(), 5L);
+                assertFalse(cursor.getCursorProperties().containsKey(lostBucketKey));
+                assertTrue(cursor.getCursorProperties().containsKey(keptBucketKey));
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                        assertTrue(storage.deletedBucketIds.contains(lostBucketId)));
             } finally {
                 recovered.close();
             }
