@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.functions.utils;
 
+import java.util.Objects;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.common.functions.WindowConfig;
 
 public class WindowConfigUtils {
@@ -96,5 +99,77 @@ public class WindowConfigUtils {
                 windowConfig.setWatermarkEmitIntervalMs(DEFAULT_WATERMARK_EVENT_INTERVAL_MS);
             }
         }
+    }
+
+    /**
+     * Applies an update to the window settings of a registered function. Settings that the update does not give keep
+     * their registered values.
+     */
+    public static WindowConfig merge(WindowConfig existing, WindowConfig update) {
+        if (existing == null) {
+            return update;
+        }
+        // The count and the duration exclude each other, so a new length or sliding interval replaces both types.
+        boolean newLength = update.getWindowLengthCount() != null || update.getWindowLengthDurationMs() != null;
+        boolean newInterval = update.getSlidingIntervalCount() != null || update.getSlidingIntervalDurationMs() != null;
+        WindowConfig length = newLength ? update : existing;
+        WindowConfig merged = new WindowConfig()
+                .setWindowLengthCount(length.getWindowLengthCount())
+                .setWindowLengthDurationMs(length.getWindowLengthDurationMs())
+                .setLateDataTopic(StringUtils.defaultIfEmpty(
+                        update.getLateDataTopic(), existing.getLateDataTopic()))
+                .setMaxLagMs(ObjectUtils.getIfNull(update.getMaxLagMs(), existing.getMaxLagMs()))
+                .setWatermarkEmitIntervalMs(ObjectUtils.getIfNull(
+                        update.getWatermarkEmitIntervalMs(), existing.getWatermarkEmitIntervalMs()))
+                .setTimestampExtractorClassName(StringUtils.defaultIfEmpty(
+                        update.getTimestampExtractorClassName(), existing.getTimestampExtractorClassName()))
+                // These two are always derived from the function config, so an update cannot set them.
+                .setActualWindowFunctionClassName(existing.getActualWindowFunctionClassName())
+                .setProcessingGuarantees(existing.getProcessingGuarantees());
+
+        boolean sameType = (merged.getWindowLengthCount() == null) == (existing.getWindowLengthCount() == null);
+        if (newInterval) {
+            // A count window ignores a duration interval, so it would silently become a tumbling window.
+            if (!newLength && merged.getWindowLengthCount() != null && update.getSlidingIntervalCount() == null) {
+                throw new IllegalArgumentException("The registered window length is a count ["
+                        + merged.getWindowLengthCount() + "], so the function would ignore the sliding interval "
+                        + "duration. Please set the sliding interval count, or set the window length duration too.");
+            }
+            merged.setSlidingIntervalCount(update.getSlidingIntervalCount());
+            merged.setSlidingIntervalDurationMs(update.getSlidingIntervalDurationMs());
+        } else if (sameType) {
+            merged.setSlidingIntervalCount(keepSlidingInterval(existing.getSlidingIntervalCount(),
+                    existing.getWindowLengthCount(), merged.getWindowLengthCount()));
+            merged.setSlidingIntervalDurationMs(keepSlidingInterval(existing.getSlidingIntervalDurationMs(),
+                    existing.getWindowLengthDurationMs(), merged.getWindowLengthDurationMs()));
+            if (hasGaps(merged) && !hasGaps(existing)) {
+                throw new IllegalArgumentException("The new window length is smaller than the registered sliding "
+                        + "interval [" + ObjectUtils.<Number>getIfNull(merged.getSlidingIntervalCount(),
+                        merged.getSlidingIntervalDurationMs()) + "], so the function would not receive all messages. "
+                        + "Please set the sliding interval too.");
+            }
+        }
+        return merged;
+    }
+
+    /**
+     * Returns whether the window slides by more than its length, which leaves messages between the windows that the
+     * function never receives. The function uses the count interval when both intervals are set.
+     */
+    private static boolean hasGaps(WindowConfig config) {
+        if (config.getSlidingIntervalCount() != null) {
+            return config.getWindowLengthCount() != null
+                    && config.getSlidingIntervalCount() > config.getWindowLengthCount();
+        }
+        return config.getWindowLengthDurationMs() != null && config.getSlidingIntervalDurationMs() != null
+                && config.getSlidingIntervalDurationMs() > config.getWindowLengthDurationMs();
+    }
+
+    /**
+     * Returns the registered sliding interval, or the new window length for a tumbling window, so that it stays one.
+     * The interval of a tumbling window is stored as its length even when it was not given at registration.
+     */
+    private static <T> T keepSlidingInterval(T interval, T existingLength, T newLength) {
+        return Objects.equals(interval, existingLength) ? newLength : interval;
     }
 }
