@@ -87,6 +87,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     private final LongAdder messagesSent = new LongAdder();
     private final LongAdder messagesFailed = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
+    private final AtomicReference<Throwable> firstWorkerFailure = new AtomicReference<>();
 
     private final LongAdder totalNumTxnOpenTxnFail = new LongAdder();
     private final LongAdder totalNumTxnOpenTxnSuccess = new LongAdder();
@@ -151,7 +152,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
     /** Producer identifier for a producer assigned to a worker. */
     protected int producerIdForWorker(int workerIndex, int producerIndex) {
-        return workerIndex;
+        return workerIndex + producerIndex * workerCount();
     }
 
     /** Prepare resources used by the run before worker clients are created. */
@@ -163,8 +164,8 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     }
 
     /**
-     * Create one producer on {@code topic}. {@code producerId} identifies the test thread and is
-     * only used to derive a unique producer name from {@code --producer-name}.
+     * Create one producer on {@code topic}. {@code producerId} is only used to derive a unique
+     * producer name from {@code --producer-name}.
      */
     protected abstract CompletableFuture<ProducerT> createProducerAsync(ClientT client, int producerId,
                                                                         String topic);
@@ -398,6 +399,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
         PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
         closeResources();
+
+        Throwable failure = firstWorkerFailure.getAndSet(null);
+        if (failure != null) {
+            throw failure instanceof Exception e ? e : new RuntimeException(failure);
+        }
     }
 
     private void executorShutdownNow(ExecutorService executor) {
@@ -674,6 +680,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             if (PerfClientUtils.hasInterruptedException(t)) {
                 Thread.currentThread().interrupt();
             } else {
+                if (!Thread.currentThread().isInterrupted()) {
+                    firstWorkerFailure.compareAndSet(null, t);
+                }
                 log.error().exception(t).log("Got error");
             }
         } finally {
@@ -787,7 +796,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         if (arguments.isEnableTransaction) {
             totalTxnSuccess = totalEndTxnOpSuccessNum.sum();
             totalTxnFail = totalEndTxnOpFailNum.sum();
-            rateOpenTxn = elapsed / (totalTxnFail + totalTxnSuccess);
+            rateOpenTxn = (totalTxnSuccess + totalTxnFail) / elapsed;
             numTransactionOpenFailed = totalNumTxnOpenTxnFail.sum();
             numTransactionOpenSuccess = totalNumTxnOpenTxnSuccess.sum();
             log.infof("--- Transaction: %d transaction end successfully"

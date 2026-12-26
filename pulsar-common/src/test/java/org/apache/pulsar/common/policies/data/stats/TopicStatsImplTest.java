@@ -19,6 +19,7 @@
 package org.apache.pulsar.common.policies.data.stats;
 
 import static org.testng.Assert.assertEquals;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class TopicStatsImplTest {
@@ -55,6 +56,61 @@ public class TopicStatsImplTest {
         assertEquals(aggregate.ongoingTxnCount, 5L);
         assertEquals(aggregate.abortedTxnCount, 7L);
         assertEquals(aggregate.committedTxnCount, 9L);
+    }
+
+    @DataProvider
+    public Object[][] partitionBacklogTimes() {
+        return new Object[][] {
+                {new long[] {100, -1}, 100L},
+                {new long[] {-1, 100}, 100L},
+                {new long[] {100, -1, 200}, 100L},
+                {new long[] {-1, -1}, -1L},
+                {new long[] {0, -1}, 0L},
+                {new long[] {-1, 0}, 0L}
+        };
+    }
+
+    @Test(dataProvider = "partitionBacklogTimes")
+    public void testEarliestBacklogTimeAcrossPartitions(long[] times, long expected) {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        for (long time : times) {
+            TopicStatsImpl partition = new TopicStatsImpl();
+            partition.earliestMsgPublishTimeInBacklogs = time;
+            SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+            subscription.earliestMsgPublishTimeInBacklog = time;
+            partition.subscriptions.put("sub", subscription);
+            aggregate.add(partition);
+        }
+        assertEquals(aggregate.subscriptions.get("sub").earliestMsgPublishTimeInBacklog, expected);
+        assertEquals(aggregate.earliestMsgPublishTimeInBacklogs, expected);
+    }
+
+    @Test
+    public void testAddAggregatesPartitionTimestampsInEitherOrder() {
+        TopicStatsImpl older = new TopicStatsImpl();
+        older.topicCreationTimeStamp = 10L;
+        older.lastPublishTimeStamp = 30L;
+        TopicStatsImpl newer = new TopicStatsImpl();
+        newer.topicCreationTimeStamp = 20L;
+        newer.lastPublishTimeStamp = 40L;
+        TopicStatsImpl unknown = new TopicStatsImpl();
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(older);
+        aggregate.add(newer);
+        aggregate.add(unknown);
+        assertEquals(aggregate.getTopicCreationTimeStamp(), 10L);
+        assertEquals(aggregate.getLastPublishTimeStamp(), 40L);
+
+        aggregate.reset();
+        aggregate.add(unknown);
+        assertEquals(aggregate.getTopicCreationTimeStamp(), 0L);
+        assertEquals(aggregate.getLastPublishTimeStamp(), 0L);
+
+        aggregate.add(newer);
+        aggregate.add(older);
+        assertEquals(aggregate.getTopicCreationTimeStamp(), 10L);
+        assertEquals(aggregate.getLastPublishTimeStamp(), 40L);
     }
 
     @Test

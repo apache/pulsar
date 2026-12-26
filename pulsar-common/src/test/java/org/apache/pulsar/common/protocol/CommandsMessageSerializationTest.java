@@ -18,14 +18,20 @@
  */
 package org.apache.pulsar.common.protocol;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import io.netty.buffer.AdaptiveByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class CommandsMessageSerializationTest {
@@ -87,5 +93,83 @@ public class CommandsMessageSerializationTest {
         assertEquals(metadataAndPayload.refCnt(), 1);
         metadataAndPayload.release();
         out.release();
+    }
+
+    @DataProvider
+    public Object[][] malformedSingleBatchPayloads() {
+        return new Object[][] {
+                {"empty payload", new byte[0], null, 0},
+                {"truncated metadata length", new byte[] {0x00, 0x01}, null, 0},
+                {"metadata size exceeds readable bytes",
+                        new byte[] {0x00, 0x00, 0x00, 0x20, 0x01, 0x02}, null, Integer.BYTES},
+                {"metadata size overflows signed int",
+                        new byte[] {(byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x01}, null, Integer.BYTES},
+                {"missing required payload_size field",
+                        new byte[] {0x00, 0x00, 0x00, 0x00}, IllegalStateException.class, null},
+                {"malformed varint in metadata",
+                        new byte[] {0x00, 0x00, 0x00, 0x0c, 0x18,
+                                (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80,
+                                (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80},
+                        IllegalArgumentException.class, null},
+                {"truncated protobuf field in metadata",
+                        new byte[] {0x00, 0x00, 0x00, 0x04, 0x12, 0x0a, 0x61, 0x62},
+                        IndexOutOfBoundsException.class, null},
+                {"negative payload_size", serializeSingleMetadataOnly(-1), null, null},
+                // Buffer capacity is 256 so payload_size=64 fits in capacity while exceeding readableBytes (4).
+                {"payload_size exceeds readable bytes within buffer capacity",
+                        appendBytes(serializeSingleMetadataOnly(64), new byte[] {1, 2, 3, 4}), null, null}
+        };
+    }
+
+    @Test(dataProvider = "malformedSingleBatchPayloads")
+    public void testDeSerializeSingleMessageInBatchRejectsMalformedPayloadsWithoutLeaking(
+            String description, byte[] bytes, Class<? extends Throwable> expectedCause, Integer expectedReaderIndex) {
+        ByteBuf buf = PooledByteBufAllocator.DEFAULT.buffer(256);
+        try {
+            buf.writeBytes(bytes);
+            SingleMessageMetadata metadata = new SingleMessageMetadata();
+
+            var thrown = assertThatThrownBy(() -> Commands.deSerializeSingleMessageInBatch(buf, metadata, 0, 1))
+                    .as(description)
+                    .isInstanceOf(IOException.class);
+            if (expectedCause == null) {
+                thrown.hasNoCause();
+            } else {
+                thrown.hasCauseInstanceOf(expectedCause);
+            }
+            if (expectedReaderIndex != null) {
+                assertThat(buf.readerIndex())
+                        .as("validation must reject before invoking parseFrom (%s)", description)
+                        .isEqualTo(expectedReaderIndex);
+            }
+            assertThat(buf.refCnt())
+                    .as("failed batch deserialization must not leak a retained slice (%s)", description)
+                    .isEqualTo(1);
+        } finally {
+            buf.release();
+        }
+        assertThat(buf.refCnt()).as("buffer fully released (%s)", description).isZero();
+    }
+
+    private static byte[] serializeSingleMetadataOnly(int declaredPayloadSize) {
+        SingleMessageMetadata smm = new SingleMessageMetadata().setPayloadSize(declaredPayloadSize);
+        int metaSize = smm.getSerializedSize();
+        ByteBuf tmp = Unpooled.buffer(Integer.BYTES + metaSize);
+        try {
+            tmp.writeInt(metaSize);
+            smm.writeTo(tmp);
+            byte[] bytes = new byte[tmp.readableBytes()];
+            tmp.readBytes(bytes);
+            return bytes;
+        } finally {
+            tmp.release();
+        }
+    }
+
+    private static byte[] appendBytes(byte[] first, byte[] second) {
+        byte[] result = new byte[first.length + second.length];
+        System.arraycopy(first, 0, result, 0, first.length);
+        System.arraycopy(second, 0, result, first.length, second.length);
+        return result;
     }
 }

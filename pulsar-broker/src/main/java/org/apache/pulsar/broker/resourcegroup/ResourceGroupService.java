@@ -635,8 +635,7 @@ public class ResourceGroupService implements AutoCloseable{
                 // Check any re-scheduling requirements for next time.
         // Use the same period as getResourceUsagePublishIntervalInSecs;
         // cancel and re-schedule this task if the period of execution has changed.
-        ServiceConfiguration config = pulsar.getConfiguration();
-        long newPeriodInSeconds = config.getResourceUsageTransportPublishIntervalInSecs();
+        long newPeriodInSeconds = getPublishPeriodInSeconds(aggregateLocalUsagePeriodInSeconds);
         if (schedulersRunning.get() && newPeriodInSeconds != this.aggregateLocalUsagePeriodInSeconds) {
             if (this.aggregateLocalUsagePeriodicTask == null) {
                 log.error()
@@ -667,7 +666,7 @@ public class ResourceGroupService implements AutoCloseable{
     // How long a remote broker may stay silent before the usage it last reported is dropped. A running broker can
     // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
     private long getRemoteBrokerUsageExpiryMillis() {
-        return TimeUnit.SECONDS.toMillis(pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs())
+        return TimeUnit.SECONDS.toMillis(getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds))
                 * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
     }
 
@@ -748,8 +747,7 @@ public class ResourceGroupService implements AutoCloseable{
                 // Check any re-scheduling requirements for next time.
         // Use the same period as getResourceUsagePublishIntervalInSecs;
         // cancel and re-schedule this task if the period of execution has changed.
-        ServiceConfiguration config = pulsar.getConfiguration();
-        long newPeriodInSeconds = config.getResourceUsageTransportPublishIntervalInSecs();
+        long newPeriodInSeconds = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
         if (schedulersRunning.get() && newPeriodInSeconds != this.resourceUsagePublishPeriodInSeconds) {
             if (this.calculateQuotaPeriodicTask == null) {
                 log.error()
@@ -797,13 +795,19 @@ public class ResourceGroupService implements AutoCloseable{
                 && hasActiveResourceGroups();
     }
 
+    private long getPublishPeriodInSeconds(long currentPeriod) {
+        // Dynamic overrides stored before validation was added can still be non-positive.
+        long period = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+        return period > 0 ? period : currentPeriod;
+    }
+
     // Start periodic aggregation/quota schedulers if we actually need them.
     private void maybeStartSchedulers() {
         if (!hasActiveResourceGroups()) {
             return;
         }
         if (schedulersRunning.compareAndSet(false, true)) {
-            final long periodInSecs = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+            final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
             this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
             this.aggregateLocalUsagePeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
                     catchingAndLoggingThrowables(this::aggregateResourceGroupLocalUsages),
@@ -840,7 +844,7 @@ public class ResourceGroupService implements AutoCloseable{
     private void initialize() {
         // Store the configured interval. Do not start periodic tasks unconditionally here.
         // Schedulers are started by maybeStartSchedulers() when the first tenant/namespace is registered.
-        final long periodInSecs = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+        final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
         this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
         // if any tenant/namespace registrations already exist, maybeStartSchedulers() will start the schedulers now.
         maybeStartSchedulers();
@@ -889,7 +893,8 @@ public class ResourceGroupService implements AutoCloseable{
 
     // The task that periodically re-calculates the quota budget for local usage.
     private ScheduledFuture<?> calculateQuotaPeriodicTask;
-    private long resourceUsagePublishPeriodInSeconds;
+    private long resourceUsagePublishPeriodInSeconds =
+            ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     // Allow a pluggable scale on time units; for testing periodic functionality.
     private TimeUnit timeUnitScale;

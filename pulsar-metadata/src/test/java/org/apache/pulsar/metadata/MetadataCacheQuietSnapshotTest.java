@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.common.stats.CacheMetricsCollector;
 import org.apache.pulsar.metadata.api.GetResult;
@@ -120,9 +121,10 @@ public class MetadataCacheQuietSnapshotTest {
     @Test
     public void testFailedSnapshotDoesNotRetryLoad() {
         createCache(REFRESH_MILLIS, 60_000);
-        doReturn(CompletableFuture.failedFuture(new IllegalStateException("load failed")))
-                .when(store).get(PATH);
-        assertThatThrownBy(() -> cache.get(PATH).join()).hasRootCauseMessage("load failed");
+        // Keep the store's wrapper so a new wrapper around the same cause would fail the assertion.
+        var failure = new CompletionException(new IllegalStateException("load failed"));
+        doReturn(CompletableFuture.failedFuture(failure)).when(store).get(PATH);
+        assertThatThrownBy(() -> cache.get(PATH).join()).isSameAs(failure);
         awaitLoadCount(1);
         assertQuietSnapshot(Optional.empty());
     }

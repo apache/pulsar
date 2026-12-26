@@ -19,6 +19,7 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -60,6 +61,41 @@ public class PerformanceProducerEndOfRunTest {
         assertThat(producer.clientsClosed).as("clients closed").hasValue(2);
         assertThat(producer.closesInterrupted).as("client closes interrupted").hasValue(0);
         assertThat(elapsedMillis).as("run time in ms").isBetween(1000L, 5000L);
+    }
+
+    @Test(timeOut = 30000)
+    public void failsAfterBothClientsCloseWhenOneProducerCannotStart() {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 10;
+        producer.firstProducerFailure = new IllegalStateException("Producer creation failed");
+
+        assertThatThrownBy(producer::run).hasRootCause(producer.firstProducerFailure);
+        assertThat(producer.sends).as("messages sent by the other thread").hasValue(5);
+        assertThat(producer.clientsClosed).hasValue(2);
+        assertThat(producer.closesInterrupted).hasValue(0);
+    }
+
+    @Test(timeOut = 30000)
+    public void failsAfterProducerCreationWhenTheMessageKeyModeIsInvalid() {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 10;
+        producer.arguments.messageKeyGenerationMode = "invalid";
+
+        assertThatThrownBy(producer::run).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("messageKeyGenerationMode");
+        assertThat(producer.sends).hasValue(0);
+        assertThat(producer.clientsClosed).hasValue(2);
+    }
+
+    @Test(timeOut = 30000)
+    public void ignoresWorkerInterruptEvenWhenTheExceptionLosesItsCause() throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 10;
+        producer.interruptDuringClientCreation = true;
+
+        producer.run();
+
+        assertThat(producer.sends).hasValue(0);
     }
 
     @DataProvider
@@ -157,6 +193,8 @@ public class PerformanceProducerEndOfRunTest {
         private final AtomicInteger sends = new AtomicInteger();
         private final AtomicInteger clientsClosed = new AtomicInteger();
         private final AtomicInteger closesInterrupted = new AtomicInteger();
+        private Throwable firstProducerFailure;
+        private boolean interruptDuringClientCreation;
         private long ackDelayMillis;
 
         FakeProducer() {
@@ -168,6 +206,10 @@ public class PerformanceProducerEndOfRunTest {
 
         @Override
         protected Object createClient() {
+            if (interruptDuringClientCreation) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Client creation interrupted");
+            }
             return new Object();
         }
 
@@ -184,6 +226,9 @@ public class PerformanceProducerEndOfRunTest {
 
         @Override
         protected CompletableFuture<Object> createProducerAsync(Object client, int producerId, String topic) {
+            if (producerId == 0 && firstProducerFailure != null) {
+                return CompletableFuture.failedFuture(firstProducerFailure);
+            }
             return CompletableFuture.completedFuture(new Object());
         }
 
