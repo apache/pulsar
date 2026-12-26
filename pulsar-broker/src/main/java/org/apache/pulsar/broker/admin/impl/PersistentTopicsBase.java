@@ -1236,9 +1236,9 @@ public class PersistentTopicsBase extends AdminResource {
                                    }
                                }
 
-                               FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                               waitForPartitionOperations(futures).handle((result, exception) -> {
                                    if (exception != null) {
-                                       Throwable th = exception.getCause();
+                                       Throwable th = FutureUtil.unwrapCompletionException(exception);
                                        if (th instanceof NotFoundException) {
                                            asyncResponse.resume(new RestException(Status.NOT_FOUND, th.getMessage()));
                                        } else if (th instanceof WebApplicationException) {
@@ -1708,9 +1708,9 @@ public class PersistentTopicsBase extends AdminResource {
                                 throw new RestException(e);
                             }
                         }
-                        FutureUtil.waitForAll(futures).whenComplete((result, exception) -> {
+                        waitForPartitionOperations(futures).whenComplete((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                             getTopicNotFoundErrorMessage(topicName.toString())));
@@ -2186,11 +2186,11 @@ public class PersistentTopicsBase extends AdminResource {
                 });
     }
 
-    // A missing subscription or an operation already in progress must not mask another partition's failure.
-    private static CompletableFuture<Void> waitForPartitionOperations(List<CompletableFuture<Void>> futures) {
+    // A 404 or 409 response must not mask another partition's failure.
+    private static CompletableFuture<Void> waitForPartitionOperations(List<? extends CompletableFuture<?>> futures) {
         return FutureUtil.waitForAll(futures).exceptionallyCompose(error -> {
             if (isNotFoundOrConflict(FutureUtil.unwrapCompletionException(error))) {
-                for (CompletableFuture<Void> future : futures) {
+                for (CompletableFuture<?> future : futures) {
                     Throwable failure = FutureUtil.getException(future).orElse(null);
                     if (failure != null && !isNotFoundOrConflict(FutureUtil.unwrapCompletionException(failure))) {
                         return CompletableFuture.failedFuture(failure);
@@ -3080,9 +3080,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                             getSubNotFoundErrorMessage(topicName.toString(), subName)));
@@ -4472,7 +4472,7 @@ public class PersistentTopicsBase extends AdminResource {
                         throw new RestException(e);
                     }
                 }
-                FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                waitForPartitionOperations(futures).handle((result, exception) -> {
                     if (exception != null) {
                         Throwable t = FutureUtil.unwrapCompletionException(exception);
                         if (t instanceof NotFoundException) {
@@ -5417,7 +5417,7 @@ public class PersistentTopicsBase extends AdminResource {
                 return FutureUtil.failedFuture(new RestException(e));
             }
         }
-        return FutureUtil.waitForAll(futures).thenAccept(asyncResponse::resume);
+        return waitForPartitionOperations(futures).thenAccept(asyncResponse::resume);
     }
 
     @SuppressWarnings("deprecation")
@@ -5693,7 +5693,7 @@ public class PersistentTopicsBase extends AdminResource {
                             return FutureUtil.failedFuture(new RestException(e));
                         }
                     }
-                    return FutureUtil.waitForAll(futures);
+                    return waitForPartitionOperations(futures);
                 } else {
                     return truncateNonPartitionedTopicWithoutAccessCheckAsync(authoritative);
                 }
@@ -5939,9 +5939,9 @@ public class PersistentTopicsBase extends AdminResource {
                                 );
                             }
 
-                            FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                            waitForPartitionOperations(futures).handle((result, exception) -> {
                                 if (exception != null) {
-                                    Throwable t = exception.getCause();
+                                    Throwable t = FutureUtil.unwrapCompletionException(exception);
                                     if (t instanceof NotFoundException) {
                                         asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                                 "Topic or subscription not found"));
