@@ -822,7 +822,9 @@ public abstract class PersistentReplicator extends AbstractReplicator
             terminate();
             return;
         }
-        readBatchSize = brokerService.pulsar().getConfiguration().getDispatcherMinReadBatchSize();
+        // a non-positive value would make ReadLimits unreadable and stall the replicator for good, because
+        // readBatchSize grows only after a successful read
+        readBatchSize = Math.max(brokerService.pulsar().getConfiguration().getDispatcherMinReadBatchSize(), 1);
         long waitTimeMillis = delayReadRetry();
         if (!(exception instanceof TooManyRequestsException)) {
             log.error().attr("task", task).attr("waitTimeMillis", waitTimeMillis).exception(exception)

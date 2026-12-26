@@ -139,12 +139,15 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
         assertThrows(PulsarAdminException.PreconditionFailedException.class,
                 () -> admin.brokers().updateDynamicConfiguration("resourceUsageTransportPublishIntervalInSecs", "0"));
         e = expectThrows(PulsarAdminException.PreconditionFailedException.class,
+                () -> admin.brokers().updateDynamicConfiguration("dispatcherMinReadBatchSize", "0"));
+        assertThat(e.getMessage()).contains("dispatcherMinReadBatchSize value 0 doesn't fit");
+        e = expectThrows(PulsarAdminException.PreconditionFailedException.class,
                 () -> admin.brokers().updateDynamicConfiguration("metadataStoreUrl", "zk:test-zk:1234"));
         assertThat(e.getMessage()).contains("Can't update non-dynamic configuration");
 
         assertThat(admin.brokers().getAllDynamicConfigurations())
                 .doesNotContainKeys("brokerShutdownTimeoutMs", "failureDomainsEnabled",
-                        "subscribeRatePeriodPerConsumerInSecond");
+                        "subscribeRatePeriodPerConsumerInSecond", "dispatcherMinReadBatchSize");
 
         admin.brokers().updateDynamicConfiguration("failureDomainsEnabled", "TRUE");
         admin.brokers().updateDynamicConfiguration("subscribeRatePeriodPerConsumerInSecond", "1");

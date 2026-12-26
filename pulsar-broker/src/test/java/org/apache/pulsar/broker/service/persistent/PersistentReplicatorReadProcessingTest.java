@@ -387,6 +387,54 @@ public class PersistentReplicatorReadProcessingTest {
         }
     }
 
+    @DataProvider
+    public Object[][] nonPositiveMinReadBatchSizes() {
+        return new Object[][] {{0}, {-1}};
+    }
+
+    @Test(dataProvider = "nonPositiveMinReadBatchSizes")
+    public void testNonPositiveDispatcherMinReadBatchSizeDoesNotStallReplicatorAfterReadFailure(int minReadBatchSize)
+            throws Exception {
+        ServiceConfiguration configuration = new ServiceConfiguration();
+        configuration.setDispatcherMinReadBatchSize(minReadBatchSize);
+        TestReplicatorFixture fixture = newTestReplicatorFixture(configuration);
+        TestPersistentReplicator replicator = fixture.replicator;
+
+        List<ReadRequest> requests = new ArrayList<>();
+        List<Integer> messageLimits = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(invocation -> {
+            messageLimits.add(invocation.getArgument(0));
+            synchronized (requests) {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            }
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+        replicator.readMoreEntries();
+        ReadRequest failedRead;
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+            failedRead = requests.get(0);
+        }
+        failedRead.callback.readEntriesFailed(new ManagedLedgerException.TooManyRequestsException("read failed"),
+                failedRead.context);
+        fixture.takeScheduledWork().command.run();
+
+        // The retry reads a single entry.
+        assertThat(messageLimits).hasSize(2);
+        assertThat(messageLimits.get(1)).isEqualTo(1);
+
+        // The batch size grows again once a read succeeds.
+        ReadRequest retriedRead;
+        synchronized (requests) {
+            retriedRead = requests.get(1);
+        }
+        retriedRead.callback.readEntriesComplete(Collections.emptyList(), retriedRead.context);
+        fixture.runQueuedWork();
+        assertThat(messageLimits).hasSize(3);
+        assertThat(messageLimits.get(2)).isEqualTo(2);
+    }
+
     @Test
     public void testDynamicDispatcherMaxReadSizeBytesUpdateReachesRunningReplicator() throws Exception {
         ServiceConfiguration configuration = new ServiceConfiguration();
