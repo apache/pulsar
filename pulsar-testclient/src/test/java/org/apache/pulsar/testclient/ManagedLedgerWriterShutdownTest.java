@@ -30,6 +30,7 @@ import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
@@ -43,6 +44,26 @@ public class ManagedLedgerWriterShutdownTest {
     @DataProvider
     public Object[][] limits() {
         return new Object[][]{{"-m", "2", false}, {"-time", "1", false}, {"-m", "2", true}};
+    }
+
+    @Test(timeOut = 90000)
+    public void writePermitWaitTimesOut() throws Exception {
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        doAnswer(invocation -> null).when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        try (var factories = mockConstruction(ManagedLedgerFactoryImpl.class, (factory, context) -> {
+            doAnswer(invocation -> {
+                invocation.<OpenLedgerCallback>getArgument(2).openLedgerComplete(ledger, null);
+                return null;
+            }).when(factory).asyncOpen(any(), any(), any(), any(), any());
+        })) {
+            ManagedLedgerWriter writer = new ManagedLedgerWriter();
+            writer.parse(new String[]{"-md", "memory:local", "--threads", "2", "-r", "20",
+                    "-m", "4", "-o", "1"});
+            Throwable thrown = expectThrows(IllegalStateException.class, writer::run);
+            assertTrue(thrown.getCause() instanceof TimeoutException);
+            verify(factories.constructed().get(0)).shutdown();
+        }
     }
 
     @Test(dataProvider = "limits", timeOut = 15000)

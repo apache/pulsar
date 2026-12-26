@@ -305,9 +305,16 @@ public class ManagedLedgerWriter extends CmdBase{
                             }
 
                             // Recheck the deadline and failures even if another write never completes.
+                            long waitStartNanos = 0;
                             while (!semaphore.tryAcquire(1, TimeUnit.SECONDS)) {
                                 if (failure.get() != null || (testTime > 0 && System.nanoTime() >= testEndTime)) {
                                     break send;
+                                }
+                                long now = System.nanoTime();
+                                if (waitStartNanos == 0) {
+                                    waitStartNanos = now;
+                                } else if (now - waitStartNanos >= TimeUnit.SECONDS.toNanos(WRITE_TIMEOUT_SECONDS)) {
+                                    throw new TimeoutException("Timed out waiting for a managed ledger write permit");
                                 }
                             }
                             rateLimiter.acquire();
@@ -321,7 +328,9 @@ public class ManagedLedgerWriter extends CmdBase{
                         }
                     }
                     // Each callback returns one permit after recording its result.
-                    if (!semaphore.tryAcquire(maxOutstandingForThisThread, WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    if (failure.get() == null
+                            && !semaphore.tryAcquire(maxOutstandingForThisThread, WRITE_TIMEOUT_SECONDS,
+                            TimeUnit.SECONDS)) {
                         throw new TimeoutException("Timed out waiting for managed ledger writes");
                     }
                 } catch (Throwable t) {
