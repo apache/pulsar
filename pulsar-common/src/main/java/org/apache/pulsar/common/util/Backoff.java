@@ -246,7 +246,7 @@ public class Backoff {
          * @throws IllegalArgumentException if {@code jitterPercent} is outside {@code [0, 100]}
          */
         public Builder jitterPercent(double jitterPercent) {
-            if (jitterPercent < 0 || jitterPercent > 100) {
+            if (Double.isNaN(jitterPercent) || jitterPercent < 0 || jitterPercent > 100) {
                 throw new IllegalArgumentException("jitterPercent must be in [0, 100]");
             }
             this.jitterPercent = jitterPercent;
