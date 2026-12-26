@@ -160,24 +160,17 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (conf.getBatchReceivePolicy() != null) {
             BatchReceivePolicy userBatchReceivePolicy = conf.getBatchReceivePolicy();
             if (userBatchReceivePolicy.getMaxNumMessages() > this.maxReceiverQueueSize) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(this.maxReceiverQueueSize)
-                        .maxNumBytes(userBatchReceivePolicy.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        this.maxReceiverQueueSize, userBatchReceivePolicy.getMaxNumBytes());
                 log.warn("BatchReceivePolicy maxNumMessages: {} is greater than maxReceiverQueueSize: {}, "
                                 + "reset to maxReceiverQueueSize. batchReceivePolicy: {}",
                         userBatchReceivePolicy.getMaxNumMessages(), this.maxReceiverQueueSize,
                         this.batchReceivePolicy.toString());
             } else if (userBatchReceivePolicy.getMaxNumMessages() <= 0
                     && userBatchReceivePolicy.getMaxNumBytes() <= 0) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages())
-                        .maxNumBytes(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages(),
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes());
                 log.warn("BatchReceivePolicy maxNumMessages: {} or maxNumBytes: {} is less than 0. "
                                 + "Reset to DEFAULT_POLICY. batchReceivePolicy: {}",
                         userBatchReceivePolicy.getMaxNumMessages(), userBatchReceivePolicy.getMaxNumBytes(),
