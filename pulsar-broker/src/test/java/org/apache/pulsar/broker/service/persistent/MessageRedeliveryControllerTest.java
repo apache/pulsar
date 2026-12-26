@@ -25,7 +25,13 @@ import static org.testng.Assert.assertEqualsNoOrder;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.NavigableMap;
+import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -34,6 +40,8 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class MessageRedeliveryControllerTest {
+    private static final List<Long> HASHES = List.of(1L, 2L, 3L);
+
     @DataProvider(name = "allowOutOfOrderDelivery")
     public Object[][] dataProvider() {
         return new Object[][] { { true }, { false } };
@@ -305,5 +313,111 @@ public class MessageRedeliveryControllerTest {
             expected2.add(PositionFactory.create(3, 1));
             assertEquals(actual2, expected2);
         }
+    }
+
+    @Test(dataProvider = "allowOutOfOrderDelivery")
+    public void testInterleavedOperationsMatchSortedMap(boolean allowOutOfOrderDelivery) {
+        long seed = 1L;
+        Random random = new Random(seed);
+        MessageRedeliveryController controller = new MessageRedeliveryController(allowOutOfOrderDelivery);
+        // A null value denotes a queued position whose sticky key hash is still unknown.
+        NavigableMap<Position, Long> model = new TreeMap<>();
+
+        // A small pool makes duplicates and shared hashes frequent and lets us check removed positions too.
+        List<Position> positions = new ArrayList<>();
+        for (long ledgerId = 1; ledgerId <= 3; ledgerId++) {
+            for (long entryId : new long[] {0, 1, 10, (1L << 32) - 1, 1L << 32, Long.MAX_VALUE}) {
+                positions.add(PositionFactory.create(ledgerId, entryId));
+            }
+        }
+
+        for (int step = 0; step < 3_000; step++) {
+            Position position = positions.get(random.nextInt(positions.size()));
+            long ledgerId = position.getLedgerId();
+            long entryId = position.getEntryId();
+            int operation = random.nextInt(100);
+            try {
+                if (operation < 45) {
+                    // A delayed message can acquire a hash, but keep a known hash stable while queued.
+                    long hash = model.computeIfAbsent(position, ignored -> HASHES.get(random.nextInt(HASHES.size())));
+                    controller.add(ledgerId, entryId, hash);
+                } else if (operation < 65) {
+                    if (allowOutOfOrderDelivery && operation < 55) {
+                        controller.add(ledgerId, entryId, STICKY_KEY_HASH_NOT_SET);
+                    } else {
+                        controller.add(ledgerId, entryId);
+                    }
+                    model.putIfAbsent(position, null);
+                } else if (operation < 88) {
+                    controller.remove(ledgerId, entryId);
+                    model.remove(position);
+                } else if (operation < 98) {
+                    controller.removeAllUpTo(ledgerId, entryId);
+                    model.headMap(position, true).clear();
+                } else {
+                    controller.clear();
+                    model.clear();
+                }
+
+                int limit = 1 + random.nextInt(5);
+                List<Long> permittedHashes = HASHES.subList(0, random.nextInt(HASHES.size() + 1));
+                assertFilteredReplay(controller, model, limit, permittedHashes);
+                assertRedeliveryState(controller, model, positions, allowOutOfOrderDelivery);
+            } catch (AssertionError | RuntimeException error) {
+                throw new AssertionError("seed=" + seed + ", step=" + step + ", allowOutOfOrderDelivery="
+                        + allowOutOfOrderDelivery + ", position=" + position + ", model=" + model, error);
+            }
+        }
+    }
+
+    private static void assertRedeliveryState(MessageRedeliveryController controller,
+                                              NavigableMap<Position, Long> model, List<Position> positions,
+                                              boolean allowOutOfOrderDelivery) {
+        assertThat(controller.size()).as("replay queue size").isEqualTo(model.size());
+        assertThat(controller.isEmpty()).as("empty replay queue").isEqualTo(model.isEmpty());
+        assertThat(controller.getFirstPositionInReplay().orElse(null))
+                .as("first replay position").isEqualTo(model.isEmpty() ? null : model.firstKey());
+        assertThat(controller.getMessagesToReplayNow(Integer.MAX_VALUE, ignored -> true))
+                .as("all replay positions").containsExactlyElementsOf(model.keySet());
+        for (Position position : positions) {
+            assertThat(controller.contains(position.getLedgerId(), position.getEntryId()))
+                    .as("membership of %s", position).isEqualTo(model.containsKey(position));
+            assertThat(controller.getHash(position.getLedgerId(), position.getEntryId()))
+                    .as("hash of %s", position).isEqualTo(model.get(position));
+        }
+        for (Long hash : HASHES) {
+            assertThat(controller.containsStickyKeyHash(hash.intValue()))
+                    .as("pending hash %s", hash).isEqualTo(!allowOutOfOrderDelivery && model.containsValue(hash));
+        }
+    }
+
+    private static void assertFilteredReplay(MessageRedeliveryController controller,
+                                             NavigableMap<Position, Long> model, int limit,
+                                             List<Long> permittedHashes) {
+        // Each permitted hash has one permit per read. Positions without a known hash bypass the permit check.
+        Set<Long> expectedPermits = new HashSet<>(permittedHashes);
+        List<Position> expectedVisits = new ArrayList<>();
+        List<Position> expectedReplay = new ArrayList<>();
+        for (var entry : model.entrySet()) {
+            expectedVisits.add(entry.getKey());
+            if (entry.getValue() == null || expectedPermits.remove(entry.getValue())) {
+                expectedReplay.add(entry.getKey());
+                if (expectedReplay.size() == limit) {
+                    break;
+                }
+            }
+        }
+
+        Set<Long> permits = new HashSet<>(permittedHashes);
+        List<Position> visits = new ArrayList<>();
+        Set<Position> replay = controller.getMessagesToReplayNow(limit, position -> {
+            visits.add(position);
+            Long hash = controller.getHash(position.getLedgerId(), position.getEntryId());
+            return hash == null || permits.remove(hash);
+        });
+        assertThat(visits).as("filter visits for limit %s and permitted hashes %s", limit, permittedHashes)
+                .containsExactlyElementsOf(expectedVisits);
+        assertThat(replay).as("replay for limit %s and permitted hashes %s", limit, permittedHashes)
+                .containsExactlyElementsOf(expectedReplay);
     }
 }
