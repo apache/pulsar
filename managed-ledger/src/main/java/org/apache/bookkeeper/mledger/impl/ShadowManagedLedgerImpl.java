@@ -268,7 +268,9 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             return;
         }
         if (state != State.LedgerOpened) {
-            addOperation.failed(new ManagedLedgerException("Managed ledger is not opened"));
+            // The broker closes and reloads the topic only when the add fails because the managed ledger is fenced
+            addOperation.failed(state.isFenced() ? new ManagedLedgerException.ManagedLedgerFencedException()
+                    : new ManagedLedgerException("Managed ledger is not opened"));
             return;
         }
 
@@ -314,6 +316,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
      * 3. old ledger offload info updated (including ledger deleted from bookie by offloader)
      */
     private synchronized void processSourceManagedLedgerInfo(ManagedLedgerInfo mlInfo, Stat stat) {
+        if (state == State.Closed) {
+            // The update was already on its way when the close stopped watching the source
+            return;
+        }
 
         log.debug().attr("name", name)
                 .attr("source", sourceMLName)
@@ -382,35 +388,20 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             }
         }
         Long lastLedgerId = newLedgerInfos.lastKey();
-        // open the last ledger.
-        if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {
+        boolean lastLedgerChanged =
+                lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId);
+        if (lastLedgerChanged) {
             ledgers.put(lastLedgerId, newLedgerInfos.get(lastLedgerId));
+        }
+        // open the last ledger. A fenced managed ledger, for example one that is being deleted, only updates its list
+        // of ledgers and must not go back to the opened state.
+        if (lastLedgerChanged && !state.isFenced()) {
             mbean.startDataLedgerOpenOp();
             AsyncCallback.OpenCallback opencb = (rc, lh, ctx1) -> executor.execute(() -> {
                         mbean.endDataLedgerOpenOp();
                         log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened new source ledger");
                         if (rc == BKException.Code.OK) {
-                            long entries = lh.getLastAddConfirmed() + 1;
-                            LedgerInfo info = new LedgerInfo()
-                                    .setLedgerId(lastLedgerId)
-                                    .setEntries(entries)
-                                    .setSize(lh.getLength())
-                                    .setTimestamp(entries == 0 ? 0 : clock.millis());
-                            ledgers.put(lastLedgerId, info);
-                            // A source reload can replace an empty ledger without closing it in the metadata.
-                            if (currentLedger != null) {
-                                long previousId = currentLedger.getId();
-                                if (previousId < lastLedgerId && !newLedgerInfos.containsKey(previousId)) {
-                                    ledgers.computeIfPresent(previousId,
-                                            (id, old) -> old.getEntries() == 0 ? null : old);
-                                }
-                            }
-                            currentLedger = lh;
-                            currentLedgerEntries = 0;
-                            currentLedgerSize = 0;
-                            initLastConfirmedEntry();
-                            updateLedgersIdsComplete(null);
-                            maybeUpdateCursorBeforeTrimmingConsumedLedger();
+                            switchToSourceLedger(lastLedgerId, lh, newLedgerInfos);
                         } else if (isNoSuchLedgerExistsException(rc)) {
                             log.warn().attr("name", name).attr("ledgerId", lastLedgerId).log("Source ledger not found");
                             ledgers.remove(lastLedgerId);
@@ -445,11 +436,66 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * Makes the new last ledger of the source the current ledger, unless this managed ledger was closed or fenced
+     * while the ledger was being opened. Nothing else would close the handle then, so close it here.
+     */
+    private synchronized void switchToSourceLedger(long lastLedgerId, LedgerHandle lh,
+                                                   Map<Long, LedgerInfo> newLedgerInfos) {
+        if (state == State.Closed || state.isFenced()) {
+            log.debug().attr("ledgerId", lastLedgerId).attr("state", state)
+                    .log("Source ledger opened after the managed ledger was closed or fenced, closing its handle");
+            lh.closeAsync();
+            return;
+        }
+        long entries = lh.getLastAddConfirmed() + 1;
+        LedgerInfo info = new LedgerInfo()
+                .setLedgerId(lastLedgerId)
+                .setEntries(entries)
+                .setSize(lh.getLength())
+                .setTimestamp(entries == 0 ? 0 : clock.millis());
+        ledgers.put(lastLedgerId, info);
+        // A source reload can replace an empty ledger without closing it in the metadata.
+        if (currentLedger != null) {
+            long previousId = currentLedger.getId();
+            if (previousId < lastLedgerId && !newLedgerInfos.containsKey(previousId)) {
+                ledgers.computeIfPresent(previousId,
+                        (id, old) -> old.getEntries() == 0 ? null : old);
+            }
+        }
+        currentLedger = lh;
+        currentLedgerEntries = 0;
+        currentLedgerSize = 0;
+        initLastConfirmedEntry();
+        updateLedgersIdsComplete(null);
+        maybeUpdateCursorBeforeTrimmingConsumedLedger();
+    }
 
     @Override
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
         store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
         super.asyncClose(callback, ctx);
+    }
+
+    /**
+     * Deleting a managed ledger doesn't close it, so this also stops watching the source, once the deletion is over.
+     * The managed ledger stays fenced also when the deletion fails, and it may already be removed from the factory.
+     */
+    @Override
+    public void asyncDelete(AsyncCallbacks.DeleteLedgerCallback callback, Object ctx) {
+        super.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+                callback.deleteLedgerComplete(ctx);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+                callback.deleteLedgerFailed(exception, ctx);
+            }
+        }, ctx);
     }
 
     @Override
