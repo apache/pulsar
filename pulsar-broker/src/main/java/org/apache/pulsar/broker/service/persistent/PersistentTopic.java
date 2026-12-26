@@ -108,6 +108,7 @@ import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -1596,7 +1597,23 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         if (!(brokerService.getDelayedDeliveryTrackerFactory()
                 instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory)) {
-            asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
+            // The subscription can still have bucket snapshots from the time when the broker was configured with the
+            // bucket tracker. Only the cursor properties reference them, so delete them before the cursor.
+            BookkeeperBucketSnapshotStorage.deleteBucketSnapshots(brokerService.getPulsar(), topic, subscriptionName,
+                    persistentSubscription.getCursor().getCursorProperties()).whenComplete((__, ex) -> {
+                        if (ex != null) {
+                            unsubscribeFuture.completeExceptionally(ex);
+                            return;
+                        }
+                        // The cursor is deleted by name. Another call can have deleted the subscription while this one
+                        // waited, and a subscription of the same name can have been created since: keep that one.
+                        PersistentSubscription current = subscriptions.get(subscriptionName);
+                        if (current == null || current.getCursor() != persistentSubscription.getCursor()) {
+                            unsubscribeFuture.complete(null);
+                        } else {
+                            asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
+                        }
+                    });
             return;
         }
 
