@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -625,12 +626,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private CompletableFuture<Void> removeOrphanReplicationCursors() {
+        return removeOrphanReplicationCursors(topicPolicies.getReplicationClusters().get(), new HashSet<>());
+    }
+
+    private CompletableFuture<Void> removeOrphanReplicationCursors(List<String> replicationClusters,
+            Set<String> clustersToRemove) {
         List<CompletableFuture<Void>> futures = new ArrayList<>();
-        List<String> replicationClusters = topicPolicies.getReplicationClusters().get();
         for (ManagedCursor cursor : ledger.getCursors()) {
             Optional<String> remoteCluster =
                     PersistentReplicator.getRemoteCluster(replicatorPrefix, cursor.getName());
-            if (remoteCluster.isPresent() && !replicationClusters.contains(remoteCluster.get())) {
+            if (remoteCluster.isPresent() && !replicationClusters.contains(remoteCluster.get())
+                    && clustersToRemove.add(remoteCluster.get())) {
                 log.warn()
                         .attr("remoteCluster", remoteCluster.get())
                         .log("Remove the orphan replicator because the cluster does not exist");
@@ -2423,6 +2429,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             removeTerminatedReplicators(replicators);
             List<CompletableFuture<Void>> futures = new ArrayList<>();
+            Set<String> clustersToRemove = new HashSet<>();
 
             // The replication clusters at namespace level will get local cluster when creating a namespace.
             // If there are only one cluster in the replication clusters, it means the replication is not enabled.
@@ -2446,12 +2453,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     // Update message TTL
                     ((PersistentReplicator) replicator).updateMessageTTL(newMessageTTLInSeconds);
                     if (!cluster.equals(localCluster)) {
-                        if (!configuredClusters.contains(cluster)) {
+                        if (!configuredClusters.contains(cluster) && clustersToRemove.add(cluster)) {
                             futures.add(removeReplicator(cluster));
                         }
                     }
                 });
             }
+            // Remove cursors of clusters that are no longer configured even if their replicator is absent or
+            // has already been terminated.
+            futures.add(removeOrphanReplicationCursors(configuredClusters, clustersToRemove));
 
             futures.add(checkShadowReplication());
 
