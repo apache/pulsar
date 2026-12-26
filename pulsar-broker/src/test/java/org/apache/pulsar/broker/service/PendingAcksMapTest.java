@@ -277,6 +277,69 @@ public class PendingAcksMapTest {
     }
 
     @Test
+    public void removeAllUpTo_PreservesEntriesBeyondTheCutoffWhenTheCallbackRecreatesTheLedger() {
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(createMockConsumer("consumer1"), () -> null, () -> null);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+
+        pendingAcksMap.removeAllUpTo(1L, 1L, (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+            assertTrue(pendingAcksMap.remove(ledgerId, entryId));
+            assertTrue(pendingAcksMap.addPendingAckIfAllowed(ledgerId, 2L, 3, 124));
+        });
+
+        assertEquals(pendingAcksMap.size(), 1L);
+        assertTrue(pendingAcksMap.contains(1L, 2L));
+        assertEquals(pendingAcksMap.getRemainingUnacked(1L, 2L), 3);
+        List<Long> entries = new ArrayList<>();
+        pendingAcksMap.forEach((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> entries.add(entryId));
+        assertEquals(entries, List.of(2L));
+    }
+
+    @Test
+    public void removeAllUpTo_ContinuesAfterTheCurrentEntryWhenTheCallbackRecreatesTheLedger() {
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(createMockConsumer("consumer1"), () -> null, () -> null);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        pendingAcksMap.addPendingAckIfAllowed(2L, 1L, 1, 124);
+        List<String> removed = new ArrayList<>();
+
+        pendingAcksMap.removeAllUpTo(2L, 1L, (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+            removed.add(ledgerId + ":" + entryId);
+            if (ledgerId == 1L && entryId == 1L) {
+                assertTrue(pendingAcksMap.remove(ledgerId, entryId));
+                pendingAcksMap.addPendingAckIfAllowed(ledgerId, 0L, 1, 125);
+                pendingAcksMap.addPendingAckIfAllowed(ledgerId, 2L, 1, 126);
+            }
+        });
+
+        assertEquals(removed, List.of("1:1", "1:2", "2:1"));
+        assertEquals(pendingAcksMap.size(), 1L);
+        assertTrue(pendingAcksMap.contains(1L, 0L));
+    }
+
+    @Test
+    public void removeAllUpTo_UsesTheCurrentMapWhenTheCallbackRecreatesTheNextLedger() {
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(createMockConsumer("consumer1"), () -> null, () -> null);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        pendingAcksMap.addPendingAckIfAllowed(2L, 1L, 1, 124);
+        List<String> removed = new ArrayList<>();
+
+        pendingAcksMap.removeAllUpTo(2L, 2L, (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+            removed.add(ledgerId + ":" + entryId);
+            if (ledgerId == 1L) {
+                // Keep the first ledger in the iterator and replace the next ledger before it is visited.
+                pendingAcksMap.addPendingAckIfAllowed(1L, 0L, 1, 125);
+                assertTrue(pendingAcksMap.remove(2L, 1L));
+                pendingAcksMap.addPendingAckIfAllowed(2L, 2L, 1, 126);
+                pendingAcksMap.addPendingAckIfAllowed(2L, 3L, 1, 127);
+            }
+        });
+
+        assertEquals(removed, List.of("1:1", "2:2"));
+        assertEquals(pendingAcksMap.size(), 2L);
+        assertTrue(pendingAcksMap.contains(1L, 0L));
+        assertTrue(pendingAcksMap.contains(2L, 3L));
+    }
+
+    @Test
     public void forEachAndClear_DoesntVisitAnEntryThatTheCallbackAddsToAnotherLedgerAfterEmptyingTheCurrentOne() {
         Consumer consumer = createMockConsumer("consumer1");
         PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> null);

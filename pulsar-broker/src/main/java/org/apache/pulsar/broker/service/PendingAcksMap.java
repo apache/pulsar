@@ -480,6 +480,13 @@ public class PendingAcksMap {
                 Long2ObjectMap.Entry<PendingAcksLedgerMap> entry = ledgerMapIterator.next();
                 long ledgerId = entry.getLongKey();
                 PendingAcksLedgerMap ledgerMap = entry.getValue();
+                if (acquiredWriteLock && ledgerMap.isEmpty()) {
+                    // The iterator may have prefetched a ledger that an earlier callback removed or replaced.
+                    ledgerMap = pendingAcks.get(ledgerId);
+                    if (ledgerMap == null) {
+                        continue;
+                    }
+                }
                 long maxEntryId = ledgerId == markDeleteLedgerId ? markDeleteEntryId : Long.MAX_VALUE;
                 if (!acquiredWriteLock) {
                     if (ledgerMap.hasEntriesUpTo(maxEntryId) || ledgerMap.isEmpty()) {
@@ -510,10 +517,21 @@ public class PendingAcksMap {
                     if (!PendingAckValues.isNotFound(ledgerMap.remove(entryId))) {
                         size--;
                     }
+                    if (ledgerMap.isEmpty()) {
+                        // A callback may have emptied and recreated this ledger. Continue on its current map.
+                        ledgerMap = pendingAcks.get(ledgerId);
+                        if (ledgerMap == null) {
+                            break;
+                        }
+                    }
                     entryId = ledgerMap.higherEntryId(entryId);
                 }
-                if (ledgerMap.isEmpty()) {
-                    ledgerMapIterator.remove();
+                if (ledgerMap != null && ledgerMap.isEmpty()) {
+                    if (ledgerMap == entry.getValue()) {
+                        ledgerMapIterator.remove();
+                    } else {
+                        pendingAcks.remove(ledgerId);
+                    }
                     recycleEmptyLedgerMap(ledgerMap);
                 }
             }
