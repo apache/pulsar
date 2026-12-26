@@ -54,16 +54,19 @@ public class LookupResult {
     private final String brokerServiceListenerName;
     @Getter
     private final String webServiceListenerName;
+    private final boolean brokerServiceListenerNameRequested;
     private final LookupData lookupData;
 
     @Builder
     private LookupResult(String brokerId, String httpUrl, String httpUrlTls, String brokerServiceUrl,
                          String brokerServiceUrlTls, Type type, boolean authoritativeRedirect,
-                         String brokerServiceListenerName, String webServiceListenerName) {
+                         String brokerServiceListenerName, String webServiceListenerName,
+                         boolean brokerServiceListenerNameRequested) {
         this.type = Objects.requireNonNull(type);
         this.authoritativeRedirect = authoritativeRedirect;
         this.brokerServiceListenerName = brokerServiceListenerName;
         this.webServiceListenerName = webServiceListenerName;
+        this.brokerServiceListenerNameRequested = brokerServiceListenerNameRequested;
         this.lookupData = new LookupData(brokerId, brokerServiceUrl, brokerServiceUrlTls, httpUrl, httpUrlTls);
     }
 
@@ -133,6 +136,7 @@ public class LookupResult {
                 LookupOptions::hasAdvertisedListenerName, LookupOptions::getAdvertisedListenerName);
         if (brokerListener != null) {
             urls.brokerServiceListenerName = options.getAdvertisedListenerName();
+            urls.brokerServiceListenerNameRequested = true;
             urls.applyBrokerServiceOverride(brokerListener);
         }
 
@@ -172,6 +176,7 @@ public class LookupResult {
                 .authoritativeRedirect(authoritativeRedirect)
                 .brokerServiceListenerName(urls.brokerServiceListenerName)
                 .webServiceListenerName(urls.webServiceListenerName)
+                .brokerServiceListenerNameRequested(urls.brokerServiceListenerNameRequested)
                 .build();
     }
 
@@ -192,6 +197,7 @@ public class LookupResult {
         String brokerServiceUrl;
         String brokerServiceUrlTls;
         String brokerServiceListenerName;
+        boolean brokerServiceListenerNameRequested;
         String webServiceListenerName;
 
         UrlOverride(String httpUrl, String httpUrlTls, String brokerServiceUrl, String brokerServiceUrlTls) {
@@ -258,13 +264,14 @@ public class LookupResult {
     }
 
     /**
-     * Same as {@link #toRedirectUri(URI)} but specialised for topic-lookup redirects: when this
-     * {@code LookupResult} has a resolved {@code brokerServiceListenerName} it is always written to
-     * the {@code listenerName} query parameter on the redirect URI. This handles the case where the
+     * Same as {@link #toRedirectUri(URI)} but specialised for topic-lookup redirects: when the
+     * client explicitly requested a {@code brokerServiceListenerName}, it is written to the
+     * {@code listenerName} query parameter on the redirect URI. This handles the case where the
      * original lookup request carried the listener name in a header rather than as a query
      * parameter — the header does not survive an HTTP redirect, so the parameter form must be
-     * propagated to the next broker. Other (non-lookup) redirect paths use {@link #toRedirectUri}
-     * and leave the parameter alone.
+     * propagated to the next broker. A listener name only inferred from the web service listener is
+     * not injected, because older brokers during a rolling upgrade may not advertise that listener.
+     * Other (non-lookup) redirect paths use {@link #toRedirectUri} and leave the parameter alone.
      */
     public URI toLookupRedirectUri(URI requestUri) {
         return toRedirectUriInternal(requestUri, this.authoritativeRedirect, true);
@@ -303,12 +310,16 @@ public class LookupResult {
             // remove the parameter when the type is not redirect
             uriBuilder.replaceQueryParam("authoritative");
         }
-        // Only set the listenerName query parameter on topic-lookup redirects. The original lookup
-        // request can carry it either as a query parameter or as a header; the latter does not
-        // survive an HTTP redirect, so the resolved listener name must be reinjected as a query
-        // parameter so the next broker sees it. Other redirect paths (admin endpoints) do not
-        // understand `listenerName` as a parameter, so for those we leave the request URI alone.
-        if (injectListenerNameQueryParam && StringUtils.isNotBlank(brokerServiceListenerName)) {
+        // Only set the listenerName query parameter on topic-lookup redirects when the client
+        // explicitly requested a broker service listener. The original lookup request can carry it
+        // either as a query parameter or as a header; the latter does not survive an HTTP redirect,
+        // so the requested listener name must be reinjected as a query parameter so the next broker
+        // sees it. Do not propagate a listener name inferred from the web service listener: during a
+        // rolling upgrade an older broker may not advertise that listener. Other redirect paths
+        // (admin endpoints) do not understand `listenerName` as a parameter, so for those we leave
+        // the request URI alone.
+        if (injectListenerNameQueryParam && brokerServiceListenerNameRequested
+                && StringUtils.isNotBlank(brokerServiceListenerName)) {
             uriBuilder.replaceQueryParam(LISTENERNAME_PARAM, brokerServiceListenerName);
         }
         return uriBuilder.build();
