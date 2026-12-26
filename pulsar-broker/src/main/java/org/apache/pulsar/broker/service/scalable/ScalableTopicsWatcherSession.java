@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Getter;
@@ -41,6 +42,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.topics.TopicList;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -72,6 +74,9 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
      * setups that create N topics in a tight loop).
      */
     private static final Duration COALESCE_WINDOW = Duration.ofMillis(50);
+    /** Backoff between the attempts to read a topic's record, while the metadata store fails the read. */
+    private static final Duration READ_RETRY_INITIAL_DELAY = Duration.ofSeconds(1);
+    private static final Duration READ_RETRY_MAX_DELAY = Duration.ofMinutes(1);
 
     private final Logger log;
 
@@ -101,15 +106,24 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
     private final Set<String> currentSet = Collections.synchronizedSet(new HashSet<>());
 
     /**
-     * Id of each topic's latest metadata read, while that read is in flight: the read started by
-     * the topic's latest Created / Modified event, or by {@link #start()} for a topic that changed
-     * while the initial listing was in flight. Only that read may change the topic's membership:
-     * an earlier one — or one still in flight when the topic is deleted — may have seen an older
-     * record, and applying it would undo the later event, e.g. bring a deleted topic back. Guarded
-     * by {@code currentSet}'s monitor, together with the membership changes it gates.
+     * Id of each topic's latest metadata read, while that read is in flight or, after it failed,
+     * waiting to be retried: the read started by the topic's latest Created / Modified event, or by
+     * {@link #start()} for a topic that changed while the initial listing was in flight. Only that
+     * read may change the topic's membership: an earlier one — or one still in flight when the topic
+     * is deleted — may have seen an older record, and applying it would undo the later event, e.g.
+     * bring a deleted topic back. Guarded by {@code currentSet}'s monitor, together with the
+     * membership changes it gates.
      */
     private final Map<String, Long> inFlightReads = new HashMap<>();
     private long lastReadId;
+
+    /**
+     * The scheduled retry of each read in {@link #inFlightReads} that failed. Cancelled as soon as the
+     * read is obsolete, and not left to find that out when it is due: the scheduler is the broker's
+     * shared executor, and a graceful broker shutdown waits for the tasks queued there. Guarded by
+     * {@code currentSet}'s monitor.
+     */
+    private final Map<String, ScheduledFuture<?>> scheduledRetries = new HashMap<>();
 
     /**
      * Last event of each topic that changed while the initial listing was in flight, or
@@ -275,6 +289,7 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
             }
             if (notification.getType() == NotificationType.Deleted) {
                 inFlightReads.remove(topicName);
+                cancelRetry(topicName);
                 if (currentSet.remove(topicName)) {
                     enqueueRemoved(topicName);
                 }
@@ -292,20 +307,27 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         synchronized (currentSet) {
             readId = ++lastReadId;
             inFlightReads.put(topicName, readId);
+            cancelRetry(topicName);
         }
+        readAndEvaluateTopic(topicName, readId, Backoff.builder()
+                .initialDelay(READ_RETRY_INITIAL_DELAY)
+                .maxBackoff(READ_RETRY_MAX_DELAY)
+                .build());
+    }
+
+    private void readAndEvaluateTopic(String topicName, long readId, Backoff retryBackoff) {
         TopicName tn = TopicName.get(topicName);
         resources.getScalableTopicMetadataAsync(tn, true)
                 .whenComplete((optMd, ex) -> {
+                    if (ex != null) {
+                        retryRead(topicName, readId, retryBackoff, ex);
+                        return;
+                    }
                     if (closed.get()) {
                         return;
                     }
-                    if (ex != null) {
-                        log.warn().attr("topic", topicName).exceptionMessage(ex)
-                                .log("Failed to load scalable topic metadata for filter eval");
-                    }
                     synchronized (currentSet) {
-                        boolean latestRead = inFlightReads.remove(topicName, readId);
-                        if (!latestRead || ex != null) {
+                        if (!inFlightReads.remove(topicName, readId)) {
                             return;
                         }
                         boolean wasInSet = currentSet.contains(topicName);
@@ -319,6 +341,47 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                         }
                     }
                 });
+    }
+
+    /**
+     * Nothing else reads the record again unless it changes once more, so giving up on a failed read
+     * would lose the change: retry it, backing off, until it succeeds, a later event of the topic
+     * replaces it, or the session is closed.
+     */
+    private void retryRead(String topicName, long readId, Backoff retryBackoff, Throwable ex) {
+        synchronized (currentSet) {
+            if (!isPendingRead(topicName, readId)) {
+                return;
+            }
+            long retryDelayMs = retryBackoff.next().toMillis();
+            log.warn().attr("topic", topicName).attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
+                    .log("Failed to load scalable topic metadata for filter eval, retrying");
+            scheduledRetries.put(topicName, scheduler.schedule(() -> {
+                synchronized (currentSet) {
+                    // Cancelling the retry doesn't stop it once it has started.
+                    if (!isPendingRead(topicName, readId)) {
+                        return;
+                    }
+                    scheduledRetries.remove(topicName);
+                }
+                readAndEvaluateTopic(topicName, readId, retryBackoff);
+            }, retryDelayMs, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    private void cancelRetry(String topicName) {
+        // Caller holds currentSet's monitor.
+        ScheduledFuture<?> retry = scheduledRetries.remove(topicName);
+        if (retry != null) {
+            retry.cancel(false);
+        }
+    }
+
+    /** Whether the read still has to settle its topic: not replaced by a later event, session open. */
+    private boolean isPendingRead(String topicName, long readId) {
+        // Caller holds currentSet's monitor.
+        Long latestReadId = inFlightReads.get(topicName);
+        return !closed.get() && latestReadId != null && latestReadId == readId;
     }
 
     private boolean matchesFilters(ScalableTopicMetadata metadata) {
@@ -402,6 +465,11 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         completeInitialRequest(false);
         stopMetricsTracking();
         resources.deregisterNamespaceListener(this);
+        synchronized (currentSet) {
+            // No retry is scheduled after this: that happens under the same monitor, in an open session.
+            scheduledRetries.values().forEach(retry -> retry.cancel(false));
+            scheduledRetries.clear();
+        }
     }
 
     /** Stops counting this session without changing its lifecycle or request completion. */
