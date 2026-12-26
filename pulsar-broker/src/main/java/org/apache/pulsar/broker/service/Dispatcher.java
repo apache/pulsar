@@ -153,7 +153,7 @@ public interface Dispatcher {
         return clearDelayedMessages();
     }
 
-    default void cursorIsReset() {
+    default void cursorIsReset(Position position) {
         //No-op
     }
 
