@@ -18,13 +18,22 @@
  */
 package org.apache.pulsar.broker.service;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
+import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.common.classification.InterfaceAudience;
 import org.apache.pulsar.common.classification.InterfaceStability;
+import org.apache.pulsar.common.events.ActionType;
 import org.apache.pulsar.common.events.PulsarEvent;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
@@ -125,11 +134,102 @@ public interface TopicPoliciesService extends AutoCloseable {
      */
     void unregisterListener(TopicName topicName, TopicPolicyListener listener);
 
+    @CustomLog
     class TopicPoliciesServiceDisabled implements TopicPoliciesService {
+
+        private final PulsarService pulsarService;
+
+        public TopicPoliciesServiceDisabled() {
+            this(null);
+        }
+
+        public TopicPoliciesServiceDisabled(PulsarService pulsarService) {
+            this.pulsarService = pulsarService;
+        }
 
         @Override
         public CompletableFuture<Void> deleteTopicPoliciesAsync(TopicName topicName) {
-            return CompletableFuture.completedFuture(null);
+            return deleteTopicPoliciesInternal(topicName, false);
+        }
+
+        @Override
+        public CompletableFuture<Void> deleteTopicPoliciesAsync(TopicName topicName,
+                                                                 boolean keepGlobalPoliciesAfterDeleting) {
+            return keepGlobalPoliciesAfterDeleting
+                    ? deleteTopicPoliciesInternal(topicName, true)
+                    : deleteTopicPoliciesAsync(topicName);
+        }
+
+        private CompletableFuture<Void> deleteTopicPoliciesInternal(TopicName topicName,
+                                                                    boolean keepGlobalPoliciesAfterDeleting) {
+            if (pulsarService == null
+                    || NamespaceService.isHeartbeatNamespace(topicName.getNamespaceObject())
+                    || SystemTopicBasedTopicPoliciesService.isSelf(topicName)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return SystemTopicBasedTopicPoliciesService
+                    .changeEventsTopicExists(pulsarService, topicName.getNamespaceObject())
+                    .thenCompose(exists -> {
+                        if (!exists) {
+                            return CompletableFuture.completedFuture(null);
+                        }
+                        return pulsarService.getPulsarResources().getNamespaceResources()
+                                .getPoliciesAsync(topicName.getNamespaceObject())
+                                .thenCompose(namespacePolicies -> {
+                                    if (namespacePolicies.isPresent() && namespacePolicies.get().deleted) {
+                                        return CompletableFuture.completedFuture(null);
+                                    }
+                                    return writeTombstones(topicName, keepGlobalPoliciesAfterDeleting);
+                                });
+                    });
+        }
+
+        private CompletableFuture<Void> writeTombstones(TopicName topicName, boolean keepGlobalPolicies) {
+            final SystemTopicClient<PulsarEvent> systemTopicClient;
+            try {
+                systemTopicClient = new NamespaceEventsSystemTopicFactory(pulsarService.getClient())
+                        .createTopicPoliciesSystemTopicClient(topicName.getNamespaceObject());
+            } catch (Exception e) {
+                return CompletableFuture.failedFuture(e);
+            }
+            return systemTopicClient.newWriterAsync().thenCompose(writer -> {
+                final HashSet<String> localCluster =
+                        new HashSet<>(Set.of(pulsarService.getConfiguration().getClusterName()));
+                List<CompletableFuture<Void>> deletes = new ArrayList<>();
+                deletes.add(writeTombstone(writer, topicName, false, localCluster));
+                if (!keepGlobalPolicies) {
+                    deletes.add(writeTombstone(writer, topicName, true, localCluster));
+                }
+                return closeWriterAfter(writer, FutureUtil.waitForAll(deletes));
+            });
+        }
+
+        private static CompletableFuture<Void> writeTombstone(SystemTopicClient.Writer<PulsarEvent> writer,
+                                                              TopicName topicName, boolean isGlobalPolicy,
+                                                              HashSet<String> localCluster) {
+            PulsarEvent event = SystemTopicBasedTopicPoliciesService.getPulsarEvent(
+                    topicName, ActionType.DELETE, null, isGlobalPolicy, localCluster);
+            String eventKey = TopicPoliciesService.getEventKey(event, isGlobalPolicy);
+            return writer.deleteAsync(eventKey, event).thenApply(__ -> null);
+        }
+
+        private static CompletableFuture<Void> closeWriterAfter(SystemTopicClient.Writer<PulsarEvent> writer,
+                                                                CompletableFuture<Void> deletes) {
+            CompletableFuture<Void> result = new CompletableFuture<>();
+            deletes.whenComplete((ignored, ex) -> writer.closeAsync().whenComplete((__, closeEx) -> {
+                if (closeEx != null) {
+                    log.warn()
+                            .attr("systemTopic", writer.getSystemTopicClient().getTopicName())
+                            .exception(closeEx)
+                            .log("Failed to close the __change_events writer after deleting topic policies");
+                }
+                if (ex != null) {
+                    result.completeExceptionally(ex);
+                } else {
+                    result.complete(null);
+                }
+            }));
+            return result;
         }
 
         @Override
