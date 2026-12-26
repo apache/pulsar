@@ -4482,9 +4482,17 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
                                              String context) throws Exception {
+        int prefix = model.acknowledgedPrefix();
+        List<Range<Position>> ranges = new ArrayList<>();
+        Position markDelete = cursor.processIndividuallyDeletedMessagesAndGetMarkDeletedPosition(ranges::add);
+        assertThat(ranges).as("%s: individual ACK ranges", context).isEqualTo(model.individualAckRanges(prefix));
+
         List<Position> expected = new ArrayList<>();
         for (int i = 0; i < model.size(); i++) {
             Position position = model.positions.get(i);
+            // The last entry of one ledger and the next ledger's -1 can represent the same prefix.
+            assertThat(position.compareTo(markDelete) <= 0).as("%s: cumulative ACK for entry %s", context, i)
+                    .isEqualTo(i < prefix);
             assertThat(cursor.isMessageDeleted(position)).as("%s: ACK for entry %s", context, i)
                     .isEqualTo(model.acknowledged.get(i));
             if (!model.acknowledged.get(i)) {
@@ -4553,6 +4561,25 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 prefix++;
             }
             return prefix;
+        }
+
+        List<Range<Position>> individualAckRanges(int prefix) {
+            List<Range<Position>> ranges = new ArrayList<>();
+            int i = prefix;
+            while (i < size()) {
+                if (!acknowledged.get(i)) {
+                    i++;
+                    continue;
+                }
+                Position first = positions.get(i++);
+                // A run of consecutive ACKs splits at every ledger boundary, even without a gap.
+                while (i < size() && acknowledged.get(i) && positions.get(i).getLedgerId() == first.getLedgerId()) {
+                    i++;
+                }
+                ranges.add(Range.openClosed(PositionFactory.create(first.getLedgerId(), first.getEntryId() - 1),
+                        positions.get(i - 1)));
+            }
+            return ranges;
         }
 
         void reset(int index) {
@@ -10712,13 +10739,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
 
-        List<Position> positions = new ArrayList<>();
-        for (int i = 0; i < totalEntries; i++) {
-            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
-        }
+        EntryModel model = new EntryModel();
+        appendEntries(ledger, model, totalEntries);
         // Ack alternating positions to create ack holes in the cursor.
-        for (int i = 1; i < positions.size(); i += 2) {
-            cursor.delete(positions.get(i));
+        for (int i = 1; i < model.size(); i += 2) {
+            cursor.delete(model.positions.get(i));
         }
 
         ledger.close();
@@ -10735,14 +10760,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
             ManagedLedgerImpl reopened = (ManagedLedgerImpl) otelFactory.open(ledgerName, config);
             ManagedCursorImpl recovered = (ManagedCursorImpl) reopened.openCursor("c1");
-            assertEquals(recovered.getIndividuallyDeletedMessagesSet().asRanges().size(), maxRanges,
+            assertEquals(recovered.getTotalNonContiguousDeletedMessagesRange(), maxRanges,
                     "persisted range count must equal maxRanges");
-            for (int i = 0; i < positions.size(); i++) {
-                // Only the first maxRanges odd-numbered entries were persisted. Later ACKs must replay.
-                boolean persisted = i % 2 == 1 && i / 2 < maxRanges;
-                assertThat(recovered.isMessageDeleted(positions.get(i))).as("ACK at %s", positions.get(i))
-                        .isEqualTo(persisted);
+            // Only the first maxRanges odd-numbered entries retain their ACKs after reopening.
+            for (int i = 0; i < maxRanges; i++) {
+                model.acknowledged.set(2 * i + 1, true);
             }
+            assertStateAndReadAll(recovered, model, new Random(0), "recovered truncated ACKs");
         } else {
             assertEquals(truncationCount, 0L, "expected no truncation, was " + truncationCount);
         }
@@ -10839,7 +10863,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             positions.add(ledger.addEntry(new byte[]{(byte) i}));
         }
 
-        // Keep entry 0 unacknowledged so the same cursor must persist every later ACK.
+        // Leave entry 0 unacknowledged so later ACKs stay in the individual ranges.
         cursor.delete(List.of(positions.get(1), positions.get(3)));
         PositionInfo bitmap = lastPersistedCursorPosition(cursor);
         assertThat(bitmap.getIndividualDeletedMessagesCount()).isZero();

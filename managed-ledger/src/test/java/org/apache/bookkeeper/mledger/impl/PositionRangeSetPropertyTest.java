@@ -21,9 +21,7 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import com.google.common.collect.Range;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.BitSet;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -34,15 +32,15 @@ import org.testng.annotations.Test;
 /** Checks the cursor's range operations against individual acknowledged entries in JDK bit sets. */
 public class PositionRangeSetPropertyTest {
 
-    private static final int ENTRY_COUNT = 130;
+    // All entries in these four ledgers are confirmed and retained, including across cursor resets.
+    private static final int LEDGER_COUNT = 4;
+    private static final int ENTRIES_PER_LEDGER = 130;
+    private static final int TOTAL_ENTRIES = LEDGER_COUNT * ENTRIES_PER_LEDGER;
     private static final int[] BOUNDARIES = {0, 1, 63, 64, 65, 127, 128, 129};
 
     private static int entryId(Random random) {
-        return random.nextBoolean() ? random.nextInt(ENTRY_COUNT) : BOUNDARIES[random.nextInt(BOUNDARIES.length)];
-    }
-
-    private static int endpoint(Random random) {
-        return random.nextInt(8) == 0 ? -1 : entryId(random);
+        return random.nextBoolean() ? random.nextInt(ENTRIES_PER_LEDGER)
+                : BOUNDARIES[random.nextInt(BOUNDARIES.length)];
     }
 
     @Test(dataProvider = "multiEntry", dataProviderClass = PositionRangeSetTest.class)
@@ -50,18 +48,18 @@ public class PositionRangeSetPropertyTest {
         for (int seed = 0; seed < 32; seed++) {
             Random random = new Random(seed);
             PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, enableMultiEntry);
-            BitSet[] acknowledged = {new BitSet(), new BitSet(), new BitSet(), new BitSet()};
-            BitSet dirty = new BitSet();
+            BitSet acknowledged = new BitSet(TOTAL_ENTRIES);
             for (int step = 0; step < 128; step++) {
                 try {
-                    applyOperation(random, actual, acknowledged, dirty);
-                    assertRanges(actual, acknowledged);
-                    assertSnapshot(actual, acknowledged, actual.size());
-                    assertQueries(random, actual, acknowledged);
-                    for (int ledger = 0; ledger < acknowledged.length; ledger++) {
-                        assertThat(actual.isDirtyLedgers(ledger)).as("dirty ledger %d", ledger)
-                                .isEqualTo(enableMultiEntry && dirty.get(ledger));
+                    applyOperation(random, actual, acknowledged);
+                    BitSet[] individual = individualAcks(acknowledged);
+                    assertRanges(actual, individual);
+                    Map<Long, long[]> snapshot = assertSnapshot(actual, individual, actual.size());
+                    if (random.nextInt(8) == 0 && !snapshot.isEmpty()) {
+                        actual.build(snapshot);
+                        assertRanges(actual, individual);
                     }
+                    assertQueries(random, actual, individual);
                 } catch (AssertionError | RuntimeException failure) {
                     throw new AssertionError("seed=" + seed + ", step=" + step + ", multiEntry=" + enableMultiEntry,
                             failure);
@@ -70,69 +68,70 @@ public class PositionRangeSetPropertyTest {
         }
     }
 
-    private static void applyOperation(Random random, PositionRangeSet actual, BitSet[] acknowledged, BitSet dirty) {
-        int ledger = random.nextInt(acknowledged.length);
-        switch (random.nextInt(16)) {
-            case 0 -> {
-                actual.clear();
-                for (BitSet entries : acknowledged) {
-                    entries.clear();
-                }
-                dirty.clear();
-            }
-            case 1 -> {
-                actual.resetDirtyKeys();
-                dirty.clear();
-            }
-            case 2 -> {
-                // Pad every ledger, including those with no ACKs, then keep mutating the recovered set.
-                Map<Long, long[]> snapshot = new HashMap<>();
-                for (int i = 0; i < acknowledged.length; i++) {
-                    long[] words = acknowledged[i].toLongArray();
-                    snapshot.put((long) i, Arrays.copyOf(words, words.length + 1));
-                }
-                actual.build(snapshot);
-                dirty.clear();
-            }
-            case 3, 4 -> {
-                int through = endpoint(random);
-                actual.removeAtMost(ledger, through);
-                for (int i = 0; i < ledger; i++) {
-                    acknowledged[i].clear();
-                }
-                acknowledged[ledger].clear(0, through + 1);
-                dirty.clear(0, ledger + 1);
-            }
-            case 5, 6 -> {
-                int lower = random.nextInt(acknowledged.length - 1);
-                int upper = random.nextInt(lower + 1, acknowledged.length);
-                int start = entryId(random);
-                int through = endpoint(random);
-                actual.addOpenClosed(lower, start - 1, upper, through);
-                // Only fill gaps up to the last known ACK on the lower ledger. Intervening ledgers
-                // are marked dirty but acquire no entries because their lengths are unknown.
-                int end = acknowledged[lower].length();
-                if (start < end) {
-                    acknowledged[lower].set(start, end);
-                }
-                acknowledged[upper].set(0, through + 1);
-                dirty.set(lower + 1, upper + 1);
-            }
-            case 7, 8, 9, 10 -> {
-                int start = entryId(random);
-                int through = endpoint(random);
-                actual.addOpenClosed(ledger, start - 1, ledger, through);
-                if (start <= through) {
-                    acknowledged[ledger].set(start, through + 1);
-                }
-            }
-            default -> {
-                int entry = entryId(random);
-                assertThat(actual.addIfAbsent(ledger, entry)).as("addIfAbsent(%d, %d)", ledger, entry)
-                        .isEqualTo(!acknowledged[ledger].get(entry));
-                acknowledged[ledger].set(entry);
-            }
+    private static void applyOperation(Random random, PositionRangeSet actual, BitSet acknowledged) {
+        int firstUnacked = acknowledged.nextClearBit(0);
+        int operation = random.nextInt(12);
+        if (operation == 0 || firstUnacked == TOTAL_ENTRIES) {
+            // Only reset can move mark-delete backwards. It also discards all individual ACKs.
+            int resetIndex = random.nextInt(TOTAL_ENTRIES);
+            acknowledged.clear();
+            acknowledged.set(0, resetIndex);
+            actual.clear();
+            return;
         }
+
+        if (operation == 1) {
+            int through = random.nextInt(firstUnacked, TOTAL_ENTRIES);
+            acknowledged.set(0, through + 1);
+        } else {
+            // Sometimes close the first gap, potentially joining ACKs across a ledger boundary.
+            int index = firstUnacked;
+            if (operation != 2) {
+                int targetLedger = random.nextInt(firstUnacked / ENTRIES_PER_LEDGER, LEDGER_COUNT);
+                index = Math.max(firstUnacked, targetLedger * ENTRIES_PER_LEDGER + entryId(random));
+            }
+            int ledger = index / ENTRIES_PER_LEDGER;
+            int entry = index % ENTRIES_PER_LEDGER;
+            if (entry == 0 && ledger > 0 && !acknowledged.get(index)) {
+                // Completing a batch at entry zero adds (previous ledger's last entry, this entry].
+                actual.addOpenClosed(ledger - 1, ENTRIES_PER_LEDGER - 1, ledger, 0);
+            } else {
+                assertThat(actual.addIfAbsent(ledger, entry)).as("addIfAbsent(%d, %d)", ledger, entry)
+                        .isEqualTo(!acknowledged.get(index));
+            }
+            assertThat(actual.contains(ledger, entry)).isTrue();
+            acknowledged.set(index);
+        }
+
+        int nextUnacked = acknowledged.nextClearBit(0);
+        if (nextUnacked > firstUnacked) {
+            int markDelete = nextUnacked - 1;
+            actual.removeAtMost(markDelete / ENTRIES_PER_LEDGER, markDelete % ENTRIES_PER_LEDGER);
+        }
+    }
+
+    private static BitSet[] individualAcks(BitSet acknowledged) {
+        // The contiguous prefix belongs to mark-delete. Only the remaining ACKs belong to the range set.
+        BitSet individual = (BitSet) acknowledged.clone();
+        individual.clear(0, acknowledged.nextClearBit(0));
+        BitSet[] ledgers = new BitSet[LEDGER_COUNT];
+        for (int i = 0; i < LEDGER_COUNT; i++) {
+            ledgers[i] = individual.get(i * ENTRIES_PER_LEDGER, (i + 1) * ENTRIES_PER_LEDGER);
+        }
+        return ledgers;
+    }
+
+    @Test
+    public void testRecoveryIgnoresEmptyBitmapsAndTrailingZeros() {
+        PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, true);
+        BitSet[] expected = {new BitSet(), new BitSet(), new BitSet()};
+        expected[1].set(64);
+        actual.build(Map.of(0L, new long[0], 1L, new long[]{0, 1, 0}, 2L, new long[]{0, 0}));
+        assertRanges(actual, expected);
+
+        expected[1].clear();
+        actual.build(Map.of(1L, new long[]{0, 0}));
+        assertRanges(actual, expected);
     }
 
     private static void assertRanges(PositionRangeSet actual, BitSet[] acknowledged) {
@@ -167,11 +166,11 @@ public class PositionRangeSetPropertyTest {
         assertThat(actual.rangeContaining(ledger, entry)).isEqualTo(containing);
 
         int lastLedger = random.nextInt(ledger, acknowledged.length);
-        int lastEntry = lastLedger == ledger ? random.nextInt(entry, ENTRY_COUNT) : entryId(random);
+        int lastEntry = lastLedger == ledger ? random.nextInt(entry, ENTRIES_PER_LEDGER) : entryId(random);
         int count = 0;
         for (int i = ledger; i <= lastLedger; i++) {
             int from = i == ledger ? entry : 0;
-            int to = i == lastLedger ? lastEntry + 1 : ENTRY_COUNT;
+            int to = i == lastLedger ? lastEntry + 1 : ENTRIES_PER_LEDGER;
             count += acknowledged[i].get(from, to).cardinality();
         }
         assertThat(actual.cardinality(ledger, entry, lastLedger, lastEntry)).isEqualTo(count);
@@ -260,7 +259,8 @@ public class PositionRangeSetPropertyTest {
             acknowledged[ledger] = new BitSet();
             // Short runs separated by short gaps favor bitmap encoding and can straddle word boundaries.
             int runs = random.nextInt(4, 33);
-            int next = 0;
+            // Leave the first entry unacknowledged so mark-delete cannot absorb any of these ranges.
+            int next = ledger == 0 ? 1 : 0;
             for (int run = 0; run < runs; run++) {
                 int start = next + random.nextInt(8);
                 int end = start + random.nextInt(1, 9);
@@ -274,11 +274,12 @@ public class PositionRangeSetPropertyTest {
         assertThat(snapshot).as("compact fragmented ranges should use bitmap encoding").isNotEmpty();
         // Recovery must also replace the old ranges, cached size and dirty ledger flags.
         PositionRangeSet restored = new PositionRangeSet(PositionFactory::create, true);
-        restored.addOpenClosed(0, -1, acknowledged.length, 0);
+        restored.addOpenClosed(0, ENTRIES_PER_LEDGER - 1, 1, 0);
         assertThat(restored.size()).isOne();
+        assertThat(restored.isDirtyLedgers(1)).isTrue();
         restored.build(snapshot);
         assertRanges(restored, acknowledged);
-        assertThat(restored.isDirtyLedgers(acknowledged.length)).as("dirty after build").isFalse();
+        assertThat(restored.isDirtyLedgers(1)).as("dirty after build").isFalse();
     }
 
     private static Map<Long, long[]> assertSnapshot(PositionRangeSet actual, BitSet[] acknowledged, int rangeCount) {
