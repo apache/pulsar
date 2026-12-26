@@ -22,6 +22,7 @@ package pf
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 type FunctionContext struct {
 	instanceConf           *instanceConf
 	userConfigs            map[string]interface{}
+	secrets                *functionSecrets
 	logAppender            *LogAppender
 	outputMessage          func(topic string) pulsar.Producer
 	outputMessageWithError func(topic string) (pulsar.Producer, error)
@@ -43,14 +45,50 @@ type FunctionContext struct {
 	record                 pulsar.Message
 }
 
+// processSecrets is shared by every function context of the process, so that the secrets map is
+// parsed once however many contexts are created.
+var (
+	processSecretsOnce     sync.Once
+	processSecrets         *functionSecrets
+	processSecretsPanicked bool
+	processSecretsPanic    interface{}
+)
+
 // NewFuncContext returns a new Function context
 func NewFuncContext() *FunctionContext {
-	instanceConf := newInstanceConf()
+	fc := newFuncContextWithConf(newInstanceConf())
+	fc.secrets = getProcessSecrets(func() *functionSecrets { return fc.secrets })
+	return fc
+}
+
+// getProcessSecrets returns processSecrets, set to what newSecrets returns on the first call. If
+// newSecrets panics, that call and every later call panic with the same value, so that a recovered
+// panic does not leave the process without secrets that then read as ErrSecretNotFound.
+func getProcessSecrets(newSecrets func() *functionSecrets) *functionSecrets {
+	processSecretsOnce.Do(func() {
+		panicked := true
+		defer func() {
+			if panicked {
+				processSecretsPanicked = true
+				processSecretsPanic = recover()
+			}
+		}()
+		processSecrets = newSecrets()
+		panicked = false
+	})
+	if processSecretsPanicked {
+		panic(processSecretsPanic)
+	}
+	return processSecrets
+}
+
+func newFuncContextWithConf(instanceConf *instanceConf) *FunctionContext {
 	userConfigs := buildUserConfig(instanceConf.funcDetails.GetUserConfig())
 
 	fc := &FunctionContext{
 		instanceConf: instanceConf,
 		userConfigs:  userConfigs,
+		secrets:      newFunctionSecrets(instanceConf),
 	}
 	return fc
 }
@@ -154,6 +192,42 @@ func (c *FunctionContext) GetUserConfValue(key string) interface{} {
 // GetUserConfMap returns the pulsar function's user configuration map
 func (c *FunctionContext) GetUserConfMap() map[string]interface{} {
 	return c.userConfigs
+}
+
+// GetSecret returns the secret the pulsar function was given under secretName,
+// for example with the --secrets option of pulsar-admin. The secret is resolved
+// by the secrets provider that the function worker selected for the function:
+// the clear text provider returns the value in the secrets map of the function,
+// and the environment based provider, which the Kubernetes runtime selects,
+// returns the environment variable named secretName. No provider name ("")
+// means clear text, which is what the process runtime of an older function
+// worker expects.
+//
+// The error wraps ErrSecretNotFound when the function has no secret of that
+// name or the secrets provider has none for it. It wraps
+// ErrUnsupportedSecretsProvider when the function worker selected a secrets
+// provider that the Go instance does not implement, or when the clear text
+// provider is selected and the declared secret is a JSON object or array, the
+// shape of a secret reference such as the Kubernetes {"path": ..., "key": ...},
+// rather than a value. Both are reported only for a secret that the function
+// declares, and do not affect startup.
+//
+// Upgrade the function workers before deploying functions built with this
+// version of the SDK. A function worker that predates secrets support in Go
+// sends no provider name, so on Kubernetes the function reads the secrets map
+// as clear text: a secret reference that is a JSON object or array fails with
+// ErrUnsupportedSecretsProvider, and one that is a string is returned as the
+// secret.
+func (c *FunctionContext) GetSecret(ctx context.Context, secretName string) (string, error) {
+	return getSecret(ctx, c.secrets, secretName)
+}
+
+func getSecret(ctx context.Context, secrets *functionSecrets, secretName string) (string, error) {
+	secret, err := secrets.get(ctx, secretName)
+	if err != nil {
+		return "", fmt.Errorf("secret %q: %w", secretName, err)
+	}
+	return secret, nil
 }
 
 // NewOutputMessage send message to the topic @param topicName: The name of the

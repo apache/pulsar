@@ -28,6 +28,7 @@ import (
 
 	pb "github.com/apache/pulsar/pulsar-function-go/pb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_newInstanceConf(t *testing.T) {
@@ -343,4 +344,41 @@ func TestInstanceConf_WithOAuth2Parameters(t *testing.T) {
 		"type":       "client_credentials",
 		"clientId":   "test-client-id",
 	})
+}
+
+// The functionDetails of the worker carry the function configuration, and the top level fields of
+// the config are only the fallback for a worker that does not send them.
+func TestInstanceConf_functionDetailsOverridesTopLevelFields(t *testing.T) {
+	// topLevelConf is the conf of the worker with every top level function field made to differ
+	// from the copy in functionDetails.
+	topLevelConf := func() *cfg.Conf {
+		conf := &cfg.Conf{}
+		require.NoError(t, json.Unmarshal(workerInstanceConf, conf))
+		conf.Tenant = "top-level-tenant"
+		conf.NameSpace = "top-level-namespace"
+		conf.Name = "top-level-name"
+		conf.SecretsMap = `{"TOP_LEVEL":"top-level-secret"}`
+		conf.UserConfig = `{"top-level":"value"}`
+		return conf
+	}
+
+	// functionDetails wins
+	withDetails := newInstanceConfWithConf(topLevelConf())
+	assert.Equal(t, "public", withDetails.funcDetails.Tenant)
+	assert.Equal(t, "default", withDetails.funcDetails.Namespace)
+	assert.Equal(t, "go-secrets", withDetails.funcDetails.Name)
+	assert.Equal(t,
+		`{"DB_PASSWORD":{"path":"db","key":"password"},"DB_USER":{"path":"db","key":"user"}}`,
+		withDetails.funcDetails.SecretsMap)
+	assert.Equal(t, `{"key":"value"}`, withDetails.funcDetails.UserConfig)
+
+	// without functionDetails the top level fields are the fallback
+	fallbackConf := topLevelConf()
+	fallbackConf.FunctionDetails = ""
+	fallback := newInstanceConfWithConf(fallbackConf)
+	assert.Equal(t, "top-level-tenant", fallback.funcDetails.Tenant)
+	assert.Equal(t, "top-level-namespace", fallback.funcDetails.Namespace)
+	assert.Equal(t, "top-level-name", fallback.funcDetails.Name)
+	assert.Equal(t, `{"TOP_LEVEL":"top-level-secret"}`, fallback.funcDetails.SecretsMap)
+	assert.Equal(t, `{"top-level":"value"}`, fallback.funcDetails.UserConfig)
 }
