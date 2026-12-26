@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -68,6 +69,8 @@ import picocli.CommandLine.Parameters;
 @Command(name = "websocket-producer", description = "Test pulsar websocket producer performance.")
 @CustomLog
 public class PerformanceClient extends CmdBase {
+
+    private static final long CONNECT_TIMEOUT_SECONDS = 5;
 
     private final LongAdder messagesSent = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
@@ -265,30 +268,39 @@ public class PerformanceClient extends CmdBase {
                     if (PerfClientUtils.hasInterruptedException(e)) {
                         Thread.currentThread().interrupt();
                     }
+                    throw new IOException("Authentication plugin error: " + e.getMessage(), e);
                 }
             }
 
             SimpleTestProducerSocket produceSocket = new SimpleTestProducerSocket(recorder);
 
+            CompletableFuture<?> connectFuture;
             try {
                 produceClient.start();
-                produceClient.connect(produceSocket, produceRequest);
+                connectFuture = produceClient.connect(produceSocket, produceRequest);
             } catch (IOException e1) {
                 log.error().exceptionMessage(e1).log("Fail in connecting");
-                return;
+                throw e1;
             } catch (Exception e1) {
                 log.error().exceptionMessage(e1).log("Fail in starting client");
                 if (PerfClientUtils.hasInterruptedException(e1)) {
                     Thread.currentThread().interrupt();
                 }
-                return;
+                throw new IOException("Fail in starting client", e1);
+            }
+
+            try {
+                connectFuture.get(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e1) {
+                Thread.currentThread().interrupt();
+                throw e1;
+            } catch (Exception e1) {
+                log.error().exceptionMessage(e1).log("Fail in connecting");
+                throw new IOException("Fail in connecting", e1);
             }
 
             producersMap.put(produceUri.toString(), new Tuple(produceClient, produceRequest, produceSocket));
         }
-
-        // connection to be established
-        TimeUnit.SECONDS.sleep(5);
 
         executor.submit(() -> {
             try {
@@ -322,7 +334,7 @@ public class PerformanceClient extends CmdBase {
 
                         if (producersMap.get(topic).getSocket().getSession() == null) {
                             Thread.sleep(10000);
-                            PerfClientUtils.exit(0);
+                            PerfClientUtils.exit(1);
                         }
 
                         byte[] payloadData;
@@ -346,7 +358,7 @@ public class PerformanceClient extends CmdBase {
 
             } catch (Throwable t) {
                 log.error(t.getMessage());
-                PerfClientUtils.exit(0);
+                PerfClientUtils.exit(1);
             }
         });
 
