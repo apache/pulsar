@@ -880,11 +880,11 @@ public class CmdTopics extends CmdBase {
         private Long expireTimeInSeconds = -1L;
 
         @Option(names = { "--position",
-                "-p" }, description = "message position to reset back to (ledgerId:entryId)", required = false)
+                "-p" }, description = "Expire messages up to this position (ledgerId:entryId)", required = false)
         private String messagePosition;
 
         @Option(names = { "-e", "--exclude-reset-position" },
-                description = "Exclude the reset position, start consume messages from the next position.")
+                description = "Keep the message at --position and expire only earlier messages.")
         private boolean excludeResetPosition = false;
 
         @Override
