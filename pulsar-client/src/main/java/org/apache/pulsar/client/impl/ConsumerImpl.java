@@ -149,6 +149,7 @@ import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.LongArrayAckSets;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.common.util.collections.ConcurrentBitSet;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -1737,7 +1738,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         DecryptResult decryptResult = decryptPayloadIfNeeded(messageId, redeliveryCount, msgMetadata, headersAndPayload,
-                cnx);
+                cnx, ackSet);
 
         if (decryptResult.shouldDiscard()) {
             // DISCARD already returns permits in discardMessage. FAIL leaves the message unacknowledged.
@@ -2533,7 +2534,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @SuppressWarnings({"unchecked", "rawtypes"})
     private DecryptResult decryptPayloadIfNeeded(MessageIdData messageId, int redeliveryCount,
                                                  MessageMetadata msgMetadata,
-                                                 ByteBuf payload, ClientCnx currentCnx) {
+                                                 ByteBuf payload, ClientCnx currentCnx, long[] ackSet) {
 
         if (msgMetadata.getEncryptionKeysCount() == 0) {
             return DecryptResult.success(payload.retain());
@@ -2541,7 +2542,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         int batchSize = msgMetadata.getNumMessagesInBatch();
         // If KeyReader is not configured throw exception based on config param
         if (conf.getCryptoKeyReader() == null) {
-            return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, true);
+            return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, ackSet, true);
         }
 
         int maxDecryptedSize = msgCrypto.getMaxOutputSize(payload.readableBytes());
@@ -2555,11 +2556,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         decryptedData.release();
 
-        return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, false);
+        return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, ackSet, false);
     }
 
     private DecryptResult handleCryptoFailure(ByteBuf payload, MessageIdData messageId, ClientCnx currentCnx,
-            int redeliveryCount, int batchSize, boolean cryptoReaderNotExist) {
+            int redeliveryCount, int batchSize, long[] ackSet, boolean cryptoReaderNotExist) {
 
         if (conf.getDecryptFailListener() != null) {
             return DecryptResult.failure(payload.retain());
@@ -2587,7 +2588,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         .attr("batchIndex", messageId.getBatchIndex())
                         .log("[--] Discarding message since decryption failed " + "and config is set to discard");
             }
-            discardMessage(messageId, currentCnx, ValidationError.DecryptionError, batchSize);
+            int chargedPermits = ackSet.length > 0 ? LongArrayAckSets.cardinality(ackSet) : batchSize;
+            discardMessage(messageId, currentCnx, ValidationError.DecryptionError, chargedPermits);
             return DecryptResult.discard();
         case FAIL:
             if (cryptoReaderNotExist) {
