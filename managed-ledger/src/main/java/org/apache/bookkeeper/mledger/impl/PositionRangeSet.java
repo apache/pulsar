@@ -100,6 +100,8 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
     @Override
     public void addOpenClosed(long lowerLedgerId, long lowerEntryIdOpen, long upperLedgerId, long upperEntryId) {
+        checkEntryId(lowerEntryIdOpen);
+        checkEntryId(upperEntryId);
         if (lowerLedgerId == upperLedgerId && lowerEntryIdOpen >= upperEntryId) {
             return;
         }
@@ -140,8 +142,12 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
      * @return whether the entry was added, false when it was present
      */
     boolean addIfAbsent(long ledgerId, long entryId) {
+        if (entryId < 0 || entryId > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "Entry id out of range [0, " + Integer.MAX_VALUE + "]: " + entryId);
+        }
         LongBitmap rangeBitmap = rangeBitmapMap.computeIfAbsent(ledgerId, k -> LongBitmaps.create());
-        if (!rangeBitmap.checkedAdd(getSafeEntry(entryId))) {
+        if (!rangeBitmap.checkedAdd(entryId)) {
             return false;
         }
         invalidateCaches();
@@ -150,9 +156,12 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
     @Override
     public boolean contains(long ledgerId, long entryId) {
+        if (entryId < 0 || entryId > Integer.MAX_VALUE) {
+            return false;
+        }
         LongBitmap rangeBitmap = rangeBitmapMap.get(ledgerId);
         if (rangeBitmap != null) {
-            return rangeBitmap.contains(getSafeEntry(entryId));
+            return rangeBitmap.contains(entryId);
         }
         return false;
     }
@@ -178,14 +187,16 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
     @Override
     public Range<Position> rangeContaining(long ledgerId, long entryId) {
-        LongBitmap rangeBitmap = rangeBitmapMap.get(ledgerId);
-        if (rangeBitmap == null || !rangeBitmap.contains(getSafeEntry(entryId))) {
+        if (entryId < 0 || entryId > Integer.MAX_VALUE) {
             return null;
         }
-        long safeEntryId = getSafeEntry(entryId);
-        long lowerEntryId = rangeBitmap.previousAbsentValue(safeEntryId) + 1;
+        LongBitmap rangeBitmap = rangeBitmapMap.get(ledgerId);
+        if (rangeBitmap == null || !rangeBitmap.contains(entryId)) {
+            return null;
+        }
+        long lowerEntryId = rangeBitmap.previousAbsentValue(entryId) + 1;
         Position lower = consumer.apply(ledgerId, lowerEntryId);
-        long nextAbsentEntryId = rangeBitmap.nextAbsentValue(safeEntryId);
+        long nextAbsentEntryId = rangeBitmap.nextAbsentValue(entryId);
         Position upper = consumer.apply(ledgerId, Math.max(nextAbsentEntryId - 1, lowerEntryId));
         return Range.closed(lower, upper);
     }
@@ -441,15 +452,26 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 : PositionFactory.create(EARLIEST_LEDGER_ID, EARLIEST_ENTRY_ID);
         Position upperEndpoint = range.hasUpperBound() ? range.upperEndpoint()
                 : PositionFactory.create(LATEST_LEDGER_ID, LATEST_ENTRY_ID);
+        if (range.hasLowerBound()) {
+            checkEntryId(lowerEndpoint.getEntryId());
+        }
+        if (range.hasUpperBound()) {
+            checkEntryId(upperEndpoint.getEntryId());
+        }
 
         long lowerEntryIdOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
                 ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
                 : getSafeEntry(lowerEndpoint);
-        long upperEntryIdClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(upperEndpoint)
-                : getSafeEntry(upperEndpoint) + 1;
+        long upperEntryIdClosed;
+        if (!range.hasUpperBound()) {
+            upperEntryIdClosed = Integer.MAX_VALUE;
+        } else if (range.upperBoundType().equals(BoundType.CLOSED)) {
+            upperEntryIdClosed = getSafeEntry(upperEndpoint);
+        } else {
+            upperEntryIdClosed = incrementEntry(getSafeEntry(upperEndpoint));
+        }
 
-        if (range.hasLowerBound()) {
+        if (range.hasLowerBound() && lowerEntryIdOpen < Integer.MAX_VALUE) {
             rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
                     .add(lowerEntryIdOpen + 1);
         }
@@ -466,7 +488,7 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
         long lowerEntryId = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(lowerEndpoint)
-                : getSafeEntry(lowerEndpoint) + 1;
+                : incrementEntry(getSafeEntry(lowerEndpoint));
         long upperEntryId = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) - 1;
@@ -494,13 +516,16 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 : (sameLedger ? lowerSet : rangeBitmapMap.get(upperLedgerId));
 
         if (sameLedger && lowerSet != null) {
-            lowerSet.remove(lowerEntryId, upperEntryId + 1);
+            removeEntryRange(lowerSet, lowerEntryId, upperEntryId);
         } else {
             if (lowerSet != null) {
-                lowerSet.remove(lowerEntryId, lastPresentValue(lowerSet));
+                long lastEntryId = lastPresentValue(lowerSet);
+                if (lowerEntryId <= lastEntryId) {
+                    lowerSet.remove(Math.max(0, lowerEntryId), lastEntryId);
+                }
             }
             if (upperSet != null) {
-                upperSet.remove(0, upperEntryId + 1);
+                removeEntryRange(upperSet, 0, upperEntryId);
             }
         }
 
@@ -551,12 +576,35 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 && ledgerId != LATEST_LEDGER_ID && entryId != LATEST_ENTRY_ID;
     }
 
-    private int getSafeEntry(Position position) {
+    private long getSafeEntry(Position position) {
         return getSafeEntry(position.getEntryId());
     }
 
-    private int getSafeEntry(long value) {
-        return (int) Math.max(value, -1);
+    private long getSafeEntry(long value) {
+        return Math.max(value, -1);
+    }
+
+    private static long incrementEntry(long value) {
+        return value == Long.MAX_VALUE ? Long.MAX_VALUE : value + 1;
+    }
+
+    private static void checkEntryId(long value) {
+        if (value < -1 || value > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "Entry id out of range [-1, " + Integer.MAX_VALUE + "]: " + value);
+        }
+    }
+
+    private static void removeEntryRange(LongBitmap bitmap, long lowerEntryId, long upperEntryId) {
+        if (upperEntryId < 0 || lowerEntryId > Integer.MAX_VALUE) {
+            return;
+        }
+        long from = Math.max(0, lowerEntryId);
+        long to = Math.min(upperEntryId, Integer.MAX_VALUE) + 1;
+        if (to <= from) {
+            return;
+        }
+        bitmap.remove(from, to);
     }
 
     private void invalidateCaches() {
