@@ -28,6 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -35,9 +36,15 @@ import java.net.SocketAddress;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.KeySharedMeta;
@@ -77,6 +84,90 @@ public class ConsumerTest {
         consumer =
                 new Consumer(subscription, Exclusive, "topic", 1, 0, "Cons1", true, cnx, "myrole-1", emptyMap(), false,
                         new KeySharedMeta().setKeySharedMode(AUTO_SPLIT), latest, DEFAULT_CONSUMER_EPOCH);
+    }
+
+    private Consumer createCompactedConsumer(PersistentSubscription compactedSubscription, ManagedCursor cursor,
+                                             ManagedLedger ledger, boolean readCompacted) {
+        BrokerService brokerService = subscription.getTopic().getBrokerService();
+        PulsarService pulsar = brokerService.getPulsar();
+        ServiceConfiguration config = pulsar.getConfiguration();
+        when(pulsar.getConfig()).thenReturn(config);
+        when(config.isTransactionCoordinatorEnabled()).thenReturn(true);
+        PersistentTopic topic = mock(PersistentTopic.class);
+        when(topic.getBrokerService()).thenReturn(brokerService);
+        when(compactedSubscription.getTopic()).thenReturn(topic);
+        when(compactedSubscription.getCursor()).thenReturn(cursor);
+        when(cursor.getManagedLedger()).thenReturn(ledger);
+        return new Consumer(compactedSubscription, Exclusive, "topic", 2, 0, "reader", false, cnx,
+                "myrole-1", emptyMap(), readCompacted, null, latest, DEFAULT_CONSUMER_EPOCH);
+    }
+
+    @Test
+    public void testCompactedTransactionCumulativeAckSkipsTrimmedDeletedPosition() {
+        var compactedSubscription = mock(PersistentSubscription.class);
+        var cursor = mock(ManagedCursor.class);
+        var ledger = mock(ManagedLedger.class);
+        Position trimmed = PositionFactory.create(1, 0);
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(2, -1));
+        when(cursor.isMessageDeleted(trimmed)).thenReturn(true);
+        when(compactedSubscription.transactionCumulativeAcknowledge(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        Consumer compactedConsumer =
+                createCompactedConsumer(compactedSubscription, cursor, ledger, true);
+        var ack = new CommandAck().setConsumerId(2).setAckType(CommandAck.AckType.Cumulative)
+                .setTxnidMostBits(1).setTxnidLeastBits(2);
+        ack.addMessageId().setLedgerId(1).setEntryId(0);
+
+        assertThat(compactedConsumer.messageAcked(ack, true)).isCompletedWithValue(null);
+
+        verify(compactedSubscription, never()).transactionCumulativeAcknowledge(any(), any());
+    }
+
+    @Test
+    public void testCompactedTransactionCumulativeAckKeepsTrimmedPositionNotDeletedByCursor() {
+        var compactedSubscription = mock(PersistentSubscription.class);
+        var cursor = mock(ManagedCursor.class);
+        var ledger = mock(ManagedLedger.class);
+        Position trimmed = PositionFactory.create(1, 0);
+        when(cursor.isDurable()).thenReturn(false);
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(2, -1));
+        when(cursor.isMessageDeleted(trimmed)).thenReturn(false);
+        when(compactedSubscription.transactionCumulativeAcknowledge(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        Consumer compactedConsumer =
+                createCompactedConsumer(compactedSubscription, cursor, ledger, true);
+        var ack = new CommandAck().setConsumerId(2).setAckType(CommandAck.AckType.Cumulative)
+                .setTxnidMostBits(1).setTxnidLeastBits(2);
+        ack.addMessageId().setLedgerId(1).setEntryId(0);
+
+        assertThat(compactedConsumer.messageAcked(ack, true)).isCompletedWithValue(null);
+
+        ArgumentCaptor<List<Position>> positions = ArgumentCaptor.captor();
+        verify(compactedSubscription).transactionCumulativeAcknowledge(eq(new TxnID(1, 2)), positions.capture());
+        assertThat(positions.getValue()).containsExactly(trimmed);
+    }
+
+    @Test
+    public void testNonCompactedTransactionCumulativeAckKeepsTrimmedDeletedPosition() {
+        var compactedSubscription = mock(PersistentSubscription.class);
+        var cursor = mock(ManagedCursor.class);
+        var ledger = mock(ManagedLedger.class);
+        Position trimmed = PositionFactory.create(1, 0);
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(2, -1));
+        when(cursor.isMessageDeleted(trimmed)).thenReturn(true);
+        when(compactedSubscription.transactionCumulativeAcknowledge(any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        Consumer regularConsumer =
+                createCompactedConsumer(compactedSubscription, cursor, ledger, false);
+        var ack = new CommandAck().setConsumerId(2).setAckType(CommandAck.AckType.Cumulative)
+                .setTxnidMostBits(1).setTxnidLeastBits(2);
+        ack.addMessageId().setLedgerId(1).setEntryId(0);
+
+        assertThat(regularConsumer.messageAcked(ack, true)).isCompletedWithValue(null);
+
+        ArgumentCaptor<List<Position>> positions = ArgumentCaptor.captor();
+        verify(compactedSubscription).transactionCumulativeAcknowledge(eq(new TxnID(1, 2)), positions.capture());
+        assertThat(positions.getValue()).containsExactly(trimmed);
     }
 
     @Test

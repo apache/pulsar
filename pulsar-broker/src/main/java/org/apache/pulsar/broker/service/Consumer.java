@@ -1049,9 +1049,22 @@ public class Consumer {
             return FutureUtil.failedFuture(
                     new BrokerServiceException.NotAllowedException("Server don't support transaction ack!"));
         }
-        if (subscription instanceof PersistentSubscription) {
+        if (subscription instanceof PersistentSubscription persistentSubscription) {
+            if (readCompacted) {
+                // A compacted consumer can receive a message whose original ledger was trimmed before the
+                // subscription was created. If the cursor has already deleted that position, there is nothing
+                // to append to the pending ack log or mark-delete on commit.
+                var cursor = persistentSubscription.getCursor();
+                Position firstPosition = cursor.getManagedLedger().getFirstPosition();
+                Position position = positionList.get(0);
+                if (firstPosition != null
+                        && position.getLedgerId() < firstPosition.getLedgerId()
+                        && cursor.isMessageDeleted(position)) {
+                    return CompletableFuture.completedFuture(null);
+                }
+            }
             TxnID txnID = new TxnID(txnidMostBits, txnidLeastBits);
-            return ((PersistentSubscription) subscription).transactionCumulativeAcknowledge(txnID, positionList);
+            return persistentSubscription.transactionCumulativeAcknowledge(txnID, positionList);
         } else {
             String error = "Transaction acknowledge only support the `PersistentSubscription`.";
             log.error(error);

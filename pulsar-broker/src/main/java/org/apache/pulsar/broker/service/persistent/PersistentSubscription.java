@@ -575,15 +575,24 @@ public class PersistentSubscription extends AbstractSubscription {
                 // skip all entries present in the compacted ledger but not present in the managed ledger.
                 final var consumer = singleConsumerDispatcher.getActiveConsumer();
                 final var ml = cursor.getManagedLedger();
-                if (consumer != null
-                        && consumer.readCompacted()
-                        && !cursor.isDurable()
-                        && ml.getOptionalLedgerInfo(position.getLedgerId()).isEmpty()) {
-                    if (ml.getFirstPosition() == null || position.getLedgerId() > ml.getFirstPosition().getLedgerId()) {
-                        log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
-                                + ml.getLedgersInfo().keySet());
+                if (consumer != null && consumer.readCompacted()) {
+                    if (!cursor.isDurable()
+                            && ml.getOptionalLedgerInfo(position.getLedgerId()).isEmpty()) {
+                        if (ml.getFirstPosition() == null
+                                || position.getLedgerId() > ml.getFirstPosition().getLedgerId()) {
+                            log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
+                                    + ml.getLedgersInfo().keySet());
+                        }
+                        return CompletableFuture.completedFuture(null);
                     }
-                    return CompletableFuture.completedFuture(null);
+                    // A durable compacted cursor can receive a message whose original ledger was trimmed before
+                    // the subscription was created. The cursor has already deleted that position.
+                    Position firstPosition = ml.getFirstPosition();
+                    if (firstPosition != null
+                            && position.getLedgerId() < firstPosition.getLedgerId()
+                            && cursor.isMessageDeleted(position)) {
+                        return CompletableFuture.completedFuture(null);
+                    }
                 }
             }
             cursor.asyncMarkDelete(position, mergeCursorProperties(properties),
