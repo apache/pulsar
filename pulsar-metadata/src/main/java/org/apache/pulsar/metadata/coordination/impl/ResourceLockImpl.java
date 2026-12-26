@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.coordination.impl;
 
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +34,7 @@ import org.apache.pulsar.metadata.api.MetadataSerde;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.LockBusyException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
+import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.ResourceLock;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
@@ -177,7 +179,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
 
     synchronized CompletableFuture<Void> acquire(T newValue) {
         CompletableFuture<Void> result = new CompletableFuture<>();
-        acquireWithNoRevalidation(newValue)
+        acquireWithNoRevalidation(newValue, false)
                 .thenRun(() -> result.complete(null))
                 .exceptionally(ex -> {
                     if (FutureUtil.unwrapCompletionException(ex) instanceof LockBusyException) {
@@ -196,8 +198,9 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
         return result;
     }
 
-    // Simple operation of acquiring the lock with no retries, or checking for the lock content
-    private CompletableFuture<Void> acquireWithNoRevalidation(T newValue) {
+    // Simple operation of acquiring the lock with no retries, or checking for the lock content. With keepOwnNode, a
+    // conflict with the node that this operation itself has created counts as success
+    private CompletableFuture<Void> acquireWithNoRevalidation(T newValue, boolean keepOwnNode) {
         log.debug().attr("newValue", newValue).attr("version", version).log("acquireWithNoRevalidation");
         byte[] payload;
         try {
@@ -208,6 +211,8 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
 
         CompletableFuture<Void> result = new CompletableFuture<>();
         store.put(path, payload, Optional.of(version), EnumSet.of(CreateOption.Ephemeral))
+                .exceptionallyCompose(ex -> keepOwnNode ? findOwnNode(payload, ex)
+                        : CompletableFuture.failedFuture(ex))
                 .thenAccept(stat -> {
                     synchronized (ResourceLockImpl.this) {
                         state = State.Valid;
@@ -227,6 +232,23 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
         });
 
         return result;
+    }
+
+    /**
+     * Returns the node that a create conflicted with if the same create has made it, and fails with the conflict
+     * otherwise. The store sends an operation again when the connection drops before the reply arrives, so a create
+     * that was already applied can fail with a conflict. The content is compared as written, because not all lock
+     * values implement equals().
+     */
+    private CompletableFuture<Stat> findOwnNode(byte[] payload, Throwable error) {
+        if (!(FutureUtil.unwrapCompletionException(error) instanceof BadVersionException)) {
+            return CompletableFuture.failedFuture(error);
+        }
+        return store.get(path).thenApply(optGetResult -> optGetResult
+                .filter(res -> res.getStat().isEphemeral() && res.getStat().isCreatedBySelf()
+                        && Arrays.equals(payload, res.getValue()))
+                .map(GetResult::getStat)
+                .orElseThrow(() -> FutureUtil.wrapToCompletionException(error)));
     }
 
     synchronized void lockWasInvalidated() {
@@ -358,7 +380,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                         // The lock just disappeared, try to acquire it again
                         // Reset the expectation on the version
                         setVersion(-1L);
-                        return acquireWithNoRevalidation(newValue)
+                        return acquireWithNoRevalidation(newValue, true)
                                 .thenRun(() -> log.info().attr("path", path)
                                         .log("Successfully re-acquired missing lock"));
                     }
@@ -410,7 +432,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                                             // Reset the expectation that the key is not there anymore
                                             setVersion(-1L)
                                         )
-                                        .thenCompose(__ -> acquireWithNoRevalidation(newValue))
+                                        .thenCompose(__ -> acquireWithNoRevalidation(newValue, true))
                                         .thenRun(() -> log.info().attr("path", path)
                                                 .log("Successfully re-acquired stale lock"));
                             }
@@ -423,7 +445,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                                     // Reset the expectation that the key is not there anymore
                                     setVersion(-1L)
                                 )
-                                .thenCompose(__ -> acquireWithNoRevalidation(newValue))
+                                .thenCompose(__ -> acquireWithNoRevalidation(newValue, true))
                                 .thenRun(() -> log.info().attr("path", path).log("Successfully re-acquired lock"));
                     }
                 });
