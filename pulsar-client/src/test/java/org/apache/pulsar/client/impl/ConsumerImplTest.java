@@ -572,6 +572,32 @@ public class ConsumerImplTest {
         Assert.assertEquals(receivedMessage, message);
     }
 
+    @Test(timeOut = 30000)
+    public void testMessageQueuedWhenApplicationCompletedPendingReceive() throws Exception {
+        consumerConf.setReceiverQueueSize(2);
+        consumerConf.setAckTimeoutMillis(TimeUnit.SECONDS.toMillis(10));
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+
+        CompletableFuture<Message<byte[]>> receiveFuture = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.hasNextPendingReceive()).isTrue());
+        // Complete the future outside the client, as an application using completeOnTimeout or complete would.
+        receiveFuture.complete(null);
+
+        deliverSingleMessage(cnx, 1L);
+
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(consumer.incomingMessages.size()).isEqualTo(1));
+        Message<byte[]> message = consumer.receive(1, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        MessageIdImpl messageId = new MessageIdImpl(1L, 1L, -1);
+        assertThat(message.getMessageId()).isEqualTo(messageId);
+        assertThat(consumer.getUnAckedMessageTracker().contains(messageId)).isTrue();
+        assertThat(writtenCommands).extracting(BaseCommand::getType).contains(BaseCommand.Type.FLOW);
+        message.release();
+    }
+
     @Test
     public void testReceiveAsyncCanBeCancelled() {
         // given
