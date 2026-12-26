@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.apache.bookkeeper.client.BookKeeper;
@@ -182,11 +181,18 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
                 try {
                     SingleMessageMetadata singleMessageMetadata = new SingleMessageMetadata();
                     int batchIndex = -1;
-                    for (int i = 0; i < batchSize; i++){
-                        final var singleMessagePayload = Commands.deSerializeSingleMessageInBatch(uncompressedPayload,
-                                singleMessageMetadata, i, batchSize);
+                    for (int i = 0; i < batchSize; i++) {
+                        final ByteBuf singleMessagePayload;
+                        try {
+                            singleMessagePayload = Commands.deSerializeSingleMessageInBatch(uncompressedPayload,
+                                    singleMessageMetadata, i, batchSize);
+                        } catch (IOException e) {
+                            // Compaction keeps a batch that cannot be decoded as it is
+                            batchIndex = batchIndex >= 0 ? batchIndex : batchSize - 1;
+                            break;
+                        }
                         singleMessagePayload.release();
-                        if (singleMessageMetadata.isCompactedOut()){
+                        if (singleMessageMetadata.isCompactedOut()) {
                             continue;
                         }
                         batchIndex = i;
@@ -198,8 +204,6 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
                 } finally {
                     uncompressedPayload.release();
                 }
-            } catch (IOException e) {
-                throw new CompletionException(e);
             } finally {
                 entry.release();
             }

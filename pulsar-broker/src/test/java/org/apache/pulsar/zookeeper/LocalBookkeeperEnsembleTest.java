@@ -18,13 +18,25 @@
  */
 package org.apache.pulsar.zookeeper;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import java.io.File;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicInteger;
+import lombok.Cleanup;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.bookkeeper.proto.BookieServer;
 import org.apache.bookkeeper.stats.NullStatsProvider;
+import org.apache.bookkeeper.stream.storage.conf.StorageConfiguration;
+import org.apache.pulsar.common.util.PortManager;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -61,15 +73,49 @@ public class LocalBookkeeperEnsembleTest {
 
     @Test(timeOut = 10_000)
     public void testStartWithSpecifiedStreamStoragePort() throws Exception {
-        LocalBookkeeperEnsemble ensemble = null;
+        int port = PortManager.nextLockedFreePort();
+        File rangeStoreDir;
         try {
-            ensemble = new LocalBookkeeperEnsemble(1, 0, 4182, null, null, true, null);
+            @Cleanup("stop")
+            LocalBookkeeperEnsemble ensemble = new LocalBookkeeperEnsemble(1, 0, port, null, null, true, null);
             ensemble.startStandalone(new ServerConfiguration(), true);
-        } finally {
-            if (ensemble != null) {
-                ensemble.stop();
+            try (Socket socket = new Socket()) {
+                assertThatCode(() -> socket.connect(new InetSocketAddress("127.0.0.1", port), 1000))
+                        .as("Stream Storage should listen on port %d", port)
+                        .doesNotThrowAnyException();
             }
+            StorageConfiguration storage = new StorageConfiguration(ensemble.streamStorage.getConf().getServerConf());
+            rangeStoreDir = storage.getRangeStoreDirs()[0];
+            assertThat(rangeStoreDir).isDirectory();
+        } finally {
+            PortManager.releaseLockedPort(port);
         }
+        assertThat(rangeStoreDir).as("Temporary range store after stopping the ensemble").doesNotExist();
+    }
+
+    /**
+     * The range stores of the stream storage may still be deleting their files when the ensemble deletes its
+     * temporary directories, which makes that delete fail. Stopping the ensemble must try again.
+     */
+    @Test
+    public void testStopRetriesAFailedDirectoryDelete() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        LocalBookkeeperEnsemble ensemble = new LocalBookkeeperEnsemble(1, 0) {
+            @Override
+            void deleteDirectory(File directory) throws IOException {
+                if (attempts.incrementAndGet() == 1) {
+                    throw new DirectoryNotEmptyException(directory.getPath());
+                }
+                super.deleteDirectory(directory);
+            }
+        };
+        File directory = Files.createTempDirectory("bk-ranges").toFile();
+        ensemble.temporaryDirectories.add(directory);
+
+        ensemble.stop();
+
+        assertThat(directory).as("Temporary directory after a failed first delete").doesNotExist();
+        assertThat(attempts).as("Delete attempts").hasValue(2);
     }
 
     /**

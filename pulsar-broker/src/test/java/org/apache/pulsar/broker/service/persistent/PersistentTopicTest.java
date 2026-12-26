@@ -78,6 +78,7 @@ import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageListener;
@@ -1012,6 +1013,55 @@ public class PersistentTopicTest extends BrokerTestBase {
         ManagedCursor cursor = topic.getSubscription(subscriptionName).getCursor();
         assertThat(cursor.isDurable()).isFalse();
         assertThat(ledger.getCursors().get(subscriptionName)).isSameAs(cursor);
+    }
+
+    @DataProvider(name = "forceDeletion")
+    public Object[][] forceDeletion() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "forceDeletion")
+    public void testSubscriptionInServiceAfterFailedDeletion(boolean force) throws Exception {
+        String topicName = "persistent://prop/ns-abc/failed-subscription-deletion-" + UUID.randomUUID();
+        String subscriptionName = "sub";
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create();
+        ConsumerBuilder<String> consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName(subscriptionName).subscriptionType(SubscriptionType.Shared)
+                .isAckReceiptEnabled(true);
+        @Cleanup
+        Consumer<String> consumerBeforeDeletion = consumerBuilder.subscribe();
+        if (!force) {
+            // Only a forced deletion disconnects the consumers
+            consumerBeforeDeletion.close();
+        }
+
+        String cursorPath = "/managed-ledgers/" + TopicName.get(topicName).getPersistenceNamingEncoding() + "/"
+                + Codec.encode(subscriptionName);
+        mockZooKeeper.failConditional(KeeperException.Code.BADVERSION,
+                (operation, path) -> operation == MockZooKeeper.Op.DELETE && path.equals(cursorPath));
+        assertThatThrownBy(() -> admin.topics().deleteSubscription(topicName, subscriptionName, force))
+                .isInstanceOf(PulsarAdminException.class);
+        assertThat(admin.topics().getSubscriptions(topicName)).containsExactly(subscriptionName);
+
+        // The consumer that a forced deletion disconnected reconnects
+        @Cleanup
+        Consumer<String> consumer = force ? consumerBeforeDeletion : consumerBuilder.subscribe();
+        producer.send("first");
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).as("message received after the failed deletion").isNotNull();
+        assertThat(message.getValue()).isEqualTo("first");
+        consumer.acknowledge(message);
+
+        // The acknowledgment is persisted: the message is not delivered again when the topic is loaded again
+        admin.topics().unload(topicName);
+        producer.send("second");
+        message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).as("message received after the topic was unloaded").isNotNull();
+        assertThat(message.getValue()).isEqualTo("second");
+
+        admin.topics().deleteSubscription(topicName, subscriptionName, true);
+        assertThat(admin.topics().getSubscriptions(topicName)).isEmpty();
     }
 
     @Test

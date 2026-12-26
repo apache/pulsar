@@ -367,7 +367,8 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
 
     @Override
     public PulsarAdminBuilder connectionTimeout(int connectionTimeout, TimeUnit connectionTimeoutUnit) {
-        this.conf.setConnectionTimeoutMs((int) connectionTimeoutUnit.toMillis(connectionTimeout));
+        this.conf.setConnectionTimeoutMs(
+                (int) convertKeepingPositive(connectionTimeout, connectionTimeoutUnit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -385,8 +386,18 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
 
     @Override
     public PulsarAdminBuilder autoCertRefreshTime(int autoCertRefreshTime, TimeUnit autoCertRefreshTimeUnit) {
-        this.conf.setAutoCertRefreshSeconds((int) autoCertRefreshTimeUnit.toSeconds(autoCertRefreshTime));
+        this.conf.setAutoCertRefreshSeconds(
+                (int) convertKeepingPositive(autoCertRefreshTime, autoCertRefreshTimeUnit, TimeUnit.SECONDS));
         return this;
+    }
+
+    /**
+     * Convert a duration for a setting that 0 turns off. A positive duration below one target unit becomes 1, so that
+     * it doesn't turn the setting off.
+     */
+    private static long convertKeepingPositive(long duration, TimeUnit unit, TimeUnit targetUnit) {
+        long converted = targetUnit.convert(duration, unit);
+        return duration > 0 ? Math.max(1L, converted) : converted;
     }
 
     @Override

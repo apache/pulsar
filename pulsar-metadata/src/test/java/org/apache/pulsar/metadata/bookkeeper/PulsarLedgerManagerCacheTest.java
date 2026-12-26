@@ -93,6 +93,19 @@ public class PulsarLedgerManagerCacheTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void readLedgerMetadataPreservesWrappedStoreFailure() throws Exception {
+        long uncachedLedger = LEDGER_ID + 1;
+        MetadataStoreException failure = new MetadataStoreException("read failed");
+        // A storage adapter may wrap the failure before the async cache read propagates it.
+        var wrapped = new CompletionException(new ExecutionException(failure));
+        doReturn(CompletableFuture.failedFuture(wrapped)).when(store).get(manager.getLedgerPath(uncachedLedger));
+
+        Throwable error = manager.readLedgerMetadata(uncachedLedger)
+                .handle((result, ex) -> ex).get(10, TimeUnit.SECONDS);
+        assertThat(error).isInstanceOf(BKException.ZKException.class).hasCause(failure);
+    }
+
     @DataProvider
     public Object[][] badVersionFailures() {
         Throwable conflict = new MetadataStoreException.BadVersionException("stale version");

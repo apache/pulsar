@@ -108,7 +108,6 @@ import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -1595,37 +1594,28 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return;
         }
 
-        if (!isDelayedDeliveryEnabled()
-                || !(brokerService.getDelayedDeliveryTrackerFactory() instanceof BucketDelayedDeliveryTrackerFactory)) {
+        if (!(brokerService.getDelayedDeliveryTrackerFactory()
+                instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory)) {
             asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
             return;
         }
 
+        // Only the cursor properties reference the bucket snapshots, so delete the snapshots before the cursor. The
+        // current policy and dispatcher don't tell whether there are any: the snapshots can predate a policy change,
+        // and a dispatcher clears only the snapshots of its own tracker.
         Dispatcher dispatcher = persistentSubscription.getDispatcher();
-        if (dispatcher == null) {
-            DelayedDeliveryTrackerFactory delayedDeliveryTrackerFactory =
-                    brokerService.getDelayedDeliveryTrackerFactory();
-            if (delayedDeliveryTrackerFactory instanceof BucketDelayedDeliveryTrackerFactory
-                    bucketDelayedDeliveryTrackerFactory) {
-                ManagedCursor cursor = persistentSubscription.getCursor();
-                bucketDelayedDeliveryTrackerFactory.cleanResidualSnapshots(cursor).whenComplete((__, ex) -> {
+        CompletableFuture<Void> clearFuture = dispatcher == null
+                ? CompletableFuture.completedFuture(null) : dispatcher.clearDelayedMessages();
+        clearFuture
+                .thenCompose(__ -> bucketDelayedDeliveryTrackerFactory
+                        .cleanResidualSnapshots(persistentSubscription.getCursor()))
+                .whenComplete((__, ex) -> {
                     if (ex != null) {
                         unsubscribeFuture.completeExceptionally(ex);
                     } else {
                         asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
                     }
                 });
-            }
-            return;
-        }
-
-        dispatcher.clearDelayedMessages().whenComplete((__, ex) -> {
-            if (ex != null) {
-                unsubscribeFuture.completeExceptionally(ex);
-            } else {
-                asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
-            }
-        });
     }
 
     private void asyncDeleteCursorWithCleanCompactionLedger(PersistentSubscription subscription,
@@ -2668,11 +2658,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private CompletableFuture<Void> checkShadowReplication() {
+        final var configuredShadowTopics = CollectionUtils.emptyIfNull(shadowTopics);
         if (!brokerService.pulsar().getConfiguration().isEnableShadowTopics()
-                || CollectionUtils.isEmpty(shadowTopics)) {
+                || (configuredShadowTopics.isEmpty() && shadowReplicators.isEmpty())) {
             return CompletableFuture.completedFuture(null);
         }
-        List<String> configuredShadowTopics = shadowTopics;
         int newMessageTTLInSeconds = topicPolicies.getMessageTTLInSeconds().get();
 
         log.debug()
@@ -5825,7 +5815,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // The component "EntryFilters" is update in the method "updateTopicPolicy(data)".
         //   see more detail: https://github.com/apache/pulsar/pull/19364.
         updateTopicPolicy(policies);
-        shadowTopics = policies.getShadowTopics();
+        if (!policies.isGlobalPolicies()) {
+            shadowTopics = policies.getShadowTopics();
+        }
         checkReplicatedSubscriptionControllerState();
 
         // Apply policies for components(not contains the specified policies which only defined in namespace policies).
