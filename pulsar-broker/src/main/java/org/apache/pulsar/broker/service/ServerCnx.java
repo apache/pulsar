@@ -53,6 +53,7 @@ import jakarta.ws.rs.core.Response;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -844,10 +845,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final long requestId = lookup.getRequestId();
         final boolean authoritative = lookup.isAuthoritative();
 
-        // use the connection-specific listener name by default.
-        final String advertisedListenerName =
-                lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())
-                        ? lookup.getAdvertisedListenerName() : this.listenerName;
+        final String advertisedListenerName;
+        if (lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())) {
+            advertisedListenerName = lookup.getAdvertisedListenerName();
+        } else if (StringUtils.equals(listenerName, conf.getInternalListenerName())
+                && Arrays.stream(StringUtils.split(StringUtils.defaultString(conf.getBindAddresses()), ","))
+                        .noneMatch(entry -> StringUtils.substringBefore(entry, ":").trim().equals(listenerName))) {
+            // Default bindings must be able to look up older brokers that publish only their default URLs.
+            advertisedListenerName = null;
+        } else {
+            advertisedListenerName = listenerName;
+        }
         log.debug()
                 .attr("topic", lookup.getTopic())
                 .attr("requestId", requestId)
