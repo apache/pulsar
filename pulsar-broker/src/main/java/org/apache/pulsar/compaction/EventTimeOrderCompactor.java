@@ -56,7 +56,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
 
   @Override
   protected boolean compactMessage(String topic, Map<String, Pair<MessageId, Long>> latestForKey,
-      RawMessage m, MessageMetadata metadata, MessageId id) {
+      RawMessage m, MessageMetadata metadata, MessageId id, CompactionContext context) {
     boolean deletedMessage = false;
     boolean replaceMessage = false;
     MessageCompactionData mcd = extractMessageCompactionData(m, metadata);
@@ -74,6 +74,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
         } else {
           deletedMessage = true;
           latestForKey.remove(mcd.key());
+          context.tombstones.add(mcd.messageId());
         }
       }
     } else {
@@ -89,7 +90,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
 
   @Override
   protected boolean compactBatchMessage(String topic, Map<String, Pair<MessageId, Long>> latestForKey, RawMessage m,
-      MessageMetadata metadata, MessageId id) {
+      MessageMetadata metadata, MessageId id, CompactionContext context) {
     boolean deletedMessage = false;
     try {
       int numMessagesInBatch = metadata.getNumMessagesInBatch();
@@ -119,6 +120,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
           } else {
             latestForKey.remove(mcd.key());
             deleteCnt++;
+            context.tombstones.add(mcd.messageId());
             mxBean.addCompactionRemovedEvent(topic);
           }
         }
@@ -128,6 +130,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
         deletedMessage = true;
       }
     } catch (IOException ioe) {
+      context.unreadableBatch = true;
       log.info()
               .attr("message", id)
               .exception(ioe)
