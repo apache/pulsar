@@ -3096,6 +3096,21 @@ public class ConsumerImplTest {
     }
 
     @DataProvider
+    public Object[][] sparseRedeliveryProcessorModes() {
+        return new Object[][] {
+                {"standard batch path", null},
+                {"default payload processor", MessagePayloadProcessor.DEFAULT},
+                {"delegating payload processor", new MessagePayloadProcessor() {
+                    @Override
+                    public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                            java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                        MessagePayloadProcessor.DEFAULT.process(payload, context, schema, messageConsumer);
+                    }
+                }}
+        };
+    }
+
+    @DataProvider
     public Object[][] truncatedBatchModes() {
         return new Object[][] {
                 {"standard batch path, batch-index ack enabled", null, true},
@@ -3163,6 +3178,30 @@ public class ConsumerImplTest {
 
         deliverValidMessage(cnx, 12L, 31L, "after-truncated-batch");
         assertReceivesPayload("after-truncated-batch", description);
+    }
+
+    @Test(dataProvider = "sparseRedeliveryProcessorModes", timeOut = 10000)
+    public void testSparseRedeliveryReturnsOnlyChargedPermits(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setPayloadProcessor(payloadProcessor);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        int initialPermits = consumer.getAvailablePermits();
+
+        byte[] payload = concatByteArrays(
+                serializeSingleBatchEntry("m0"),
+                serializeSingleBatchEntry("m1"),
+                serializeSingleBatchEntry("m2"),
+                serializeSingleBatchEntry("m3"),
+                serializeSingleBatchEntry("m4"));
+        // The broker charges one permit because only index 4 is still unacknowledged.
+        deliverBatchFrameAndAssertReleased(consumer.getClientCnx(), 13L, 40L, 5, payload, 1, description, 0x10L);
+
+        assertReceivesPayload("m4", description);
+        assertThat(consumer.getAvailablePermits() - initialPermits)
+                .as("permits returned after receiving the only unacknowledged index (%s)", description)
+                .isEqualTo(1);
     }
 
     @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
