@@ -598,6 +598,109 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
         return spyStore;
     }
 
+    /**
+     * Returns the pre-write cursor node on reads of {@code path} until that path is synced after the next cursor
+     * write commits and loses its reply, or while {@code staleSnapshot} is set.
+     */
+    private FaultInjectionMetadataStore staleCursorStore(String path, AtomicBoolean failNextPut,
+                                                         AtomicReference<GetResult> staleSnapshot,
+                                                         AtomicBoolean synced) {
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (failNextPut.compareAndSet(true, false)) {
+                staleSnapshot.set(metadataStore.get(path, Set.of()).join().orElseThrow());
+                @SuppressWarnings("unchecked")
+                CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();
+                return real.thenCompose(stat -> CompletableFuture.<Stat>failedFuture(
+                        new MetadataStoreException("write response was lost")));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        doAnswer(invocation -> {
+            GetResult stale = staleSnapshot.get();
+            if (stale != null && !synced.get()) {
+                return CompletableFuture.completedFuture(Optional.of(stale));
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).get(eq(path), any());
+        doAnswer(invocation -> {
+            synced.set(true);
+            return invocation.callRealMethod();
+        }).when(spyStore).sync(path);
+        return spyStore;
+    }
+
+    @Test
+    public void testCursorPropertiesReadBackSyncsBeforeReadingOnLostResponse() throws Exception {
+        String ledgerName = "property-read-back-sync-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean synced = new AtomicBoolean();
+        AtomicReference<GetResult> staleSnapshot = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = staleCursorStore(path, failNextPut, staleSnapshot, synced);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = isolatedFactory.open(ledgerName);
+        ManagedCursor isolatedCursor = isolatedLedger.openCursor(cursorName);
+        assertThat(isolatedCursor.putCursorProperty("k", "a")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        failNextPut.set(true);
+        assertThat(isolatedCursor.putCursorProperty("k", "b")).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(synced).as("the read-back must sync the cursor node first").isTrue();
+        assertThat(isolatedCursor.getCursorProperties()).containsEntry("k", "b");
+    }
+
+    @Test
+    public void testCursorLedgerPublicationReadBackSyncsBeforeReadingOnLostResponse() throws Exception {
+        String ledgerName = "publication-read-back-sync-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean synced = new AtomicBoolean();
+        AtomicReference<GetResult> staleSnapshot = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore = staleCursorStore(path, failNextPut, staleSnapshot, synced);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursorImpl isolatedCursor = (ManagedCursorImpl) isolatedLedger.openCursor(cursorName);
+        openCursorLedger(isolatedLedger, isolatedCursor);
+
+        failNextPut.set(true);
+        assertThat(createCursorMetadataLedger(isolatedCursor)).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(synced).as("the read-back must sync the cursor node first").isTrue();
+    }
+
+    @Test
+    public void testMarkDeleteVersionRefreshSyncsBeforeReadingStoredProperties() throws Exception {
+        String ledgerName = "version-refresh-sync-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicReference<GetResult> staleSnapshot = new AtomicReference<>();
+        AtomicBoolean synced = new AtomicBoolean();
+        FaultInjectionMetadataStore spyStore = staleCursorStore(path, new AtomicBoolean(), staleSnapshot, synced);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursorImpl isolatedCursor = (ManagedCursorImpl) isolatedLedger.openCursor(cursorName);
+        Position position = openCursorLedger(isolatedLedger, isolatedCursor);
+        staleSnapshot.set(metadataStore.get(path, Set.of()).join().orElseThrow());
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactory externalFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor externalCursor = externalFactory.open(ledgerName).openCursor(cursorName);
+        assertThat(externalCursor.putCursorProperty("k", "external")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> markDelete = markDeleteWithMetadataStoreFallback(isolatedCursor, position);
+        assertThat(markDelete).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().extracting(FutureUtil::unwrapCompletionException)
+                .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        assertThat(synced).as("the version refresh must sync the cursor node first").isTrue();
+        assertThat(isolatedCursor.getCursorProperties()).containsEntry("k", "external");
+    }
+
     @Test
     public void testMarkDeleteVersionRefreshAdoptsStoredProperties() throws Exception {
         // The mark-delete persist fails with BadVersion after another factory's cursor wrote the

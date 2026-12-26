@@ -49,6 +49,7 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.compression.CompressionCodec;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
@@ -254,7 +255,25 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         String path = PREFIX + ledgerName + "/" + cursorName;
         log.debug().attr("path", path).log("Reading cursor info");
 
-        store.get(path).whenComplete((optRes, error) -> dispatchCursorInfo(ledgerName, callback, error, () -> {
+        store.get(path).whenComplete((optRes, error) ->
+                completeGetCursorInfo(ledgerName, callback, optRes, error));
+    }
+
+    @Override
+    public void asyncGetCursorInfoAfterSync(String ledgerName, String cursorName,
+            MetaStoreCallback<ManagedCursorInfo> callback) {
+        String path = PREFIX + ledgerName + "/" + cursorName;
+        log.debug().attr("path", path).log("Reading cursor info after sync");
+
+        FutureUtil.supplySafely(() -> store.sync(path))
+                .thenCompose(__ -> store.get(path))
+                .whenComplete((optRes, error) ->
+                        completeGetCursorInfo(ledgerName, callback, optRes, error));
+    }
+
+    private void completeGetCursorInfo(String ledgerName, MetaStoreCallback<ManagedCursorInfo> callback,
+            Optional<GetResult> optRes, Throwable error) {
+        dispatchCursorInfo(ledgerName, callback, error, () -> {
             if (optRes.isEmpty()) {
                 callback.operationFailed(new MetadataNotFoundException("Cursor metadata not found"));
             } else {
@@ -267,7 +286,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 }
                 callback.operationComplete(info, optRes.get().getStat());
             }
-        }));
+        });
     }
 
     @Override
