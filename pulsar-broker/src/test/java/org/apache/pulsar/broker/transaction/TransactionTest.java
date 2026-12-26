@@ -2182,4 +2182,85 @@ public class TransactionTest extends TransactionTestBase {
         assertEquals(messages1.size(), 1);
         assertEquals(messages1.get(0).getValue(), body);
     }
+
+    @Test(timeOut = 60000)
+    public void testCumulativeAckOfCompactedMessageOfTrimmedLedger() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/cumulative-ack-after-trim");
+        Boolean deduplication = admin.namespaces().getDeduplicationStatus(NAMESPACE1);
+        try {
+            admin.namespaces().setDeduplicationStatus(NAMESPACE1, false);
+            admin.topics().createNonPartitionedTopic(topic);
+            admin.topics().createSubscription(topic, "hold", MessageId.earliest);
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                    .enableBatching(false).create()) {
+                producer.newMessage().key("key-0").value("value-0").send();
+            }
+            admin.topics().triggerCompaction(topic);
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    admin.topics().compactionStatus(topic).status, LongRunningProcessStatus.Status.SUCCESS));
+            admin.topics().unload(topic);
+            admin.topics().deleteSubscription(topic, "hold");
+            Awaitility.await().untilAsserted(() -> {
+                admin.topics().trimTopic(topic);
+                assertEquals(admin.topics().getInternalStats(topic).ledgers.size(), 1);
+            });
+        } finally {
+            if (deduplication == null) {
+                admin.namespaces().removeDeduplicationStatus(NAMESPACE1);
+            } else {
+                admin.namespaces().setDeduplicationStatus(NAMESPACE1, deduplication);
+            }
+        }
+
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("key-1").value("value-1").send();
+        }
+
+        @Cleanup
+        Consumer<String> nonTransactionalConsumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("non-txn")
+                .readCompacted(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe();
+        @Cleanup
+        Consumer<String> transactionalConsumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("txn")
+                .readCompacted(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe();
+
+        Message<String> trimmed = nonTransactionalConsumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(trimmed.getKey(), "key-0");
+        Message<String> retained = nonTransactionalConsumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(retained.getKey(), "key-1");
+        Message<String> txnTrimmed = transactionalConsumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(txnTrimmed.getKey(), "key-0");
+        Message<String> txnRetained = transactionalConsumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(txnRetained.getKey(), "key-1");
+
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().get("non-txn").getMsgBacklog(), 1L);
+        nonTransactionalConsumer.acknowledgeCumulativeAsync(trimmed.getMessageId()).get(10, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().get("non-txn").getMsgBacklog(), 1L);
+        nonTransactionalConsumer.acknowledgeCumulativeAsync(retained.getMessageId()).get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get("non-txn").getMsgBacklog(), 0L));
+
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().get("txn").getMsgBacklog(), 1L);
+        Transaction trimmedTxn = pulsarClient.newTransaction().build().get();
+        transactionalConsumer.acknowledgeCumulativeAsync(txnTrimmed.getMessageId(), trimmedTxn)
+                .get(10, TimeUnit.SECONDS);
+        trimmedTxn.commit().get(10, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().get("txn").getMsgBacklog(), 1L);
+        Transaction retainedTxn = pulsarClient.newTransaction().build().get();
+        transactionalConsumer.acknowledgeCumulativeAsync(txnRetained.getMessageId(), retainedTxn)
+                .get(10, TimeUnit.SECONDS);
+        retainedTxn.commit().get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get("txn").getMsgBacklog(), 0L));
+    }
 }

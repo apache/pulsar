@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -64,6 +65,7 @@ import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
@@ -658,6 +660,83 @@ public class PersistentSubscriptionTest {
         positionsPair.add(new MutablePair(PositionFactory.create(2, 1), 0));
 
         persistentSubscription.transactionIndividualAcknowledge(txnID2, positionsPair);
+    }
+
+    private void attachConsumer(Consumer consumer, boolean readCompacted) throws Exception {
+        AbstractDispatcherSingleActiveConsumer testDispatcher = mock(AbstractDispatcherSingleActiveConsumer.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).addConsumer(any());
+        doReturn(consumer).when(testDispatcher).getActiveConsumer();
+        doReturn(readCompacted).when(consumer).readCompacted();
+        doReturn(CommandSubscribe.SubType.Exclusive).when(consumer).subType();
+        doReturn(new ConsumerStatsImpl()).when(consumer).getStats();
+        boolean transactionCoordinatorEnabled = pulsarTestContext.getConfig().isTransactionCoordinatorEnabled();
+        try {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+            persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+                @Override
+                protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer c) {
+                    return testDispatcher;
+                }
+            };
+        } finally {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(transactionCoordinatorEnabled);
+        }
+        persistentSubscription.addConsumer(consumer).get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testCompactedCumulativeAckSkipsTrimmedDeletedPosition() throws Exception {
+        Consumer consumer = mock(Consumer.class);
+        attachConsumer(consumer, true);
+        Position trimmed = PositionFactory.create(2, 0);
+        doReturn(true).when(cursorMock).isDurable();
+        doReturn(PositionFactory.create(5, -1)).when(ledgerMock).getFirstPosition();
+        doReturn(true).when(cursorMock).isMessageDeleted(trimmed);
+
+        assertThat(persistentSubscription.acknowledgeMessageAsync(
+                Collections.singletonList(trimmed), AckType.Cumulative, Collections.emptyMap()))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        verify(cursorMock, never()).asyncMarkDelete(any(), any(), any(), any());
+    }
+
+    @Test
+    public void testCompactedCumulativeAckKeepsTrimmedPositionNotDeletedByCursor() throws Exception {
+        Consumer consumer = mock(Consumer.class);
+        attachConsumer(consumer, true);
+        Position trimmed = PositionFactory.create(2, 0);
+        doReturn(true).when(cursorMock).isDurable();
+        doReturn(PositionFactory.create(5, -1)).when(ledgerMock).getFirstPosition();
+        doReturn(false).when(cursorMock).isMessageDeleted(trimmed);
+        doAnswer(invocation -> {
+            AsyncCallbacks.MarkDeleteCallback callback = invocation.getArgument(2);
+            callback.markDeleteComplete(invocation.getArgument(3));
+            return null;
+        }).when(cursorMock).asyncMarkDelete(any(), any(), any(), any());
+
+        assertThat(persistentSubscription.acknowledgeMessageAsync(
+                Collections.singletonList(trimmed), AckType.Cumulative, Collections.emptyMap()))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        verify(cursorMock).asyncMarkDelete(eq(trimmed), any(), any(), any());
+    }
+
+    @Test
+    public void testNonCompactedCumulativeAckKeepsTrimmedDeletedPosition() throws Exception {
+        Consumer consumer = mock(Consumer.class);
+        attachConsumer(consumer, false);
+        Position trimmed = PositionFactory.create(2, 0);
+        doReturn(true).when(cursorMock).isDurable();
+        doReturn(PositionFactory.create(5, -1)).when(ledgerMock).getFirstPosition();
+        doReturn(true).when(cursorMock).isMessageDeleted(trimmed);
+        doAnswer(invocation -> {
+            AsyncCallbacks.MarkDeleteCallback callback = invocation.getArgument(2);
+            callback.markDeleteComplete(invocation.getArgument(3));
+            return null;
+        }).when(cursorMock).asyncMarkDelete(any(), any(), any(), any());
+
+        assertThat(persistentSubscription.acknowledgeMessageAsync(
+                Collections.singletonList(trimmed), AckType.Cumulative, Collections.emptyMap()))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        verify(cursorMock).asyncMarkDelete(eq(trimmed), any(), any(), any());
     }
 
     @Test
