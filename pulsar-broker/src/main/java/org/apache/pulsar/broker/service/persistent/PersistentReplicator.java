@@ -161,7 +161,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         this.cursor = Objects.requireNonNull(cursor);
         this.diagnostics = new ReplicationDiagnostics();
         this.expiryMonitor = new PersistentMessageExpiryMonitor(localTopic,
-                Codec.decode(cursor.getName()), cursor, null);
+                Codec.decode(cursor.getName()), cursor, null, stats::addMsgExpiredCount);
 
         readBatchSize = getMaxReadBatchSize();
         maxReadProcessingStepsPerTurn =
@@ -246,7 +246,12 @@ public abstract class PersistentReplicator extends AbstractReplicator
     }
 
     public long getMessageExpiredCount() {
-        return expiryMonitor.getTotalMessageExpired();
+        return stats.getMsgExpiredCount();
+    }
+
+    protected void recordExpiredMessage() {
+        msgExpired.recordEvent(0 /* no value stat */);
+        stats.incrementMsgExpiredCount();
     }
 
     @Override
