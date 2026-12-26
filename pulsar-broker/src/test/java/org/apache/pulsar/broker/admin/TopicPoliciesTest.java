@@ -1187,6 +1187,37 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testCheckRetentionTimeBasedQuotaWithLargeRetentionTime() throws Exception {
+        // No backlog quota is configured: the default quota has limitTime -1 and must not reject a retention time
+        // whose duration in seconds overflows an int.
+        RetentionPolicies largeRetention = new RetentionPolicies(52_560_000, -1);
+        admin.topicPolicies().setRetention(testTopic, largeRetention);
+        Awaitility.await().untilAsserted(() -> assertEquals(admin.topicPolicies().getRetention(testTopic),
+                largeRetention));
+
+        BacklogQuota backlogQuota = BacklogQuota.builder()
+                .limitTime(Integer.MAX_VALUE)
+                .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction)
+                .build();
+        admin.topicPolicies().setBacklogQuota(testTopic, backlogQuota, BacklogQuota.BacklogQuotaType.message_age);
+
+        // 35,791,394 * 60 = 2,147,483,640 seconds, below the quota limit.
+        RetentionPolicies belowLimit = new RetentionPolicies(35_791_394, -1);
+        try {
+            admin.topicPolicies().setRetention(testTopic, belowLimit);
+            fail("Setting a retention time below the backlog quota limit should fail");
+        } catch (PulsarAdminException e) {
+            assertEquals(e.getStatusCode(), 412);
+        }
+
+        // 35,791,395 * 60 = 2,147,483,700 seconds, above the quota limit and overflows when multiplied as an int.
+        RetentionPolicies aboveLimit = new RetentionPolicies(35_791_395, -1);
+        admin.topicPolicies().setRetention(testTopic, aboveLimit);
+        Awaitility.await().untilAsserted(() -> assertEquals(admin.topicPolicies().getRetention(testTopic),
+                aboveLimit));
+    }
+
+    @Test
     public void testSetRetention() throws Exception {
         RetentionPolicies retention = new RetentionPolicies(60, 1024);
         log.info()
