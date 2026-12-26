@@ -496,9 +496,12 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
 
     @DataProvider(name = "partitionTerminateErrors")
     public Object[][] partitionTerminateErrors() {
+        String failedPartition = "persistent://" + testTenant + "/" + testNamespace
+                + "/topic-terminate-failed-partition-partition-0";
         return new Object[][]{
                 {new PulsarAdminException.NotFoundException(
-                        new RuntimeException("Topic not found"), "Topic not found", 404), 404},
+                        new RuntimeException("Topic not found"),
+                        "Topic " + failedPartition + " not found", 404), 404},
                 {new PulsarAdminException.ConflictException(
                         new RuntimeException("Topic is fenced"), "Topic is fenced", 409), 409},
         };
@@ -536,6 +539,10 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Throwable first = errorCaptor.getAllValues().get(0);
         assertTrue(first instanceof RestException, "Expected a RestException but got: " + first);
         assertEquals(((RestException) first).getResponse().getStatus(), expectedStatus);
+        if (error instanceof PulsarAdminException.NotFoundException) {
+            assertTrue(first.getMessage().contains(testLocalTopicName + "-partition-0"),
+                    "Expected the failed partition name in the error message but got: " + first.getMessage());
+        }
         verify(response, after(1000).times(1)).resume(any(Throwable.class));
         verify(response, never()).resume(any(Object.class));
     }
