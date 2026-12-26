@@ -32,8 +32,9 @@ public class InstanceCache {
     private final ScheduledExecutorService scheduledExecutorService;
 
     private InstanceCache() {
+        // A daemon thread, because closing a ProcessRuntimeFactory leaves this shared executor running
         ThreadFactory namedThreadFactory =
-                new ExecutorProvider.ExtendedThreadFactory("function-timer-thread");
+                new ExecutorProvider.ExtendedThreadFactory("function-timer-thread", true);
         scheduledExecutorService = Executors.newSingleThreadScheduledExecutor(namedThreadFactory);
     }
 
