@@ -38,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -79,6 +80,9 @@ public class ManagedLedgerWriter extends CmdBase{
     // Latencies are recorded in microseconds. A managed-ledger write slower than this means the
     // benchmark is broken rather than slow, so values are clamped instead of widening the range.
     private static final long MAX_LATENCY_MICROS = TimeUnit.HOURS.toMicros(1);
+
+    // The longest wait that is left to a rate limiter, during which a thread does not check the limits of the run.
+    private static final long MAX_RATE_LIMITER_WAIT_MILLIS = 100;
 
     private final Recorder recorder = new Recorder(MAX_LATENCY_MICROS, LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
     private final Recorder cumulativeRecorder =
@@ -234,6 +238,7 @@ public class ManagedLedgerWriter extends CmdBase{
 
         Collections.shuffle(managedLedgers);
         AtomicBoolean isDone = new AtomicBoolean();
+        AtomicLong messagesStarted = new AtomicLong();
 
         Map<Integer, List<ManagedLedger>> managedLedgersPerThread = allocateToThreads(managedLedgers,
                 this.numThreads);
@@ -241,7 +246,6 @@ public class ManagedLedgerWriter extends CmdBase{
         for (int i = 0; i < this.numThreads; i++) {
             List<ManagedLedger> managedLedgersForThisThread = managedLedgersPerThread.get(i);
             int nunManagedLedgersForThisThread = managedLedgersForThisThread.size();
-            long numMessagesForThisThread = this.numMessages / this.numThreads;
             int maxOutstandingForThisThread = this.maxOutstanding;
 
             executor.submit(() -> {
@@ -249,8 +253,8 @@ public class ManagedLedgerWriter extends CmdBase{
                     final double msgRate = this.msgRate / (double) this.numThreads;
                     final RateLimiter rateLimiter = RateLimiter.create(msgRate);
 
-                    // Acquire 1 sec worth of messages to have a slower ramp-up
-                    rateLimiter.acquire((int) msgRate);
+                    // Acquire 1 sec worth of messages, but at least one, to have a slower ramp-up
+                    rateLimiter.acquire(Math.max(1, (int) msgRate));
                     final long startTime = System.nanoTime();
                     final long testEndTime = startTime + (long) (this.testTime * 1e9);
 
@@ -281,37 +285,15 @@ public class ManagedLedgerWriter extends CmdBase{
                     };
 
                     // Send messages on all topics/producers
-                    long totalSent = 0;
                     while (!Thread.currentThread().isInterrupted()) {
                         for (int j = 0; j < nunManagedLedgersForThisThread; j++) {
-                            if (this.testTime > 0) {
-                                if (System.nanoTime() > testEndTime) {
-                                    log.info()
-                                            .attr("duration", this.testTime)
-                                            .log("------------- DONE (reached the maximum"
-                                                    + " duration: [ seconds] of production)"
-                                                    + " --------------");
-                                    isDone.set(true);
-                                    Thread.sleep(5000);
-                                    PerfClientUtils.exit(0);
-                                }
+                            if (!awaitNextMessage(semaphore, rateLimiter, testEndTime, messagesStarted)) {
+                                isDone.set(true);
+                                Thread.sleep(5000);
+                                PerfClientUtils.exit(0);
+                                // The exit procedure can return, for example when a test replaces it.
+                                return;
                             }
-
-                            if (numMessagesForThisThread > 0) {
-                                if (totalSent++ >= numMessagesForThisThread) {
-                                    log.info()
-                                            .attr("number", numMessagesForThisThread)
-                                            .log("------------- DONE (reached the maximum"
-                                                    + " number: [] of production)"
-                                                    + " --------------");
-                                    isDone.set(true);
-                                    Thread.sleep(5000);
-                                    PerfClientUtils.exit(0);
-                                }
-                            }
-
-                            semaphore.acquire();
-                            rateLimiter.acquire();
 
                             final long sendTime = System.nanoTime();
                             managedLedgersForThisThread.get(j).asyncAddEntry(payloadBuffer, addEntryCallback, sendTime);
@@ -382,6 +364,53 @@ public class ManagedLedgerWriter extends CmdBase{
 
     long getTotalMessagesSent() {
         return totalMessagesSent.sum();
+    }
+
+    /**
+     * Waits until a thread may write its next message, and claims that message. Returns false when the run
+     * is over before that.
+     */
+    private boolean awaitNextMessage(Semaphore semaphore, RateLimiter rateLimiter, long testEndTime,
+                                     AtomicLong messagesStarted) throws InterruptedException {
+        if (isRunOver(testEndTime, messagesStarted.get())) {
+            return false;
+        }
+
+        semaphore.acquire();
+
+        // With a low rate per thread the next message can be many seconds away. Leave only the last part of
+        // the wait to the rate limiter, and check the limits of the run in between.
+        while (!rateLimiter.tryAcquire(MAX_RATE_LIMITER_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
+            Thread.sleep(MAX_RATE_LIMITER_WAIT_MILLIS);
+            if (isRunOver(testEndTime, messagesStarted.get())) {
+                return false;
+            }
+        }
+
+        // Claimed right before the write, so that the threads together write exactly -m messages, and only
+        // writes in flight are left when a thread ends the run.
+        return this.numMessages <= 0 || !isRunOver(testEndTime, messagesStarted.getAndIncrement());
+    }
+
+    /** Whether the test duration is over, or the threads have started all messages of the message limit. */
+    private boolean isRunOver(long testEndTime, long messagesStarted) {
+        if (this.testTime > 0 && System.nanoTime() > testEndTime) {
+            log.info()
+                    .attr("duration", this.testTime)
+                    .log("------------- DONE (reached the maximum"
+                            + " duration: [ seconds] of production)"
+                            + " --------------");
+            return true;
+        }
+        if (this.numMessages > 0 && messagesStarted >= this.numMessages) {
+            log.info()
+                    .attr("number", this.numMessages)
+                    .log("------------- DONE (reached the maximum"
+                            + " number: [] of production)"
+                            + " --------------");
+            return true;
+        }
+        return false;
     }
 
     public static <T> Map<Integer, List<T>> allocateToThreads(List<T> managedLedgers, int numThreads) {
