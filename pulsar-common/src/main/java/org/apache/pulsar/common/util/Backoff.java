@@ -28,7 +28,8 @@ import lombok.Getter;
  * Exponential backoff with mandatory stop.
  *
  * <p>Delays start at {@code initialDelay} and double on every call to {@link #next()}, up to
- * {@code maxBackoff}. A symmetric random jitter of {@code ±jitterPercent/2} is applied to every
+ * {@code maxBackoff}. An {@code initialDelay} above {@code maxBackoff} is limited to {@code maxBackoff}, unless
+ * {@code maxBackoff} is shorter than 1 ms. A symmetric random jitter of {@code ±jitterPercent/2} is applied to every
  * returned value (including the first one) to avoid thundering-herd retries.
  *
  * <p>If a {@code mandatoryStop} duration is configured, the backoff tracks wall-clock time from the
@@ -65,6 +66,8 @@ public class Backoff {
     @Getter
     private final double jitterPercent;
     private final Clock clock;
+    // The initial delay limited to the max backoff: the first and the smallest delay
+    private final Duration firstDelay;
 
     private Duration next;
     @Getter
@@ -78,7 +81,10 @@ public class Backoff {
         this.max = max;
         this.mandatoryStop = mandatoryStop;
         this.jitterPercent = jitterPercent;
-        this.next = initial;
+        // Delays have millisecond precision: limiting the initial delay to a max below 1 ms, such as 0, would make the
+        // callers retry without any delay.
+        this.firstDelay = initial.compareTo(max) > 0 && max.toMillis() > 0 ? max : initial;
+        this.next = firstDelay;
         this.clock = clock;
         this.firstBackoffTime = Instant.EPOCH;
         this.firstBackoffTimeSet = false;
@@ -139,7 +145,7 @@ public class Backoff {
             Duration remaining = mandatoryStop.minus(timeElapsedSinceFirstBackoff);
             untilMandatoryStopMillis = remaining.toMillis();
             if (timeElapsedSinceFirstBackoff.plus(current).compareTo(mandatoryStop) > 0) {
-                current = remaining.compareTo(initial) > 0 ? remaining : initial;
+                current = remaining.compareTo(firstDelay) > 0 ? remaining : firstDelay;
                 mandatoryStopMade = true;
             }
         }
@@ -163,9 +169,9 @@ public class Backoff {
      * Useful after a partially successful operation to converge faster.
      */
     public void reduceToHalf() {
-        if (next.compareTo(initial) > 0) {
+        if (next.compareTo(firstDelay) > 0) {
             Duration half = next.dividedBy(2);
-            this.next = half.compareTo(initial) > 0 ? half : initial;
+            this.next = half.compareTo(firstDelay) > 0 ? half : firstDelay;
         }
     }
 
@@ -174,7 +180,7 @@ public class Backoff {
      * initial delay again. Also resets the mandatory-stop tracking.
      */
     public void reset() {
-        this.next = this.initial;
+        this.next = this.firstDelay;
         this.firstBackoffTime = Instant.EPOCH;
         this.firstBackoffTimeSet = false;
         this.mandatoryStopMade = initial.isZero() && max.isZero() && mandatoryStop.isZero();
@@ -193,7 +199,8 @@ public class Backoff {
         private Clock clock = Clock.systemDefaultZone();
 
         /**
-         * Sets the initial (smallest) backoff delay. Defaults to 100 ms.
+         * Sets the initial (smallest) backoff delay. Defaults to 100 ms. It is limited to the max backoff, unless
+         * the max backoff is shorter than 1 ms.
          *
          * @param initialDelay the initial delay
          * @return this builder
