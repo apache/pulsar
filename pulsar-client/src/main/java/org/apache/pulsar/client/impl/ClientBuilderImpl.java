@@ -102,6 +102,7 @@ public class ClientBuilderImpl implements ClientBuilder {
         // PIP-478: reject a stale, removed PIP-337 sslFactoryPlugin key with an actionable message.
         ConfigurationDataUtils.rejectRemovedPip337TlsFactoryKeys(config);
         ClientConfigurationData updated = ConfigurationDataUtils.updateData(config, conf.clone());
+        checkOperationTimeout(updated.getOperationTimeoutMs());
         checkConnectionTimeout(updated.getConnectionTimeoutMs(), TimeUnit.MILLISECONDS);
         updated.setInitialBackoffIntervalNanos(
                 normalizeStartingBackoffInterval(updated.getInitialBackoffIntervalNanos()));
@@ -231,10 +232,14 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder operationTimeout(int operationTimeout, TimeUnit unit) {
-        checkArgument(operationTimeout > 0, "operationTimeout needs to be > 0");
+        checkOperationTimeout(operationTimeout);
         // No connection can be set up with a timeout of 0, so don't truncate a value below one millisecond to it
         conf.setOperationTimeoutMs(Math.max(1L, unit.toMillis(operationTimeout)));
         return this;
+    }
+
+    private static void checkOperationTimeout(long operationTimeout) {
+        checkArgument(operationTimeout > 0, "operationTimeout needs to be > 0");
     }
 
     @Override
