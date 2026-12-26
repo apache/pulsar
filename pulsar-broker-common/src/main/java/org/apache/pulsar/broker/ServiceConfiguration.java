@@ -2307,7 +2307,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
         category = CATEGORY_AUTHENTICATION,
-        doc = "Interval of time for checking for expired authentication credentials"
+        doc = "Interval of time for checking for expired authentication credentials. Disable by setting to 0."
     )
     private int authenticationRefreshCheckSeconds = 60;
 

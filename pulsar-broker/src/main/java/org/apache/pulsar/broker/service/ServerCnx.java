@@ -2153,9 +2153,14 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             // Authentication is disabled or there's no local state to refresh
             return;
         }
+        int authenticationRefreshCheckSeconds = service.getPulsar().getConfig().getAuthenticationRefreshCheckSeconds();
+        if (authenticationRefreshCheckSeconds <= 0) {
+            // Authentication refresh is disabled
+            return;
+        }
         authRefreshTask = ctx.executor().scheduleAtFixedRate(this::refreshAuthenticationCredentials,
-                service.getPulsar().getConfig().getAuthenticationRefreshCheckSeconds(),
-                service.getPulsar().getConfig().getAuthenticationRefreshCheckSeconds(),
+                authenticationRefreshCheckSeconds,
+                authenticationRefreshCheckSeconds,
                 TimeUnit.SECONDS);
     }
 

@@ -464,6 +464,12 @@ public class ServiceConfigurationTest {
                 .hasMessageContaining("scalableTopicDrainPollIntervalSeconds");
     }
 
+    @Test
+    public void testAuthenticationRefreshCheckSecondsDisabled() throws IOException {
+        ServiceConfiguration conf = loadConfString("authenticationRefreshCheckSeconds=0\n");
+        assertEquals(conf.getAuthenticationRefreshCheckSeconds(), 0);
+    }
+
     private static ServiceConfiguration loadConfString(String confString) throws IOException {
         return PulsarConfigurationLoader.create(new ByteArrayInputStream(confString.getBytes(StandardCharsets.UTF_8)),
                 ServiceConfiguration.class);
