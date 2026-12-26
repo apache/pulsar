@@ -266,6 +266,7 @@ public class PartitionedMetadataRequestMetricsTest {
                 {new MetadataStoreException("Metadata read failed"), ServerError.MetadataError},
                 {new PulsarClientException.AuthorizationException("Denied"), ServerError.AuthorizationError},
                 {new IllegalArgumentException("Too many partitions"), ServerError.NotAllowedError},
+                {new BrokerServiceException.NotAllowedException("Too many topics"), ServerError.NotAllowedError},
                 {new IllegalStateException("Lookup failed"), ServerError.ServiceNotReady}
         };
     }

@@ -1872,9 +1872,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     ServerError error = ServerError.ServiceNotReady;
                     if (actEx instanceof MetadataStoreException) {
                         error = ServerError.MetadataError;
-                    } else if (actEx instanceof IllegalArgumentException) {
-                        // The settings forbid the topic that auto-creation would create, as with a default number of
-                        // partitions over maxNumPartitionsPerPartitionedTopic: a retry would get the same answer
+                    } else if (actEx instanceof IllegalArgumentException
+                            || actEx instanceof BrokerServiceException.NotAllowedException) {
+                        // Fail invalid or disallowed auto-creation requests without triggering
+                        // client retries or closing the shared connection.
                         error = ServerError.NotAllowedError;
                     } else if (actEx instanceof RestException restException) {
                         int responseCode = restException.getResponse().getStatus();
