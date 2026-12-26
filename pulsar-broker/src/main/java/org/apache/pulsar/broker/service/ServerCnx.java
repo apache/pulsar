@@ -5332,11 +5332,21 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 .log("Removed producer");
         CompletableFuture<Producer> future = producers.get(producerId);
         if (future != null) {
-            future.whenCompleteAsync((producer2, exception) -> {
+            if (future.isDone() && ctx.executor().inEventLoop()) {
+                // Remove synchronously on the connection thread so a caller that waits for the close, such as a
+                // topic that unfences after disconnecting its producers, cannot accept late messages from it.
+                future.whenComplete((producer2, exception) -> {
+                    if (exception != null || producer2 == producer) {
+                        producers.remove(producerId, future);
+                    }
+                });
+            } else {
+                future.whenCompleteAsync((producer2, exception) -> {
                     if (exception != null || producer2 == producer) {
                         producers.remove(producerId, future);
                     }
                 }, ctx.executor());
+            }
         }
     }
 
