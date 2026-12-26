@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import org.apache.pulsar.client.admin.OffloadProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.admin.ScalableTopics;
@@ -310,6 +311,70 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
             TopicName tn = validateTopic(topic);
             return asyncGetRequest(topicPath(tn).path("stats"), ScalableTopicStats.class);
         });
+    }
+
+    @Override
+    public void triggerOffload(String topic) throws PulsarAdminException {
+        sync(() -> triggerOffloadAsync(topic));
+    }
+
+    @Override
+    public CompletableFuture<Void> triggerOffloadAsync(String topic) {
+        try {
+            WebTarget path = topicPath(validateTopic(topic))
+                    .path("offload");
+            return asyncPutRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @Override
+    public void triggerSegmentOffload(String topic, long segmentId) throws PulsarAdminException {
+        sync(() -> triggerSegmentOffloadAsync(topic, segmentId));
+    }
+
+    @Override
+    public CompletableFuture<Void> triggerSegmentOffloadAsync(String topic, long segmentId) {
+        try {
+            WebTarget path = topicPath(validateTopic(topic)).path("segments").path(Long.toString(segmentId))
+                    .path("offload");
+            return asyncPutRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @Override
+    public Map<Long, OffloadProcessStatus> offloadStatus(String topic) throws PulsarAdminException {
+        return sync(() -> offloadStatusAsync(topic));
+    }
+
+    @Override
+    public CompletableFuture<Map<Long, OffloadProcessStatus>> offloadStatusAsync(String topic) {
+        try {
+            WebTarget path = topicPath(validateTopic(topic))
+                    .path("offload");
+            return asyncGetRequest(path, new GenericType<Map<Long, OffloadProcessStatus>>() {});
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @Override
+    public OffloadProcessStatus segmentOffloadStatus(String topic, long segmentId) throws PulsarAdminException {
+        return sync(() -> segmentOffloadStatusAsync(topic, segmentId));
+    }
+
+    @Override
+    public CompletableFuture<OffloadProcessStatus> segmentOffloadStatusAsync(String topic, long segmentId) {
+        try {
+            WebTarget path = topicPath(validateTopic(topic)).path("segments").path(Long.toString(segmentId))
+                    .path("offload");
+            return asyncGetRequest(path, OffloadProcessStatus.class);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     @Override

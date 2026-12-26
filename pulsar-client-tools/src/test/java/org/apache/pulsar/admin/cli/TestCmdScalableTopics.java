@@ -169,4 +169,17 @@ public class TestCmdScalableTopics {
         assertTrue(cmdScalableTopics.run(new String[] {"revoke-permission", topic, "--role", "app"}));
         verify(scalableTopics).revokePermissions(eq(topic), eq("app"));
     }
+
+    @Test
+    public void testOffload() throws Exception {
+        String topic = "topic://public/default/test";
+        assertTrue(cmdScalableTopics.run(new String[]{"offload", topic}));
+        verify(scalableTopics).triggerOffload(topic);
+        assertTrue(cmdScalableTopics.run(new String[]{"offload", topic, "--segment-id", "7"}));
+        verify(scalableTopics).triggerSegmentOffload(topic, 7);
+        assertTrue(cmdScalableTopics.run(new String[]{"offload-status", topic}));
+        verify(scalableTopics).offloadStatus(topic);
+        assertTrue(cmdScalableTopics.run(new String[]{"offload-status", "-s", "7", topic}));
+        verify(scalableTopics).segmentOffloadStatus(topic, 7);
+    }
 }
