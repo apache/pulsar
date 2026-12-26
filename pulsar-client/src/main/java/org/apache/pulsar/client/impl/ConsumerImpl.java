@@ -2586,10 +2586,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private boolean batchReceiveNeedsPermits(int available) {
-        // A capped queue may not fit a full batch while we hold back permits below the usual threshold.
-        return available > 0 && conf.isAutoScaledReceiverQueueSizeEnabled()
-                && batchReceivePolicy.getMaxNumMessages() > maxReceiverQueueSize - available
-                && !drainingBatch && hasPendingBatchReceive();
+        if (available <= 0 || drainingBatch || !hasPendingBatchReceive()) {
+            return false;
+        }
+        // The broker and queued messages can supply at most currentReceiverQueueSize - available
+        // messages while these permits are held back locally.
+        int maxNumMessages = batchReceivePolicy.getMaxNumMessages();
+        if (maxNumMessages > 0 && maxNumMessages > getCurrentReceiverQueueSize() - available) {
+            return true;
+        }
+        // Without a message count limit, any held permit may be needed to reach the byte limit.
+        int maxNumBytes = batchReceivePolicy.getMaxNumBytes();
+        return maxNumMessages <= 0 && maxNumBytes > 0 && maxNumBytes > getIncomingMessageSize();
     }
 
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
