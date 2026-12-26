@@ -34,6 +34,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -291,31 +292,27 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         AtomicInteger mockRaceConditionCounter = new AtomicInteger();
         NamespaceService namespaceService = pulsar.getNamespaceService();
         doAnswer(invocation -> {
-            TopicName paramTp = (TopicName) invocation.getArguments()[0];
-            // The first check is the one before the topic policy wait, the second is the first check of the load.
-            if (!paramTp.toString().equalsIgnoreCase(tpName) || mockRaceConditionCounter.incrementAndGet() != 2) {
-                return invocation.callRealMethod();
-            }
-            return CompletableFuture.runAsync(() -> {
-                try {
-                    if (injectTimeout) {
-                        // Longer than the topic load timeout.
-                        Thread.sleep(10 * 1000);
+            Supplier<CompletableFuture<Boolean>> checker =
+                    (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
+            return (Supplier<CompletableFuture<Boolean>>) () -> {
+                if (mockRaceConditionCounter.incrementAndGet() > 1) {
+                    return checker.get();
+                }
+                return CompletableFuture.runAsync(() -> {
+                    try {
+                        if (injectTimeout) {
+                            // Longer than the topic load timeout.
+                            Thread.sleep(10 * 1000);
+                        }
+                        log.info("Race condition occurs {} times", mockRaceConditionCounter.get());
+                        pulsar.getDefaultManagedLedgerFactory()
+                                .delete(TopicName.get(tpName).getPersistenceNamingEncoding());
+                    } catch (Exception e) {
+                        throw FutureUtil.wrapToCompletionException(e);
                     }
-                    log.info("Race condition occurs {} times", mockRaceConditionCounter.get());
-                    pulsar.getDefaultManagedLedgerFactory()
-                            .delete(TopicName.get(tpName).getPersistenceNamingEncoding());
-                } catch (Exception e) {
-                    throw FutureUtil.wrapToCompletionException(e);
-                }
-            }).thenCompose(__ -> {
-                try {
-                    return (CompletableFuture<Boolean>) invocation.callRealMethod();
-                } catch (Throwable e) {
-                    throw FutureUtil.wrapToCompletionException(e);
-                }
-            });
-        }).when(namespaceService).checkBundleOwnership(any(TopicName.class), any());
+                }).thenCompose(__ -> checker.get());
+            };
+        }).when(namespaceService).newTopicOwnershipChecker(TopicName.get(tpName));
         // After the stubbing, because the ownership change starts loads in the background, which use the same spy.
         admin.lookups().lookupTopic(tpName);
 
@@ -325,7 +322,7 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         } catch (Exception ex) {
             log.warn("Expected error", ex);
         }
-        assertTrue(mockRaceConditionCounter.get() > 1, "the load did not check the ownership of the topic");
+        assertTrue(mockRaceConditionCounter.get() > 0, "the load did not check the ownership of the topic");
         Awaitility.await().untilAsserted(() -> assertFalse(pulsar.getBrokerService().getTopics().containsKey(tpName)));
 
         // Verify: the consumer create successfully after allowing to create topic automatically.
