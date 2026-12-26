@@ -24,6 +24,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertFalse;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -867,5 +868,26 @@ public class TestCmdSinks {
         localSinkRunner.deprecatedBrokerServiceUrl = "pulsar://localhost:6650";
         List<String> localRunArgs = localSinkRunner.getLocalRunArgs();
         assertFalse(String.join(",", localRunArgs).contains("--deprecated"));
+    }
+
+    @Test
+    public void testRestartSinkWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSinks.run(new String[] {"restart", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(sink);
+    }
+
+    @Test
+    public void testStopSinkWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSinks.run(new String[] {"stop", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(sink);
+    }
+
+    @Test
+    public void testStartSinkWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSinks.run(new String[] {"start", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(sink);
     }
 }

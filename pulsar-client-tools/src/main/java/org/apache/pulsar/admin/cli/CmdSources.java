@@ -682,7 +682,7 @@ public class CmdSources extends CmdBase {
                 try {
                     getAdmin().sources().restartSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().restartSource(tenant, namespace, sourceName);
@@ -704,7 +704,7 @@ public class CmdSources extends CmdBase {
                 try {
                     getAdmin().sources().stopSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().stopSource(tenant, namespace, sourceName);
@@ -726,7 +726,7 @@ public class CmdSources extends CmdBase {
                 try {
                     getAdmin().sources().startSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().startSource(tenant, namespace, sourceName);
