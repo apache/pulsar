@@ -34,8 +34,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
@@ -44,6 +47,7 @@ import org.apache.pulsar.common.api.proto.Subscription;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
+import org.apache.pulsar.transaction.coordinator.TransactionLogReplayCallback;
 import org.apache.pulsar.transaction.coordinator.TransactionRecoverTracker;
 import org.apache.pulsar.transaction.coordinator.TransactionTimeoutTracker;
 import org.apache.pulsar.transaction.coordinator.proto.TransactionMetadataEntry;
@@ -86,6 +90,60 @@ public class MLTransactionLogImplTest extends MockedBookKeeperTestCase {
             assertThat(transactionLog.getManagedLedger().getConfig().isPulsarMessageEntries()).isFalse();
         } finally {
             transactionLog.closeAsync().get(3, TimeUnit.SECONDS);
+            transactionTimer.stop();
+        }
+    }
+
+    @Test
+    public void testInterruptedReplayStopsRetryingRead() throws Exception {
+        HashedWheelTimer transactionTimer = new HashedWheelTimer(new DefaultThreadFactory("transaction-timer"),
+                1, TimeUnit.MILLISECONDS);
+        MLTransactionLogImpl writer = new MLTransactionLogImpl(TransactionCoordinatorID.get(0), factory,
+                new ManagedLedgerConfig(), new TxnLogBufferedWriterConfig(), transactionTimer,
+                DISABLED_BUFFERED_WRITER_METRICS);
+        writer.initialize().get(10, TimeUnit.SECONDS);
+        writer.append(new TransactionMetadataEntry().setTxnidLeastBits(1)
+                .setMetadataOp(TransactionMetadataEntry.TransactionMetadataOp.NEW)).get(10, TimeUnit.SECONDS);
+        writer.closeAsync().get(10, TimeUnit.SECONDS);
+
+        MLTransactionLogImpl transactionLog = new MLTransactionLogImpl(TransactionCoordinatorID.get(0), factory,
+                new ManagedLedgerConfig(), new TxnLogBufferedWriterConfig(), transactionTimer,
+                DISABLED_BUFFERED_WRITER_METRICS);
+        transactionLog.initialize().get(10, TimeUnit.SECONDS);
+        AtomicInteger failedReads = new AtomicInteger();
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            failedReads.incrementAndGet();
+            entries.close();
+            return CompletableFuture.failedFuture(
+                    BKException.create(BKException.Code.BookieHandleNotAvailableException));
+        });
+        CompletableFuture<Throwable> replayFailure = new CompletableFuture<>();
+        Thread replayThread = new Thread(() -> transactionLog.replayAsync(new TransactionLogReplayCallback() {
+            @Override
+            public void replayComplete() {
+                replayFailure.complete(null);
+            }
+
+            @Override
+            public void replayFailed(Throwable exception) {
+                replayFailure.complete(exception);
+            }
+
+            @Override
+            public void handleMetadataEntry(Position position, TransactionMetadataEntry entry) {
+            }
+        }), "transaction-log-replay");
+        try {
+            replayThread.start();
+            Awaitility.await().until(() -> failedReads.get() > 0);
+            // An interrupt during the short sleep between two polls of the entry queue is ignored, so repeat it.
+            Awaitility.await().until(() -> {
+                replayThread.interrupt();
+                return !replayThread.isAlive();
+            });
+            assertThat(replayFailure.get(10, TimeUnit.SECONDS)).isInstanceOf(ManagedLedgerException.class);
+        } finally {
+            transactionLog.closeAsync().get(10, TimeUnit.SECONDS);
             transactionTimer.stop();
         }
     }

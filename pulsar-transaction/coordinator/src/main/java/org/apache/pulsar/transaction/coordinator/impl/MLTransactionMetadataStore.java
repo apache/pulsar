@@ -144,6 +144,22 @@ public class MLTransactionMetadataStore
                 }
 
                 @Override
+                public void replayFailed(Throwable exception) {
+                    // Close the log before reporting the failure: the next attempt would otherwise get the cached
+                    // cursor, which has already moved past the entries read by this one, and lose their transactions.
+                    // This runs on internalPinnedExecutor, so the close can't wait for the executor to terminate.
+                    // Closing here also leaves nothing to do for the closeAsync() that the provider then calls on
+                    // this thread, and which would wait.
+                    closeAsync(false).whenComplete((v, closeException) -> {
+                        if (closeException != null) {
+                            log.warn().attr("tcId", tcID).exception(closeException)
+                                    .log("Failed to close the transaction metadata store after a failed recovery");
+                        }
+                        completableFuture.completeExceptionally(exception);
+                    });
+                }
+
+                @Override
                 public void handleMetadataEntry(Position position, TransactionMetadataEntry transactionMetadataEntry) {
 
                     try {
@@ -508,6 +524,10 @@ public class MLTransactionMetadataStore
 
     @Override
     public CompletableFuture<Void> closeAsync() {
+        return closeAsync(true);
+    }
+
+    private CompletableFuture<Void> closeAsync(boolean awaitExecutorTermination) {
         if (changeToClosingState()) {
             // Disable new tasks from being submitted
             internalPinnedExecutor.shutdown();
@@ -520,8 +540,10 @@ public class MLTransactionMetadataStore
                             new IllegalStateException(
                                     "Managed ledger transaction metadata store state to close error!"));
                 }
-                // Shutdown the ExecutorService
-                MoreExecutors.shutdownAndAwaitTermination(internalPinnedExecutor, Duration.ofSeconds(5L));
+                if (awaitExecutorTermination) {
+                    // Shutdown the ExecutorService
+                    MoreExecutors.shutdownAndAwaitTermination(internalPinnedExecutor, Duration.ofSeconds(5L));
+                }
                 return CompletableFuture.completedFuture(null);
             });
         } else {
