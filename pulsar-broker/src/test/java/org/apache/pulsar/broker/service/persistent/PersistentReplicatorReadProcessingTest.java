@@ -776,11 +776,15 @@ public class PersistentReplicatorReadProcessingTest {
             assertThat(fixture.queuedWork).hasSize(1);
         }
         fixture.runQueuedWork();
-        assertThat(requests).hasSize(2);
         if (failedSend) {
             verify(fixture.cursor).rewind();
             assertThat(replicator.waitForCursorRewindingRefCnf).isZero();
+            assertThat(requests).hasSize(1);
+            ScheduledWork retry = fixture.takeScheduledWork();
+            assertThat(retry.unit.toMillis(retry.delay)).isPositive();
+            retry.command.run();
         }
+        assertThat(requests).hasSize(2);
     }
 
     @Test
@@ -900,9 +904,75 @@ public class PersistentReplicatorReadProcessingTest {
         verify(fixture.cursor, never()).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
 
         fixture.runQueuedWork();
+        verify(fixture.cursor).rewind();
+        verify(fixture.cursor, never()).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+        ScheduledWork retry = fixture.takeScheduledWork();
+        assertThat(retry.unit.toMillis(retry.delay)).isPositive();
+        retry.command.run();
         InOrder cursorCalls = inOrder(fixture.cursor);
         cursorCalls.verify(fixture.cursor).rewind();
         cursorCalls.verify(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+    }
+
+    @DataProvider
+    public Object[][] closedOrTerminatedProducerFailures() {
+        return new Object[][] {
+                {new PulsarClientException.AlreadyClosedException("producer closed")},
+                {new PulsarClientException.TopicTerminatedException("topic terminated")}
+        };
+    }
+
+    @Test(dataProvider = "closedOrTerminatedProducerFailures")
+    public void testClosedOrTerminatedProducerRestartsWithBackoff(PulsarClientException failure) throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        ProducerImpl<?> producer = mock(ProducerImpl.class);
+        when(producer.isWritable()).thenReturn(true);
+        when(producer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        replicator.setProducerForTest(producer);
+        Entry entry = entry(0);
+        InFlightTask task = new InFlightTask(PositionFactory.create(1, 1), 1, replicator.getReplicatorId());
+        task.setEntries(List.of(entry));
+        task.setSubmissionComplete(true);
+        replicator.inFlightTasks.add(task);
+
+        PersistentReplicator.ProducerSendCallback callback =
+                PersistentReplicator.ProducerSendCallback.create(replicator, entry, null, task);
+        callback.sendComplete(failure, null);
+        fixture.runQueuedWork();
+
+        verify(producer).closeAsync();
+        assertThat(replicator.getState()).isEqualTo(State.Disconnected);
+        assertThat(replicator.getProducer()).isNull();
+        assertThat(fixture.scheduledWork).isNotEmpty();
+        ScheduledWork restart = fixture.scheduledWork.peek();
+        assertThat(restart.unit.toMillis(restart.delay)).isPositive();
+        verify(fixture.cursor, never()).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+    }
+
+    @Test
+    public void testStaleClosedProducerCallbackDoesNotRestartCurrentProducer() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        ProducerImpl<?> oldProducer = mock(ProducerImpl.class);
+        ProducerImpl<?> currentProducer = mock(ProducerImpl.class);
+        when(currentProducer.isWritable()).thenReturn(true);
+        replicator.setProducerForTest(currentProducer);
+        Entry entry = entry(0);
+        InFlightTask task = new InFlightTask(PositionFactory.create(1, 1), 1, replicator.getReplicatorId());
+        task.setEntries(List.of(entry));
+        task.setSubmissionComplete(true);
+        replicator.inFlightTasks.add(task);
+
+        PersistentReplicator.ProducerSendCallback callback = PersistentReplicator.ProducerSendCallback.create(
+                replicator, oldProducer, entry, null, task);
+        callback.sendComplete(new PulsarClientException.AlreadyClosedException("old producer closed"), null);
+        fixture.runQueuedWork();
+
+        assertThat(replicator.getState()).isEqualTo(State.Started);
+        assertThat(replicator.getProducer()).isSameAs(currentProducer);
+        verify(oldProducer, never()).closeAsync();
+        verify(currentProducer, never()).closeAsync();
     }
 
     @Test
