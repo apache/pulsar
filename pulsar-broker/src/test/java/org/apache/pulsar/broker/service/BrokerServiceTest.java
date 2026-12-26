@@ -70,6 +70,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -106,6 +107,7 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
 import org.apache.pulsar.broker.service.PulsarMetadataEventSynchronizer.State;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentReplicator;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
@@ -457,6 +459,145 @@ public class BrokerServiceTest extends BrokerTestBase {
             admin.topics().delete(otherTopicName.toString(), true);
         } finally {
             brokerService.topicLoadRequestSemaphore.set(topicLoadSemaphore);
+        }
+    }
+
+    @Test
+    public void testMigratedTopicLoadDrainsPendingTopicLoads() throws Exception {
+        BrokerService brokerService = spy(pulsar.getBrokerService());
+        Semaphore topicLoadSemaphore = brokerService.topicLoadRequestSemaphore.get();
+        TopicName migratedTopicName = TopicName.get("persistent://prop/ns-abc/migrated-load-" + UUID.randomUUID());
+        TopicName pendingTopicName = TopicName.get("persistent://prop/ns-abc/pending-load-" + UUID.randomUUID());
+        TopicName cleanupTopicName = TopicName.get("persistent://prop/ns-abc/cleanup-load-" + UUID.randomUUID());
+        TopicLoadingContext migratedContext = new TopicLoadingContext(migratedTopicName, true,
+                new CompletableFuture<>(), mock(PulsarStats.class));
+        migratedContext.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        TopicLoadingContext pendingContext = new TopicLoadingContext(pendingTopicName, true,
+                new CompletableFuture<>(), mock(PulsarStats.class));
+        pendingContext.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        TopicLoadingContext cleanupContext = new TopicLoadingContext(cleanupTopicName, true,
+                new CompletableFuture<>(), mock(PulsarStats.class));
+        cleanupContext.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        CompletableFuture<Optional<Topic>> migratedFuture = migratedContext.getTopicFuture();
+        CompletableFuture<Optional<Topic>> pendingFuture = pendingContext.getTopicFuture();
+        doAnswer(invocation -> {
+            TopicLoadingContext context = invocation.getArgument(0);
+            if (context != migratedContext) {
+                context.getTopicFuture().complete(Optional.empty());
+            }
+            return null;
+        }).when(brokerService).createPersistentTopic0(any());
+        try {
+            brokerService.topicLoadRequestSemaphore.set(new Semaphore(1));
+            brokerService.loadOrCreatePersistentTopic(migratedContext);
+            brokerService.loadOrCreatePersistentTopic(pendingContext);
+            Awaitility.await().untilAsserted(() -> assertEquals(brokerService.getPendingTopicLoadCount(), 1));
+
+            // The permit holder fails as a migrated topic and releases the only permit.
+            migratedFuture.completeExceptionally(
+                    new CompletionException(new TopicMigratedException("topic already migrated")));
+
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(pendingFuture::isDone);
+            assertThat(pendingFuture.get(10, TimeUnit.SECONDS)).isEmpty();
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(brokerService.getPendingTopicLoadCount(), 0);
+                assertEquals(brokerService.topicLoadRequestSemaphore.get().availablePermits(), 1);
+            });
+            assertThatThrownBy(migratedFuture::join).hasRootCauseInstanceOf(TopicMigratedException.class);
+        } finally {
+            if (!migratedFuture.isDone()) {
+                migratedFuture.completeExceptionally(new TopicMigratedException("cleanup"));
+            }
+            if (!pendingFuture.isDone()) {
+                pendingFuture.completeExceptionally(new RuntimeException("cleanup"));
+            }
+            try {
+                brokerService.topicLoadRequestSemaphore.set(topicLoadSemaphore);
+                brokerService.loadOrCreatePersistentTopic(cleanupContext).get(10, TimeUnit.SECONDS);
+            } finally {
+                brokerService.topicLoadRequestSemaphore.set(topicLoadSemaphore);
+            }
+        }
+    }
+
+    @Test
+    public void testPendingTopicLoadStartsWhenPermitIsReleasedWhileQueueing() throws Exception {
+        BrokerService brokerService = spy(pulsar.getBrokerService());
+        Semaphore topicLoadSemaphore = brokerService.topicLoadRequestSemaphore.get();
+        CountDownLatch failedTryAcquire = new CountDownLatch(1);
+        CountDownLatch continueQueueing = new CountDownLatch(1);
+        Semaphore blockingSemaphore = new Semaphore(1) {
+            @Override
+            public boolean tryAcquire() {
+                boolean acquired = super.tryAcquire();
+                if (!acquired) {
+                    failedTryAcquire.countDown();
+                    try {
+                        continueQueueing.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return acquired;
+            }
+        };
+        TopicName inFlightTopicName = TopicName.get("persistent://prop/ns-abc/in-flight-load-" + UUID.randomUUID());
+        TopicName queuedTopicName =
+                TopicName.get("persistent://prop/ns-abc/queued-after-release-" + UUID.randomUUID());
+        TopicName cleanupTopicName = TopicName.get("persistent://prop/ns-abc/cleanup-load-" + UUID.randomUUID());
+        TopicLoadingContext inFlightContext = new TopicLoadingContext(inFlightTopicName, true,
+                new CompletableFuture<>(), mock(PulsarStats.class));
+        inFlightContext.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        TopicLoadingContext queuedContext = new TopicLoadingContext(queuedTopicName, true,
+                new CompletableFuture<>(), mock(PulsarStats.class));
+        queuedContext.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        TopicLoadingContext cleanupContext = new TopicLoadingContext(cleanupTopicName, true,
+                new CompletableFuture<>(), mock(PulsarStats.class));
+        cleanupContext.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
+        CompletableFuture<Optional<Topic>> inFlightFuture = inFlightContext.getTopicFuture();
+        CompletableFuture<Optional<Topic>> queuedFuture = queuedContext.getTopicFuture();
+        doAnswer(invocation -> {
+            TopicLoadingContext context = invocation.getArgument(0);
+            if (context != inFlightContext) {
+                context.getTopicFuture().complete(Optional.empty());
+            }
+            return null;
+        }).when(brokerService).createPersistentTopic0(any());
+        try {
+            brokerService.topicLoadRequestSemaphore.set(blockingSemaphore);
+            // This load holds the only permit until its future completes.
+            brokerService.loadOrCreatePersistentTopic(inFlightContext);
+            Awaitility.await().untilAsserted(() -> assertEquals(blockingSemaphore.availablePermits(), 0));
+            CompletableFuture<Void> racingLoad = CompletableFuture.runAsync(
+                    () -> brokerService.loadOrCreatePersistentTopic(queuedContext));
+            assertTrue(failedTryAcquire.await(10, TimeUnit.SECONDS));
+
+            // Complete the permit holder before the racing load adds itself to the queue.
+            inFlightFuture.complete(Optional.empty());
+            Awaitility.await().untilAsserted(() -> assertEquals(blockingSemaphore.availablePermits(), 1));
+            continueQueueing.countDown();
+            racingLoad.get(10, TimeUnit.SECONDS);
+
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(queuedFuture::isDone);
+            assertThat(queuedFuture.get(10, TimeUnit.SECONDS)).isEmpty();
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(brokerService.getPendingTopicLoadCount(), 0);
+                assertEquals(blockingSemaphore.availablePermits(), 1);
+            });
+        } finally {
+            continueQueueing.countDown();
+            if (!inFlightFuture.isDone()) {
+                inFlightFuture.complete(Optional.empty());
+            }
+            if (!queuedFuture.isDone()) {
+                queuedFuture.completeExceptionally(new RuntimeException("cleanup"));
+            }
+            try {
+                brokerService.topicLoadRequestSemaphore.set(topicLoadSemaphore);
+                brokerService.loadOrCreatePersistentTopic(cleanupContext).get(10, TimeUnit.SECONDS);
+            } finally {
+                brokerService.topicLoadRequestSemaphore.set(topicLoadSemaphore);
+            }
         }
     }
 
