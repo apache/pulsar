@@ -3096,10 +3096,10 @@ public class BrokerService implements Closeable {
                     serviceConfig.getManagedLedgerMaxUnackedRangesToPersistInMetadataStore());
             managedLedgerConfig.setMaxEntriesPerLedger(serviceConfig.getManagedLedgerMaxEntriesPerLedger());
             managedLedgerConfig
-                    .setMinimumRolloverTime(serviceConfig.getManagedLedgerMinLedgerRolloverTimeMinutes(),
+                    .setMaximumRolloverTime(serviceConfig.getManagedLedgerMaxLedgerRolloverTimeMinutes(),
                             TimeUnit.MINUTES);
             managedLedgerConfig
-                    .setMaximumRolloverTime(serviceConfig.getManagedLedgerMaxLedgerRolloverTimeMinutes(),
+                    .setMinimumRolloverTime(serviceConfig.getManagedLedgerMinLedgerRolloverTimeMinutes(),
                             TimeUnit.MINUTES);
             managedLedgerConfig.setMaxSizePerLedgerMb(serviceConfig.getManagedLedgerMaxSizePerLedgerMbytes());
 
@@ -3532,13 +3532,19 @@ public class BrokerService implements Closeable {
 
     @VisibleForTesting
     CompletableFuture<Void> checkBacklogQuota(PersistentTopic topic) {
-        return FutureUtil.supplySafely(topic::updateOldPositionInfo).thenCompose(__ -> {
+        return FutureUtil.supplySafely(() -> {
+            // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
-                getBacklogQuotaManager().handleExceededBacklogQuota(topic,
+                var quotaManager = getBacklogQuotaManager();
+                quotaManager.handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return CompletableFuture.completedFuture(null);
+                if (!quotaManager.shouldCheckAgeAfterSizeEviction(topic)) {
+                    return topic.updateOldPositionInfo();
+                }
             }
-            return topic.checkTimeBacklogExceeded(false).thenAccept(isExceeded -> {
+            var timeQuotaExceeded = topic.updateOldPositionInfo()
+                    .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));
+            return timeQuotaExceeded.thenAccept(isExceeded -> {
                 if (isExceeded) {
                     getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                             BacklogQuota.BacklogQuotaType.message_age,
@@ -4640,7 +4646,7 @@ public class BrokerService implements Closeable {
      * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
      */
     private void updateRelativeToPublishRateDispatchRates() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (!(topic instanceof AbstractTopic abstractTopic)) {
                 return;
             }

@@ -260,14 +260,21 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         return receiveUntilMarker(consumer, Schema.BYTES, "marker".getBytes());
     }
 
-    @Test(timeOut = 30000)
-    public void testBacklogQuotaEvictionWhenOnlyCompactionExceedsLimit() throws Exception {
+    @DataProvider
+    public Object[][] automaticCompactionSettings() {
+        return new Object[][]{{0L}, {1_000_000L}};
+    }
+
+    @Test(dataProvider = "automaticCompactionSettings", timeOut = 30000)
+    public void testBacklogQuotaEvictionWhenOnlyCompactionExceedsLimit(long threshold) throws Exception {
         String topic = "persistent://my-tenant/my-ns/quota-" + UUID.randomUUID();
         @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
                 .enableBatching(false).create();
         producer.newMessage().key("key").value("old").send();
         triggerAndWaitCompaction(topic);
         var original = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        admin.topicPolicies().setCompactionThreshold(topic, threshold);
+        Awaitility.await().until(() -> original.isCompactionEnabled() == (threshold > 0));
         var cursor = original.getSubscription(COMPACTION_SUBSCRIPTION).getCursor();
         var before = cursor.getMarkDeletedPosition();
         for (int i = 0; i < 8; i++) {
@@ -277,7 +284,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         var regular = original.getSubscription("regular").getCursor();
         var start = regular.getMarkDeletedPosition();
         producer.newMessage().key("one").value("1").send();
-        producer.newMessage().key("two").value("2").send();
+        var last = (MessageIdAdv) producer.newMessage().key("two").value("2").send();
+        var lastPosition = PositionFactory.create(last.getLedgerId(), last.getEntryId());
 
         var quota = BacklogQuota.builder().limitSize(3000)
                 .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build();
@@ -285,7 +293,16 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         Mockito.doReturn(quota).when(persistentTopic).getBacklogQuota(BacklogQuotaType.destination_storage);
         pulsar.getBrokerService().getBacklogQuotaManager().handleExceededBacklogQuota(
                 persistentTopic, BacklogQuotaType.destination_storage, false);
-        Awaitility.await().until(() -> cursor.getMarkDeletedPosition().compareTo(before) > 0);
+        if (threshold > 0) {
+            Awaitility.await().untilAsserted(() -> {
+                Position horizon = original.getTopicCompactionService().getLastCompactedPosition().get();
+                assertNotNull(horizon);
+                assertTrue(horizon.compareTo(lastPosition) >= 0);
+            });
+        } else {
+            Mockito.verify(persistentTopic, Mockito.never()).triggerCompactionWithCheckHasMoreMessages();
+            assertEquals(cursor.getMarkDeletedPosition(), before);
+        }
         assertEquals(regular.getMarkDeletedPosition(), start);
     }
 
@@ -331,6 +348,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         var persistentTopic = Mockito.spy(original);
         Mockito.doReturn(quota).when(persistentTopic).getBacklogQuota(type);
         // Delay compaction so we can inspect both cursors after eviction.
+        Mockito.doReturn(true).when(persistentTopic).isCompactionEnabled();
         Mockito.doReturn(CompletableFuture.completedFuture(null)).when(persistentTopic)
                 .triggerCompactionWithCheckHasMoreMessages();
         pulsar.getBrokerService().getBacklogQuotaManager().handleExceededBacklogQuota(persistentTopic, type, precise);
@@ -3064,6 +3082,12 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         pulsarTestContext.getMockBookKeeper().setDefaultReadEntriesDelayMillis(1);
 
+        // Reading prefetched messages before resubscribing would advance the reader's start message ID.
+        Awaitility.await().untilAsserted(() -> {
+            final var subscription = persistentTopic.getSubscription(subName);
+            assertNotNull(subscription);
+            assertFalse(subscription.getConsumers().isEmpty());
+        });
         while (reader.hasMessageAvailable()) {
             final var msg = reader.readNextAsync().get(3, TimeUnit.SECONDS);
             log.info().attr("id", msg.getMessageId()).attr("key", msg.getKey())

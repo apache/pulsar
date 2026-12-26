@@ -121,7 +121,7 @@ public class BacklogQuotaManager {
                     ManagedCursor oldest = persistentTopic.getManagedLedger().getSlowestConsumer();
                     if (oldest != null && compaction.getCursor().getMarkDeletedPosition()
                             .compareTo(oldest.getMarkDeletedPosition()) <= 0) {
-                        persistentTopic.triggerCompactionWithCheckHasMoreMessages();
+                        persistentTopic.checkCompactionForBacklogQuota();
                     }
                 }
                 switch (backlogQuotaType) {
@@ -151,6 +151,27 @@ public class BacklogQuotaManager {
         }
     }
 
+    boolean shouldCheckAgeAfterSizeEviction(PersistentTopic topic) {
+        if (topic.getSubscription(COMPACTION_SUBSCRIPTION) == null || topic.isFenced()
+                || shouldStopEvictionOnTopicClose(topic)) {
+            return false;
+        }
+        BacklogQuota sizeQuota = topic.getBacklogQuota(BacklogQuotaType.destination_storage);
+        if (sizeQuota.getPolicy() != BacklogQuota.RetentionPolicy.consumer_backlog_eviction
+                || topic.getBacklogQuota(BacklogQuotaType.message_age).getPolicy()
+                        != BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+            return false;
+        }
+        ManagedLedger ledger = topic.getManagedLedger();
+        ManagedCursor oldest = ledger.getSlowestConsumer();
+        if (oldest == null || !PersistentTopic.isCompactionSubscription(oldest.getName())) {
+            return false;
+        }
+        ManagedCursor evictable = slowestEvictableCursor(ledger);
+        return evictable != null && ledger.getEstimatedBacklogSize(evictable.getMarkDeletedPosition())
+                <= computeEvictionTarget(sizeQuota.getLimitSize());
+    }
+
     private static ManagedCursor slowestEvictableCursor(ManagedLedger ledger) {
         ManagedCursor slowest = ledger.getSlowestConsumer();
         if (slowest == null || !PersistentTopic.isCompactionSubscription(slowest.getName())) {
@@ -175,7 +196,7 @@ public class BacklogQuotaManager {
      *            The topic from which backlog should be dropped
      * @param quota
      *            Backlog quota set for the topic
-     * @return false if teardown stopped eviction before the first cursor mutation attempt
+     * @return true if a size eviction was attempted
      */
     private boolean dropBacklogForSizeLimit(PersistentTopic persistentTopic, BacklogQuota quota) {
         long targetSize = computeEvictionTarget(quota.getLimitSize());
@@ -250,7 +271,7 @@ public class BacklogQuotaManager {
 
             previousSlowestConsumer = slowestConsumer;
         }
-        return true;
+        return previousSlowestConsumer != null;
     }
 
     /**
@@ -260,7 +281,7 @@ public class BacklogQuotaManager {
      *            The topic from which backlog should be dropped
      * @param quota
      *            Backlog quota set for the topic
-     * @return false if teardown stopped eviction before the first cursor mutation attempt
+     * @return true if eviction was started for an eligible subscription
      */
     private boolean dropBacklogForTimeLimit(PersistentTopic persistentTopic, BacklogQuota quota,
                                             boolean preciseTimeBasedBacklogQuotaCheck) {
@@ -273,11 +294,13 @@ public class BacklogQuotaManager {
                     .attr("target", target)
                     .log("target backlog expire time is");
 
-            persistentTopic.getSubscriptions().forEach((name, subscription) -> {
-                if (!PersistentTopic.isCompactionSubscription(name)) {
-                    subscription.getExpiryMonitor().expireMessages(target);
+            boolean expiryStarted = false;
+            for (var entry : persistentTopic.getSubscriptions().entrySet()) {
+                if (!PersistentTopic.isCompactionSubscription(entry.getKey())) {
+                    expiryStarted |= entry.getValue().getExpiryMonitor().expireMessages(target);
                 }
-            });
+            }
+            return expiryStarted;
         } else {
             // If disabled precise time based backlog quota check, will try to remove whole ledger from cursor's backlog
             long currentMillis = persistentTopic.getManagedLedger().getConfig().getClock().millis();
@@ -335,8 +358,8 @@ public class BacklogQuotaManager {
                         .exception(e)
                         .log("Error resetting cursor for slowest consumer");
             }
+            return cursorAdvanced;
         }
-        return true;
     }
 
     /**

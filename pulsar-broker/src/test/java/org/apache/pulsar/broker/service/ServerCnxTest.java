@@ -4011,6 +4011,7 @@ public class ServerCnxTest {
         assertThat(response).isInstanceOfSatisfying(CommandError.class, error -> {
             assertThat(error.getRequestId()).isEqualTo(getLastMessageIdRequestId);
             assertThat(error.getError()).isEqualTo(ServerError.UnknownError);
+            assertThat(error.getMessage()).isEqualTo("Failed to get last message id: injected failure");
         });
         channel.finish();
     }

@@ -31,8 +31,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -45,6 +47,7 @@ import lombok.Getter;
 import org.apache.bookkeeper.client.api.BKException;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
@@ -91,6 +94,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
      * monitor because the cursor reset callback iterates both maps on another thread.
      */
     private LinkedMap<TxnID, Map<Position, MutablePair<Position, Integer>>> individualAckOfTransaction;
+
+    // Historical COMMITs whose cursor callbacks have not yet removed the transaction. Guarded by this.
+    private Set<TxnID> replayedIndividualCommits;
 
     /**
      * The map is for individual ack of positions for transaction.
@@ -855,10 +861,18 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 individualAckPositions.remove(position);
             }
         }
-        individualAckOfTransaction.remove(txnID);
+        removeIndividualTransaction(txnID);
     }
 
-    protected void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
+    private void removeIndividualTransaction(TxnID txnID) {
+        individualAckOfTransaction.remove(txnID);
+        if (replayedIndividualCommits != null && replayedIndividualCommits.remove(txnID)
+                && replayedIndividualCommits.isEmpty()) {
+            replayedIndividualCommits = null;
+        }
+    }
+
+    protected synchronized void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
         if (ackType == AckType.Cumulative) {
             if (this.cumulativeAckOfTransaction != null) {
                 persistentSubscription.acknowledgeMessageAsync(
@@ -866,31 +880,67 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                         AckType.Cumulative, properties);
             }
             this.cumulativeAckOfTransaction = null;
-        } else {
-            if (this.individualAckOfTransaction != null) {
-                var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnID);
-                if (pendingAckMessageForCurrentTxn != null) {
-                    individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, null);
+        } else if (individualAckOfTransaction != null) {
+            var currentTxn = individualAckOfTransaction.get(txnID);
+            if (currentTxn != null) {
+                // Reset waits for replay. Submit the historical ACK now, even during a timestamp lookup.
+                if (replayedIndividualCommits == null) {
+                    replayedIndividualCommits = new HashSet<>();
                 }
+                replayedIndividualCommits.add(txnID);
+                applyIndividualAck(txnID, currentTxn, null);
             }
         }
+    }
+
+    private CompletableFuture<Void> applyIndividualAck(TxnID txnID,
+                                                       Map<Position, MutablePair<Position, Integer>> currentTxn,
+                                                       Map<String, Long> properties) {
+        return persistentSubscription.acknowledgeMessageAsync(new ArrayList<>(currentTxn.keySet()),
+                AckType.Individual, properties).thenRunAsync(() -> {
+                    synchronized (PendingAckHandleImpl.this) {
+                        removeIndividualTransaction(txnID);
+                    }
+                }, internalPinnedExecutor);
     }
 
     private CompletableFuture<Void> individualAckCommitCommon(TxnID txnID,
                                                               Map<Position, MutablePair<Position, Integer>> currentTxn,
                                                               Map<String, Long> properties) {
-        if (currentTxn != null) {
-            // The cursor completes the ack on its own thread, while other transactions may be updating
-            // individualAckOfTransaction, so the removal must go back to the pinned executor and the lock.
-            return persistentSubscription.acknowledgeMessageAsync(new ArrayList<>(currentTxn.keySet()),
-                    AckType.Individual, properties).thenRunAsync(() -> {
-                        synchronized (PendingAckHandleImpl.this) {
-                            individualAckOfTransaction.remove(txnID);
-                        }
-                    }, internalPinnedExecutor);
-        } else {
+        if (currentTxn == null) {
             return CompletableFuture.completedFuture(null);
         }
+        // COMMIT is already in the pending-ack log. A reset rebuilds the masks of open transactions,
+        // so apply this ACK against the resulting cursor state, even if the reset fails.
+        CompletableFuture<Void> reset = persistentSubscription.getLastCursorResetFuture();
+        if (reset != null && !reset.isDone()) {
+            return commitIndividualAckAfterReset(txnID, properties, reset);
+        }
+        return applyIndividualAck(txnID, currentTxn, properties).exceptionallyCompose(error -> {
+            // A new reset can start between the check and cursor admission. Only retry a
+            // rejected ACK. A persistence failure may have already changed the cursor.
+            if (FutureUtil.unwrapCompletionException(error) instanceof CursorResetInProgressException) {
+                CompletableFuture<Void> latest = persistentSubscription.getLastCursorResetFuture();
+                if (latest != null && latest != reset) {
+                    return commitIndividualAckAfterReset(txnID, properties, latest);
+                }
+            }
+            return CompletableFuture.failedFuture(error);
+        });
+    }
+
+    private CompletableFuture<Void> commitIndividualAckAfterReset(TxnID txnID, Map<String, Long> properties,
+                                                                   CompletableFuture<Void> reset) {
+        return reset.handle((__, error) -> null).thenComposeAsync(__ -> {
+            synchronized (PendingAckHandleImpl.this) {
+                if (checkIfClose()) {
+                    return CompletableFuture.failedFuture(
+                            new ServiceUnitNotReadyException("Pending ack handle closed"));
+                }
+                // A duplicate commit may have finished, or another reset may have been admitted.
+                return individualAckCommitCommon(txnID, individualAckOfTransaction.get(txnID), properties);
+            }
+        }, internalPinnedExecutor);
     }
 
     private void handleIndividualAck(TxnID txnID, List<MutablePair<Position, Integer>> positions) {
@@ -1029,6 +1079,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     @Override
     public synchronized void rebuildIndividualAckPositionsAfterReset() {
+        // A successful reset supersedes all ACKs submitted during replay. Their cursor callbacks
+        // may still be queued on the pinned executor, but these transactions are already committed.
+        if (replayedIndividualCommits != null) {
+            replayedIndividualCommits.forEach(individualAckOfTransaction::remove);
+            replayedIndividualCommits = null;
+        }
         var previous = individualAckPositions;
         if (previous == null) {
             return;

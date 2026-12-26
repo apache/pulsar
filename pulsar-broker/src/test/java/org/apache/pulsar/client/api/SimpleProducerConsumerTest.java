@@ -5462,6 +5462,37 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         };
     }
 
+    @Test(dataProvider = "trueFalse")
+    public void testConsumeUndecryptableBatchesReturnsPermits(boolean zeroQueue) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/encrypted-batches");
+        int queueSize = zeroQueue ? 0 : 10;
+        int batchSize = zeroQueue ? 3 : 10;
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).receiverQueueSize(queueSize)
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-mismatch-rsa.pem")
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME).subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).addEncryptionKey("client-rsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .enableBatching(true).batchingMaxMessages(batchSize)
+                .batchingMaxPublishDelay(10, TimeUnit.SECONDS).create();
+
+        for (int i = 0; i < 2 * batchSize; i++) {
+            producer.sendAsync(new byte[]{1});
+        }
+        producer.flush();
+        for (int i = 0; i < 2; i++) {
+            Message<byte[]> message = consumer.receiveAsync().get(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            EncryptionContext context = message.getEncryptionCtx().orElseThrow();
+            assertThat(context.isEncrypted()).isTrue();
+            assertThat(context.getBatchSize()).contains(batchSize);
+            consumer.acknowledge(message);
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerConsumer(consumer).getAvailablePermits()
+                + ((ConsumerImpl<?>) consumer).getAvailablePermits()).isEqualTo(queueSize));
+    }
+
     @Test
     public void testE2EEncryptionWithCompression() throws Exception {
         final String topic = "persistent://my-property/my-ns/testE2EEncryptionWithCompression-" + UUID.randomUUID();
