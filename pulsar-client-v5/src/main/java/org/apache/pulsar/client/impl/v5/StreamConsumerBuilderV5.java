@@ -168,9 +168,9 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
 
     @Override
     public StreamConsumerBuilderV5<T> encryptionPolicy(ConsumerEncryptionPolicy policy) {
-        if (policy.privateKeyProvider() != null) {
-            conf.setCryptoKeyReader(CryptoKeyReaderAdapter.forConsumer(policy.privateKeyProvider()));
-        }
+        conf.setCryptoKeyReader(policy.privateKeyProvider() != null
+                ? CryptoKeyReaderAdapter.forConsumer(policy.privateKeyProvider())
+                : null);
         conf.setCryptoFailureAction(
                 org.apache.pulsar.client.api.ConsumerCryptoFailureAction.valueOf(
                         policy.failureAction().name()));
@@ -187,5 +187,10 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
     public StreamConsumerBuilderV5<T> properties(Map<String, String> properties) {
         conf.getProperties().putAll(properties);
         return this;
+    }
+
+    /** @return the underlying v4 configuration data; for tests in this package only. */
+    ConsumerConfigurationData<T> getConfForTesting() {
+        return conf;
     }
 }

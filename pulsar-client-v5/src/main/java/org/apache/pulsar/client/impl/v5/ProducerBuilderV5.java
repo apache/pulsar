@@ -161,9 +161,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
     @Override
     public ProducerBuilderV5<T> chunkingPolicy(ChunkingPolicy policy) {
         conf.setChunkingEnabled(policy.enabled());
-        if (policy.chunkSize() > 0) {
-            conf.setChunkMaxMessageSize(policy.chunkSize());
-        }
+        conf.setChunkMaxMessageSize(policy.chunkSize() > 0 ? policy.chunkSize() : -1);
         return this;
     }
 
