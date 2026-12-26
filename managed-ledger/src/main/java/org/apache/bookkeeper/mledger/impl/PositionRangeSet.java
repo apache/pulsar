@@ -449,8 +449,10 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) + 1;
 
-        // an empty range has no entry to add, not even the first entry after the open lower bound
-        if (lowerEndpoint.getLedgerId() == upperEndpoint.getLedgerId() && lowerEntryIdOpen >= upperEntryIdClosed) {
+        // an empty range has no entry to add, not even the first entry after the open lower bound.
+        // upperEntryIdClosed is Integer.MIN_VALUE when the + 1 above overflowed, that range is not empty
+        if (lowerEndpoint.getLedgerId() == upperEndpoint.getLedgerId() && lowerEntryIdOpen >= upperEntryIdClosed
+                && upperEntryIdClosed != Integer.MIN_VALUE) {
             return;
         }
 

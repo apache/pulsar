@@ -191,6 +191,13 @@ public class PositionRangeSetTest {
     }
 
     @Test
+    public void testAddRangeWithOpenUpperBoundAtMaxValueIsNotEmpty() {
+        PositionRangeSet set = newSet();
+        set.add(Range.closedOpen(pos(1, 5), pos(1, Integer.MAX_VALUE)));
+        assertTrue(set.contains(1, 5));
+    }
+
+    @Test
     public void testAddForDifferentKey() {
         PositionRangeSet set = newSet();
         set.addOpenClosed(0, 98, 0, 99);

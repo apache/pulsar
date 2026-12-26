@@ -102,6 +102,20 @@ public class OpenLongPairRangeSetTest {
     }
 
     @Test
+    public void testAddRangeWithOpenUpperBoundAtMaxValueIsNotEmpty() {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.add(Range.closedOpen(new LongPair(1, 5), new LongPair(1, Integer.MAX_VALUE)));
+        assertTrue(set.contains(1, 5));
+    }
+
+    @Test
+    public void testConcurrentAddRangeWithOpenUpperBoundAtMaxValueIsNotEmpty() {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.add(Range.closedOpen(new LongPair(1, 5), new LongPair(1, Integer.MAX_VALUE)));
+        assertTrue(set.contains(1, 5));
+    }
+
+    @Test
     public void testAddForDifferentKey() {
         OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
         // [98,100],[(1,5),(1,5)],[(1,10,1,15)],[(1,20),(1,20)],[(2,0),(2,10)]

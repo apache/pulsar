@@ -383,8 +383,10 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) + 1;
 
-        // an empty range has no value to set, not even the first value after the open lower bound
-        if (lowerEndpoint.getKey() == upperEndpoint.getKey() && lowerValueOpen >= upperValueClosed) {
+        // an empty range has no value to set, not even the first value after the open lower bound.
+        // upperValueClosed is Integer.MIN_VALUE when the + 1 above overflowed, that range is not empty
+        if (lowerEndpoint.getKey() == upperEndpoint.getKey() && lowerValueOpen >= upperValueClosed
+                && upperValueClosed != Integer.MIN_VALUE) {
             return;
         }
 
