@@ -981,6 +981,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                     log.info("[{}] Queuing producer {} since there's already a producer", topic, producer);
                     waitingExclusiveProducers.add(Pair.of(producer, future));
                     producerQueuedFuture.complete(null);
+                    // The last shared producer may have left after the check above and seen an empty queue.
+                    promoteNextWaitingProducerIfIdle();
                     return future;
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
