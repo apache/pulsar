@@ -87,6 +87,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -993,7 +994,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     .onNamespaceBundleOwned(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             lastOwnEventHandledAt = System.currentTimeMillis();
             stateChangeListeners.notify(serviceUnit, data, null);
-            log(null, serviceUnit, data, null);
+            // The leader leaves out the source broker when it gives the bundle of an unfinished transfer back to it.
+            var isGivenBackToSource = data.force() && StringUtils.isBlank(data.sourceBroker());
+            var future = isGivenBackToSource
+                    ? closeHalfClosedTopics(serviceUnit) : CompletableFuture.completedFuture(null);
+            future.whenComplete((__, e) -> log(e, serviceUnit, data, null));
         } else if (isTargetBroker(data.sourceBroker())) {
             var isOrphanCleanup = data.force();
             var isTransfer = isTransferCommand(data) && pulsar.getConfig().isLoadBalancerMultiPhaseBundleUnload();
@@ -1233,6 +1238,40 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         log.info().attr("bundle", bundle).attr("topicCount", unloadedTopics)
                                 .attr("unloadTimeMs", unloadBundleTime)
                                 .log("Unloaded bundle topics");
+                    }
+                });
+    }
+
+    /**
+     * Finishes closing the topics of a bundle that this broker started to transfer and then got back. The first phase
+     * of the transfer left them fenced and their clients connected, so they are unusable until they are closed and
+     * loaded again. That phase has already reported the bundle as unloaded, so this doesn't report it again.
+     */
+    private CompletableFuture<Integer> closeHalfClosedTopics(String serviceUnit) {
+        NamespaceBundle bundle = LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit);
+        // See closeServiceUnit for why the close and the cleanup share one snapshot.
+        Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
+                pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        // Leave the loaded topics that are not half-closed alone: the event can also come without a transfer, e.g. when
+        // the table view syncer writes the existing entries again. A topic that is still loading has to be closed,
+        // because the first phase may be waiting to half-close it.
+        topicFutures.values().removeIf(topicFuture ->
+                BrokerService.extractTopic(topicFuture).filter(topic -> !topic.isTransferring()).isPresent());
+        if (topicFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(0);
+        }
+        return pulsar.getBrokerService().unloadServiceUnit(
+                        bundle,
+                        true,
+                        true,
+                        pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
+                        TimeUnit.MILLISECONDS,
+                        topicFutures)
+                .whenComplete((numClosedTopics, ex) -> {
+                    pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                    if (ex == null) {
+                        log.info().attr("bundle", bundle).attr("topicCount", numClosedTopics)
+                                .log("Closed the half-closed topics of a bundle that was given back to this broker");
                     }
                 });
     }
