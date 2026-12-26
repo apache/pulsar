@@ -348,7 +348,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return new ZeroQueueConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     subscribeFuture,
                     startMessageId, schema, interceptors,
-                    createTopicIfDoesNotExist, parentConsumerInstanceId);
+                    createTopicIfDoesNotExist, startMessageRollbackDurationInSec, parentConsumerInstanceId);
         } else {
             return new ConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     parentConsumerHasListener,

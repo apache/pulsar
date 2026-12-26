@@ -184,6 +184,21 @@ public class ReaderImplTest {
     }
 
     @Test
+    public void testReaderWithZeroReceiverQueueSizeUsesZeroQueueConsumer() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.setTopicName("topicName");
+        readerConfiguration.setReceiverQueueSize(0);
+        ReaderImpl<byte[]> reader = new ReaderImpl<>(
+                client,
+                readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(),
+                new CompletableFuture<>(),
+                Schema.BYTES);
+
+        assertTrue(reader.getConsumer() instanceof ZeroQueueConsumerImpl);
+    }
+
+    @Test
     public void testReaderConfigurationCloneCopiesProperties() {
         ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
         readerConfiguration.getProperties().put("key1", "value1");
