@@ -25,9 +25,12 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.fail;
 import com.google.common.util.concurrent.MoreExecutors;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -84,6 +87,45 @@ public class SnapshotSegmentAbortedTxnProcessorWorkerTest {
         secondResult.get(5, TimeUnit.SECONDS);
         thirdResult.get(5, TimeUnit.SECONDS);
         assertTrue(thirdStarted.get());
+    }
+
+    @Test(timeOut = 10_000)
+    public void testQueuedTaskStartsWhenUpdateIndexCompletes() throws Exception {
+        assertQueuedTaskStartsAfterUpdateIndex(false);
+    }
+
+    @Test(timeOut = 10_000)
+    public void testQueuedTaskStartsWhenUpdateIndexFails() throws Exception {
+        assertQueuedTaskStartsAfterUpdateIndex(true);
+    }
+
+    private void assertQueuedTaskStartsAfterUpdateIndex(boolean failIndexUpdate) throws Exception {
+        CompletableFuture<Void> indexWrite = new CompletableFuture<>();
+        CountDownLatch queuedStarted = new CountDownLatch(1);
+        CompletableFuture<Void> queuedWrite = new CompletableFuture<>();
+        CompletableFuture<Void> indexResult = worker.appendTask(PersistentWorker.OperationType.UpdateIndex,
+                () -> indexWrite);
+        CompletableFuture<Void> queuedResult = worker.appendTask(PersistentWorker.OperationType.WriteSegment, () -> {
+            queuedStarted.countDown();
+            return queuedWrite;
+        });
+        assertEquals(queuedStarted.getCount(), 1, "The queued write must wait for the in-flight index update");
+        if (failIndexUpdate) {
+            indexWrite.completeExceptionally(new RuntimeException("index write failed"));
+            try {
+                indexResult.get(5, TimeUnit.SECONDS);
+                fail("The failed index update must complete the result exceptionally");
+            } catch (ExecutionException expected) {
+                // The failed index update still releases the worker for the queued write.
+            }
+        } else {
+            indexWrite.complete(null);
+            indexResult.get(5, TimeUnit.SECONDS);
+        }
+        assertTrue(queuedStarted.await(5, TimeUnit.SECONDS),
+                "The queued write must start when the index update completes");
+        queuedWrite.complete(null);
+        queuedResult.get(5, TimeUnit.SECONDS);
     }
 
     @Test(timeOut = 10_000)
