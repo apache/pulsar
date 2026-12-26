@@ -54,6 +54,7 @@ import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import io.netty.util.concurrent.ScheduledFuture;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -67,6 +68,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.lang3.reflect.FieldUtils;
@@ -89,6 +91,7 @@ import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
@@ -316,6 +319,89 @@ public class ProducerImplTest {
             assertThat(producer.availableSendPermitsForTesting()).isEqualTo(10);
         } finally {
             producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testFailedSingleMessageBuildDoesNotLeakMetadataIntoRetriedBatch() throws Exception {
+        MessageCrypto<MessageMetadata, MessageMetadata> crypto = mock(MessageCrypto.class);
+        when(crypto.getMaxOutputSize(anyInt())).thenAnswer(invocation -> (int) invocation.getArgument(0) + 64);
+        AtomicBoolean failEncryption = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (failEncryption.getAndSet(false)) {
+                throw new PulsarClientException.CryptoException("mocked encryption failure");
+            }
+            ByteBuffer source = invocation.getArgument(3);
+            ByteBuffer target = invocation.getArgument(4);
+            target.put(source);
+            target.flip();
+            return null;
+        }).when(crypto).encrypt(any(), any(), any(), any(), any());
+
+        ProducerConfigurationData conf = encryptedProducerConf();
+        conf.setMessageCrypto(crypto);
+        conf.setCryptoFailureAction(ProducerCryptoFailureAction.FAIL);
+        conf.setProducerName("single-message-metadata-test");
+        conf.setMaxPendingMessages(10);
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(1024 * 1024));
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        try {
+            CompletableFuture<MessageId> firstSend = producer.newMessage().value(null).key(null)
+                    .eventTime(12345L).property("k", "v").sendAsync();
+            producer.flushAsync();
+            assertThat(failEncryption).as("the first build failed during encryption").isFalse();
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(firstSend).isNotDone();
+
+            CompletableFuture<MessageId> secondSend = producer.newMessage()
+                    .value("v".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flushAsync();
+            OpSendMsg op = producer.pendingMessages.peek();
+            assertThat(op).isNotNull();
+            assertThat(op.msgs).hasSize(2);
+
+            MessageMetadata batchMetadata = metadataOf(op);
+            assertThat(batchMetadata.getNumMessagesInBatch()).isEqualTo(2);
+            ByteBuf batchPayload = op.cmd.getSecond().duplicate();
+            MessageImpl<byte[]> first = decodeBatchMessage(batchMetadata, batchPayload, 0, 2);
+            MessageImpl<byte[]> second = decodeBatchMessage(batchMetadata, batchPayload, 1, 2);
+            try {
+                assertThat(first.getValue()).isNull();
+                assertThat(first.getEventTime()).isEqualTo(12345L);
+                assertThat(first.getProperties()).containsEntry("k", "v");
+                assertThat(first.getMessageBuilder().isNullPartitionKey()).isTrue();
+
+                assertThat(second.getValue()).isEqualTo("v".getBytes(StandardCharsets.UTF_8));
+                assertThat(second.getEventTime()).isZero();
+                assertThat(second.getProperties()).isEmpty();
+                assertThat(second.getMessageBuilder().isNullPartitionKey()).isFalse();
+            } finally {
+                first.getDataBuffer().release();
+                second.getDataBuffer().release();
+            }
+
+            producer.ackReceived(null, op.sequenceId, op.highestSequenceId, 1L, 1L);
+            assertThat(firstSend).isCompleted();
+            assertThat(secondSend).isCompleted();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    private static MessageImpl<byte[]> decodeBatchMessage(MessageMetadata batchMetadata, ByteBuf batchPayload,
+            int index, int batchSize) throws IOException {
+        SingleMessageMetadata singleMetadata = new SingleMessageMetadata();
+        ByteBuf payload = Commands.deSerializeSingleMessageInBatch(batchPayload, singleMetadata, index, batchSize);
+        try {
+            return MessageImpl.create("test-topic", new BatchMessageIdImpl(1, 2, -1, index),
+                    batchMetadata, singleMetadata, payload, Optional.empty(), null, Schema.BYTES, 0, false,
+                    Commands.DEFAULT_CONSUMER_EPOCH);
+        } finally {
+            payload.release();
         }
     }
 
