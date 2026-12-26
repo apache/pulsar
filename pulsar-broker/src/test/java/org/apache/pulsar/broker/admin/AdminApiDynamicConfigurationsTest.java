@@ -131,6 +131,9 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
                 () -> admin.brokers().updateDynamicConfiguration("brokerShutdownTimeoutMs", "abc"));
         assertThat(e.getMessage()).contains("Failed to parse brokerShutdownTimeoutMs");
         e = expectThrows(PulsarAdminException.PreconditionFailedException.class,
+                () -> admin.brokers().updateDynamicConfiguration("dispatcherMaxReadBatchSize", "0"));
+        assertThat(e.getMessage()).contains("dispatcherMaxReadBatchSize value 0 doesn't fit");
+        e = expectThrows(PulsarAdminException.PreconditionFailedException.class,
                 () -> admin.brokers().updateDynamicConfiguration("failureDomainsEnabled", "abc"));
         assertThat(e.getMessage()).contains("failureDomainsEnabled must be 'true' or 'false'");
         e = expectThrows(PulsarAdminException.PreconditionFailedException.class,

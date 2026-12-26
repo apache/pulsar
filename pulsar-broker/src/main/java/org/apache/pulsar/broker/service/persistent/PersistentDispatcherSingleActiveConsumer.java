@@ -100,7 +100,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .attr("topic", topic.getName())
                 .attr("subscription", cursor.getName() != null ? Codec.decode(cursor.getName()) : "")
                 .build();
-        this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
+        // readBatchSize grows by doubling, so it could not recover from a non-positive value
+        this.readBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
         this.readFailureBackoff = new DispatcherReadFailureBackoff(serviceConfig);
         this.redeliveryTracker = RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
         this.initializeDispatchRateLimiterIfNeeded();
@@ -201,8 +202,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             this.originalLedgerReadPosition = originalLedgerReadPosition;
         }
 
-        if (readBatchSize < serviceConfig.getDispatcherMaxReadBatchSize()) {
-            int newReadBatchSize = Math.min(readBatchSize * 2, serviceConfig.getDispatcherMaxReadBatchSize());
+        // Read the setting once: an update to 0 between two reads would store a batch size that can't grow again
+        int maxReadBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
+        if (readBatchSize < maxReadBatchSize) {
+            int newReadBatchSize = Math.min(readBatchSize * 2, maxReadBatchSize);
             log.debug()
                     .attr("readConsumer", readConsumer)
                     .attr("readBatchSize", readBatchSize)
@@ -534,7 +537,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             availablePermits = 1;
         }
 
-        int maxReadBatchSize = Math.min(readBatchSize, serviceConfig.getDispatcherMaxReadBatchSize());
+        // With a limit of 0, the rate limit check below would take the read as throttled and only reschedule it
+        int maxReadBatchSize = Math.min(readBatchSize, Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1));
         int messagesToRead = Math.min(availablePermits, maxReadBatchSize);
         long bytesToRead = serviceConfig.getDispatcherMaxReadSizeBytes();
         // if turn of precise dispatcher flow control, adjust the records to read

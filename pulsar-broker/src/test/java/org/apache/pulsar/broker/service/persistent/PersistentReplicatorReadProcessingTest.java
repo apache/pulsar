@@ -459,6 +459,66 @@ public class PersistentReplicatorReadProcessingTest {
     }
 
     @DataProvider
+    public Object[][] nonPositiveMaxReadBatchSizes() {
+        return new Object[][] {{0}, {-1}};
+    }
+
+    @Test(dataProvider = "nonPositiveMaxReadBatchSizes")
+    public void testNonPositiveDynamicDispatcherMaxReadBatchSizeDoesNotStallRunningReplicator(int maxReadBatchSize)
+            throws Exception {
+        ServiceConfiguration configuration = new ServiceConfiguration();
+        TestReplicatorFixture fixture = newTestReplicatorFixture(configuration);
+        List<ReadRequest> requests = new ArrayList<>();
+        List<Integer> messageLimits = captureReads(fixture, requests);
+
+        fixture.replicator.readMoreEntries();
+        assertThat(messageLimits).containsExactly(1000);
+
+        // A read completes while the non-positive value is in effect; the replicator must keep reading.
+        configuration.setDispatcherMaxReadBatchSize(maxReadBatchSize);
+        completeRead(fixture, requests.get(0));
+        assertThat(messageLimits).containsExactly(1000, 1);
+
+        // The batch size grows again once the setting is corrected.
+        configuration.setDispatcherMaxReadBatchSize(100);
+        completeRead(fixture, requests.get(1));
+        assertThat(messageLimits).containsExactly(1000, 1, 2);
+    }
+
+    @Test(dataProvider = "nonPositiveMaxReadBatchSizes")
+    public void testReplicatorCreatedWithNonPositiveDispatcherMaxReadBatchSizeKeepsReading(int maxReadBatchSize)
+            throws Exception {
+        ServiceConfiguration configuration = new ServiceConfiguration();
+        TestReplicatorFixture fixture = newTestReplicatorFixture(configuration, maxReadBatchSize);
+        List<ReadRequest> requests = new ArrayList<>();
+        List<Integer> messageLimits = captureReads(fixture, requests);
+
+        fixture.replicator.readMoreEntries();
+        assertThat(messageLimits).containsExactly(1);
+
+        // The batch size grows once the setting is corrected.
+        configuration.setDispatcherMaxReadBatchSize(100);
+        completeRead(fixture, requests.get(0));
+        assertThat(messageLimits).containsExactly(1, 2);
+    }
+
+    /** Leaves the reads of the cursor pending in {@code requests} and returns the message limit of each read. */
+    private static List<Integer> captureReads(TestReplicatorFixture fixture, List<ReadRequest> requests) {
+        List<Integer> messageLimits = new ArrayList<>();
+        doAnswer(invocation -> {
+            messageLimits.add(invocation.getArgument(0));
+            requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+        return messageLimits;
+    }
+
+    private static void completeRead(TestReplicatorFixture fixture, ReadRequest request) {
+        request.callback.readEntriesComplete(Collections.emptyList(), request.context);
+        fixture.runQueuedWork();
+    }
+
+    @DataProvider
     public Object[][] retrySchedulingFailures() {
         return new Object[][] {
                 {new RejectedExecutionException("retry rejected")},
@@ -1033,10 +1093,15 @@ public class PersistentReplicatorReadProcessingTest {
         return newTestReplicatorFixture(new ServiceConfiguration());
     }
 
-    @SuppressWarnings("unchecked")
     private static TestReplicatorFixture newTestReplicatorFixture(ServiceConfiguration configuration) throws Exception {
+        return newTestReplicatorFixture(configuration, 1000);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TestReplicatorFixture newTestReplicatorFixture(ServiceConfiguration configuration,
+                                                                  int maxReadBatchSize) throws Exception {
         configuration.setClusterName("local");
-        configuration.setDispatcherMaxReadBatchSize(1000);
+        configuration.setDispatcherMaxReadBatchSize(maxReadBatchSize);
         configuration.setDispatcherMaxReadSizeBytes(1024 * 1024);
 
         PulsarService pulsar = mock(PulsarService.class);

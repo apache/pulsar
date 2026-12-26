@@ -183,7 +183,10 @@ public abstract class PersistentReplicator extends AbstractReplicator
     }
 
     private int getMaxReadBatchSize() {
-        return Math.min(producerQueueSize, brokerService.pulsar().getConfiguration().getDispatcherMaxReadBatchSize());
+        // a non-positive value would make ReadLimits unreadable and stall the replicator for good, because
+        // readBatchSize grows only after a successful read
+        return Math.max(Math.min(producerQueueSize,
+                brokerService.pulsar().getConfiguration().getDispatcherMaxReadBatchSize()), 1);
     }
 
     @Override
