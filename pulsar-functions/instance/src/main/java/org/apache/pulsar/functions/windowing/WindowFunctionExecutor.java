@@ -87,7 +87,21 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
         }
     }
 
-    private WindowConfig getWindowConfigs(Context context) {
+    /**
+     * Returns whether a count window can activate the same record in more than one window.
+     */
+    public static boolean isOverlappingCountWindow(Context context) {
+        WindowConfig windowConfig = getWindowConfigs(context);
+        if (windowConfig.getWindowLengthCount() == null) {
+            return false;
+        }
+        if (windowConfig.getSlidingIntervalCount() != null) {
+            return windowConfig.getSlidingIntervalCount() < windowConfig.getWindowLengthCount();
+        }
+        return windowConfig.getSlidingIntervalDurationMs() != null;
+    }
+
+    private static WindowConfig getWindowConfigs(Context context) {
 
         if (!context.getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY).isPresent()) {
             throw new IllegalArgumentException("Window Configs cannot be found");

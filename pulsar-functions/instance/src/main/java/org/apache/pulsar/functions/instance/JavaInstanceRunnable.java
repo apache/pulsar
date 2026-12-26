@@ -117,6 +117,7 @@ import org.apache.pulsar.functions.utils.CryptoUtils;
 import org.apache.pulsar.functions.utils.FunctionCommon;
 import org.apache.pulsar.functions.utils.MessagePayloadProcessorUtils;
 import org.apache.pulsar.functions.utils.io.ConnectorUtils;
+import org.apache.pulsar.functions.windowing.WindowFunctionExecutor;
 import org.apache.pulsar.io.core.Sink;
 import org.apache.pulsar.io.core.Source;
 import org.slf4j.Logger;
@@ -295,7 +296,7 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
 
         Object object;
         if (instanceConfig.getFunctionDetails().getClassName()
-                .equals(org.apache.pulsar.functions.windowing.WindowFunctionExecutor.class.getName())) {
+                .equals(WindowFunctionExecutor.class.getName())) {
             object = Reflections.createInstance(
                     instanceConfig.getFunctionDetails().getClassName(),
                     instanceClassLoader);
@@ -928,6 +929,11 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
         Object object;
         // If source classname is not set, we default pulsar source
         if (sourceSpec.getClassName().isEmpty()) {
+            // An overlapping count window can read a record again after its first window acknowledged and released it.
+            boolean disablePooling = !usesClientV5()
+                    && WindowFunctionExecutor.class.getName()
+                            .equals(this.instanceConfig.getFunctionDetails().getClassName())
+                    && WindowFunctionExecutor.isOverlappingCountWindow(contextImpl);
             Map<String, ConsumerConfig> topicSchema = new TreeMap<>();
             sourceSpec.forEachInputSpecs((topic, conf) -> {
                 ConsumerConfig consumerConfig =
@@ -942,6 +948,9 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                 consumerConfig.setSchemaProperties(schemaProperties);
                 Map<String, String> consumerProperties = new HashMap<>();
                 conf.forEachConsumerProperties(consumerProperties::put);
+                if (disablePooling) {
+                    consumerProperties.remove("poolMessages");
+                }
                 consumerConfig.setConsumerProperties(consumerProperties);
                 if (conf.hasReceiverQueueSize()) {
                     consumerConfig.setReceiverQueueSize(conf.getReceiverQueueSize().getValue());
@@ -953,7 +962,7 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                     consumerConfig.setMessagePayloadProcessorConfig(
                             MessagePayloadProcessorUtils.convertFromSpec(conf.getMessagePayloadProcessorSpec()));
                 }
-                consumerConfig.setPoolMessages(conf.isPoolMessages());
+                consumerConfig.setPoolMessages(!disablePooling && conf.isPoolMessages());
 
                 topicSchema.put(topic, consumerConfig);
             });

@@ -28,6 +28,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.internal.junit.ArrayAsserts.assertArrayEquals;
 import com.google.gson.Gson;
@@ -175,6 +177,33 @@ public class WindowFunctionExecutorTest {
             verify(tuple.get(), times(1)).ack();
         }
     }
+
+    @Test
+    public void testIsOverlappingCountWindow() {
+        assertTrue(isOverlappingCountWindow(new WindowConfig()
+                .setWindowLengthCount(2)
+                .setSlidingIntervalCount(1)));
+        assertFalse(isOverlappingCountWindow(new WindowConfig()
+                .setWindowLengthCount(2)
+                .setSlidingIntervalCount(2)));
+        assertFalse(isOverlappingCountWindow(new WindowConfig()
+                .setWindowLengthCount(2)
+                .setSlidingIntervalCount(3)));
+        assertFalse(isOverlappingCountWindow(new WindowConfig()
+                .setWindowLengthDurationMs(20L)
+                .setSlidingIntervalDurationMs(10L)));
+        assertTrue(isOverlappingCountWindow(new WindowConfig()
+                .setWindowLengthCount(2)
+                .setSlidingIntervalDurationMs(10L)));
+    }
+
+    private static boolean isOverlappingCountWindow(WindowConfig config) {
+        Context context = mock(Context.class);
+        doReturn(Optional.of(new Gson().fromJson(new Gson().toJson(config), Map.class)))
+                .when(context).getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY);
+        return WindowFunctionExecutor.isOverlappingCountWindow(context);
+    }
+
     @Test(expectedExceptions = RuntimeException.class)
     public void testExecuteWithWrongWrongTimestampExtractorType() throws Exception {
         WindowConfig windowConfig = new WindowConfig();
