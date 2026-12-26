@@ -32,6 +32,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -453,31 +454,38 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testMetadataStoreFallbackCompletesOnceWhenCallbackThrows() throws Exception {
+        String ledgerName = "fallback-throwing-callback";
         @Cleanup
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("fallback-throwing-callback",
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName,
                 defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         List<Position> positions = addEntries(ledger, 3);
         cursor.markDelete(positions.get(0));
         AtomicInteger completions = new AtomicInteger();
-        CompletableFuture<Void> failed = new CompletableFuture<>();
+        CompletableFuture<Void> completed = new CompletableFuture<>();
 
         bkc.addEntryFailAfter(0, BKException.Code.WriteException);
         cursor.asyncMarkDelete(positions.get(1), new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 completions.incrementAndGet();
+                completed.complete(null);
                 throw new IllegalStateException("injected callback failure");
             }
 
             @Override
             public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                failed.complete(null);
+                // The metadata store may report the exception of markDeleteComplete as a failure of the write.
             }
         }, null);
+        completed.get(5, TimeUnit.SECONDS);
 
-        // The metadata store reports the exception of the callback as a failure of the write.
-        failed.get(5, TimeUnit.SECONDS);
+        // A read-back after such a failure would complete the callback again. It takes up to three steps on the
+        // metadata thread of the ledger, each queued by the one before, so drain the thread that many times.
+        Executor metadataThread = factory.getScheduledExecutor().chooseThread(ledgerName);
+        for (int step = 0; step < 3; step++) {
+            CompletableFuture.runAsync(() -> { }, metadataThread).get(5, TimeUnit.SECONDS);
+        }
         assertThat(completions).hasValue(1);
         assertThat(storedCursorInfo(ledger).getMarkDeleteEntryId()).as("the mark-delete used the fallback")
                 .isEqualTo(positions.get(1).getEntryId());
