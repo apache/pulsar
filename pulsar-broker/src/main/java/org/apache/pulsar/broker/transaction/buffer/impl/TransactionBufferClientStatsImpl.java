@@ -67,8 +67,14 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
     @VisibleForTesting
     TransactionBufferClientStatsImpl(PulsarService pulsarService, boolean exposeTopicLevelMetrics,
                                      TransactionBufferHandler handler, Ticker ticker) {
+        this(pulsarService, handler, PrometheusStats.getInstance(exposeTopicLevelMetrics, handler, ticker));
+    }
+
+    @VisibleForTesting
+    TransactionBufferClientStatsImpl(PulsarService pulsarService, TransactionBufferHandler handler,
+                                     PrometheusStats prometheusStats) {
         this.brokerService = Objects.requireNonNull(pulsarService.getBrokerService());
-        this.prometheusStats = PrometheusStats.getInstance(exposeTopicLevelMetrics, handler, ticker);
+        this.prometheusStats = Objects.requireNonNull(prometheusStats);
         this.pendingTransactionCounter = pulsarService.getOpenTelemetry().getMeter()
                 .upDownCounterBuilder(PENDING_TRANSACTION_COUNTER)
                 .setDescription("The number of pending transactions in the transaction buffer client.")
@@ -133,7 +139,8 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
      * name once, so the clients of all the brokers in a JVM share them: the first client registers them, the first
      * client to close unregisters them, and a client created after that registers new ones.
      */
-    private static final class PrometheusStats {
+    @VisibleForTesting
+    static final class PrometheusStats {
         private final AtomicBoolean closed = new AtomicBoolean(false);
 
         @PulsarDeprecatedMetric(newMetricName = OpenTelemetryTopicStats.TRANSACTION_BUFFER_CLIENT_OPERATION_COUNTER)
@@ -150,11 +157,14 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
 
         private final boolean exposeTopicLevelMetrics;
         private final Cache<String, String[]> labels;
+        private final PrometheusRegistry registry;
 
         private static PrometheusStats instance;
 
-        private PrometheusStats(boolean exposeTopicLevelMetrics, TransactionBufferHandler handler, Ticker ticker) {
+        private PrometheusStats(boolean exposeTopicLevelMetrics, TransactionBufferHandler handler, Ticker ticker,
+                                PrometheusRegistry registry) {
             this.exposeTopicLevelMetrics = exposeTopicLevelMetrics;
+            this.registry = registry;
             String[] labelNames = exposeTopicLevelMetrics
                     ? new String[]{"namespace", "topic"} : new String[]{"namespace"};
 
@@ -162,15 +172,15 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
             this.abortFailed = Counter.builder().name("pulsar_txn_tb_client_abort_failed").help("-")
                     .labelNames(labelNames)
                     .withoutExemplars()
-                    .register();
+                    .register(registry);
             this.commitFailed = Counter.builder().name("pulsar_txn_tb_client_commit_failed").help("-")
                     .labelNames(labelNames)
                     .withoutExemplars()
-                    .register();
+                    .register(registry);
             this.abortLatency =
-                    this.buildSummary("pulsar_txn_tb_client_abort_latency", "-", labelNames);
+                    this.buildSummary("pulsar_txn_tb_client_abort_latency", "-", labelNames, registry);
             this.commitLatency =
-                    this.buildSummary("pulsar_txn_tb_client_commit_latency", "-", labelNames);
+                    this.buildSummary("pulsar_txn_tb_client_commit_latency", "-", labelNames, registry);
 
             // The topic may be owned by another broker. Expire idle label sets even without local delete events
             // or further transactions. Evict synchronously so a delayed removal cannot erase a recreated series.
@@ -190,10 +200,10 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
                     .name("pulsar_txn_tb_client_pending_requests")
                     .help("-")
                     .callback(callback -> callback.call(handler.getPendingRequestsCount()))
-                    .register();
+                    .register(registry);
         }
 
-        private Summary buildSummary(String name, String help, String[] labelNames) {
+        private Summary buildSummary(String name, String help, String[] labelNames, PrometheusRegistry registry) {
             Summary.Builder builder = Summary.builder().name(name).help(help)
                     .labelNames(labelNames)
                     .withoutExemplars()
@@ -201,15 +211,22 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
             for (double quantile : QUANTILES) {
                 builder.quantile(quantile, 0.01D);
             }
-            return builder.register();
+            return builder.register(registry);
         }
 
         static synchronized PrometheusStats getInstance(boolean exposeTopicLevelMetrics,
                                                         TransactionBufferHandler handler, Ticker ticker) {
             if (null == instance) {
-                instance = new PrometheusStats(exposeTopicLevelMetrics, handler, ticker);
+                instance = new PrometheusStats(exposeTopicLevelMetrics, handler, ticker,
+                        PrometheusRegistry.defaultRegistry);
             }
             return instance;
+        }
+
+        @VisibleForTesting
+        static PrometheusStats newInstance(boolean exposeTopicLevelMetrics, TransactionBufferHandler handler,
+                                           Ticker ticker, PrometheusRegistry registry) {
+            return new PrometheusStats(exposeTopicLevelMetrics, handler, ticker, registry);
         }
 
         private String[] labelValues(String topic) {
@@ -226,12 +243,16 @@ public final class TransactionBufferClientStatsImpl implements TransactionBuffer
 
         void close() {
             if (this.closed.compareAndSet(false, true)) {
-                instance = null;
-                PrometheusRegistry.defaultRegistry.unregister(this.abortFailed);
-                PrometheusRegistry.defaultRegistry.unregister(this.commitFailed);
-                PrometheusRegistry.defaultRegistry.unregister(this.abortLatency);
-                PrometheusRegistry.defaultRegistry.unregister(this.commitLatency);
-                PrometheusRegistry.defaultRegistry.unregister(this.pendingRequests);
+                synchronized (PrometheusStats.class) {
+                    if (instance == this) {
+                        instance = null;
+                    }
+                }
+                registry.unregister(this.abortFailed);
+                registry.unregister(this.commitFailed);
+                registry.unregister(this.abortLatency);
+                registry.unregister(this.commitLatency);
+                registry.unregister(this.pendingRequests);
             }
         }
     }

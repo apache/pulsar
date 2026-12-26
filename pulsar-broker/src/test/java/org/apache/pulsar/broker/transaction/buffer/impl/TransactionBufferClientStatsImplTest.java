@@ -44,42 +44,45 @@ public class TransactionBufferClientStatsImplTest {
         when(pulsar.getOpenTelemetry().getMeter()).thenReturn(OpenTelemetry.noop().getMeter("test"));
         TransactionBufferHandler handler = mock(TransactionBufferHandler.class);
         AtomicLong clock = new AtomicLong();
+        PrometheusRegistry registry = new PrometheusRegistry();
         String topic = "persistent://public/default/first";
         String sibling = "persistent://public/default/second";
-        var first = new TransactionBufferClientStatsImpl(pulsar, topicLevel, handler, clock::get);
-        var second = new TransactionBufferClientStatsImpl(pulsar, topicLevel, handler, clock::get);
+        var stats = TransactionBufferClientStatsImpl.PrometheusStats.newInstance(
+                topicLevel, handler, clock::get, registry);
+        var first = new TransactionBufferClientStatsImpl(pulsar, handler, stats);
+        var second = new TransactionBufferClientStatsImpl(pulsar, handler, stats);
         try {
             first.recordAbortFailed(topic);
             first.recordCommitFailed(topic);
             first.recordAbortLatency(topic, 1);
             first.recordCommitLatency(topic, 1);
-            assertEquals(series(), 4);
+            assertEquals(series(registry), 4);
 
             clock.addAndGet(TimeUnit.MINUTES.toNanos(6));
             second.recordCommitFailed(sibling);
             clock.addAndGet(TimeUnit.MINUTES.toNanos(6));
             first.cleanUp();
-            assertEquals(series(), topicLevel ? 1 : 4);
+            assertEquals(series(registry), topicLevel ? 1 : 4);
 
             clock.addAndGet(TimeUnit.MINUTES.toNanos(11));
             second.cleanUp();
-            assertEquals(series(), 0);
+            assertEquals(series(registry), 0);
             first.recordCommitFailed(topic);
-            assertEquals(series(), 1);
+            assertEquals(series(registry), 1);
 
             // Reuse the same name after expiry but before the scheduled cleanup runs.
             clock.addAndGet(TimeUnit.MINUTES.toNanos(11));
             second.recordAbortFailed(topic);
             first.cleanUp();
-            assertEquals(series(), 1);
+            assertEquals(series(registry), 1);
         } finally {
             second.close();
             first.close();
         }
     }
 
-    private static long series() {
-        return PrometheusRegistry.defaultRegistry.scrape(name -> name.startsWith("pulsar_txn_tb_client_"))
+    private static long series(PrometheusRegistry registry) {
+        return registry.scrape(name -> name.startsWith("pulsar_txn_tb_client_"))
                 .stream().flatMap(metric -> metric.getDataPoints().stream())
                 .filter(point -> "public/default".equals(point.getLabels().get("namespace")))
                 .count();
