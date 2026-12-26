@@ -18,8 +18,8 @@
  */
 package org.apache.pulsar.broker.admin.impl;
 
-import javax.ws.rs.core.Response.Status;
 import java.util.concurrent.CompletableFuture;
+import javax.ws.rs.core.Response.Status;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
