@@ -28,6 +28,7 @@ import static org.apache.pulsar.broker.admin.impl.PersistentTopicsBase.unsafeGet
 import static org.apache.pulsar.broker.lookup.TopicLookupBase.lookupTopicWithoutAuthorizationAsync;
 import static org.apache.pulsar.broker.service.ServerCnxThrottleTracker.ThrottleType;
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.getMigratedClusterUrlAsync;
+import static org.apache.pulsar.broker.service.persistent.PersistentTopic.isCompactionSubscription;
 import static org.apache.pulsar.broker.service.schema.BookkeeperSchemaStorage.ignoreUnrecoverableBKException;
 import static org.apache.pulsar.common.api.proto.ProtocolVersion.v5;
 import static org.apache.pulsar.common.naming.Constants.WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE;
@@ -2529,7 +2530,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                             // Check max consumer limitation to avoid unnecessary ops wasting resources. For example:
                             // the new consumer reached max producer limitation, but pulsar did schema check first,
                             // it would waste CPU.
-                            if (((AbstractTopic) topic).isConsumersExceededOnTopic()) {
+                            if (!isCompactionSubscription(subscriptionName)
+                                    && ((AbstractTopic) topic).isConsumersExceededOnTopic()) {
                                 log.warn()
                                         .attr("topic", topic)
                                         .log("Attempting to add consumer to topic which reached max"
@@ -2559,7 +2561,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                         boolean rejectSubscriptionIfDoesNotExist = isDurable
                                                 && !isAllowedAutoSubscriptionCreation
                                                 && !subscriptionExists
-                                                && topic.isPersistent();
+                                                && topic.isPersistent()
+                                                && !isCompactionSubscription(subscriptionName);
 
                                         if (rejectSubscriptionIfDoesNotExist) {
                                             return FutureUtil
