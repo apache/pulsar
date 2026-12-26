@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -32,6 +33,7 @@ import static org.testng.Assert.fail;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -340,6 +342,53 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
 
     }
 
+    @Test
+    public void testUpdateBuiltinFunctionParallelism() {
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+        FunctionMetaData updated = updateBuiltinFunction(update, null, null);
+
+        assertThat(updated.getFunctionDetails().getParallelism()).isEqualTo(PARALLELISM + 1);
+        assertThat(updated.getFunctionDetails().getBuiltin()).isEqualTo("exclamation");
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo("builtin://exclamation");
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionWithUpload() throws IOException {
+        mockWorkerUtils();
+        try (InputStream upload = new FileInputStream(getPulsarApiExamplesJar())) {
+            FunctionMetaData updated = updateBuiltinFunction(new FunctionConfig(), upload, null);
+            assertThat(updated.getFunctionDetails().getBuiltin()).isNullOrEmpty();
+            assertThat(updated.getPackageLocation().getPackagePath()).startsWith(TENANT + "/" + NAMESPACE + "/");
+            assertThat(updated.getPackageLocation().getOriginalFileName()).isEqualTo(mockedFormData.getFileName());
+        }
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionWithPackageUrl() {
+        String url = getPulsarApiExamplesJar().toURI().toString();
+        FunctionMetaData updated = updateBuiltinFunction(new FunctionConfig(), null, url);
+
+        assertThat(updated.getFunctionDetails().getBuiltin()).isNullOrEmpty();
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(url);
+    }
+
+    private FunctionMetaData updateBuiltinFunction(FunctionConfig update, InputStream upload, String packageUrl) {
+        registerBuiltinFunction("exclamation", getPulsarApiExamplesNar());
+        FunctionConfig registration = createDefaultFunctionConfig();
+        registration.setJar("builtin://exclamation");
+        registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, registration);
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, FUNCTION)).thenReturn(metadata.getValue());
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, upload, upload == null ? null : mockedFormData,
+                packageUrl, update, null, null);
+        verify(mockedManager, times(2)).updateFunctionOnLeader(metadata.capture(), eq(false));
+        return metadata.getValue();
+    }
+
     @DataProvider
     public Object[][] updatedSchemaProperties() {
         return new Object[][] {{"registered"}, {"updated"}};
@@ -506,13 +555,57 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
     }
 
+    @DataProvider
+    public Object[][] updatedParallelism() {
+        return new Object[][] {{null}, {PARALLELISM + 1}};
+    }
+
+    @Test(dataProvider = "updatedParallelism")
+    public void testUpdatePythonFunctionStoresChangedTypeClassNames(Integer parallelism) {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.setRuntime(FunctionDetails.Runtime.PYTHON);
+        existing.getSource().setTypeClassName("old.Input");
+        existing.getSink().setTypeClassName("old.Output");
+        FunctionConfig update = new FunctionConfig();
+        update.setInputTypeClassName("new.Input");
+        update.setOutputTypeClassName("new.Output");
+        update.setParallelism(parallelism);
+
+        FunctionDetails updated = updateAndGetDetails(update);
+        assertThat(updated.getSource().getTypeClassName()).isEqualTo("new.Input");
+        assertThat(updated.getSink().getTypeClassName()).isEqualTo("new.Output");
+    }
+
+    @Test
+    public void testUpdateJavaFunctionKeepsTypeClassNamesOfPackage() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setTypeClassName(String.class.getName());
+        existing.getSink().setTypeClassName(String.class.getName());
+        FunctionConfig update = new FunctionConfig();
+        update.setInputTypeClassName("new.Input");
+        update.setOutputTypeClassName("new.Output");
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        assertThatThrownBy(() -> updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null))
+                .isInstanceOf(RestException.class)
+                .hasMessage("Update contains no change");
+
+        update.setParallelism(PARALLELISM + 1);
+        FunctionDetails updated = updateAndGetDetails(update);
+        assertThat(updated.getSource().getTypeClassName()).isEqualTo(String.class.getName());
+        assertThat(updated.getSink().getTypeClassName()).isEqualTo(String.class.getName());
+    }
+
     private SourceSpec updateAndGetSource(FunctionConfig update) {
+        return updateAndGetDetails(update).getSource();
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
         updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
-        return metadata.getValue().getFunctionDetails().getSource();
+        return metadata.getValue().getFunctionDetails();
     }
 
     @Test

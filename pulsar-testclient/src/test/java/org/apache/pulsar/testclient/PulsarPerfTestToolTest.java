@@ -250,6 +250,18 @@ public class PulsarPerfTestToolTest {
     }
 
     @Test
+    public void testProducerIdsAreUniqueAcrossThreadsAndProducers() throws Exception {
+        PerformanceProducer arguments = parse("", "produce", "-threads", "2", "-n", "2", "-pn", "p", "my-topic");
+        for (PerformanceProducerBase<?, ?, ?> producer : List.of(
+                new PerformanceProducerV4(arguments), new PerformanceProducerV5(arguments))) {
+            assertThat(producer.producerIdForWorker(0, 0)).isEqualTo(0);
+            assertThat(producer.producerIdForWorker(1, 0)).isEqualTo(1);
+            assertThat(producer.producerIdForWorker(0, 1)).isEqualTo(2);
+            assertThat(producer.producerIdForWorker(1, 1)).isEqualTo(3);
+        }
+    }
+
+    @Test
     public void testIsolatedClientsSpreadProducersOverWorkers() throws Exception {
         PerformanceProducer arguments = parse("", "produce", "--isolated-clients", "2", "--num-producers", "5",
                 "my-topic");
@@ -257,6 +269,16 @@ public class PulsarPerfTestToolTest {
         assertThat(distributed.workerCount()).isEqualTo(2);
         assertThat(distributed.producersForWorker(0)).isEqualTo(3);
         assertThat(distributed.producersForWorker(1)).isEqualTo(2);
+
+        // No worker is left without a producer.
+        PerformanceProducer fewProducers = parse("", "produce", "--isolated-clients", "3", "--num-producers", "2",
+                "my-topic");
+        PerformanceProducerV4 capped = new PerformanceProducerV4(fewProducers);
+        assertThat(capped.workerCount()).isEqualTo(2);
+        assertThat(capped.producersForWorker(0)).isEqualTo(1);
+        assertThat(capped.producersForWorker(1)).isEqualTo(1);
+        assertThat(capped.producerIdForWorker(0, 0)).isEqualTo(0);
+        assertThat(capped.producerIdForWorker(1, 0)).isEqualTo(1);
 
         PerformanceConsumer consumer = parse("", "consume", "--isolated-clients", "3", "my-topic");
         assertThat(new PerformanceConsumerV4(consumer).isolatedClientCount()).isEqualTo(3);

@@ -119,6 +119,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     private final AtomicBoolean interceptorsClosed = new AtomicBoolean();
     protected final BatchReceivePolicy batchReceivePolicy;
     protected final ConcurrentLinkedQueue<OpBatchReceive<T>> pendingBatchReceives;
+    // Batch drains are serialized on the pinned executor. Permit credits can arrive on other threads.
+    protected volatile boolean drainingBatch;
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerBase> INCOMING_MESSAGES_SIZE_UPDATER = AtomicLongFieldUpdater
             .newUpdater(ConsumerBase.class, "incomingMessagesSize");
@@ -698,9 +700,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (!conf.isRetryEnable()) {
             return FutureUtil.failedFuture(new PulsarClientException(RECONSUME_LATER_ERROR_MSG));
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive subscription"));
+                    "Cumulative retries require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use reconsumeLater() for individual messages."));
         }
         return doReconsumeLater(message, AckType.Cumulative, customProperties, delayTime, unit);
     }
@@ -745,9 +748,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         } catch (PulsarClientException e) {
             return FutureUtil.failedFuture(e);
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive/non-failover subscription"));
+                    "Cumulative acknowledgments require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use acknowledge() for individual messages."));
         }
 
         TransactionImpl txnImpl = null;
@@ -901,8 +905,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
     }
 
-    private boolean isCumulativeAcknowledgementAllowed(SubscriptionType type) {
-        return SubscriptionType.Shared != type && SubscriptionType.Key_Shared != type;
+    private boolean isCumulativeAcknowledgementAllowed() {
+        SubType type = getSubType();
+        return type != SubType.Shared && type != SubType.Key_Shared;
     }
 
     protected SubType getSubType() {
@@ -1165,10 +1170,15 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
         // message than the one that was checked.
         Message<T> msg;
-        while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
-            messageProcessed(msg);
-            Message<T> interceptMsg = beforeConsume(msg);
-            messages.add(interceptMsg);
+        drainingBatch = true;
+        try {
+            while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
+                messageProcessed(msg);
+                Message<T> interceptMsg = beforeConsume(msg);
+                messages.add(interceptMsg);
+            }
+        } finally {
+            drainingBatch = false;
         }
         completePendingBatchReceive(batchReceiveFuture, messages);
     }

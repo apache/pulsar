@@ -41,6 +41,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 import org.HdrHistogram.Histogram;
 import org.HdrHistogram.HistogramLogWriter;
 import org.HdrHistogram.Recorder;
@@ -104,6 +105,8 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private final AtomicLong transactionsStarted = new AtomicLong();
     /** Ends of the transactions ended so far that may still be in flight, awaited before the run reports done. */
     private final Queue<CompletableFuture<Void>> pendingTxnEnds = new ConcurrentLinkedQueue<>();
+    /** Serializes permit polling so waiting test threads do not each spin on the rate limiter. */
+    private final ReentrantLock permitLock = new ReentrantLock();
 
     /** The parsed {@code transaction} command line. */
     protected final PerformanceTransaction arguments;
@@ -368,6 +371,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         try {
             producers = buildProducers(client);
             consumers = buildConsumers(client);
+            if (!claimTransaction(rateLimiter, testEndTime)) {
+                return;
+            }
             if (!arguments.isDisableTransaction) {
                 // Opened along with the producers and consumers, so that failing to open it is
                 // fatal as failing to build them is; the later opens are retried.
@@ -385,18 +391,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             return;
         }
 
-        while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
-            if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
-                runEnded.countDown();
-                break;
-            }
-            // Claimed before each transaction runs, so that the test threads together run exactly
-            // -ntxn transactions.
-            if (arguments.numTransactions > 0
-                    && transactionsStarted.incrementAndGet() > arguments.numTransactions) {
-                runEnded.countDown();
-                break;
-            }
+        do {
             if (!arguments.isDisableTransaction && transaction == null) {
                 transaction = openTransaction(client);
                 if (transaction == null) {
@@ -453,9 +448,6 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 }
             }
 
-            if (rateLimiter != null) {
-                rateLimiter.tryAcquire();
-            }
             if (!arguments.isDisableTransaction) {
                 pendingTxnEnds.removeIf(CompletableFuture::isDone);
                 pendingTxnEnds.add(endTransaction(transaction));
@@ -465,12 +457,51 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 totalNumEndTxnOpSuccess.increment();
                 numTxnOpSuccess.increment();
             }
+        } while (claimTransaction(rateLimiter, testEndTime));
+    }
+
+    /** Wait for a permit before claiming a transaction so shutdown cannot drop a queued claim. */
+    private boolean claimTransaction(RateLimiter rateLimiter, long testEndTime) {
+        if (rateLimiter == null) {
+            return pollForTransaction(null, testEndTime);
         }
-        if (transaction != null) {
-            // The run ended before this thread used its first transaction, as when there are more
-            // test threads than -ntxn.
-            pendingTxnEnds.add(endTransaction(transaction));
+        try {
+            permitLock.lockInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
+        try {
+            return pollForTransaction(rateLimiter, testEndTime);
+        } finally {
+            permitLock.unlock();
+        }
+    }
+
+    private boolean pollForTransaction(RateLimiter rateLimiter, long testEndTime) {
+        while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
+            if ((arguments.numTransactions > 0 && transactionsStarted.get() >= arguments.numTransactions)
+                    || (arguments.testTime > 0 && System.nanoTime() >= testEndTime)) {
+                runEnded.countDown();
+                return false;
+            }
+            if (rateLimiter == null || rateLimiter.tryAcquire()) {
+                if (arguments.numTransactions <= 0
+                        || transactionsStarted.incrementAndGet() <= arguments.numTransactions) {
+                    return true;
+                }
+                runEnded.countDown();
+                return false;
+            }
+            // RateLimiter.acquire() ignores interrupts and may outlive the test deadline.
+            try {
+                runEnded.await(1, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
     }
 
     private void acknowledgeAndRecord(ConsumerT consumer, MessageT message, TxnT transaction) {
