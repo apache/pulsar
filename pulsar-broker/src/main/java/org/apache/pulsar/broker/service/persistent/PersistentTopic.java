@@ -1529,7 +1529,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return unsubscribe(subscriptionName, subscriptions.get(subscriptionName));
     }
 
-    CompletableFuture<Void> unsubscribe(String subscriptionName, PersistentSubscription expectedSubscription) {
+    @VisibleForTesting
+    public CompletableFuture<Void> unsubscribe(String subscriptionName, PersistentSubscription expectedSubscription) {
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
 
         TopicName tn = TopicName.get(MLPendingAckStore

@@ -2596,6 +2596,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         ManagedCursor mockCursor = ownMock(mock(ManagedCursorImpl.class));
         Position mockPosition = mock(Position.class);
         doReturn("test").when(mockCursor).getName();
+        doReturn(true).when(mockCursor).isDurable();
         doAnswer((Answer<Object>) invocationOnMock -> {
             ((AsyncCallbacks.FindEntryCallback) invocationOnMock.getArguments()[2]).findEntryComplete(mockPosition,
                     invocationOnMock.getArguments()[3]);
