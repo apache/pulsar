@@ -172,10 +172,11 @@ public class ReaderImpl<T> implements Reader<T> {
                 ReaderInterceptorUtil.convertToConsumerInterceptors(
                         this, readerConfiguration.getReaderInterceptorList());
         final int partitionIdx = TopicName.getPartitionIndex(readerConfiguration.getTopicName());
-        consumer = new ConsumerImpl<>(client, readerConfiguration.getTopicName(), consumerConfiguration,
+        consumer = ConsumerImpl.newConsumerImpl(client, readerConfiguration.getTopicName(), consumerConfiguration,
                 executorProvider, partitionIdx, false, false, consumerFuture,
-                readerConfiguration.getStartMessageId(), readerConfiguration.getStartMessageFromRollbackDurationInSec(),
-                schema, consumerInterceptors, true /* createTopicIfDoesNotExist */);
+                readerConfiguration.getStartMessageId(), schema, consumerInterceptors,
+                true /* createTopicIfDoesNotExist */,
+                readerConfiguration.getStartMessageFromRollbackDurationInSec());
         this.log = LOG.with()
                 .attr("topic", () -> getTopic())
                 .attr("subscription", () -> getConsumer().getSubscription())

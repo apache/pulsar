@@ -1240,4 +1240,66 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         producer.close();
     }
 
+    @Test(timeOut = 30000)
+    public void testZeroQueueReaderReceivesMessages() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName(
+                "persistent://my-property/my-ns/testZeroQueueReaderReceivesMessages"
+        );
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create()) {
+            producer.send("msg-1");
+            producer.send("msg-2");
+        }
+
+        @Cleanup Reader<String> reader = pulsarClient.newReader(Schema.STRING)
+                .topic(topic)
+                .startMessageId(MessageId.earliest)
+                .receiverQueueSize(0)
+                .create();
+
+        assertEquals(reader.readNextAsync().get(5, TimeUnit.SECONDS).getValue(), "msg-1");
+        assertEquals(reader.readNext().getValue(), "msg-2");
+    }
+
+    @Test(timeOut = 30000)
+    public void testZeroQueueReaderHonorsRollbackDuration() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName(
+                "persistent://my-property/my-ns/testZeroQueueReaderHonorsRollbackDuration"
+        );
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create()) {
+            long oldPublishTime = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(5);
+            TypedMessageBuilderImpl<String> oldMessage =
+                    (TypedMessageBuilderImpl<String>) producer.newMessage().value("old");
+            oldMessage.getMetadataBuilder()
+                    .setPublishTime(oldPublishTime)
+                    .setSequenceId(0)
+                    .setProducerName(producer.getProducerName())
+                    .setReplicatedFrom("us-west1");
+            oldMessage.send();
+
+            long newPublishTime = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1);
+            TypedMessageBuilderImpl<String> newMessage =
+                    (TypedMessageBuilderImpl<String>) producer.newMessage().value("new");
+            newMessage.getMetadataBuilder()
+                    .setPublishTime(newPublishTime)
+                    .setSequenceId(1)
+                    .setProducerName(producer.getProducerName())
+                    .setReplicatedFrom("us-west1");
+            newMessage.send();
+        }
+
+        @Cleanup Reader<String> reader = pulsarClient.newReader(Schema.STRING)
+                .topic(topic)
+                .startMessageFromRollbackDuration(2, TimeUnit.HOURS)
+                .receiverQueueSize(0)
+                .create();
+
+        assertEquals(reader.readNext().getValue(), "new");
+    }
+
 }
