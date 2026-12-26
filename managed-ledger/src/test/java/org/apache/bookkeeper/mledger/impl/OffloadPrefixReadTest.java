@@ -41,6 +41,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import com.google.common.collect.Range;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.time.Duration;
@@ -55,14 +56,18 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.PulsarMockReadHandleInterceptor;
 import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.client.api.LastConfirmedAndEntry;
 import org.apache.bookkeeper.client.api.LedgerEntries;
@@ -79,6 +84,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.FindPositionException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadReadHandleClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
@@ -87,6 +93,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ReadOnlyCursor;
 import org.apache.bookkeeper.mledger.ReadOnlyManagedLedger;
+import org.apache.bookkeeper.mledger.SeekResult;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor.LastEntryHandle;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
@@ -95,6 +102,7 @@ import org.apache.bookkeeper.net.BookieId;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
@@ -835,42 +843,78 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         ledger.delete();
     }
 
+    private static class SeekTestOffloader extends MockLedgerOffloader {
+        private final ConcurrentLinkedQueue<MockOffloadReadHandle> copies = new ConcurrentLinkedQueue<>();
 
-    @Test
-    public void testFindPositionProbesIndexedEntriesOfOffloadedLedgers() throws Exception {
+        CompletableFuture<ReadHandle> trackCopy(MockOffloadReadHandle copy) {
+            copies.add(copy);
+            return CompletableFuture.completedFuture(copy);
+        }
+
+        @Override
+        public void close() {
+            copies.forEach(handle -> handle.entries.forEach(ByteBuf::release));
+            offloads.values().forEach(handle -> ((MockOffloadReadHandle) handle).entries.forEach(ByteBuf::release));
+        }
+    }
+
+    static final class IndexedOffloader extends SeekTestOffloader {
+        final AtomicInteger indexLookups = new AtomicInteger();
+        volatile PulsarMockReadHandleInterceptor readInterceptor;
+        private final List<Long> offloadedReads = Collections.synchronizedList(new ArrayList<>());
+        private final int indexInterval;
+
+        IndexedOffloader(int indexInterval) {
+            this.indexInterval = indexInterval;
+        }
+
+        @SneakyThrows
+        @Override
+        public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                           Map<String, String> offloadDriverMetadata) {
+            return trackCopy(new MockOffloadReadHandle(offloads.get(uuid)) {
+                @Override
+                public long getIndexedEntryIdFloor(long entryId) {
+                    indexLookups.incrementAndGet();
+                    return entryId - entryId % indexInterval;
+                }
+
+                @Override
+                public long getIndexedEntryIdCeiling(long entryId) {
+                    long ceiling = entryId + (indexInterval - entryId % indexInterval) % indexInterval;
+                    return ceiling <= getLastAddConfirmed() ? ceiling : -1;
+                }
+
+                @Override
+                public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
+                    offloadedReads.add(firstEntry);
+                    var interceptor = readInterceptor;
+                    var read = super.readAsync(firstEntry, lastEntry);
+                    return interceptor == null ? read : read.thenCompose(data ->
+                            interceptor.interceptReadAsync(ledgerId, firstEntry, lastEntry, data));
+                }
+            });
+        }
+    }
+
+    @DataProvider(name = "positionFinders")
+    public Object[][] positionFinders() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "positionFinders")
+    public void testFindPositionProbesIndexedEntriesOfOffloadedLedgers(boolean seek) throws Exception {
         final int indexInterval = 10;
-        List<Long> offloadedReads = Collections.synchronizedList(new ArrayList<>());
-        MockLedgerOffloader offloader = new MockLedgerOffloader() {
-            @SneakyThrows
-            @Override
-            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
-                                                               Map<String, String> offloadDriverMetadata) {
-                return CompletableFuture.completedFuture(new MockOffloadReadHandle(offloads.get(uuid)) {
-                    @Override
-                    public long getIndexedEntryIdFloor(long entryId) {
-                        return entryId - entryId % indexInterval;
-                    }
-
-                    @Override
-                    public long getIndexedEntryIdCeiling(long entryId) {
-                        long ceiling = entryId + (indexInterval - entryId % indexInterval) % indexInterval;
-                        return ceiling <= getLastAddConfirmed() ? ceiling : -1;
-                    }
-
-                    @Override
-                    public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
-                        offloadedReads.add(firstEntry);
-                        return super.readAsync(firstEntry, lastEntry);
-                    }
-                });
-            }
-        };
+        @Cleanup
+        IndexedOffloader offloader = new IndexedOffloader(indexInterval);
+        List<Long> offloadedReads = offloader.offloadedReads;
         ManagedLedgerConfig config = defaultConfig();
         config.setMaxEntriesPerLedger(100);
         config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
         config.setRetentionTime(10, TimeUnit.MINUTES);
         config.setRetentionSizeInMB(10);
         config.setLedgerOffloader(offloader);
+        @Cleanup
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
 
         int numEntries = 250;
@@ -883,20 +927,94 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         assertThat(ledger.getLedgersInfoAsList().get(0).getOffloadContext().isComplete()).isTrue();
         assertThat(ledger.getLedgersInfoAsList().get(1).getOffloadContext().isComplete()).isTrue();
 
+        Range<Position> effectiveRange = Range.closed(positions.get(0), positions.get(numEntries - 1));
         for (int target = 1; target < numEntries; target++) {
             final int value = target;
             offloadedReads.clear();
-            Position found = ledger.asyncFindPosition(
-                    entry -> Integer.parseInt(new String(entry.getDataAndRelease())) < value).get();
-            // The last entry lower than the target is found, the next position is returned
-            assertThat(found).as("position found for target %d", target).isEqualTo(positions.get(target));
+            if (seek) {
+                SeekResult result = ledger.asyncFindSeekPosition(Range.all(),
+                        entry -> Integer.parseInt(new String(entry.getData(), UTF_8)) >= value)
+                        .get(5, TimeUnit.SECONDS);
+                assertThat(result).as("match for target %d", target)
+                        .isEqualTo(new SeekResult.Matched(positions.get(target), effectiveRange));
+                assertThat(result.seekPosition()).contains(positions.get(target));
+            } else {
+                Position found = ledger.asyncFindPosition(
+                        entry -> Integer.parseInt(new String(entry.getDataAndRelease())) < value)
+                        .get(5, TimeUnit.SECONDS);
+                assertThat(found).as("position found for target %d", target).isEqualTo(positions.get(target));
+            }
+            if (target == 1) {
+                // The first search starts with a cold cache. Entry zero alone would prove no index use.
+                assertThat(offloader.indexLookups.get()).isPositive();
+                assertThat(offloadedReads).anyMatch(id -> id > 0 && id % indexInterval == 0);
+            }
             // Only the last steps of the search, around a single data block, read entries that are not indexed:
             // at most ceil(log2(indexInterval)) + 2 probes. Without probing indexed entries, it would be up to 9.
             long unindexedReads = offloadedReads.stream().filter(entryId -> entryId % indexInterval != 0).count();
             assertThat(unindexedReads).as("unindexed offloaded entries read for target %d: %s", target, offloadedReads)
                     .isLessThanOrEqualTo(6);
         }
-        ledger.close();
+    }
+
+    @DataProvider
+    public Object[][] closedOffloadHandles() {
+        return new Object[][] {{false, 1}, {true, 1}, {true, 2}};
+    }
+
+    @Test(dataProvider = "closedOffloadHandles")
+    public void testFindSeekPositionRetriesClosedOffloadHandles(boolean cacheEnabled, int closedHandles)
+            throws Exception {
+        factory.getEntryCacheManager().updateCacheSizeAndThreshold(cacheEnabled ? 1024 * 1024 : 0);
+        AtomicLong secondLedger = new AtomicLong(-1);
+        AtomicInteger attempts = new AtomicInteger();
+        OffloadReadHandleClosedException closed = new OffloadReadHandleClosedException();
+        @Cleanup
+        MockLedgerOffloader offloader = new SeekTestOffloader() {
+            @SneakyThrows
+            @Override
+            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                               Map<String, String> offloadDriverMetadata) {
+                if (ledgerId == secondLedger.get() && attempts.incrementAndGet() <= closedHandles) {
+                    // The spy shares the original offload's buffers and owns no copies.
+                    ReadHandle expired = spy(offloads.get(uuid));
+                    doReturn(CompletableFuture.failedFuture(closed)).when(expired).readAsync(anyLong(), anyLong());
+                    return CompletableFuture.completedFuture(expired);
+                }
+                return trackCopy(new VerifyClosingReadHandle(offloads.get(uuid)));
+            }
+        };
+        @Cleanup
+        ManagedLedgerImpl ledger = openLedgerWithOffloadedEntries(offloader, 250);
+        secondLedger.set(ledger.getLedgersInfoAsList().get(1).getLedgerId());
+        Predicate<Entry> reached = entry -> Integer.parseInt(new String(entry.getData(), UTF_8)) >= 150;
+        AtomicReference<Range<Position>> retryRange = new AtomicReference<>();
+        SeekResult result = ledger.asyncFindSeekPosition(Range.all(), reached).exceptionallyCompose(error -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(error);
+            if (cause instanceof FindPositionException failure
+                    && failure.getStage() == FindPositionException.Stage.READ
+                    && failure.getCause() instanceof OffloadReadHandleClosedException) {
+                // The cache can reopen the handle once before the caller sees a failed probe.
+                assertThat(attempts.get()).isEqualTo(cacheEnabled ? 2 : 1);
+                assertThat(failure.getCause()).isSameAs(closed);
+                assertThat(failure.getFailedAt().getLedgerId()).isEqualTo(secondLedger.get());
+                assertThat(failure.getRemaining().contains(failure.getFailedAt())).isTrue();
+                retryRange.set(failure.getRemaining());
+                return ledger.asyncFindSeekPosition(failure.getRemaining(), reached);
+            }
+            return CompletableFuture.failedFuture(error);
+        }).get(5, TimeUnit.SECONDS);
+        assertThat(attempts.get()).isEqualTo(closedHandles + 1);
+        Range<Position> expectedRange;
+        if (cacheEnabled && closedHandles == 1) {
+            assertThat(retryRange.get()).isNull();
+            expectedRange = Range.closed(ledger.getFirstPosition().getNext(), ledger.getLastConfirmedEntry());
+        } else {
+            assertThat(retryRange.get()).isNotNull();
+            expectedRange = retryRange.get();
+        }
+        assertThat(result).isEqualTo(new SeekResult.Matched(PositionFactory.create(secondLedger.get(), 50),
+                expectedRange));
     }
 
     @Test

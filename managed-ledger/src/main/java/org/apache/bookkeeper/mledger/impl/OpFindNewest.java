@@ -321,29 +321,38 @@ class OpFindNewest implements ReadEntryCallback {
         // Entries of a ledger are contiguous, so the offset from the start position shifts by the same amount
         long lowestMid = Math.max(min + 1, min + (mid - min) / 2);
         long highestMid = mid + (max - mid) / 2;
-        long bestMid = mid;
+        // A clamped midpoint can be closer to a boundary than its offset suggests.
+        // Exclude out-of-range entries before choosing the nearest index.
+        if (midPosition.getLedgerId() == lastMatchedPosition.getLedgerId()
+                && floorEntryId <= lastMatchedPosition.getEntryId()) {
+            floorEntryId = -1;
+        }
+        if (midPosition.getLedgerId() == endPosition.getLedgerId()
+                && ceilingEntryId >= endPosition.getEntryId()) {
+            ceilingEntryId = -1;
+        }
+        long bestEntryId = selectIndexedEntry(midEntryId, floorEntryId, ceilingEntryId,
+                mid - lowestMid, highestMid - mid);
+        if (bestEntryId != midEntryId) {
+            mid += bestEntryId - midEntryId;
+            searchPosition = PositionFactory.create(midPosition.getLedgerId(), bestEntryId);
+        }
+    }
+
+    /** Prefer the nearest indexed entry in the same ledger, within the caller's allowed shifts. */
+    static long selectIndexedEntry(long midEntryId, long floorEntryId, long ceilingEntryId,
+                                   long maxBackward, long maxForward) {
         long bestEntryId = midEntryId;
         long bestDistance = Long.MAX_VALUE;
-        // A clamped midpoint can be closer to the last match than its offset suggests.
-        if (floorEntryId >= 0 && mid - (midEntryId - floorEntryId) >= lowestMid
-                && (midPosition.getLedgerId() != lastMatchedPosition.getLedgerId()
-                    || floorEntryId > lastMatchedPosition.getEntryId())) {
+        if (floorEntryId >= 0 && floorEntryId <= midEntryId && midEntryId - floorEntryId <= maxBackward) {
             bestDistance = midEntryId - floorEntryId;
-            bestMid = mid - bestDistance;
             bestEntryId = floorEntryId;
         }
-        if (ceilingEntryId > midEntryId && mid + (ceilingEntryId - midEntryId) <= highestMid
-                && (midPosition.getLedgerId() != endPosition.getLedgerId()
-                    || ceilingEntryId < endPosition.getEntryId())
+        if (ceilingEntryId > midEntryId && ceilingEntryId - midEntryId <= maxForward
                 && ceilingEntryId - midEntryId < bestDistance) {
-            bestMid = mid + (ceilingEntryId - midEntryId);
             bestEntryId = ceilingEntryId;
         }
-        if (bestEntryId == midEntryId) {
-            return;
-        }
-        mid = bestMid;
-        searchPosition = PositionFactory.create(midPosition.getLedgerId(), bestEntryId);
+        return bestEntryId;
     }
 
     private boolean hasMoreEntries(Position position) {
