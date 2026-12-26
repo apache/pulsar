@@ -199,8 +199,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             this.originalLedgerReadPosition = originalLedgerReadPosition;
         }
 
-        if (readBatchSize < serviceConfig.getDispatcherMaxReadBatchSize()) {
-            int newReadBatchSize = Math.min(readBatchSize * 2, serviceConfig.getDispatcherMaxReadBatchSize());
+        // Read the setting once: an update to 0 between two reads would store a batch size that can't grow again
+        int maxReadBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
+        if (readBatchSize < maxReadBatchSize) {
+            int newReadBatchSize = Math.min(readBatchSize * 2, maxReadBatchSize);
             log.debug()
                     .attr("readConsumer", readConsumer)
                     .attr("readBatchSize", readBatchSize)

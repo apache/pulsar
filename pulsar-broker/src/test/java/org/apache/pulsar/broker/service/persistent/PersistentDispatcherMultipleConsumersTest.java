@@ -40,6 +40,8 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -436,6 +438,28 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         } finally {
             getConfig().setDispatcherMaxReadBatchSize(originalMaxReadBatchSize);
         }
+        admin.topics().delete(topicName, false);
+    }
+
+    @Test
+    public void testReadBatchSizeStaysPositiveWhenMaxReadBatchSizeChangesDuringReadCompletion() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        PersistentDispatcherMultipleConsumers dispatcher =
+                new PersistentDispatcherMultipleConsumers(topic, sub.getCursor(), sub);
+        dispatcher.readBatchSize = 1;
+
+        // The setting is updated to 0 right after it has been read once
+        ServiceConfiguration config = Mockito.spy(getConfig());
+        Mockito.doReturn(100, 0).when(config).getDispatcherMaxReadBatchSize();
+        FieldUtils.writeField(dispatcher, "serviceConfig", config, true);
+
+        dispatcher.readEntriesComplete(new ArrayList<>(), PersistentDispatcherMultipleConsumers.ReadType.Normal);
+        Assert.assertEquals(dispatcher.readBatchSize, 2);
         admin.topics().delete(topicName, false);
     }
 

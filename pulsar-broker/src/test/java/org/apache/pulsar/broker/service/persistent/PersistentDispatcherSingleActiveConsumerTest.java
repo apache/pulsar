@@ -25,7 +25,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -52,6 +54,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
@@ -133,6 +136,29 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
         } finally {
             config.setDispatcherMaxReadBatchSize(originalMaxReadBatchSize);
         }
+        admin.topics().delete(topicName, false);
+    }
+
+    @Test
+    public void testReadBatchSizeStaysPositiveWhenMaxReadBatchSizeChangesDuringReadCompletion() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        PersistentDispatcherSingleActiveConsumer dispatcher =
+                new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                        CommandSubscribe.SubType.Exclusive, 0, topic, sub);
+        dispatcher.readBatchSize = 1;
+
+        // The setting is updated to 0 right after it has been read once
+        ServiceConfiguration config = spy(getConfig());
+        doReturn(100, 0).when(config).getDispatcherMaxReadBatchSize();
+        FieldUtils.writeField(dispatcher, "serviceConfig", config, true);
+
+        dispatcher.readEntriesComplete(new ArrayList<>(), mock(Consumer.class), 0, 0, null);
+        Assert.assertEquals(dispatcher.readBatchSize, 2);
         admin.topics().delete(topicName, false);
     }
 
