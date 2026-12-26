@@ -560,8 +560,19 @@ public class TransferShedder implements NamespaceUnloadStrategy {
                                             + maxBrokerBundleThroughput;
                             while (minBrokerTopBundlesLoadDataIter.hasNext()) {
                                 var minBrokerBundleData = minBrokerTopBundlesLoadDataIter.next();
+                                String minBrokerBundle = minBrokerBundleData.bundleName();
+                                if (channel != null && !channel.isOwner(minBrokerBundle, minBroker)) {
+                                    continue;
+                                }
+                                if (sheddingExcludedNamespaces.contains(
+                                        NamespaceBundle.getBundleNamespace(minBrokerBundle))) {
+                                    continue;
+                                }
+                                if (recentlyUnloadedBundles.containsKey(minBrokerBundle)) {
+                                    continue;
+                                }
                                 if (!isTransferable(context, availableBrokers,
-                                        minBrokerBundleData.bundleName(), minBroker, Optional.of(maxBroker))) {
+                                        minBrokerBundle, minBroker, Optional.of(maxBroker))) {
                                     continue;
                                 }
                                 var minBrokerBundleThroughput =
