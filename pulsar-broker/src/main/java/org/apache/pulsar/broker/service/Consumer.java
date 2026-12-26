@@ -1035,11 +1035,13 @@ public class Consumer {
             List<MutablePair<Position, Integer>> positionList) {
         if (subscription instanceof PersistentSubscription persistentSubscription) {
             if (readCompacted) {
-                // Compacted entries retain their original IDs after trimming. The cursor has nothing to
-                // delete for them. Exclude them before logging so replay still sees the retained acks.
-                Position first = persistentSubscription.getCursor().getManagedLedger().getFirstPosition();
+                // A non-durable compacted cursor can still acknowledge entries from a trimmed ledger.
+                // Exclude only positions that the cursor has already deleted before logging the pending ack.
+                var cursor = persistentSubscription.getCursor();
+                Position first = cursor.getManagedLedger().getFirstPosition();
                 if (first != null) {
-                    positionList.removeIf(pair -> pair.left.getLedgerId() < first.getLedgerId());
+                    positionList.removeIf(pair -> pair.left.getLedgerId() < first.getLedgerId()
+                            && cursor.isMessageDeleted(pair.left));
                     if (positionList.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }
