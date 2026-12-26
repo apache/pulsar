@@ -89,6 +89,16 @@ public interface ActiveManagedCursorContainer extends Iterable<ManagedCursor> {
     void updateCursor(ManagedCursor cursor, Position newPosition);
 
     /**
+     * Refresh an active cursor from its published read position. A notification can arrive after another
+     * read or seek, including a seek backwards. Sample the position under the container write lock without
+     * calling the cursor or taking its lock. A lazy implementation returns null instead of tracking the
+     * slowest position immediately.
+     */
+    default Pair<Position, Position> refreshReadPosition(ManagedCursorImpl cursor) {
+        throw new UnsupportedOperationException("This method is not supported by this implementation");
+    }
+
+    /**
      * Gets the position of the slowest cursor.
      *
      * @return the position of the slowest cursor
