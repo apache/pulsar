@@ -1911,6 +1911,86 @@ public class ProducerImplTest {
     }
 
     /**
+     * A replication producer resends entries already accepted by the source broker, so chunk metadata and the
+     * source position property can push the message above maxMessageSize within the broker's frame padding.
+     * Ordinary producers must still enforce maxMessageSize, and a replication producer must still reject a
+     * message whose metadata and payload exceed maxMessageSize plus the frame padding.
+     */
+    @Test
+    public void testReplicationProducerAllowsFramePaddingForMessageSizeChecks() throws Exception {
+        final int maxMessageSize = 1024;
+        final int paddedMaxMessageSize = maxMessageSize + Commands.MESSAGE_SIZE_FRAME_PADDING;
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(1024 * 1024));
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ConnectionHandler connectionHandler = mock(ConnectionHandler.class);
+        when(connectionHandler.getMaxMessageSize()).thenReturn(maxMessageSize);
+
+        ProducerConfigurationData normalConf = new ProducerConfigurationData();
+        normalConf.setBatchingEnabled(false);
+        normalConf.setCompressMinMsgBodySize(0);
+        normalConf.setProducerName("size-check-producer");
+        ProducerImpl<byte[]> normalProducer = constructProducer(client, normalConf);
+        normalProducer.setState(ProducerImpl.State.Ready);
+        doReturn(connectionHandler).when(normalProducer).getConnectionHandler();
+
+        // The payload itself fits, but the metadata pushes it over maxMessageSize.
+        SendCallback metadataErrorCallback = mock(SendCallback.class);
+        normalProducer.sendAsync(newMessageWithoutPublishTime(new byte[maxMessageSize]), metadataErrorCallback);
+        ArgumentCaptor<Throwable> metadataError = ArgumentCaptor.forClass(Throwable.class);
+        verify(metadataErrorCallback).sendComplete(metadataError.capture(), any());
+        assertThat(metadataError.getValue()).isInstanceOf(PulsarClientException.InvalidMessageException.class);
+        assertThat(metadataError.getValue().getMessage()).contains("exceeds " + maxMessageSize);
+
+        // The payload itself exceeds maxMessageSize.
+        SendCallback payloadErrorCallback = mock(SendCallback.class);
+        normalProducer.sendAsync(newMessageWithoutPublishTime(new byte[maxMessageSize + 1]), payloadErrorCallback);
+        ArgumentCaptor<Throwable> payloadError = ArgumentCaptor.forClass(Throwable.class);
+        verify(payloadErrorCallback).sendComplete(payloadError.capture(), any());
+        assertThat(payloadError.getValue()).isInstanceOf(PulsarClientException.InvalidMessageException.class);
+        assertThat(payloadError.getValue().getMessage()).contains("exceeds " + maxMessageSize);
+
+        ProducerConfigurationData replicationConf = new ProducerConfigurationData();
+        replicationConf.setBatchingEnabled(false);
+        replicationConf.setCompressMinMsgBodySize(0);
+        replicationConf.setProducerName("size-check-producer");
+        replicationConf.setReplProducer(true);
+        ProducerImpl<byte[]> replicationProducer = constructProducer(client, replicationConf);
+        replicationProducer.setState(ProducerImpl.State.Ready);
+        doReturn(connectionHandler).when(replicationProducer).getConnectionHandler();
+
+        SendCallback metadataPaddingCallback = mock(SendCallback.class);
+        replicationProducer.sendAsync(newMessageWithoutPublishTime(new byte[maxMessageSize]),
+                metadataPaddingCallback);
+        verify(metadataPaddingCallback, never()).sendComplete(any(), any());
+
+        SendCallback payloadPaddingCallback = mock(SendCallback.class);
+        replicationProducer.sendAsync(newMessageWithoutPublishTime(new byte[maxMessageSize + 1]),
+                payloadPaddingCallback);
+        verify(payloadPaddingCallback, never()).sendComplete(any(), any());
+        assertEquals(replicationProducer.pendingMessages.size(), 2);
+
+        SendCallback tooLargeCallback = mock(SendCallback.class);
+        replicationProducer.sendAsync(newMessageWithoutPublishTime(new byte[paddedMaxMessageSize]),
+                tooLargeCallback);
+        ArgumentCaptor<Throwable> tooLargeError = ArgumentCaptor.forClass(Throwable.class);
+        verify(tooLargeCallback).sendComplete(tooLargeError.capture(), any());
+        assertThat(tooLargeError.getValue()).isInstanceOf(PulsarClientException.InvalidMessageException.class);
+        assertThat(tooLargeError.getValue().getMessage()).contains("exceeds " + paddedMaxMessageSize);
+
+        SendCallback beyondPaddingCallback = mock(SendCallback.class);
+        replicationProducer.sendAsync(newMessageWithoutPublishTime(new byte[paddedMaxMessageSize + 1]),
+                beyondPaddingCallback);
+        ArgumentCaptor<Throwable> beyondPaddingError = ArgumentCaptor.forClass(Throwable.class);
+        verify(beyondPaddingCallback).sendComplete(beyondPaddingError.capture(), any());
+        assertThat(beyondPaddingError.getValue()).isInstanceOf(PulsarClientException.InvalidMessageException.class);
+        assertThat(beyondPaddingError.getValue().getMessage()).contains("exceeds " + paddedMaxMessageSize);
+
+        normalProducer.closeAsync().join();
+        replicationProducer.closeAsync().join();
+    }
+
+    /**
      * A compression failure on the non-batch path happens after canEnqueueRequest has already acquired the
      * send permit and reserved the message size in the client memory controller, but before any op exists to
      * release them through the send lifecycle. The failure must still complete the callback (otherwise the
@@ -2194,6 +2274,10 @@ public class ProducerImplTest {
         MessageMetadata metadata = new MessageMetadata();
         metadata.setPublishTime(System.currentTimeMillis());
         return MessageImpl.create(metadata, ByteBuffer.wrap(content), Schema.BYTES, null);
+    }
+
+    private static MessageImpl<byte[]> newMessageWithoutPublishTime(byte[] content) {
+        return MessageImpl.create(new MessageMetadata(), ByteBuffer.wrap(content), Schema.BYTES, null);
     }
 
     /**
