@@ -287,6 +287,81 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testCompactionNotBlockedByMaxConsumersPerTopic() throws Exception {
+        String namespace = "my-tenant/my-ns";
+        String topic = newUniqueName("persistent://" + namespace + "/compaction-with-max-consumers-limit");
+        admin.namespaces().setMaxConsumersPerTopic(namespace, 1);
+        try {
+            try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+                for (int i = 0; i < 10; i++) {
+                    producer.newMessage().key("key" + (i % 2)).value(("my-message-" + i).getBytes()).send();
+                }
+            }
+
+            try (Consumer<byte[]> ignored = pulsarClient.newConsumer().topic(topic).subscriptionName("user-sub")
+                    .subscribe()) {
+                admin.topics().triggerCompaction(topic);
+                Awaitility.await().untilAsserted(() -> {
+                    assertEquals(admin.topics().compactionStatus(topic).status,
+                            LongRunningProcessStatus.Status.SUCCESS);
+                });
+            }
+        } finally {
+            admin.namespaces().removeMaxConsumersPerTopic(namespace);
+        }
+    }
+
+    @Test
+    public void testCompactionNotBlockedByMaxSameAddressConsumersPerTopic() throws Exception {
+        String topic = newUniqueName(
+                "persistent://my-tenant/my-ns/compaction-with-max-same-address-consumers-limit");
+        int previousMaxSameAddressConsumers = pulsar.getConfiguration().getMaxSameAddressConsumersPerTopic();
+        pulsar.getConfiguration().setMaxSameAddressConsumersPerTopic(1);
+        try {
+            try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+                for (int i = 0; i < 10; i++) {
+                    producer.newMessage().key("key" + (i % 2)).value(("my-message-" + i).getBytes()).send();
+                }
+            }
+
+            try (Consumer<byte[]> ignored = pulsarClient.newConsumer().topic(topic).subscriptionName("user-sub")
+                    .subscribe()) {
+                admin.topics().triggerCompaction(topic);
+                Awaitility.await().untilAsserted(() -> {
+                    assertEquals(admin.topics().compactionStatus(topic).status,
+                            LongRunningProcessStatus.Status.SUCCESS);
+                });
+            }
+        } finally {
+            pulsar.getConfiguration().setMaxSameAddressConsumersPerTopic(previousMaxSameAddressConsumers);
+        }
+    }
+
+    @Test
+    public void testCompactionWithAutoSubscriptionCreationDisabled() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compaction-auto-subscription-disabled");
+        boolean previousAllowAutoSubscriptionCreation = pulsar.getConfiguration().isAllowAutoSubscriptionCreation();
+        pulsar.getConfiguration().setAllowAutoSubscriptionCreation(false);
+        try {
+            try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+                for (int i = 0; i < 10; i++) {
+                    producer.newMessage().key("key" + (i % 2)).value(("my-message-" + i).getBytes()).send();
+                }
+            }
+            assertThat(admin.topics().getSubscriptions(topic)).doesNotContain(COMPACTION_SUBSCRIPTION);
+
+            admin.topics().triggerCompaction(topic);
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(admin.topics().compactionStatus(topic).status,
+                        LongRunningProcessStatus.Status.SUCCESS);
+            });
+            assertThat(admin.topics().getSubscriptions(topic)).contains(COMPACTION_SUBSCRIPTION);
+        } finally {
+            pulsar.getConfiguration().setAllowAutoSubscriptionCreation(previousAllowAutoSubscriptionCreation);
+        }
+    }
+
+    @Test
     public void testCompaction() throws Exception {
         String topic = "persistent://my-tenant/my-ns/compaction";
         final int numMessages = 20;

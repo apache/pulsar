@@ -759,12 +759,13 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     protected CompletableFuture<Void> addConsumerToSubscription(Subscription subscription, Consumer consumer) {
-        if (isConsumersExceededOnTopic()) {
+        boolean isCompactionSubscription = COMPACTION_SUBSCRIPTION.equals(subscription.getName());
+        if (!isCompactionSubscription && isConsumersExceededOnTopic()) {
             log.warn("Attempting to add consumer to topic which reached max consumers limit");
             return FutureUtil.failedFuture(new ConsumerBusyException("Topic reached max consumers limit"));
         }
 
-        if (isSameAddressConsumersExceededOnTopic(consumer)) {
+        if (!isCompactionSubscription && isSameAddressConsumersExceededOnTopic(consumer)) {
             log.warn("Attempting to add consumer to topic which reached max same address consumers limit");
             return FutureUtil.failedFuture(new ConsumerBusyException("Topic reached max same address consumers limit"));
         }
