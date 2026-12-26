@@ -67,6 +67,7 @@ import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 @ToString
 public class ServiceConfiguration implements PulsarConfiguration {
 
+    public static final int DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS = 60;
     @Category
     private static final String CATEGORY_SERVER = "Server";
     @Category
@@ -1303,6 +1304,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             dynamic = true,
+            minValue = 1,
             category = CATEGORY_POLICIES,
             doc = "Interval (in seconds) for ResourceGroupService periodic tasks while resource groups are actively "
                     + "attached to tenants or namespaces. Periodic tasks start automatically when the first attachment "
@@ -1311,7 +1313,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "this interval also controls how frequently, usage reports are published for cross-broker "
                     + "coordination. Dynamic changes take effect at runtime and reschedule any running tasks."
     )
-    private int resourceUsageTransportPublishIntervalInSecs = 60;
+    private int resourceUsageTransportPublishIntervalInSecs = DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     @FieldContext(
             dynamic = true,
