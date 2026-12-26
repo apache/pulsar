@@ -3052,6 +3052,47 @@ public class ConsumerImplTest {
     }
 
     @DataProvider
+    public Object[][] ackedUndecryptableBatchCases() {
+        return new Object[][] {
+                {null, 0L, 10},
+                {MessagePayloadProcessor.DEFAULT, 0L, 10},
+                {null, 0b1010L, 2},
+                {MessagePayloadProcessor.DEFAULT, 0b1010L, 2}
+        };
+    }
+
+    @Test(dataProvider = "ackedUndecryptableBatchCases")
+    public void testAckedUndecryptableBatchReturnsChargedPermits(MessagePayloadProcessor payloadProcessor,
+                                                                 long ackSet, int expectedPermits)
+            throws Exception {
+        consumerConf.setCryptoFailureAction(ConsumerCryptoFailureAction.CONSUME);
+        consumerConf.setPayloadProcessor(payloadProcessor);
+        consumerConf.setAcknowledgementsGroupTimeMicros(TimeUnit.MINUTES.toMicros(1));
+        consumerConf.setReceiverQueueSize(2); // Flush returned permits.
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        consumer.acknowledgeAsync(new MessageIdImpl(1, 1, -1)).get();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+
+        MessageMetadata metadata = new MessageMetadata().setProducerName("producer").setSequenceId(1)
+                .setPublishTime(1).setNumMessagesInBatch(10);
+        metadata.addEncryptionKey().setKey("key").setValue(new byte[]{1});
+        CommandMessage cmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        cmd.setMessageId().setLedgerId(1).setEntryId(1);
+        if (ackSet != 0) {
+            cmd.addAckSet(ackSet);
+        }
+        @Cleanup("release")
+        ByteBuf payload = Unpooled.wrappedBuffer(new byte[]{1});
+        @Cleanup("release")
+        ByteBuf frame = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+        consumer.messageReceived(cmd, frame, consumer.getClientCnx());
+
+        assertThat(writtenCommands).extracting(BaseCommand::getType).containsExactly(BaseCommand.Type.FLOW);
+        assertThat(writtenCommands.get(0).getFlow().getMessagePermits()).isEqualTo(expectedPermits);
+        assertThat(consumer.numMessagesInQueue()).isZero();
+    }
+
+    @DataProvider
     public Object[][] corruptedBatchCases() {
         return new Object[][] {
                 {"empty batch payload", null, 1, 1},
