@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
@@ -25,7 +26,9 @@ import static org.testng.Assert.assertTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
@@ -33,10 +36,12 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.EncryptionKeyInfo;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 
@@ -168,6 +173,39 @@ public class ConsumerDecryptFailListenerTest extends SharedPulsarBaseTest {
 
         consumer.close();
         producer.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testDecryptFailListenerOnPartitionedTopic() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        var failures = new ConcurrentLinkedQueue<MessageId>();
+        var received = new ConcurrentLinkedQueue<MessageId>();
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("my-sub")
+                .cryptoKeyReader(new EncKeyReader2())
+                .decryptFailListener((c, msg) -> {
+                    failures.add(msg.getMessageId());
+                    c.acknowledgeAsync(msg);
+                })
+                .messageListener((c, msg) -> received.add(msg.getMessageId()))
+                .subscribe();
+             Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .addEncryptionKey("client-rsa.pem")
+                .cryptoKeyReader(new EncKeyReader1())
+                .enableBatching(false)
+                .create()) {
+            var sent = new ArrayList<MessageId>();
+            for (int i = 0; i < 4; i++) {
+                sent.add(producer.send(("msg-" + i).getBytes()));
+            }
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(failures).containsExactlyInAnyOrderElementsOf(sent);
+                assertThat(admin.topics().getPartitionedStats(topic, false)
+                        .getSubscriptions().get("my-sub").getMsgBacklog()).isZero();
+            });
+            assertThat(received).isEmpty();
+        }
     }
 
     /**
