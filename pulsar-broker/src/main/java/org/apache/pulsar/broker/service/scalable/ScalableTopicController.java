@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.scalable;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import jakarta.ws.rs.core.Response;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -61,8 +62,10 @@ import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -2125,15 +2128,47 @@ public class ScalableTopicController {
      */
     public CompletableFuture<Void> deleteSubscription(String subscription) {
         checkLeader();
-        return serializeSubscriptionMutation(() -> {
-            // Remove in-memory coordinator first so no new consumers attach during teardown.
-            SubscriptionCoordinator coordinator = subscriptions.remove(subscription);
-            CompletableFuture<Void> coordinatorClosed = coordinator == null
-                    ? CompletableFuture.completedFuture(null) : dropAllConsumers(coordinator);
-            return coordinatorClosed
-                    .thenCompose(__ -> resources.deleteSubscriptionAsync(topicName, subscription))
-                    .thenCompose(__ -> deleteSubscriptionOnAllSegments(subscription));
-        });
+        return serializeSubscriptionMutation(() -> requireSubscriptionExists(subscription, this.currentLayout)
+                .thenCompose(exists -> {
+                    // Remove in-memory coordinator first so no new consumers attach during teardown.
+                    SubscriptionCoordinator coordinator = subscriptions.remove(subscription);
+                    CompletableFuture<Void> coordinatorClosed = coordinator == null
+                            ? CompletableFuture.completedFuture(null) : dropAllConsumers(coordinator);
+                    return coordinatorClosed
+                            .thenCompose(__ -> resources.deleteSubscriptionAsync(topicName, subscription))
+                            .thenCompose(__ -> deleteSubscriptionOnAllSegments(subscription));
+                }));
+    }
+
+    private CompletableFuture<Void> requireSubscriptionExists(String subscription, SegmentLayout layout) {
+        return subscriptionExists(subscription, layout).thenCompose(exists -> exists
+                ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.failedFuture(new RestException(Response.Status.NOT_FOUND,
+                        "Subscription not found for scalable topic " + topicName + ": " + subscription)));
+    }
+
+    private CompletableFuture<Boolean> subscriptionExists(String subscription, SegmentLayout layout) {
+        return resources.hasSubscriptionRecordAsync(topicName, subscription)
+                .thenCompose(hasRecord -> {
+                    if (hasRecord) {
+                        return CompletableFuture.completedFuture(true);
+                    }
+                    return resources.listConsumersAsync(topicName, subscription)
+                            .thenCompose(consumers -> {
+                                if (!consumers.isEmpty()) {
+                                    return CompletableFuture.completedFuture(true);
+                                }
+                                return hasSubscriptionCursor(layout, subscription);
+                            });
+                });
+    }
+
+    private CompletableFuture<Boolean> hasSubscriptionCursor(SegmentLayout layout, String subscription) {
+        List<CompletableFuture<Boolean>> checks = layout.getAllSegments().values().stream()
+                .map(segment -> segmentDurableSubscriptions(segment)
+                        .thenApply(durable -> durable.map(names -> names.contains(subscription)).orElse(false)))
+                .toList();
+        return FutureUtil.waitForAll(checks).thenApply(__ -> checks.stream().anyMatch(CompletableFuture::join));
     }
 
     /** New subscriptions must see either all predecessors or all successors of a transition. */
@@ -2186,34 +2221,39 @@ public class ScalableTopicController {
      *       cursor seeks to {@code timestamp}.</li>
      * </ul>
      *
-     * <p>Per-segment failures are surfaced (the call fails-fast). The only tolerated
-     * outcome is {@code 404 Not Found} from the segment endpoint, which the segment
-     * REST resource emits exclusively for "subscription not present on this segment"
-     * (e.g. the cursor hasn't been materialised yet — it will propagate lazily and
-     * the next seek will land it). Transient unloads / ownership churn surface as
-     * {@code 503} from the segment endpoint and propagate to the caller, who can
-     * retry the parent-level operation.
+     * <p>Per-segment failures are surfaced (the call fails-fast). A {@code 404 Not Found}
+     * from a segment means "subscription not present on this segment": the controller
+     * creates the cursor at the requested position and retries, so no segment is skipped.
+     * Transient unloads / ownership churn surface as {@code 503} from the segment endpoint
+     * and propagate to the caller, who can retry the parent-level operation. A subscription
+     * that doesn't exist anywhere (neither a scalable-topic record nor a segment cursor)
+     * is answered with {@code 404}.
      */
     public CompletableFuture<Void> seekSubscription(String subscription, long timestampMs) {
         checkLeader();
         SegmentLayout layout = this.currentLayout;
-        CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
-                .map(segment -> seekSubscriptionOnSegment(segment, subscription, timestampMs))
-                .toArray(CompletableFuture[]::new);
-        return CompletableFuture.allOf(futures);
+        return requireSubscriptionExists(subscription, layout).thenCompose(__ -> {
+            CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
+                    .map(segment -> seekSubscriptionOnSegment(segment, subscription, timestampMs))
+                    .toArray(CompletableFuture[]::new);
+            return CompletableFuture.allOf(futures);
+        });
     }
 
     /**
      * Skip every undelivered message on the subscription, across every segment in the
-     * DAG. Equivalent to advancing each per-segment cursor to the end.
+     * DAG. Equivalent to advancing each per-segment cursor to the end. A subscription
+     * that doesn't exist anywhere is answered with {@code 404}.
      */
     public CompletableFuture<Void> clearBacklog(String subscription) {
         checkLeader();
         SegmentLayout layout = this.currentLayout;
-        CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
-                .map(segment -> clearSubscriptionBacklogOnSegment(segment, subscription))
-                .toArray(CompletableFuture[]::new);
-        return CompletableFuture.allOf(futures);
+        return requireSubscriptionExists(subscription, layout).thenCompose(__ -> {
+            CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
+                    .map(segment -> clearSubscriptionBacklogOnSegment(segment, subscription))
+                    .toArray(CompletableFuture[]::new);
+            return CompletableFuture.allOf(futures);
+        });
     }
 
     private CompletableFuture<Void> seekSubscriptionOnSegment(SegmentInfo segment,
@@ -2235,29 +2275,38 @@ public class ScalableTopicController {
             // for managed-ledger reset-cursor-by-timestamp semantics).
             effective = 0L;
         }
+        long effectiveTimestampMs = effective;
+        return seekSubscriptionOnSegmentOnce(segment, subscription, effectiveTimestampMs)
+                .handle((__, ex) -> (Throwable) ex)
+                .thenCompose(ex -> {
+                    if (ex == null) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (!(cause instanceof PulsarAdminException.NotFoundException)) {
+                        return CompletableFuture.failedFuture(cause);
+                    }
+                    // The subscription exists, but this segment has no cursor for it yet:
+                    // create it and retry at the requested position.
+                    return createMissingSegmentCursor(segment, subscription)
+                            .thenCompose(created -> created
+                                    ? seekSubscriptionOnSegmentOnce(segment, subscription, effectiveTimestampMs)
+                                    : CompletableFuture.completedFuture(null));
+                });
+    }
+
+    private CompletableFuture<Void> seekSubscriptionOnSegmentOnce(SegmentInfo segment,
+                                                                  String subscription,
+                                                                  long effectiveTimestampMs) {
         String segmentName = SegmentTopicName.backingTopicName(topicName, segment);
         try {
             PulsarAdmin admin = brokerService.getPulsar().getAdminClient();
             // The segment endpoints can't address the persistent:// topic a legacy segment wraps:
-            // use the regular topic endpoint, whose 404 means that the topic or the subscription
-            // is missing, which leaves nothing to reset either way.
-            CompletableFuture<Void> seek = segment.isLegacy()
-                    ? admin.topics().resetCursorAsync(segmentName, subscription, effective)
-                    : admin.scalableTopics().seekSegmentSubscriptionAsync(segmentName, subscription, effective);
-            return seek
-                    .exceptionally(ex -> {
-                        Throwable cause =
-                                org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
-                        if (cause instanceof org.apache.pulsar.client.admin.PulsarAdminException
-                                .NotFoundException) {
-                            // 404 from the segment endpoint == "subscription not present
-                            // on this segment" (the segment endpoint uses 503 for
-                            // "topic not loaded"). The cursor will propagate lazily;
-                            // tolerated.
-                            return null;
-                        }
-                        throw org.apache.pulsar.common.util.FutureUtil.wrapToCompletionException(cause);
-                    });
+            // use the regular topic endpoint.
+            return segment.isLegacy()
+                    ? admin.topics().resetCursorAsync(segmentName, subscription, effectiveTimestampMs)
+                    : admin.scalableTopics().seekSegmentSubscriptionAsync(segmentName, subscription,
+                            effectiveTimestampMs);
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);
         }
@@ -2265,25 +2314,69 @@ public class ScalableTopicController {
 
     private CompletableFuture<Void> clearSubscriptionBacklogOnSegment(SegmentInfo segment,
                                                                        String subscription) {
+        return clearSubscriptionBacklogOnSegmentOnce(segment, subscription)
+                .handle((__, ex) -> (Throwable) ex)
+                .thenCompose(ex -> {
+                    if (ex == null) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (!(cause instanceof PulsarAdminException.NotFoundException)) {
+                        return CompletableFuture.failedFuture(cause);
+                    }
+                    return createMissingSegmentCursor(segment, subscription)
+                            .thenCompose(created -> created
+                                    ? clearSubscriptionBacklogOnSegmentOnce(segment, subscription)
+                                    : CompletableFuture.completedFuture(null));
+                });
+    }
+
+    private CompletableFuture<Void> clearSubscriptionBacklogOnSegmentOnce(SegmentInfo segment,
+                                                                           String subscription) {
         String segmentName = SegmentTopicName.backingTopicName(topicName, segment);
         try {
             PulsarAdmin admin = brokerService.getPulsar().getAdminClient();
             // A legacy segment goes through the regular topic endpoint (see the seek path).
-            CompletableFuture<Void> clear = segment.isLegacy()
+            return segment.isLegacy()
                     ? admin.topics().skipAllMessagesAsync(segmentName, subscription)
                     : admin.scalableTopics().clearSegmentSubscriptionBacklogAsync(segmentName, subscription);
-            return clear
-                    .exceptionally(ex -> {
-                        Throwable cause =
-                                org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
-                        if (cause instanceof org.apache.pulsar.client.admin.PulsarAdminException
-                                .NotFoundException) {
-                            // Subscription not present on this segment — tolerated.
-                            // (See seek path for the 404-vs-503 contract.)
-                            return null;
-                        }
-                        throw org.apache.pulsar.common.util.FutureUtil.wrapToCompletionException(cause);
-                    });
+        } catch (PulsarServerException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    /**
+     * Create the cursor of an existing subscription on a segment that doesn't have it yet,
+     * initially at the earliest position; the caller then retries its seek/clear operation
+     * to place the cursor at the requested position. Completes with {@code false} when a
+     * legacy segment's backing topic is gone, so there is nothing to create a cursor on.
+     */
+    private CompletableFuture<Boolean> createMissingSegmentCursor(SegmentInfo segment, String subscription) {
+        String segmentName = SegmentTopicName.backingTopicName(topicName, segment);
+        try {
+            PulsarAdmin admin = brokerService.getPulsar().getAdminClient();
+            if (segment.isLegacy()) {
+                return segmentDurableSubscriptions(segment).thenCompose(durable -> {
+                    if (durable.isEmpty()) {
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    return admin.topics()
+                            .createSubscriptionAsync(segmentName, subscription, MessageId.earliest)
+                            .handle((__, ex) -> {
+                                if (ex == null) {
+                                    return true;
+                                }
+                                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                if (cause instanceof PulsarAdminException.ConflictException) {
+                                    // Created concurrently; the retried operation acts on that cursor.
+                                    return true;
+                                }
+                                throw FutureUtil.wrapToCompletionException(cause);
+                            });
+                });
+            }
+            return admin.scalableTopics().createSegmentSubscriptionAsync(segmentName, subscription)
+                    .thenApply(__ -> true);
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);
         }

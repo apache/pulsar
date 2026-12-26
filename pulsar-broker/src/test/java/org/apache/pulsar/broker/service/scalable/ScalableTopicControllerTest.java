@@ -58,6 +58,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -82,6 +83,7 @@ import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.ScalableTopics;
@@ -1570,6 +1572,7 @@ public class ScalableTopicControllerTest {
                 .properties(java.util.Map.of())
                 .build();
         resources.createScalableTopicAsync(seekTopic, md).get();
+        resources.createSubscriptionAsync(seekTopic, "sub-a", SubscriptionType.STREAM).get();
         ScalableTopicController c = new ScalableTopicController(
                 seekTopic, resources, brokerService, coordinationService);
         try {
@@ -1604,6 +1607,7 @@ public class ScalableTopicControllerTest {
     /** Clear-backlog dispatches skip-all to every segment in the DAG. */
     @Test
     public void testClearBacklogDispatchesSkipAllToEverySegment() throws Exception {
+        resources.createSubscriptionAsync(topicName, "sub-a", SubscriptionType.STREAM).get();
         when(scalableTopics.clearSegmentSubscriptionBacklogAsync(anyString(), anyString()))
                 .thenReturn(CompletableFuture.completedFuture(null));
         controller.initialize().get();
@@ -1615,21 +1619,123 @@ public class ScalableTopicControllerTest {
                         org.mockito.ArgumentMatchers.eq("sub-a"));
     }
 
+    private static PulsarAdminException.NotFoundException segmentSubscriptionNotFound() {
+        return new PulsarAdminException.NotFoundException(
+                new RuntimeException("Subscription not found"), "Subscription not found", 404);
+    }
+
+    private static void assertNotFound(CompletableFuture<?> future) {
+        Throwable cause = FutureUtil.unwrapCompletionException(
+                org.testng.Assert.expectThrows(ExecutionException.class, future::get));
+        assertThat(cause).isInstanceOf(RestException.class);
+        assertThat(((RestException) cause).getResponse().getStatus()).isEqualTo(404);
+    }
+
     /**
-     * 404 from a per-segment seek means "subscription not present on that segment" —
-     * the controller tolerates this as success (cursor will materialise lazily).
+     * A missing subscription is answered with 404 rather than silently succeeding, and no
+     * segment cursor is materialised.
      */
     @Test
-    public void testSeekTolerates404SubscriptionNotFound() throws Exception {
-        when(scalableTopics.seekSegmentSubscriptionAsync(anyString(), anyString(), anyLong()))
-                .thenReturn(CompletableFuture.failedFuture(
-                        new org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException(
-                                new RuntimeException("Subscription not found"),
-                                "Subscription not found", 404)));
+    public void testMissingSubscriptionIsNotFound() throws Exception {
         controller.initialize().get();
 
-        // Should not throw — every segment's 404 is swallowed.
-        controller.seekSubscription("sub-a", System.currentTimeMillis()).get();
+        assertNotFound(controller.seekSubscription("missing", System.currentTimeMillis()));
+        assertNotFound(controller.clearBacklog("missing"));
+        assertNotFound(controller.deleteSubscription("missing"));
+
+        verify(scalableTopics, never()).seekSegmentSubscriptionAsync(anyString(), anyString(), anyLong());
+        verify(scalableTopics, never()).clearSegmentSubscriptionBacklogAsync(anyString(), anyString());
+        verify(scalableTopics, never()).createSegmentSubscriptionAsync(anyString(), anyString());
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "missing").get()).isEmpty();
+    }
+
+    /**
+     * A 404 from a segment of an existing subscription creates the missing cursor there and
+     * retries the seek at the requested position instead of skipping the segment.
+     */
+    @Test
+    public void testSeekCreatesMissingSegmentCursorAtRequestedTimestamp() throws Exception {
+        resources.createSubscriptionAsync(topicName, "sub-a", SubscriptionType.STREAM).get();
+        controller.initialize().get();
+        long timestampMs = System.currentTimeMillis() + 60_000L;
+        Set<String> created = ConcurrentHashMap.newKeySet();
+        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    created.add(invocation.getArgument(0));
+                    return CompletableFuture.completedFuture(null);
+                });
+        when(scalableTopics.seekSegmentSubscriptionAsync(anyString(), anyString(), anyLong()))
+                .thenAnswer(invocation -> created.contains(invocation.<String>getArgument(0))
+                        ? CompletableFuture.completedFuture(null)
+                        : CompletableFuture.failedFuture(segmentSubscriptionNotFound()));
+
+        controller.seekSubscription("sub-a", timestampMs).get();
+
+        verify(scalableTopics, times(INITIAL_SEGMENTS))
+                .createSegmentSubscriptionAsync(anyString(), eq("sub-a"));
+        verify(scalableTopics, times(INITIAL_SEGMENTS * 2))
+                .seekSegmentSubscriptionAsync(anyString(), eq("sub-a"), eq(timestampMs));
+    }
+
+    /**
+     * A 404 from a segment of an existing subscription creates the missing cursor there and
+     * retries clear-backlog so the new cursor advances to the end.
+     */
+    @Test
+    public void testClearBacklogCreatesMissingSegmentCursors() throws Exception {
+        resources.createSubscriptionAsync(topicName, "sub-a", SubscriptionType.STREAM).get();
+        controller.initialize().get();
+        Set<String> created = ConcurrentHashMap.newKeySet();
+        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    created.add(invocation.getArgument(0));
+                    return CompletableFuture.completedFuture(null);
+                });
+        when(scalableTopics.clearSegmentSubscriptionBacklogAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> created.contains(invocation.<String>getArgument(0))
+                        ? CompletableFuture.completedFuture(null)
+                        : CompletableFuture.failedFuture(segmentSubscriptionNotFound()));
+
+        controller.clearBacklog("sub-a").get();
+
+        verify(scalableTopics, times(INITIAL_SEGMENTS))
+                .createSegmentSubscriptionAsync(anyString(), eq("sub-a"));
+        verify(scalableTopics, times(INITIAL_SEGMENTS * 2))
+                .clearSegmentSubscriptionBacklogAsync(anyString(), eq("sub-a"));
+    }
+
+    /**
+     * A QUEUE consumer's subscription has no scalable-topic record, only cursors on the
+     * segment topics. It still exists for seek, clear-backlog and delete.
+     */
+    @Test
+    public void testRecordlessQueueSubscriptionExistsThroughSegmentCursors() throws Exception {
+        controller.initialize().get();
+        assertThat(resources.getSubscriptionAsync(topicName, "queue-sub").get()).isEmpty();
+        managedLedgers.put(managedLedgerOf(0), List.of("queue-sub"));
+        String segmentWithCursor = backingTopicOf(0);
+        Set<String> created = ConcurrentHashMap.newKeySet();
+        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    created.add(invocation.getArgument(0));
+                    return CompletableFuture.completedFuture(null);
+                });
+        when(scalableTopics.clearSegmentSubscriptionBacklogAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    String segment = invocation.getArgument(0);
+                    return segment.equals(segmentWithCursor) || created.contains(segment)
+                            ? CompletableFuture.completedFuture(null)
+                            : CompletableFuture.failedFuture(segmentSubscriptionNotFound());
+                });
+
+        controller.clearBacklog("queue-sub").get();
+
+        verify(scalableTopics, times(INITIAL_SEGMENTS - 1))
+                .createSegmentSubscriptionAsync(anyString(), eq("queue-sub"));
+        // Delete must accept the recordless subscription and clean up every segment cursor.
+        controller.deleteSubscription("queue-sub").get();
+        verify(scalableTopics).deleteSegmentSubscriptionAsync(eq(segmentWithCursor), eq("queue-sub"));
     }
 
     /**
@@ -1643,6 +1749,7 @@ public class ScalableTopicControllerTest {
                 new org.apache.pulsar.client.admin.PulsarAdminException(
                         new RuntimeException("Service Unavailable"),
                         "Segment topic not loaded", 503);
+        resources.createSubscriptionAsync(topicName, "sub-a", SubscriptionType.STREAM).get();
         when(scalableTopics.seekSegmentSubscriptionAsync(anyString(), anyString(), anyLong()))
                 .thenReturn(CompletableFuture.failedFuture(unavailable));
         controller.initialize().get();
@@ -1663,6 +1770,7 @@ public class ScalableTopicControllerTest {
                 new org.apache.pulsar.client.admin.PulsarAdminException(
                         new RuntimeException("Service Unavailable"),
                         "Segment topic not loaded", 503);
+        resources.createSubscriptionAsync(topicName, "sub-a", SubscriptionType.STREAM).get();
         when(scalableTopics.clearSegmentSubscriptionBacklogAsync(anyString(), anyString()))
                 .thenReturn(CompletableFuture.failedFuture(unavailable));
         controller.initialize().get();
@@ -2366,6 +2474,7 @@ public class ScalableTopicControllerTest {
                 .thenReturn(CompletableFuture.completedFuture(null));
         when(scalableTopics.clearSegmentSubscriptionBacklogAsync(anyString(), anyString()))
                 .thenReturn(CompletableFuture.completedFuture(null));
+        controller.createSubscription("sub", SubscriptionType.STREAM).get(10, TimeUnit.SECONDS);
         long seekMs = plan.startedAtMs() + TimeUnit.MINUTES.toMillis(5);
         controller.seekSubscription("sub", seekMs).get(10, TimeUnit.SECONDS);
         verify(scalableTopics).seekSegmentSubscriptionAsync(

@@ -222,6 +222,42 @@ public class ScalableTopicLegacySegmentTest extends V5ClientBaseTest {
     }
 
     @Test
+    public void testClearBacklogCreatesMissingLegacyCursorAtEnd() throws Exception {
+        String base = migrateAfterPublishing(0);
+        String topic = "topic://" + base;
+        admin.scalableTopics().createSubscription(topic, "late", ScalableSubscriptionType.STREAM);
+        assertThat(admin.topics().getSubscriptions("persistent://" + base)).doesNotContain("late");
+
+        admin.scalableTopics().clearBacklog(topic, "late");
+
+        assertThat(admin.topics().getSubscriptions("persistent://" + base)).contains("late");
+        assertThat(legacyBacklog(base, "late")).isZero();
+    }
+
+    @Test
+    public void testSeekCreatesMissingLegacyCursorAtTimestamp() throws Exception {
+        String base = newBase();
+        admin.topics().createNonPartitionedTopic("persistent://" + base);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic("persistent://" + base)
+                .create();
+        producer.newMessage().key("k").value("pre-1").send();
+        long timestamp = System.currentTimeMillis();
+        Awaitility.await().until(() -> System.currentTimeMillis() > timestamp);
+        producer.newMessage().key("k").value("pre-2").send();
+        admin.scalableTopics().migrateToScalable(base, false);
+        String topic = "topic://" + base;
+        admin.scalableTopics().createSubscription(topic, "late", ScalableSubscriptionType.STREAM);
+        assertThat(admin.topics().getSubscriptions("persistent://" + base)).doesNotContain("late");
+
+        admin.scalableTopics().seekSubscription(topic, "late", timestamp + 1);
+
+        assertThat(admin.topics().getSubscriptions("persistent://" + base)).contains("late");
+        assertThat(legacyBacklog(base, "late")).isEqualTo(1);
+    }
+
+    @Test
     public void testSeekResetsLegacyCursorToTimestamp() throws Exception {
         String base = newBase();
         admin.topics().createNonPartitionedTopic("persistent://" + base);
