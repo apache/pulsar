@@ -847,6 +847,65 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testResetCursorHandlesTimestampLookupStartupFailure() {
+        RuntimeException failure = new RejectedExecutionException("lookup rejected");
+        doThrow(failure).when(ledgerMock).getLedgersInfo();
+
+        assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorHandlesTimestampLookupCallbackFailure() {
+        RuntimeException failure = new IllegalStateException("first position unavailable");
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        doThrow(failure).when(cursorMock).getFirstPosition();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.FindEntryCallback callback = invocation.getArgument(4);
+            Object context = invocation.getArgument(5);
+            lookup.thenRun(() -> callback.findEntryComplete(null, context));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        lookup.complete(null);
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    private void assertResetCanRetry() {
+        doAnswer(invocation -> {
+            invocation.getArgument(2, AsyncCallbacks.ResetCursorCallback.class).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testResetCursorCompletionPreservesConcurrentCloseFence() throws Exception {
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> pending = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            pending.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        Position target = PositionFactory.create(1, 20);
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
+        AsyncCallbacks.ResetCursorCallback callback = pending.get(5, TimeUnit.SECONDS);
+        assertThat(reset).isNotDone();
+        assertThat(persistentSubscription.close(false, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+        callback.resetComplete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.resetCursor(target)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+    }
+
+    @Test
     public void testResetCursorWhenPendingAckRebuildFails() {
         CompletableFuture<Void> persisted = new CompletableFuture<>();
         doAnswer(invocation -> {
