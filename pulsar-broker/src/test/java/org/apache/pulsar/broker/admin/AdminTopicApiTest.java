@@ -272,6 +272,24 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testGetInternalInfoForPartitionedTopicWithMissingPartition() throws Exception {
+        String topic = newTopicName();
+        String missingPartition = TopicName.get(topic).getPartition(1).toString();
+        admin.topics().createPartitionedTopic(topic, 2);
+        for (int i = 0; i < 2; i++) {
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(TopicName.get(topic).getPartition(i).toString()).enableBatching(false).create()) {
+                producer.send("message");
+            }
+        }
+        admin.topics().delete(missingPartition, true);
+
+        assertThatThrownBy(() -> admin.topics().getInternalInfo(topic))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class)
+                .hasMessageContaining("Topic " + missingPartition + " not found");
+    }
+
+    @Test
     public void testGetPartitionedInternalStatsWhenAllPartitionsAreMissing() throws Exception {
         String topic = newTopicName();
         getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()

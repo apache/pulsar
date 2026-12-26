@@ -1710,9 +1710,8 @@ public class PersistentTopicsBase extends AdminResource {
                         FutureUtil.waitForAll(futures).whenComplete((result, exception) -> {
                             if (exception != null) {
                                 Throwable t = exception.getCause();
-                                if (t instanceof NotFoundException) {
-                                    asyncResponse.resume(new RestException(Status.NOT_FOUND,
-                                            getTopicNotFoundErrorMessage(topicName.toString())));
+                                if (t instanceof NotFoundException notFound) {
+                                    asyncResponse.resume(new RestException(notFound));
                                 } else {
                                     log.error()
                                             .attr("topic", topicName)
@@ -1785,7 +1784,9 @@ public class PersistentTopicsBase extends AdminResource {
                                                     asyncResponse.resume(exception);
                                                     return;
                                                 }
-                                                // A cursor can disappear while reading the info for an existing topic.
+                                                // Metadata-not-found can mean the topic has no managed ledger, or that
+                                                // an existing topic's metadata changed while its info was being read
+                                                // (for example a cursor was deleted). Check the ledger still exists.
                                                 managedLedgerFactory.asyncExists(managedLedger)
                                                         .whenComplete((exists, error) -> {
                                                             if (error == null && !exists) {
