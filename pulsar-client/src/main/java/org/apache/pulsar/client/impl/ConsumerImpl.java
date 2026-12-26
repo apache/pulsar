@@ -1988,6 +1988,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // bits are the still-unacked indexes). An undecryptable batch can also reach this block;
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
                 increaseAvailablePermits(cnx, chargedPermits);
+                acknowledgeEntryBeforeStart(msgId);
                 return;
             }
 
@@ -2445,6 +2446,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (!failed && skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
+            if (isSameEntry(batchMessage) && isPriorBatchIndex(batchSize - 1)) {
+                acknowledgeEntryBeforeStart(batchMessage);
+            }
+        }
+    }
+
+    /**
+     * Acknowledge an entry discarded because it is before {@link #startMessageId} when the subscription starts at
+     * that position. Otherwise the dropped entry remains in the subscription backlog and the broker never reports
+     * the end of a terminated topic.
+     */
+    private void acknowledgeEntryBeforeStart(MessageIdImpl messageId) {
+        if (subscriptionMode == SubscriptionMode.NonDurable) {
+            doAcknowledge(messageId, AckType.Cumulative, Collections.emptyMap(), null);
         }
     }
 

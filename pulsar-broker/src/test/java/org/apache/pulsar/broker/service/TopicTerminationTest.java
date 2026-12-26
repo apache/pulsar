@@ -20,10 +20,12 @@ package org.apache.pulsar.broker.service;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.util.HashedWheelTimer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BrokenBarrierException;
@@ -48,6 +50,7 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -375,6 +378,55 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
         assertNull(msg4);
 
         Awaitility.await().untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+    }
+
+    @DataProvider
+    public static Object[][] terminationReaderStartPosition() {
+        return new Object[][] {
+                {false, true},
+                {false, false},
+                {true, true},
+                {true, false}
+        };
+    }
+
+    @Test(timeOut = 20000, dataProvider = "terminationReaderStartPosition")
+    public void testTerminationReaderStartingAtMessage(boolean enableBatching, boolean startAtLastMessage)
+            throws Exception {
+        String topicName = newTopicName();
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
+                .enableBatching(enableBatching)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            sends.add(producer.sendAsync(("test-msg-" + i).getBytes()));
+        }
+        producer.flush();
+        List<MessageId> messageIds = new ArrayList<>();
+        for (CompletableFuture<MessageId> send : sends) {
+            messageIds.add(send.get());
+        }
+
+        admin.topics().terminateTopicAsync(topicName).get();
+
+        String subscription = "reader-start-at-message";
+        MessageId startMessageId = startAtLastMessage ? messageIds.get(2) : messageIds.get(1);
+        @Cleanup Reader<byte[]> reader = pulsarClient.newReader().topic(topicName).subscriptionName(subscription)
+                .startMessageId(startMessageId).create();
+
+        if (startAtLastMessage) {
+            assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        } else {
+            Message<byte[]> message = reader.readNext(1, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(new String(message.getData(), StandardCharsets.UTF_8), "test-msg-3");
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertEquals(admin.topics().getStats(topicName).getSubscriptions().get(subscription).getMsgBacklog(), 0);
+            assertTrue(reader.hasReachedEndOfTopic());
+        });
     }
 
     @Test(timeOut = 20000)
