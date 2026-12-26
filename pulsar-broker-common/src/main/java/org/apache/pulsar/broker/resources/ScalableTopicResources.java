@@ -56,6 +56,8 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.ScanConsumer;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 
 /**
  * Metadata store access for scalable topic metadata.
@@ -136,6 +138,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
     private final Set<Consumer<Notification>> metadataListeners = ConcurrentHashMap.newKeySet();
 
     private final Runnable cancelListener;
+    private final Runnable cancelSessionListener;
 
     public ScalableTopicResources(MetadataStore store, int operationTimeoutSec) {
         super(store, ScalableTopicMetadata.class, operationTimeoutSec);
@@ -146,13 +149,17 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         // per-namespace subscribers and broker-scoped observers. Lifecycle goes through the
         // register / deregister methods below.
         cancelListener = store.registerCancellableListener(this::handleNotification);
+        cancelSessionListener = store instanceof MetadataStoreExtended storeExtended
+                ? storeExtended.registerCancellableSessionListener(this::handleSessionEvent)
+                : () -> { };
     }
 
     /**
-     * Unregister the shared metadata-store listener, so that the subscribers are no longer notified.
+     * Unregister the shared metadata-store listeners, so that the subscribers are no longer notified.
      */
     public void close() {
         cancelListener.run();
+        cancelSessionListener.run();
     }
 
     // --- Per-path metadata listeners ---
@@ -168,6 +175,13 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
 
         /** Called for every metadata event on the listener's path. */
         void onNotification(Notification notification);
+
+        /**
+         * Called when the metadata store has reconnected. The events of the changes made while it was
+         * disconnected are lost: the listener has to read what it depends on again.
+         */
+        default void onReconnected() {
+        }
     }
 
     /**
@@ -200,6 +214,13 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
 
         /** Called for every metadata event affecting a topic record in the namespace. */
         void onNotification(Notification notification);
+
+        /**
+         * Called when the metadata store has reconnected. The events of the changes made while it was
+         * disconnected are lost: the listener has to read what it depends on again.
+         */
+        default void onReconnected() {
+        }
     }
 
     /**
@@ -303,6 +324,30 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
                             .log("Failed to dispatch scalable-topic metadata notification");
                 }
             }
+        }
+    }
+
+    /**
+     * Tell the path and namespace listeners when the store has reconnected. Both events that report it are
+     * needed: for a new session, the store sends {@link SessionEvent#Reconnected} before it watches for changes
+     * again, and {@link SessionEvent#SessionReestablished} after. The broker-scoped observers get the session
+     * events from the broker instead.
+     */
+    private void handleSessionEvent(SessionEvent event) {
+        if (!event.isConnected()) {
+            return;
+        }
+        pathListeners.keySet().forEach(listener -> notifyReconnected(listener, listener::onReconnected));
+        namespaceListeners.keySet().forEach(listener -> notifyReconnected(listener, listener::onReconnected));
+    }
+
+    private static void notifyReconnected(Object listener, Runnable onReconnected) {
+        try {
+            onReconnected.run();
+        } catch (Exception e) {
+            log.warn().attr("listener", listener)
+                    .exceptionMessage(e)
+                    .log("Failed to notify a scalable-topic listener of the metadata store reconnection");
         }
     }
 

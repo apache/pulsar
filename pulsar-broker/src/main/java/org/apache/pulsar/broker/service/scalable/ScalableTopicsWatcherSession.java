@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Getter;
@@ -41,6 +42,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.topics.TopicList;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -120,6 +122,25 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
      */
     private Map<String, NotificationType> changedDuringListing = new HashMap<>();
 
+    /**
+     * Topics that changed since the latest {@link #resync} started, or {@code null} once it has been
+     * applied. As with {@link #changedDuringListing}, its listing can't be trusted for these topics, but
+     * their events are handled as usual meanwhile. Guarded by {@code currentSet}'s monitor, like
+     * {@link #lastResyncId} and {@link #resyncAfterListing}.
+     */
+    private Set<String> changedDuringResync;
+    /** Only the latest resync is applied or retried. */
+    private long lastResyncId;
+    /**
+     * The scheduled retry of the latest resync, once that failed. Cancelled as soon as the resync is
+     * obsolete, and not left to find that out when it is due: the scheduler is the broker's shared
+     * executor, and a graceful broker shutdown waits for the tasks queued there. Guarded by
+     * {@code currentSet}'s monitor.
+     */
+    private ScheduledFuture<?> scheduledResyncRetry;
+    /** The metadata store reconnected while the initial listing was in flight. */
+    private boolean resyncAfterListing;
+
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean snapshotEmitted = new AtomicBoolean();
     private final AtomicBoolean initialResponseCompleted = new AtomicBoolean();
@@ -197,6 +218,7 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                     }
                     List<String> initialTopics;
                     List<String> topicsToRead = new ArrayList<>();
+                    boolean resync;
                     synchronized (currentSet) {
                         currentSet.addAll(listedTopics);
                         changedDuringListing.forEach((topic, lastEvent) -> {
@@ -209,6 +231,7 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                             }
                         });
                         changedDuringListing = null;
+                        resync = resyncAfterListing;
                         initialTopics = new ArrayList<>(currentSet);
                     }
                     // Hash short-circuit: if the client tells us it already has this
@@ -225,6 +248,9 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                     // Diffs are computed against the snapshot's set: let them out only after it.
                     snapshotEmitted.set(true);
                     topicsToRead.forEach(this::evaluateTopic);
+                    if (resync) {
+                        onReconnected();
+                    }
                 });
     }
 
@@ -273,6 +299,9 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                 changedDuringListing.put(topicName, notification.getType());
                 return;
             }
+            if (changedDuringResync != null) {
+                changedDuringResync.add(topicName);
+            }
             if (notification.getType() == NotificationType.Deleted) {
                 inFlightReads.remove(topicName);
                 if (currentSet.remove(topicName)) {
@@ -319,6 +348,105 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                         }
                     }
                 });
+    }
+
+    /**
+     * Topics may have been created, changed or deleted while the metadata store was disconnected, and no
+     * event will tell: compare the matching set with the store, and send the client the difference.
+     */
+    @Override
+    public void onReconnected() {
+        resync(Backoff.builder()
+                .initialDelay(Duration.ofSeconds(1))
+                .maxBackoff(Duration.ofMinutes(1))
+                .build());
+    }
+
+    private void resync(Backoff retryBackoff) {
+        long resyncId;
+        synchronized (currentSet) {
+            if (closed.get()) {
+                return;
+            }
+            if (changedDuringListing != null) {
+                // The initial listing may have read the store before the changes that were missed:
+                // start() resyncs once the listing is in place.
+                resyncAfterListing = true;
+                return;
+            }
+            resyncId = ++lastResyncId;
+            cancelResyncRetry();
+            changedDuringResync = new HashSet<>();
+        }
+        // A topic deleted meanwhile can have left a node that holds no record. Without filters,
+        // findScalableTopicsByPropertiesAsync lists such nodes too.
+        CompletableFuture<List<String>> listing = propertyFilters.isEmpty()
+                ? resources.listScalableTopicsWithRecordAsync(namespace)
+                : resources.findScalableTopicsByPropertiesAsync(namespace, propertyFilters);
+        listing.whenComplete((listedTopics, ex) -> {
+            if (ex != null) {
+                retryResync(resyncId, retryBackoff, ex);
+            } else {
+                applyResync(resyncId, listedTopics);
+            }
+        });
+    }
+
+    private void retryResync(long resyncId, Backoff retryBackoff, Throwable ex) {
+        synchronized (currentSet) {
+            if (!isLatestResync(resyncId)) {
+                return;
+            }
+            long retryDelayMs = retryBackoff.next().toMillis();
+            log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
+                    .log("Failed to list the scalable topics after a metadata store reconnection, retrying");
+            scheduledResyncRetry = scheduler.schedule(() -> {
+                // Cancelling the retry doesn't stop it once it has started.
+                if (isLatestResync(resyncId)) {
+                    resync(retryBackoff);
+                }
+            }, retryDelayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void cancelResyncRetry() {
+        // Caller holds currentSet's monitor.
+        if (scheduledResyncRetry != null) {
+            scheduledResyncRetry.cancel(false);
+            scheduledResyncRetry = null;
+        }
+    }
+
+    private void applyResync(long resyncId, List<String> listedTopics) {
+        Set<String> listed = new HashSet<>(listedTopics);
+        synchronized (currentSet) {
+            if (!isLatestResync(resyncId)) {
+                return;
+            }
+            Set<String> changed = changedDuringResync;
+            changedDuringResync = null;
+            // The other reads still in flight started before the listing, so they may have seen an
+            // older record than it did.
+            inFlightReads.keySet().retainAll(changed);
+            for (String topic : new ArrayList<>(currentSet)) {
+                if (!listed.contains(topic) && !changed.contains(topic)) {
+                    currentSet.remove(topic);
+                    enqueueRemoved(topic);
+                }
+            }
+            for (String topic : listed) {
+                if (!changed.contains(topic) && currentSet.add(topic)) {
+                    enqueueAdded(topic);
+                }
+            }
+        }
+    }
+
+    /** Whether no other resync started after this one, and the session is open. */
+    private boolean isLatestResync(long resyncId) {
+        synchronized (currentSet) {
+            return !closed.get() && resyncId == lastResyncId;
+        }
     }
 
     private boolean matchesFilters(ScalableTopicMetadata metadata) {
@@ -402,6 +530,10 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         completeInitialRequest(false);
         stopMetricsTracking();
         resources.deregisterNamespaceListener(this);
+        synchronized (currentSet) {
+            // No retry is scheduled after this: that happens under the same monitor, in an open session.
+            cancelResyncRetry();
+        }
     }
 
     /** Stops counting this session without changing its lifecycle or request completion. */
