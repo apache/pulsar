@@ -56,6 +56,7 @@ public class SingleConsumerPulsarSource<T> extends PulsarSource<T> {
 
     @Override
     public void open(Map<String, Object> config, SourceContext sourceContext) throws Exception {
+        this.sourceContext = sourceContext;
         log.info().attr("config", pulsarSourceConfig).log("Opening pulsar source");
 
         Class<?> typeArg = Reflections.loadClass(this.pulsarSourceConfig.getTypeClassName(), this.functionClassLoader);
