@@ -20,10 +20,12 @@ package org.apache.pulsar.client.api.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.TlsProducerConsumerBase;
 import org.apache.pulsar.client.api.v5.auth.AuthenticationFactory;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.tls.TlsPolicy;
 import org.testng.annotations.Test;
 
@@ -61,6 +63,17 @@ public class V5TlsProducerConsumerTest extends TlsProducerConsumerBase {
                 .build();
 
         assertProduceConsume(client, TOPIC + "-policy", "v5-mtls-via-policy");
+
+        String topic = "topic://my-property/my-ns/v5-tls-stream";
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        // Elect the controller before lookup so the client cannot fall back to the service URL.
+        pulsar.getBrokerService().getScalableTopicService().getOrCreateController(TopicName.get(topic))
+                .get(10, TimeUnit.SECONDS);
+        @Cleanup
+        StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("tls-stream")
+                .subscribeAsync().get(10, TimeUnit.SECONDS);
     }
 
     /**

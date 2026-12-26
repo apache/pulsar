@@ -34,6 +34,7 @@ import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.SegmentBrokerAddress;
 import org.apache.pulsar.common.api.proto.SegmentInfoProto;
 import org.apache.pulsar.common.api.proto.SegmentState;
+import org.apache.pulsar.common.lookup.data.LookupData;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
@@ -487,17 +488,16 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         CompletableFuture<Map<Long, String>> brokersFuture = resolveSegmentBrokers(layout);
 
         // Resolve controller broker address
-        CompletableFuture<Optional<String>> controllerFuture =
-                readControllerBrokerUrl();
+        CompletableFuture<Optional<LookupData>> controllerFuture = readControllerBrokerUrls();
 
-        return brokersFuture.thenCombine(controllerFuture, (segmentBrokers, controllerUrl) ->
+        return brokersFuture.thenCombine(controllerFuture, (segmentBrokers, controller) ->
                 new ScalableTopicLayoutResponse(
                         layout.getEpoch(),
                         layout.getAllSegments(),
                         segmentBrokers,
                         null,
-                        controllerUrl.orElse(null),
-                        null));
+                        controller.map(LookupData::getBrokerUrl).orElse(null),
+                        controller.map(LookupData::getBrokerUrlTls).orElse(null)));
     }
 
     private CompletableFuture<Map<Long, String>> resolveSegmentBrokers(SegmentLayout layout) {
@@ -514,9 +514,13 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                     return brokerService.getPulsar().getNamespaceService()
                             .getBrokerServiceUrlAsync(segTn, lookupOptions)
                             .thenAccept(optUrl -> optUrl.ifPresent(lookupResult -> {
+                                // SegmentBrokerAddress requires a plaintext broker_url, even when TLS is available.
+                                String url = lookupResult.getLookupData().getBrokerUrl();
+                                if (url == null || url.isEmpty()) {
+                                    return;
+                                }
                                 synchronized (result) {
-                                    result.put(segment.segmentId(),
-                                            lookupResult.getLookupData().getBrokerUrl());
+                                    result.put(segment.segmentId(), url);
                                 }
                             }));
                 })
@@ -525,16 +529,16 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         return CompletableFuture.allOf(futures).thenApply(__ -> result);
     }
 
-    private CompletableFuture<Optional<String>> readControllerBrokerUrl() {
+    private CompletableFuture<Optional<LookupData>> readControllerBrokerUrls() {
         String lockPath = resources.controllerLockPath(topicName);
         return resources.getStore().get(lockPath)
                 .thenCompose(optValue -> {
                     if (optValue.isEmpty()) {
-                        return CompletableFuture.completedFuture(Optional.<String>empty());
+                        return CompletableFuture.completedFuture(Optional.<LookupData>empty());
                     }
                     // The leader-election value is the brokerId of the controller leader,
                     // JSON-encoded by LeaderElection.elect(...). Decode it, then resolve
-                    // to a pulsar:// service URL via NamespaceService so clients can
+                    // to service URLs via NamespaceService so clients can
                     // connect to the controller broker for scalable-topic subscribe.
                     String brokerId;
                     try {
@@ -543,16 +547,15 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                     } catch (java.io.IOException e) {
                         log.warn().exceptionMessage(e)
                                 .log("Invalid controller-leader znode value");
-                        return CompletableFuture.completedFuture(Optional.<String>empty());
+                        return CompletableFuture.completedFuture(Optional.<LookupData>empty());
                     }
                     return brokerService.getPulsar().getNamespaceService()
                             .createLookupResult(brokerId, false, null)
-                            .thenApply(lookupResult ->
-                                    Optional.ofNullable(lookupResult.getLookupData().getBrokerUrl()))
+                            .thenApply(lookupResult -> Optional.of(lookupResult.getLookupData()))
                             .exceptionally(ex -> {
                                 log.warn().attr("brokerId", brokerId).exceptionMessage(ex)
                                         .log("Failed to resolve controller broker");
-                                return Optional.<String>empty();
+                                return Optional.<LookupData>empty();
                             });
                 });
     }

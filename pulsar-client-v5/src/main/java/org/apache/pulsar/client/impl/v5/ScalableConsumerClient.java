@@ -191,7 +191,8 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
                         log.debug().log("Connecting through proxy to any broker for subscribe");
                         return v4Client.getAnyBrokerProxyConnection();
                     }
-                    String controllerUrl = layout.controllerBrokerUrl();
+                    String controllerUrl = v4Client.getConfiguration().isUseTls()
+                            ? layout.controllerBrokerUrlTls() : layout.controllerBrokerUrl();
                     if (controllerUrl == null || controllerUrl.isEmpty()) {
                         // Controller leader election hasn't completed yet (or the broker
                         // doesn't advertise the URL). Fall back to the configured
