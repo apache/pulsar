@@ -335,6 +335,14 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
         return internalAddConsumer(consumer, 0);
     }
 
+    private CompletableFuture<Void> retryAddConsumer(Consumer consumer, int retryCount) {
+        // An asynchronous liveness check can invoke the retry after the subscription monitor was released.
+        // Take it first so the lock order matches removeConsumer and close.
+        synchronized (subscription) {
+            return internalAddConsumer(consumer, retryCount);
+        }
+    }
+
     private synchronized CompletableFuture<Void> internalAddConsumer(Consumer consumer, int retryCount) {
         if (IS_CLOSED_UPDATER.get(this) == TRUE) {
             log.warn()
@@ -376,9 +384,9 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
                             final var future = new CompletableFuture<Void>();
                             CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS)
                                     .execute(() -> future.complete(null));
-                            return future.thenCompose(__ -> internalAddConsumer(consumer, retryCount + 1));
+                            return future.thenCompose(__ -> retryAddConsumer(consumer, retryCount + 1));
                         } else {
-                            return internalAddConsumer(consumer, retryCount + 1);
+                            return retryAddConsumer(consumer, retryCount + 1);
                         }
                     }
                 });

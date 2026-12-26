@@ -29,6 +29,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -42,7 +43,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.Position;
@@ -872,6 +879,118 @@ public class AbstractBaseDispatcherTest {
         @Override
         public RedeliveryTracker getRedeliveryTracker() {
             return null;
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testSingleActiveRetryDoesNotHoldDispatcherMonitorWhileWaitingForSubscriptionMonitor() throws Exception {
+        AbstractDispatcherSingleActiveConsumer dispatcher = new AbstractDispatcherSingleActiveConsumer(
+                CommandSubscribe.SubType.Exclusive, 0, "test-topic", subscriptionMock, svcConfig, null) {
+            @Override
+            public String getName() {
+                return "test-single-active-dispatcher";
+            }
+
+            @Override
+            protected void scheduleReadOnActiveConsumer() {
+            }
+
+            @Override
+            protected void cancelPendingRead() {
+            }
+
+            @Override
+            protected boolean isConsumersExceededOnSubscription() {
+                return false;
+            }
+
+            @Override
+            protected void reScheduleRead() {
+            }
+
+            @Override
+            public RedeliveryTracker getRedeliveryTracker() {
+                return null;
+            }
+
+            @Override
+            public void consumerFlow(Consumer consumer, int additionalNumberOfMessages) {
+            }
+
+            @Override
+            public void redeliverUnacknowledgedMessages(Consumer consumer, long consumerEpoch) {
+            }
+
+            @Override
+            public void redeliverUnacknowledgedMessages(Consumer consumer, List<Position> positions) {
+            }
+
+            @Override
+            public void addUnAckedMessages(int unAckMessages) {
+            }
+        };
+
+        ServerCnx cnx = mock(ServerCnx.class);
+        CompletableFuture<Optional<Boolean>> liveness = new CompletableFuture<>();
+        when(cnx.checkConnectionLiveness()).thenReturn(liveness);
+        Consumer activeConsumer = mock(Consumer.class);
+        when(activeConsumer.cnx()).thenReturn(cnx);
+        when(activeConsumer.consumerName()).thenReturn("active");
+        when(activeConsumer.getPriorityLevel()).thenReturn(0);
+        dispatcher.addConsumer(activeConsumer).join();
+
+        Consumer newConsumer = mock(Consumer.class);
+        CountDownLatch disconnectCalled = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            disconnectCalled.countDown();
+            // Consumer#close takes the subscription monitor in Subscription#removeConsumer.
+            synchronized (subscriptionMock) {
+                return null;
+            }
+        }).when(newConsumer).disconnect();
+        CompletableFuture<Void> addFuture = dispatcher.addConsumer(newConsumer);
+        assertThat(addFuture).isNotDone();
+
+        // Close the dispatcher before the asynchronous liveness check retries adding the consumer.
+        dispatcher.close(true, Optional.empty());
+        assertThat(dispatcher.isClosed()).isTrue();
+
+        Thread retryThread = new Thread(() -> liveness.complete(Optional.of(false)), "add-consumer-retry");
+        retryThread.start();
+        ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
+        Future<Boolean> probe;
+        boolean dispatcherMonitorHeldByRetry = false;
+        try {
+            synchronized (subscriptionMock) {
+                awaitBlocked(retryThread);
+                probe = probeExecutor.submit(() -> dispatcher.canUnsubscribe(activeConsumer));
+                try {
+                    probe.get(5, TimeUnit.SECONDS);
+                } catch (TimeoutException e) {
+                    dispatcherMonitorHeldByRetry = true;
+                }
+            }
+        } finally {
+            probeExecutor.shutdownNow();
+        }
+        retryThread.join(10_000);
+        assertThat(retryThread.isAlive()).isFalse();
+        assertThat(dispatcherMonitorHeldByRetry)
+                .as("The retry path must not hold the dispatcher monitor while waiting for the subscription monitor")
+                .isFalse();
+        assertThat(disconnectCalled.await(5, TimeUnit.SECONDS)).isTrue();
+        verify(newConsumer, times(1)).disconnect();
+        assertThat(addFuture.get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(dispatcher.getConsumers()).containsExactly(activeConsumer);
+    }
+
+    private static void awaitBlocked(Thread thread) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != Thread.State.BLOCKED) {
+            if (System.nanoTime() >= deadline) {
+                throw new AssertionError("Thread did not block: " + thread.getState());
+            }
+            Thread.sleep(10);
         }
     }
 
