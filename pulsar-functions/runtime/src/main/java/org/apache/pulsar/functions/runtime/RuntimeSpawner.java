@@ -135,7 +135,7 @@ public class RuntimeSpawner implements AutoCloseable {
     }
 
     public CompletableFuture<String> getFunctionStatusAsJson(int instanceId) {
-        return this.getFunctionStatus(instanceId).thenApply(msg -> msg.toString());
+        return this.getFunctionStatus(instanceId).thenApply(msg -> msg.toJson());
     }
 
     @Override
