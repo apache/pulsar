@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -560,6 +561,27 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
             assertTrue(Integer.parseInt(receivedMessage) <= StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
         }
 
+    }
+
+    @Test
+    public void testKeyHashRangeReaderRejectsOverlappingRangesFromConfig() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/key-hash-range-invalid");
+        admin.topics().createNonPartitionedTopic(topic);
+        ReaderConfigurationData<String> conf = new ReaderConfigurationData<>();
+        conf.setTopicName(topic);
+        conf.setStartMessageId(MessageId.earliest);
+        conf.setKeyHashRanges(List.of(Range.of(0, 10000), Range.of(8000, 12000)));
+        try {
+            Reader<String> reader = ((PulsarClientImpl) pulsarClient)
+                    .createReaderAsync(conf, Schema.STRING).get(10, TimeUnit.SECONDS);
+            reader.close();
+            fail("should failed with overlapping key hash ranges");
+        } catch (ExecutionException e) {
+            assertTrue(e.getCause() instanceof PulsarClientException.ConsumerAssignException,
+                    "unexpected cause: " + e.getCause());
+        } finally {
+            admin.topics().delete(topic, true);
+        }
     }
 
     @DataProvider

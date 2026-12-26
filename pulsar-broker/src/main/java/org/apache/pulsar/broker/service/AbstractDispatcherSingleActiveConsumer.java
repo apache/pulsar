@@ -401,13 +401,22 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
                 && consumer.getKeySharedMeta() != null
                 && consumer.getKeySharedMeta().getHashRangesList() != null
                 && consumer.getKeySharedMeta().getHashRangesList().size() > 0) {
-            stickyKeyConsumerSelector = new HashRangeExclusiveStickyKeyConsumerSelector();
-            stickyKeyConsumerSelector.addConsumer(consumer);
-            isKeyHashRangeFiltered = true;
+            HashRangeExclusiveStickyKeyConsumerSelector selector = new HashRangeExclusiveStickyKeyConsumerSelector();
+            return selector.addConsumer(consumer).thenCompose(__ -> {
+                synchronized (this) {
+                    stickyKeyConsumerSelector = selector;
+                    isKeyHashRangeFiltered = true;
+                    return addConsumerToDispatcher(consumer);
+                }
+            });
         } else {
             isKeyHashRangeFiltered = false;
         }
 
+        return addConsumerToDispatcher(consumer);
+    }
+
+    private CompletableFuture<Void> addConsumerToDispatcher(Consumer consumer) {
         if (consumers.isEmpty()) {
             isFirstRead = true;
             originalLedgerReadPosition = null;
