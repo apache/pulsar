@@ -5514,7 +5514,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private boolean checkMaxSubscriptionsPerTopicExceed(String subscriptionName) {
-        if (isSystemTopic()) {
+        if (isSystemTopic() || isCompactionSubscription(subscriptionName)) {
             return false;
         }
         //Existing subscriptions are not affected
@@ -5525,7 +5525,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         Integer maxSubsPerTopic  = topicPolicies.getMaxSubscriptionsPerTopic().get();
 
         if (maxSubsPerTopic != null && maxSubsPerTopic > 0) {
-            return subscriptions != null && subscriptions.size() >= maxSubsPerTopic;
+            int compactionSubscriptionCount = subscriptions.containsKey(COMPACTION_SUBSCRIPTION) ? 1 : 0;
+            return subscriptions.size() - compactionSubscriptionCount >= maxSubsPerTopic;
         }
 
         return false;
