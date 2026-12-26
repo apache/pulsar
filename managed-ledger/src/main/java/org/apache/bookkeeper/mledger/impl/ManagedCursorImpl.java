@@ -3818,11 +3818,6 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private void asyncDelete(Iterable<Position> positions, AsyncCallbacks.DeleteCallback callback, Object ctx,
                              ReadGeneration generation) {
-        asyncDelete(positions, callback, ctx, null);
-    }
-
-    private void asyncDelete(Iterable<Position> positions, AsyncCallbacks.DeleteCallback callback, Object ctx,
-                             ReadGeneration generation) {
         if (isClosed()) {
             callback.deleteFailed(new ManagedLedgerException
                     .CursorAlreadyClosedException("Cursor was already closed"), ctx);
