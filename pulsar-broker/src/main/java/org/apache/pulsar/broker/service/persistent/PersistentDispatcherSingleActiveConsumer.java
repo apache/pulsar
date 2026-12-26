@@ -119,7 +119,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (subscriptionType != SubType.Failover || serviceConfig.getActiveConsumerFailoverDelayTimeMillis() <= 0) {
             log.debug("Rewind cursor and read more entries without delay");
             Consumer activeConsumer = getActiveConsumer();
-            cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+            rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
 
             notifyActiveConsumerChanged(activeConsumer);
             readMoreEntries(activeConsumer);
@@ -141,7 +141,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                         .log("Rewind cursor and read more entries after ms delay");
                 Consumer activeConsumer = getActiveConsumer();
                 try {
-                    cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+                    rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
                 } finally {
                     // Keep the handoff marker set until the cursor has been rewound. This prevents a concurrent
                     // FLOW callback from issuing a read from the old cursor position between marker cleanup and
@@ -153,6 +153,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
         }, serviceConfig.getActiveConsumerFailoverDelayTimeMillis(), TimeUnit.MILLISECONDS);
 
+    }
+
+    private void rewindCursor(boolean readCompacted) {
+        cursor.rewind(readCompacted);
+        // The compacted ledger can have unacknowledged messages before the mark-delete position, because a new cursor
+        // starts at the first retained ledger. The first read starts before them, so repeat it. readMoreEntries
+        // doesn't repeat it if the mark-delete position has moved by then.
+        isFirstRead = true;
     }
 
     @Override
@@ -232,7 +240,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 log.debug("rewind because topic is transferring");
             }
             entries.forEach(Entry::release);
-            cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
+            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
             if (currentConsumer != null) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
@@ -395,7 +403,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
-        cursor.rewind(consumer.readCompacted());
+        rewindCursor(consumer.readCompacted());
         log.debug()
                 .attr("consumer", consumer)
                 .log("Cursor rewound, redelivering unacknowledged messages.");
@@ -475,6 +483,16 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final var epoch = consumer.readCompacted() ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
+                if (isFirstRead) {
+                    Position markDeletePosition = cursor.getMarkDeletedPosition();
+                    if (firstReadMarkDeletePosition == null) {
+                        firstReadMarkDeletePosition = markDeletePosition;
+                    } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
+                        // The position can move after the rewind, while the consumer has no permits. A repeated first
+                        // read would then deliver acknowledged messages again.
+                        isFirstRead = false;
+                    }
+                }
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
