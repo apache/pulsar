@@ -1931,7 +1931,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
                         deleteTopicAuthenticationFuture.thenCompose(ignore -> deleteSchema())
                                 .thenCompose(ignore -> deleteTopicPolicies())
-                                .thenCompose(ignore -> transactionBufferCleanupAndClose())
                                 .whenComplete((v, ex) -> {
                                     if (ex != null) {
                                         deleteFailureLogged.set(true);
@@ -2051,8 +2050,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // close() is idempotent, so a retried cleanup is safe.
             replicatedSubscriptionsController.ifPresent(ReplicatedSubscriptionsController::close);
             closeEntryFilters();
-            // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
-            return brokerService.removeTopicFromCache(PersistentTopic.this);
+            // The snapshot of the transaction buffer hides the messages of aborted transactions, so it may only be
+            // cleared once they are gone: a deletion that fails before that leaves the topic in use.
+            return transactionBufferCleanupAndClose()
+                    // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
+                    .thenCompose(__ -> brokerService.removeTopicFromCache(PersistentTopic.this));
         }).thenRun(() -> log.info("Topic deleted"));
     }
 

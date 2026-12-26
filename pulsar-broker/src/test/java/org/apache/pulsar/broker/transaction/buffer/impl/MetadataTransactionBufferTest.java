@@ -54,6 +54,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -334,6 +335,29 @@ public class MetadataTransactionBufferTest {
         tb2.checkIfTBRecoverCompletely().get();
         assertThat(tb2.isTxnAborted(trimmedTxn, PositionFactory.create(1, 5))).isFalse();
         assertThat(tb2.isTxnAborted(liveTxn, PositionFactory.create(10, 5))).isTrue();
+    }
+
+    @Test
+    public void pruneTrimmedAborted_retainsRecordsWhileTheLedgerIsBeingDeleted() throws Exception {
+        // Deleting the ML trims its ledgers in memory first. When persisting that fails, they are restored, and the
+        // aborted txn's data is readable again.
+        TxnID abortedTxn = new TxnID(1, 100);
+        txnStore.putAbortedTxn(SEGMENT, TxnIds.toKey(abortedTxn), 1L, 5L).get();
+        ManagedLedgerImpl deletedLedger = mock(ManagedLedgerImpl.class);
+        when(deletedLedger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 0));
+        when(deletedLedger.getFirstPosition()).thenReturn(PositionFactory.create(10, -1));
+        when(deletedLedger.getState()).thenReturn(ManagedLedgerImpl.State.FencedForDeletion);
+        MetadataTransactionBuffer tb =
+                new MetadataTransactionBuffer(mockTopic(SEGMENT, deletedLedger), txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(tb.isTxnAborted(abortedTxn, PositionFactory.create(1, 5))).isTrue();
+        // The durable record is still there too: the next load of the topic recovers it.
+        MetadataTransactionBuffer reloaded = new MetadataTransactionBuffer(topic, txnStore);
+        reloaded.checkIfTBRecoverCompletely().get();
+        assertThat(reloaded.isTxnAborted(abortedTxn, PositionFactory.create(1, 5))).isTrue();
     }
 
     @Test

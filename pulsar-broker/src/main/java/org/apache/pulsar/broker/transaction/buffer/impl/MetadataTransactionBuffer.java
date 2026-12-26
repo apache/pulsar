@@ -44,6 +44,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -1055,6 +1056,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
         Position firstValid = ledger.getFirstPosition();
         if (firstValid == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        // Deleting the managed ledger takes its data ledgers off the list first, and puts them back when persisting
+        // that fails, so the position may be ahead of data that comes back. The managed ledger stays fenced even then:
+        // checking it after reading the position is enough.
+        if (ledger instanceof ManagedLedgerImpl ml && ml.getState().isFenced()) {
             return CompletableFuture.completedFuture(null);
         }
         List<String> toPrune = Collections.synchronizedList(new ArrayList<>());

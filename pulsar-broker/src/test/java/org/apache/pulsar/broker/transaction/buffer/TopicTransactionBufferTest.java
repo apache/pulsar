@@ -19,6 +19,8 @@
 package org.apache.pulsar.broker.transaction.buffer;
 
 import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertMetricLongSumValue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 import static org.testng.AssertJUnit.assertEquals;
@@ -34,6 +36,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -60,6 +63,7 @@ import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBufferState;
 import org.apache.pulsar.broker.transaction.buffer.utils.TransactionBufferTestImpl;
 import org.apache.pulsar.broker.transaction.buffer.utils.TransactionBufferTestProvider;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -67,6 +71,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -75,12 +80,15 @@ import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStore;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStoreState;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionMetadataStore;
 import org.apache.pulsar.utils.TestLogAppender;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -116,6 +124,8 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
     @AfterMethod(alwaysRun = true)
     protected void cleanup() throws Exception {
         super.internalCleanup();
+        // The configuration is shared by the tests of this class.
+        conf.setTransactionBufferSegmentedSnapshotEnabled(false);
     }
 
     @Test
@@ -649,5 +659,51 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
         assertEquals(PositionFactory.EARLIEST, position);
         // 3. release resource
         byteBuf.release();
+    }
+
+    @DataProvider
+    public Object[][] segmentedSnapshot() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "segmentedSnapshot", timeOut = 60_000)
+    public void testAbortedMessageNotDeliveredAfterFailedTopicDeletion(boolean segmentedSnapshot) throws Exception {
+        pulsarServiceList.get(0).getConfig().setTransactionBufferSegmentedSnapshotEnabled(segmentedSnapshot);
+        TopicName topicName = TopicName.get("persistent://" + NAMESPACE1 + "/failed-deletion-" + segmentedSnapshot);
+        String topic = topicName.toString();
+        admin.namespaces().setRetention(NAMESPACE1, new RetentionPolicies(-1, -1));
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .sendTimeout(0, TimeUnit.SECONDS).create()) {
+            producer.send("normal");
+            Transaction txn = pulsarClient.newTransaction().build().get();
+            producer.newMessage(txn).value("aborted").send();
+            txn.abort().get();
+        }
+
+        // Fail the deletion of the topic at the removal of the subscription's cursor.
+        String cursorPath = "/managed-ledgers/" + topicName.getPersistenceNamingEncoding() + "/sub";
+        AtomicBoolean cursorRemovalFailed = new AtomicBoolean();
+        pulsarTestContexts.get(0).getMockZooKeeper().failConditional(KeeperException.Code.BADVERSION, (op, path) ->
+                op == MockZooKeeper.Op.DELETE && path.equals(cursorPath)
+                        && cursorRemovalFailed.compareAndSet(false, true));
+        assertThatThrownBy(() -> admin.topics().delete(topic, true)).isInstanceOf(PulsarAdminException.class);
+        assertThat(cursorRemovalFailed).as("injected cursor removal failure").isTrue();
+
+        // The topic still has its messages, so it must also still know which of them were aborted.
+        admin.topics().unload(topic);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .sendTimeout(0, TimeUnit.SECONDS).create()) {
+            Transaction txn = pulsarClient.newTransaction().build().get();
+            producer.newMessage(txn).value("committed").send();
+            txn.commit().get();
+        }
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("new-sub").subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        assertThat(consumer.receive().getValue()).isEqualTo("normal");
+        assertThat(consumer.receive().getValue()).as("message after the aborted one").isEqualTo("committed");
     }
 }
