@@ -59,6 +59,28 @@ public class NonPersistentTopicTest extends SharedPulsarBaseTest {
         methodName = method.getName();
     }
 
+    @Test
+    public void testPartitionDuringDeletion() throws Exception {
+        TopicName topic = TopicName.get("non-persistent://" + getNamespace() + "/partition-deletion");
+        String partition = topic.getPartition(0).toString();
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        var resources = getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(partition).create()) {
+            producer.send(new byte[1]);
+        }
+        resources.markPartitionedTopicDeletedAsync(topic).get();
+        try {
+            admin.topics().delete(partition, true);
+            assertThrows(PulsarClientException.TopicDoesNotExistException.class,
+                    () -> pulsarClient.newProducer().topic(partition).create().close());
+        } finally {
+            resources.unmarkPartitionedTopicDeletedAsync(topic).get();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(partition).create()) {
+            producer.send(new byte[1]);
+        }
+    }
+
     @Test(timeOut = 90000 /* 1.5mn */)
     public void testNonPersistentPartitionsAreNotAutoCreatedWhenThePartitionedTopicDoesNotExist() throws Exception {
         final boolean defaultAllowAutoTopicCreation = getConfig().isAllowAutoTopicCreation();
