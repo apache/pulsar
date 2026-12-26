@@ -340,6 +340,65 @@ public class PendingAcksMapTest {
     }
 
     @Test
+    public void removeAllUpTo_RechecksTheLedgerAfterTheCallbackClearsAndRepopulatesTheMap() {
+        PendingAcksMap map = new PendingAcksMap(createMockConsumer("consumer1"), () -> null, () -> null);
+        map.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        List<Long> visited = new ArrayList<>();
+        map.removeAllUpTo(1L, 2L, (ledgerId, entryId, count, hash) -> {
+            visited.add(entryId);
+            if (entryId == 1L) {
+                map.forEachAndClear((l, e, n, h) -> {
+                });
+                assertTrue(map.addPendingAckIfAllowed(1L, 2L, 1, 124));
+            }
+        });
+
+        assertEquals(visited, List.of(1L, 2L));
+        assertFalse(map.contains(1L, 2L));
+        assertEquals(map.size(), 0L);
+    }
+
+    @Test
+    public void removeAllUpTo_VisitsANewLedgerBetweenTheCurrentAndNextLedger() {
+        PendingAcksMap map = new PendingAcksMap(createMockConsumer("consumer1"), () -> null, () -> null);
+        map.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        map.addPendingAckIfAllowed(3L, 1L, 1, 125);
+        List<Long> visited = new ArrayList<>();
+        map.removeAllUpTo(3L, 1L, (ledgerId, entryId, count, hash) -> {
+            visited.add(ledgerId);
+            if (ledgerId == 1L) {
+                assertTrue(map.remove(ledgerId, entryId));
+                assertTrue(map.addPendingAckIfAllowed(2L, 1L, 1, 124));
+            }
+        });
+
+        assertEquals(visited, List.of(1L, 2L, 3L));
+        assertFalse(map.contains(2L, 1L));
+        assertEquals(map.size(), 0L);
+    }
+
+    @Test
+    public void removeAllUpTo_DoesNotSkipAnExistingLedgerWhenTheCallbackRemovesTheNextOne() {
+        PendingAcksMap map = new PendingAcksMap(createMockConsumer("consumer1"), () -> null, () -> null);
+        // This insertion order makes the iterator skip ledger 3 if it follows the removed node for ledger 2.
+        for (long ledgerId : new long[] {4L, 2L, 1L, 3L}) {
+            map.addPendingAckIfAllowed(ledgerId, 1L, 1, 123);
+        }
+        List<String> visited = new ArrayList<>();
+        map.removeAllUpTo(4L, 3L, (ledgerId, entryId, count, hash) -> {
+            visited.add(ledgerId + ":" + entryId);
+            if (ledgerId == 1L && entryId == 1L) {
+                assertTrue(map.addPendingAckIfAllowed(1L, 0L, 1, 124));
+                assertTrue(map.remove(2L, 1L));
+            }
+        });
+
+        assertEquals(visited, List.of("1:1", "3:1", "4:1"));
+        assertTrue(map.contains(1L, 0L));
+        assertEquals(map.size(), 1L);
+    }
+
+    @Test
     public void forEachAndClear_DoesntVisitAnEntryThatTheCallbackAddsToAnotherLedgerAfterEmptyingTheCurrentOne() {
         Consumer consumer = createMockConsumer("consumer1");
         PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> null);
