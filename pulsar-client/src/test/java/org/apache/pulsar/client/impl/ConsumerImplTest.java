@@ -46,6 +46,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -117,6 +118,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.protocol.Commands;
@@ -635,6 +637,71 @@ public class ConsumerImplTest {
             checkException = e;
         }
         Assert.assertNull(checkException);
+    }
+
+    @Test(timeOut = 30000)
+    public void testNegativeAcknowledgeAfterCloseDoesNotScheduleRedeliveryOrCloseConnection() throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setNegativeAckRedeliveryBackoff(redeliveryCount -> 0);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        ChannelHandlerContext ctx = consumer.getClientCnx().ctx();
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+
+        Timer timer = consumer.getClient().timer();
+        Timeout timeout = mock(Timeout.class);
+        List<TimerTask> tasks = new ArrayList<>();
+        when(timer.newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            tasks.add(invocation.getArgument(0));
+            return timeout;
+        });
+
+        consumer.negativeAcknowledge(new MessageIdImpl(1L, 2L, -1));
+
+        assertThat(tasks).as("negative acknowledgement after close must not arm a timer").isEmpty();
+        for (TimerTask task : tasks) {
+            task.run(timeout);
+        }
+        verify(ctx, never()).close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testRedeliverUnacknowledgedMessagesOnClosedConsumerDoesNotCloseConnection() throws Exception {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        ChannelHandlerContext ctx = consumer.getClientCnx().ctx();
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(1L, 2L, -1)));
+
+        verify(ctx, never()).close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testRedeliverUnacknowledgedMessagesOnClosedConsumerDoesNotCloseOldProtocolConnection()
+            throws Exception {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        ClientCnx cnx = consumer.getClientCnx();
+        ChannelHandlerContext ctx = cnx.ctx();
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+        doReturn(ProtocolVersion.v1.getValue()).when(cnx).getRemoteEndpointProtocolVersion();
+
+        consumer.redeliverUnacknowledgedMessages();
+
+        verify(ctx, never()).close();
+    }
+
+    @Test
+    public void testRedeliverUnacknowledgedMessagesClosesOldProtocolConnectionWhenReady() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        ClientCnx cnx = consumer.getClientCnx();
+        ChannelHandlerContext ctx = cnx.ctx();
+        doReturn(ProtocolVersion.v1.getValue()).when(cnx).getRemoteEndpointProtocolVersion();
+
+        consumer.redeliverUnacknowledgedMessages();
+
+        verify(ctx, times(1)).close();
     }
 
     /**
