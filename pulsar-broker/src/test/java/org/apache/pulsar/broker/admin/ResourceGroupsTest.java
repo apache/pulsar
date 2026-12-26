@@ -131,12 +131,8 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         assertEquals(gotRgNames, expectedRgNames);
 
         // delete a non existent resourcegroup
-        try {
-            resourcegroups.deleteResourceGroup("test-resourcegroup-invalid");
-            fail("should have failed");
-        } catch (RestException e) {
-            //Ok
-        }
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-invalid"));
 
         // delete the ResourceGroups we created.
         Iterator<String> rgIterator = expectedRgNames.iterator();
@@ -165,15 +161,12 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         }
         // set resourcegroup in namespace
         admin.namespaces().setNamespaceResourceGroup(testNameSpace, "test-resourcegroup-three");
-        // try deleting the resourcegroup, should fail
-        try {
-            resourcegroups.deleteResourceGroup("test-resourcegroup-three");
-        } catch (RestException e) {
-            //Ok
-        }
+        PulsarAdminException.ConflictException error = expectThrows(PulsarAdminException.ConflictException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three"));
+        assertEquals(error.getStatusCode(), 409);
         // remove resourcegroup from namespace
         admin.namespaces().removeNamespaceResourceGroup(testNameSpace);
-        resourcegroups.deleteResourceGroup("test-resourcegroup-three");
+        admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
 
     }
 

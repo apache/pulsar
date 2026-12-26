@@ -82,6 +82,10 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
 
     @Override
     public DelayedDeliveryTracker newTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+        // A non-durable cursor loses the only references to snapshot ledgers when it closes.
+        if (!dispatcher.getCursor().isDurable()) {
+            return newInMemoryTracker(dispatcher);
+        }
         try {
             BucketDelayedDeliveryTracker tracker = newTracker0(dispatcher);
             tracker.recoverBucketSnapshot();
@@ -104,6 +108,9 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
             AbstractPersistentDispatcherMultipleConsumers dispatcher, CompletableFuture<Void> skipRecovery) {
         CompletableFuture<BucketDelayedDeliveryTracker> recoverFuture;
         try {
+            if (!dispatcher.getCursor().isDurable()) {
+                return CompletableFuture.completedFuture(newInMemoryTracker(dispatcher));
+            }
             BucketDelayedDeliveryTracker tracker = newTracker0(dispatcher);
             var executor = dispatcher.getTopic().getBrokerService().executor();
             recoverFuture = skipRecovery == null ? tracker.recoverBucketSnapshotAsync(executor)
@@ -122,7 +129,10 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
                 .attr("subscription", dispatcher.getSubscription().getName())
                 .exception(ex)
                 .log("Failed to recover BucketDelayedDeliveryTracker, fallback to InMemoryDelayedDeliveryTracker");
-        // If failed to create BucketDelayedDeliveryTracker, fallback to InMemoryDelayedDeliveryTracker
+        return newInMemoryTracker(dispatcher);
+    }
+
+    private DelayedDeliveryTracker newInMemoryTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
         BrokerService brokerService = dispatcher.getTopic().getBrokerService();
         brokerService.initializeFallbackDelayedDeliveryTrackerFactory();
         return brokerService.getFallbackDelayedDeliveryTrackerFactory().newTracker(dispatcher);
