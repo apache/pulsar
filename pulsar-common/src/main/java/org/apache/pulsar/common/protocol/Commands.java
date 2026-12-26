@@ -1893,6 +1893,12 @@ public class Commands {
                                                      String subscription, String consumerName,
                                                      long consumerId,
                                                      ScalableConsumerType consumerType) {
+        return newScalableTopicSubscribe(requestId, topic, subscription, consumerName, consumerId, consumerType, false);
+    }
+
+    public static ByteBuf newScalableTopicSubscribe(long requestId, String topic, String subscription,
+                                                    String consumerName, long consumerId,
+                                                    ScalableConsumerType consumerType, boolean readCompacted) {
         BaseCommand cmd = localCmd(Type.SCALABLE_TOPIC_SUBSCRIBE);
         cmd.setScalableTopicSubscribe()
                 .setRequestId(requestId)
@@ -1901,6 +1907,9 @@ public class Commands {
                 .setConsumerName(consumerName)
                 .setConsumerId(consumerId)
                 .setConsumerType(consumerType);
+        if (readCompacted) {
+            cmd.getScalableTopicSubscribe().setReadCompacted(true);
+        }
         return serializeWithSize(cmd);
     }
 

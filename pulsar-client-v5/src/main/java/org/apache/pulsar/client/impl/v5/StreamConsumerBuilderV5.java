@@ -91,7 +91,7 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
                 topic,
                 conf.getSubscriptionName(),
                 conf.getConsumerName(),
-                ScalableConsumerType.STREAM);
+                ScalableConsumerType.STREAM, /* createIfMissing= */ true, conf.isReadCompacted());
 
         return session.start()
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsync(

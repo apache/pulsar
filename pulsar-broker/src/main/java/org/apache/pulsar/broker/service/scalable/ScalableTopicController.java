@@ -1987,13 +1987,19 @@ public class ScalableTopicController {
                                                                    ScalableConsumerType
                                                                            consumerType,
                                                                    TransportCnx cnx) {
+        return registerConsumer(subscription, consumerName, consumerId, consumerType, cnx, false);
+    }
+
+    CompletableFuture<ConsumerAssignment> registerConsumer(
+            String subscription, String consumerName, long consumerId, ScalableConsumerType consumerType,
+            TransportCnx cnx, boolean readCompacted) {
         if (".".equals(subscription) || "..".equals(subscription)) {
             return CompletableFuture.failedFuture(new IllegalArgumentException(
                     "Invalid subscription name '" + subscription + "': '.' and '..' aren't allowed"));
         }
         checkLeader();
         return serializeSessionChange(() -> registerConsumerInOrder(subscription, consumerName, consumerId,
-                consumerType, cnx)).thenApply(assignment -> {
+                consumerType, cnx, readCompacted)).thenApply(assignment -> {
                     onConsumerCountChanged();
                     return assignment;
                 });
@@ -2001,7 +2007,7 @@ public class ScalableTopicController {
 
     private CompletableFuture<ConsumerAssignment> registerConsumerInOrder(
             String subscription, String consumerName, long consumerId, ScalableConsumerType consumerType,
-            TransportCnx cnx) {
+            TransportCnx cnx, boolean readCompacted) {
         SubscriptionCoordinator coordinator;
         synchronized (this) {
             // Under the monitor: stopping to serve in between would miss the coordinator.
@@ -2020,7 +2026,7 @@ public class ScalableTopicController {
         } else if (consumerType == ScalableConsumerType.CHECKPOINT) {
             coordinator.markCheckpointGroup();
         }
-        return coordinator.registerConsumer(consumerName, consumerId, cnx)
+        return coordinator.registerConsumer(consumerName, consumerId, cnx, readCompacted)
                 .thenApply(assignments -> {
                     // Look up by name since the key may have been an existing session
                     return assignments.entrySet().stream()

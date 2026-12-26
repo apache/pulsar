@@ -225,6 +225,11 @@ public class SubscriptionCoordinator {
      */
     public synchronized CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> registerConsumer(
             String consumerName, long consumerId, TransportCnx cnx) {
+        return registerConsumer(consumerName, consumerId, cnx, false);
+    }
+
+    synchronized CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> registerConsumer(
+            String consumerName, long consumerId, TransportCnx cnx, boolean readCompacted) {
         if (closed) {
             return CompletableFuture.failedFuture(notServing());
         }
@@ -233,6 +238,11 @@ public class SubscriptionCoordinator {
             // Reconnect: attach the new connection, cancel any grace timer, and push the
             // current assignment without rebalancing other consumers.
             existing.attach(consumerId, cnx);
+            // Restored sessions only know the consumer name. A changed mode can affect every peer.
+            if (existing.isReadCompacted() != readCompacted) {
+                existing.setReadCompacted(readCompacted);
+                return CompletableFuture.completedFuture(rebalanceAndNotify(null));
+            }
             Map<ConsumerSession, ConsumerAssignment> current =
                     computeAssignment(currentLayout, sessions.values());
             ConsumerAssignment assignment = current.get(existing);
@@ -256,6 +266,7 @@ public class SubscriptionCoordinator {
 
         // Fresh registration — persist first, then install in-memory and rebalance.
         ConsumerSession session = newSession(consumerName, consumerId, cnx);
+        session.setReadCompacted(readCompacted);
         return resources.registerConsumerAsync(topicName, subscriptionName, consumerName)
                 .thenApply(__ -> {
                     synchronized (this) {
@@ -446,11 +457,16 @@ public class SubscriptionCoordinator {
     /**
      * Whether this subscription's consumers can share a segment by entry-bucket: it is a STREAM
      * subscription (it has a drain checker, installed at creation or on its first STREAM register)
-     * and not a checkpoint group. False on the controller-failover restore path until the first
+     * with no checkpoint or compacted readers. False on the controller-failover restore path until the first
      * member registers, since the consumer type is not persisted and it may be a checkpoint group.
      */
     synchronized boolean canShareSegmentsByEntryBucket() {
-        return drainChecker != null && !checkpointGroup;
+        return drainChecker != null && !requiresWholeSegments(sessions.values());
+    }
+
+    private boolean requiresWholeSegments(Collection<ConsumerSession> consumers) {
+        // Compacted reads cannot use the Key_Shared subscription required for entry-bucket dispatch.
+        return checkpointGroup || consumers.stream().anyMatch(ConsumerSession::isReadCompacted);
     }
 
     /**
@@ -851,7 +867,7 @@ public class SubscriptionCoordinator {
         // shared segment would be read in full by every sharer. Its surplus members stay idle.
         int segmentCount = sortedSegments.size();
         int consumerCount = sortedConsumers.size();
-        if (consumerCount <= segmentCount || checkpointGroup) {
+        if (consumerCount <= segmentCount || requiresWholeSegments(consumers)) {
             int consumerIndex = 0;
             for (SegmentInfo segment : sortedSegments) {
                 // A legacy segment of a migrated topic is read from the persistent:// topic it wraps.

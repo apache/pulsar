@@ -734,6 +734,30 @@ public class SubscriptionCoordinatorTest {
     }
 
     @Test
+    public void testCompactedMemberDisablesSharingUntilItLeaves() throws Exception {
+        SubscriptionCoordinator c = bucketedCoordinator();
+        c.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(true));
+        c.restoreConsumers(List.of("a", "b", "c"));
+        TransportCnx peer = mock(TransportCnx.class);
+        c.registerConsumer("a", 1L, peer).get();
+        c.registerConsumer("b", 2L, mock(TransportCnx.class)).get();
+        clearInvocations(peer);
+
+        // After controller failover the compacted member may reconnect last.
+        var mixed = c.registerConsumer("c", 3L, mock(TransportCnx.class), true).get();
+        verify(peer).sendScalableConsumerAssignment(eq(1L), any());
+        assertFalse(c.canShareSegmentsByEntryBucket());
+        assertTrue(findByName(mixed, "a").assignedSegments().get(0).bucketRanges().isEmpty());
+        assertTrue(findByName(mixed, "b").assignedSegments().isEmpty());
+        assertTrue(findByName(mixed, "c").assignedSegments().isEmpty());
+
+        var shared = c.unregisterConsumer("c", 3L).get();
+        assertTrue(c.canShareSegmentsByEntryBucket());
+        assertFalse(findByName(shared, "a").assignedSegments().get(0).bucketRanges().isEmpty());
+        assertFalse(findByName(shared, "b").assignedSegments().get(0).bucketRanges().isEmpty());
+    }
+
+    @Test
     public void testCheckpointGroupNeverSharesSegment() throws Exception {
         // One segment with N=4 entry-buckets and three members of a CHECKPOINT group. A member reads
         // the segment through its own Reader, so instead of fanning out by entry-bucket the segment

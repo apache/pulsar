@@ -25,6 +25,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Getter;
+import lombok.Setter;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.common.scalable.HashRange;
 
@@ -54,6 +55,10 @@ public class ConsumerSession {
 
     @Getter
     private final String consumerName;
+
+    @Getter
+    @Setter
+    private boolean readCompacted;
 
     /** Current protocol-level consumer ID. Changes on each reconnect. */
     @Getter
