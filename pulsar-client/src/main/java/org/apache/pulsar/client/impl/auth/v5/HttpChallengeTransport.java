@@ -35,6 +35,11 @@ import org.apache.pulsar.client.api.v5.auth.HttpAuthHeaders;
  * built with. The built-in SASL plugin's JAX-RS-backed adapter is the default for a caller that supplies
  * none.
  *
+ * <p>{@link Result} carries one value per header name, so an adapter collapses a header the server repeats,
+ * and the adapters differ in which value they keep: the AsyncHttpClient-backed ones keep the last, the
+ * JAX-RS-backed default keeps the first. The SASL challenge and role-token headers are sent once per
+ * response, so the exchange does not depend on it.
+ *
  * <p>Implementations MUST NOT throw synchronously: every failure — including argument validation — is
  * reported by completing the returned future exceptionally.
  */
