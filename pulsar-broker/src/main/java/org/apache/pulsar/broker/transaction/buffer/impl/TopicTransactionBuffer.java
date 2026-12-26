@@ -199,6 +199,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                         if (recoveryFailure != null) {
                             getTransactionBufferFuture().completeExceptionally(recoveryFailure);
                         } else {
+                            updateLastDispatchablePosition(null);
                             recoveryEndNs = System.nanoTime();
                             getTransactionBufferFuture().complete(null);
                         }
@@ -217,6 +218,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             }
                             recoverTime.setRecoverEndTime(System.currentTimeMillis());
                         }
+                        updateLastDispatchablePosition(null);
                         recoveryEndNs = System.nanoTime();
                         getTransactionBufferFuture().complete(null);
                     }
@@ -579,6 +581,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                         takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);
                 snapshotEndNs = System.nanoTime();
                 snapshotCompleted = true;
+                updateLastDispatchablePosition(null);
                 firstSnapshottingFuture.complete(null);
             } else {
                 log.error()
@@ -991,6 +994,18 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         } else {
             return PositionFactory.EARLIEST;
         }
+    }
+
+    /**
+     * Returns the max read position when the buffer is ready or has no snapshot, or {@code null} while it is
+     * initializing or taking its first snapshot. In those states {@link #getMaxReadPosition()} returns the
+     * {@link PositionFactory#EARLIEST} placeholder, so callers must not cache a position searched from it.
+     */
+    public Position getMaxReadPositionIfAvailable() {
+        if (checkIfReady() || checkIfNoSnapshot()) {
+            return this.maxReadPosition;
+        }
+        return null;
     }
 
     @Override

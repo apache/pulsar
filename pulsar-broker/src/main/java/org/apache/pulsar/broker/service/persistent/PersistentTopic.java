@@ -5171,11 +5171,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return CompletableFuture.completedFuture(lastDispatchablePosition);
         }
         Position lastPosition;
+        boolean cacheResult = true;
         if (transactionBuffer instanceof TransactionBufferDisable) {
             lastPosition = getLastPosition();
+        } else if (transactionBuffer instanceof TopicTransactionBuffer topicTransactionBuffer) {
+            Position availableMaxReadPosition = topicTransactionBuffer.getMaxReadPositionIfAvailable();
+            if (availableMaxReadPosition == null) {
+                // While the transaction buffer is initializing or taking its first snapshot, getMaxReadPosition()
+                // returns the EARLIEST placeholder. Search from it so the lookup can complete, but don't cache
+                // the result until the buffer is usable.
+                lastPosition = PositionFactory.EARLIEST;
+                cacheResult = false;
+            } else {
+                lastPosition = availableMaxReadPosition;
+            }
         } else {
             lastPosition = getMaxReadPosition();
         }
+        final boolean updateCache = cacheResult;
         return ledger.getLastDispatchablePosition(entry -> {
             MessageMetadata md = entry.getMessageMetadata();
             if (md == null) {
@@ -5191,8 +5204,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
             return true;
         }, lastPosition).thenApply(position -> {
-            // Update lastDispatchablePosition to the given position
-            updateLastDispatchablePosition(position);
+            if (updateCache) {
+                // Update lastDispatchablePosition to the given position
+                updateLastDispatchablePosition(position);
+            }
             return position;
         });
     }
