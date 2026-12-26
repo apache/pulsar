@@ -2820,6 +2820,52 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 admin.topics().compactionStatus(topic).status, LongRunningProcessStatus.Status.SUCCESS));
     }
 
+    @Test(timeOut = 60000)
+    public void testTombstoneAfterSnapshotLedgerTrim() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/trim-after-snapshot");
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "hold", MessageId.earliest);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.newMessage().key("a").value("first").send();
+        producer.newMessage().key("b").value("second").send();
+        triggerAndWaitCompaction(topic);
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .receiverQueueSize(1).startMessageId(MessageId.earliest).create();
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "a");
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "b");
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ml.rollCurrentLedgerIfFull();
+        Awaitility.await().until(() -> ml.getLedgersInfo().size() == 2);
+        ml.getConfig().setMaxEntriesPerLedger(100);
+        admin.topics().deleteSubscription(topic, "hold");
+        Awaitility.await().untilAsserted(() -> {
+            admin.topics().trimTopic(topic);
+            assertEquals(ml.getLedgersInfo().size(), 1);
+        });
+
+        // Fill the receiver queue so the tombstone stays unread until after the second compaction.
+        producer.newMessage().key("c").value("queued").send();
+        producer.newMessage().key("a").send();
+        MessageIdAdv last = (MessageIdAdv) producer.newMessage().key("d").value("last").send();
+        admin.topics().triggerCompaction(topic);
+        Awaitility.await().untilAsserted(() -> assertTrue(persistentTopic.getTopicCompactionService()
+                .getLastCompactedPosition().get().compareTo(last.getLedgerId(), last.getEntryId()) >= 0));
+
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "c");
+        Message<String> deletion = reader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(deletion);
+        assertEquals(deletion.getKey(), "a");
+        assertNull(deletion.getValue());
+    }
+
     /**
      * A readCompacted reader that already finished the compacted snapshot must receive the tombstones published
      * afterwards, even when a second compaction removes them before they are read. A reader created after that

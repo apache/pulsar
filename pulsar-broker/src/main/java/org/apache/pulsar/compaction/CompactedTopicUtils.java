@@ -76,9 +76,12 @@ public class CompactedTopicUtils {
             readPosition = cursor.getReadPosition();
         }
 
-        // Once retention has trimmed the original ledger at that position, only the compacted ledger has the data.
-        final Position originalLedgerLimit = originalLedgerReadPosition != null
-                && isRetained(cursor, originalLedgerReadPosition) ? originalLedgerReadPosition : null;
+        // Fall back to the compacted ledger only if retention removed unread entries.
+        Position reached = originalLedgerReadPosition;
+        if (reached != null && readPosition.compareTo(reached) > 0) {
+            reached = readPosition;
+        }
+        final Position originalLedgerLimit = reached != null && isRetained(cursor, reached) ? reached : null;
         if (originalLedgerLimit != null && readPosition.compareTo(originalLedgerLimit) >= 0) {
             return readOriginalLedger(cursor, maxEntries, bytesToRead, maxReadPosition, wait);
         }
@@ -183,6 +186,11 @@ public class CompactedTopicUtils {
 
     private static boolean isRetained(ManagedCursor cursor, Position position) {
         Position firstPosition = cursor.getManagedLedger().getFirstPosition();
-        return firstPosition == null || position.compareTo(firstPosition) > 0;
+        if (firstPosition == null || position.compareTo(firstPosition) > 0) {
+            return true;
+        }
+        // The reader may have finished the ledger before rollover. Its next position then still uses the old id.
+        Position lastTrimmed = cursor.getManagedLedger().getLastTrimmedPosition();
+        return lastTrimmed != null && position.compareTo(lastTrimmed.getLedgerId(), lastTrimmed.getEntryId() + 1) == 0;
     }
 }
