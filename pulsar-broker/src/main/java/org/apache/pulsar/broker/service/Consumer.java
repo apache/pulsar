@@ -184,9 +184,10 @@ public class Consumer {
     @Getter
     private final Instant connectedSince = Instant.now();
 
-    /** Whether this consumer was told that it reached the end of the topic. */
-    @Getter
-    private volatile boolean notifiedEndOfTopic = false;
+    /** Set to 1 once a Shared or Key_Shared consumer is told that it reached the end of the topic. */
+    private volatile int endOfTopicNotified = 0;
+    private static final AtomicIntegerFieldUpdater<Consumer> END_OF_TOPIC_NOTIFIED_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "endOfTopicNotified");
 
     private volatile Attributes openTelemetryAttributes;
     private static final AtomicReferenceFieldUpdater<Consumer, Attributes> OPEN_TELEMETRY_ATTRIBUTES_FIELD_UPDATER =
@@ -1230,8 +1231,14 @@ public class Consumer {
     }
 
     public void reachedEndOfTopic() {
+        // An acknowledgment and the flow request of a joining consumer can find the backlog empty at the same time, so
+        // a Shared or Key_Shared consumer is only told once. A cursor reset disconnects these consumers. It keeps
+        // Failover standbys connected, which can be told again.
+        if ((subType == SubType.Shared || subType == SubType.Key_Shared)
+                && !END_OF_TOPIC_NOTIFIED_UPDATER.compareAndSet(this, 0, 1)) {
+            return;
+        }
         cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
-        notifiedEndOfTopic = true;
     }
 
     public void topicMigrated(Optional<ClusterUrl> clusterUrl) {

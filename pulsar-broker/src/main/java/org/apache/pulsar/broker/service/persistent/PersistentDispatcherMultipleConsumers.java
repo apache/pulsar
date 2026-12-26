@@ -394,15 +394,14 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      * joined after the termination has to be told here.
      */
     private void notifyEndOfTopicIfReadPendingSinceTermination(Consumer consumer) {
-        if (havePendingRead && normalReadPendingSinceTermination && !consumer.isNotifiedEndOfTopic()
-                && !cursor.hasBacklog(false)) {
+        if (havePendingRead && normalReadPendingSinceTermination && !cursor.hasBacklog(false)) {
             checkAndApplyReachedEndOfTopicOrTopicMigration(List.of(consumer));
         }
     }
 
     /**
      * Called when the termination of the topic has completed. The consumers are notified under the dispatcher monitor,
-     * so that a consumer that joins at the same time is notified exactly once, either here or on its flow request.
+     * so that a consumer that joins at the same time is notified, either here or on its flow request.
      */
     synchronized void topicTerminated() {
         normalReadPendingSinceTermination = havePendingRead;

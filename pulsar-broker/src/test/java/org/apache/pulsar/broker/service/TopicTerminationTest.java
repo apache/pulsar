@@ -28,6 +28,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.util.HashedWheelTimer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -51,6 +52,7 @@ import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderListener;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -497,6 +499,13 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
             Awaitility.await().until(() -> brokerConsumer.getAvailablePermitsForDispatcherRemoval() > permitsBefore);
         }
         assertNotifiedOnce(listener1, listener2);
+
+        // An acknowledgment that finds the backlog empty notifies all consumers. It can reach a joining consumer
+        // after that consumer was notified on its flow request.
+        PersistentTopic topic = (PersistentTopic) getTopicReference(topicName).get();
+        topic.getSubscription(SUBSCRIPTION).acknowledgeMessageAsync(
+                List.of(topic.getManagedLedger().getLastConfirmedEntry()), AckType.Individual, Map.of()).get();
+        assertNotifiedOnce(listener1, listener2);
     }
 
     @Test(dataProvider = "sharedSubscriptionTypes", timeOut = 30000)
@@ -524,6 +533,9 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
                     .hasSize(2)
                     .allMatch(consumer -> consumer.getAvailablePermitsForDispatcherRemoval() > 0));
             assertThat(termination).isNotDone();
+            // Messages can still be written until the termination has completed, so it is too early to tell the end
+            Awaitility.await().during(1, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(listener2.notifications).hasValue(0));
 
             completeTermination.countDown();
             termination.get();
