@@ -87,6 +87,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     private final LongAdder messagesSent = new LongAdder();
     private final LongAdder messagesFailed = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
+    private final AtomicReference<Throwable> firstWorkerFailure = new AtomicReference<>();
 
     private final LongAdder totalNumTxnOpenTxnFail = new LongAdder();
     private final LongAdder totalNumTxnOpenTxnSuccess = new LongAdder();
@@ -389,6 +390,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
         PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
         closeResources();
+
+        Throwable failure = firstWorkerFailure.getAndSet(null);
+        if (failure != null) {
+            throw failure instanceof Exception e ? e : new RuntimeException(failure);
+        }
     }
 
     private void executorShutdownNow(ExecutorService executor) {
@@ -675,6 +681,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             if (PerfClientUtils.hasInterruptedException(t)) {
                 Thread.currentThread().interrupt();
             } else {
+                if (!Thread.currentThread().isInterrupted()) {
+                    firstWorkerFailure.compareAndSet(null, t);
+                }
                 log.error().exception(t).log("Got error");
             }
         } finally {
