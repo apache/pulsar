@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursor
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -608,13 +609,7 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }
 
-        if (topic.getManagedLedger().isTerminated() && !cursor.hasBacklog(false)) {
-            // Notify all consumer that the end of topic was reached
-            if (dispatcher != null) {
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
-        }
-
+        checkEndOfTopic();
         return future;
     }
 
@@ -956,6 +951,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 if (ex != null) {
                                     future.completeExceptionally(ex);
                                 } else {
+                                    checkEndOfTopic();
                                     future.complete(null);
                                 }
                             });
@@ -1053,6 +1049,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 .attr("numMessagesToSkip", numMessagesToSkip)
                                 .attr("entriesInBacklog", cursor.getNumberOfEntriesInBacklog(false))
                                 .log("Skipped messages");
+                        checkEndOfTopic();
                         future.complete(null);
                         if (dispatcher != null) {
                             dispatcher.markDeletePositionMoveForward();
@@ -1983,13 +1980,18 @@ public class PersistentSubscription extends AbstractSubscription {
         topic.markBatchMessagePublished();
     }
 
+    public void checkEndOfTopic() {
+        if (topic.getManagedLedger().isTerminated()) {
+            topicTerminated();
+        }
+    }
+
     void topicTerminated() {
-        if (!cursor.hasBacklog(false)) {
-            // notify the consumers if there are consumers connected to this topic.
-            if (null != dispatcher) {
-                // Immediately notify the consumer that there are no more available messages
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
+        Dispatcher currentDispatcher = dispatcher;
+        // A compacted reader can still have unread snapshot entries after the original ledger was trimmed.
+        boolean preciseBacklog = !(cursor instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted());
+        if (currentDispatcher != null && !cursor.hasBacklog(preciseBacklog)) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(topic, currentDispatcher.getConsumers());
         }
     }
 

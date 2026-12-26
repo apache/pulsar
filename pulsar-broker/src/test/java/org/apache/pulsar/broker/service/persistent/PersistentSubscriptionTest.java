@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
@@ -59,6 +60,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainerImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
@@ -155,6 +157,55 @@ public class PersistentSubscriptionTest {
             pulsarTestContext.close();
             pulsarTestContext = null;
         }
+    }
+
+    @Test
+    public void testTerminationWaitsForUnreadCompactedBacklog() {
+        var compactedCursor = mock(NonDurableCursorImpl.class);
+        doReturn(subName).when(compactedCursor).getName();
+        doReturn(ledgerMock).when(compactedCursor).getManagedLedger();
+        doReturn(PositionFactory.create(1, 50)).when(compactedCursor).getMarkDeletedPosition();
+        doReturn(true).when(compactedCursor).isReadCompacted();
+        // The precise count sees only retained ledgers. The snapshot still has unread entries.
+        doReturn(true, false).when(compactedCursor).hasBacklog(false);
+        var subscription = new PersistentSubscription(topic, subName, compactedCursor, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(List.of(consumerMock)).when(subscription.dispatcher).getConsumers();
+
+        subscription.topicTerminated();
+        verify(consumerMock, never()).reachedEndOfTopic();
+
+        doReturn(true).when(ledgerMock).isTerminated();
+        subscription.checkEndOfTopic();
+        verify(consumerMock).reachedEndOfTopic();
+    }
+
+    @Test
+    public void testSkipNotifiesMigrationOnlyAfterSuccess() throws Exception {
+        PersistentTopic migratedTopic = spy(topic);
+        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isMigrated();
+        doReturn(CompletableFuture.completedFuture(Optional.empty())).when(migratedTopic).getMigratedClusterUrlAsync();
+        var subscription = new PersistentSubscription(migratedTopic, subName, cursorMock, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(List.of(consumerMock)).when(subscription.dispatcher).getConsumers();
+        List<AsyncCallbacks.SkipEntriesCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncSkipEntries(anyInt(), any(), any(), any());
+
+        var failed = subscription.skipMessages(1);
+        callbacks.get(0).skipEntriesFailed(new ManagedLedgerException("skip failed"), null);
+        assertThat(failed.isCompletedExceptionally()).isTrue();
+        verify(consumerMock, never()).topicMigrated(any());
+        verify(consumerMock, never()).reachedEndOfTopic();
+
+        var retry = subscription.skipMessages(1);
+        callbacks.get(1).skipEntriesComplete(null);
+        retry.get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> verify(consumerMock).topicMigrated(any()));
+        verify(consumerMock, never()).reachedEndOfTopic();
     }
 
     @Test
