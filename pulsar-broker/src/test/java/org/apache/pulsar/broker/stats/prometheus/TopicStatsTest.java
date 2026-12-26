@@ -133,6 +133,32 @@ public class TopicStatsTest {
                 .doesNotContain("pulsar_subscription_storage_backlog_age_seconds");
     }
 
+    @Test
+    public void testConsumersWithSameNameAndIdFromDifferentAddressesHaveDistinctLabels() {
+        TopicStats stats = new TopicStats();
+        AggregatedSubscriptionStats subscription = new AggregatedSubscriptionStats();
+        for (String address : new String[]{"10.253.232.64", "10.253.229.39", null}) {
+            Consumer consumer = mock(Consumer.class);
+            when(consumer.consumerName()).thenReturn("select-dead-letter");
+            when(consumer.consumerId()).thenReturn(0L);
+            when(consumer.getClientAddress()).thenReturn(address);
+            subscription.consumerStat.put(consumer, new AggregatedConsumerStats());
+        }
+        stats.subscriptionStats.put("sub", subscription);
+
+        List<String> consumerSamples = samples(render(stats, TOPIC, true, false, null, null)).stream()
+                .filter(line -> line.startsWith("pulsar_consumer_unacked_messages{"))
+                .toList();
+
+        assertThat(consumerSamples).hasSize(3).doesNotHaveDuplicates();
+        assertThat(consumerSamples).anySatisfy(line ->
+                assertThat(line).contains("consumer_address=\"10.253.232.64\""));
+        assertThat(consumerSamples).anySatisfy(line ->
+                assertThat(line).contains("consumer_address=\"10.253.229.39\""));
+        assertThat(consumerSamples).anySatisfy(line ->
+                assertThat(line).contains("consumer_address=\"\""));
+    }
+
     private static TopicStats populatedStats() {
         TopicStats stats = new TopicStats();
         stats.subscriptionsCount = 1;
@@ -156,6 +182,7 @@ public class TopicStatsTest {
         Consumer consumer = mock(Consumer.class);
         when(consumer.consumerName()).thenReturn("consumer\"a");
         when(consumer.consumerId()).thenReturn(9876543210L);
+        when(consumer.getClientAddress()).thenReturn("10.0.0.1");
         AggregatedConsumerStats consumerStats = new AggregatedConsumerStats();
         consumerStats.unackedMessages = 9007199254740993L;
         consumerStats.msgRateOut = 5.25;

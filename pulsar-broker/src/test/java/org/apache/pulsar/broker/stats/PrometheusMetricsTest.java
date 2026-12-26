@@ -1323,6 +1323,8 @@ public class PrometheusMetricsTest extends BrokerTestBase {
         assertEquals(cm.get(1).tags.get("topic"), "persistent://my-property/my-ns/my-topic1");
         assertEquals(cm.get(1).tags.get("subscription"), "test");
         assertEquals(cm.get(1).tags.get("consumer_id"), "0");
+        assertEquals(cm.get(1).tags.get("consumer_address"), "127.0.0.1");
+        assertNull(cm.get(0).tags.get("consumer_address"));
 
         assertEquals(cm.get(2).tags.get("namespace"), "my-property/my-ns");
         assertEquals(cm.get(2).tags.get("topic"), "persistent://my-property/my-ns/my-topic2");
@@ -1332,6 +1334,7 @@ public class PrometheusMetricsTest extends BrokerTestBase {
         assertEquals(cm.get(3).tags.get("topic"), "persistent://my-property/my-ns/my-topic2");
         assertEquals(cm.get(3).tags.get("subscription"), "test");
         assertEquals(cm.get(3).tags.get("consumer_id"), "1");
+        assertEquals(cm.get(3).tags.get("consumer_address"), "127.0.0.1");
 
         cm = new ArrayList<>(metrics.get("pulsar_out_messages_total"));
         assertEquals(cm.size(), 4);

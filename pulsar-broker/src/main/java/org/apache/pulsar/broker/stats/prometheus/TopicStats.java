@@ -22,6 +22,7 @@ import static org.apache.pulsar.common.naming.TopicName.PARTITIONED_TOPIC_SUFFIX
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import org.apache.bookkeeper.mledger.util.StatsBuckets;
 import org.apache.pulsar.broker.stats.OpenTelemetryTopicStats;
@@ -321,7 +322,8 @@ class TopicStats {
 
             subsStats.consumerStat.forEach((c, consumerStats) -> {
                 String[] consumerLabels = appendLabels(subscriptionLabels, "consumer_name", c.consumerName(),
-                        "consumer_id", String.valueOf(c.consumerId()));
+                        "consumer_id", String.valueOf(c.consumerId()),
+                        "consumer_address", Objects.requireNonNullElse(c.getClientAddress(), ""));
                 writeMetric(stream, "pulsar_consumer_msg_rate_redeliver", consumerStats.msgRateRedeliver,
                     consumerLabels);
                 writeMetric(stream, "pulsar_consumer_unacked_messages", consumerStats.unackedMessages, consumerLabels);
@@ -426,6 +428,19 @@ class TopicStats {
         result[labels.length + 1] = firstValue;
         result[labels.length + 2] = secondLabel;
         result[labels.length + 3] = secondValue;
+        return result;
+    }
+
+    private static String[] appendLabels(String[] labels, String firstLabel, String firstValue,
+                                         String secondLabel, String secondValue,
+                                         String thirdLabel, String thirdValue) {
+        String[] result = Arrays.copyOf(labels, labels.length + 6);
+        result[labels.length] = firstLabel;
+        result[labels.length + 1] = firstValue;
+        result[labels.length + 2] = secondLabel;
+        result[labels.length + 3] = secondValue;
+        result[labels.length + 4] = thirdLabel;
+        result[labels.length + 5] = thirdValue;
         return result;
     }
 
