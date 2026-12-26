@@ -154,26 +154,17 @@ public class ManagedCursorContainerImpl implements ManagedCursorContainer, Activ
 
     @Override
     public Pair<Position, Position> cursorUpdated(ManagedCursor cursor, Position newPosition) {
-        return updatePosition(cursor, newPosition, null);
-    }
+        requireNonNull(cursor);
 
-    @Override
-    public Pair<Position, Position> refreshReadPosition(ManagedCursorImpl cursor) {
-        return updatePosition(cursor, null, cursor);
-    }
-
-    private Pair<Position, Position> updatePosition(ManagedCursor cursor, Position newPosition,
-                                                     ManagedCursorImpl readCursor) {
-        String name = requireNonNull(cursor).getName();
         long stamp = rwLock.writeLock();
         try {
-            Item item = cursors.get(name);
+            Item item = cursors.get(cursor.getName());
             if (item == null || item.cursor != cursor || item.idx == -1) {
                 return null;
             }
 
             Position previousSlowestConsumer = heap.get(0).position;
-            item.position = readCursor != null ? readCursor.readPosition : newPosition;
+            item.position = newPosition;
             version = DataVersion.getNextVersion(version);
 
             if (heap.size() == 1) {

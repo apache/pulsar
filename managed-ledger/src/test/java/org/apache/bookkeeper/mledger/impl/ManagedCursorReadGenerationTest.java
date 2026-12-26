@@ -107,6 +107,38 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
                 .thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
     }
 
+    @Test(timeOut = 30000)
+    public void testDeliveryAfterSeekAndCumulativeAck() throws Exception {
+        cursor.seek(second);
+        holdReadAt(second);
+        var old = read(cursor, 1);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.seek(first);
+        release.complete(null);
+        var stale = old.get(5, TimeUnit.SECONDS);
+        var delivered = read(cursor, 1).get(5, TimeUnit.SECONDS);
+        cursor.markDelete(delivered.getFirst());
+        // Reopening verifies the persisted cumulative ACK, including the first delivery after recovery.
+        var config = ledger.getConfig();
+        ledger.close();
+        ledger = (ManagedLedgerImpl) factory.open("read-generation", config);
+        cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        var resumed = read(cursor, 1).get(5, TimeUnit.SECONDS);
+        assertThat(List.of(stale, delivered, resumed)).as("old callback, next delivery, first delivery after reopening")
+                .containsExactly(List.of(), List.of(first), List.of(second));
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetReleasesPendingWaitAndReadsFromResetPosition() throws Exception {
+        cursor.seek(fourth.getNext());
+        var waiting = waitForEntries();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+        cursor.resetCursor(second);
+        assertThat(waiting.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.hasPendingReadRequest()).isFalse();
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+    }
+
     @DataProvider
     public Object[][] seekTargets() {
         return new Object[][] {{0}, {1}, {3}};

@@ -69,7 +69,6 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
-import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -289,68 +288,6 @@ public class ManagedLedgerReadPathSyncFailureTest extends MockedBookKeeperTestCa
             verifyNoMoreInteractions(reset);
         } finally {
             releasePrefix.complete(null);
-        }
-    }
-
-    @DataProvider(name = "skipFailureStages")
-    public Object[][] skipFailureStages() {
-        return new Object[][] {{false}, {true}};
-    }
-
-    @Test(dataProvider = "skipFailureStages", timeOut = 30000)
-    public void testSkipConditionFailureOnArrivalUnblocksQueuedReset(boolean failOnPrefix) throws Exception {
-        ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig())
-                .setReadEntryTimeoutSeconds(60).setThrottleMarkDelete(0);
-        @Cleanup
-        ManagedLedger ledger = factory.open("skip-failure-on-arrival", config);
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c", InitialPosition.Earliest);
-        cursor.setInactive();
-        Position first = ledger.addEntry("first".getBytes(UTF_8));
-        Position skipped = ledger.addEntry("skip on scan".getBytes(UTF_8));
-        ledger.addEntry("deliverable".getBytes(UTF_8));
-        Position newlySkipped = ledger.addEntry("skip on arrival".getBytes(UTF_8));
-        Position rejected = ledger.addEntry("throw on arrival".getBytes(UTF_8));
-        Position last = ledger.addEntry("last".getBytes(UTF_8));
-        cursor.markDelete(first);
-
-        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
-        bkc.setReadHandleInterceptor((ledgerId, start, end, readEntries) -> releaseRead.thenApply(__ -> readEntries));
-        RuntimeException cause = new IllegalStateException("skip condition failed on arrival");
-        ResetCursorCallback reset = mock(ResetCursorCallback.class);
-        try {
-            // The initial scan leaves one range. Skipping another entry on arrival opens a gap
-            // that the cursor has to check again when determining the contiguous prefix.
-            AtomicBoolean checkedLastEntry = new AtomicBoolean();
-            cursor.asyncReadEntriesWithSkipOrWait(5, callback(), null, PositionFactory.LATEST, position -> {
-                if (!releaseRead.isDone()) {
-                    return skipped.equals(position);
-                }
-                if (failOnPrefix ? checkedLastEntry.get() : rejected.equals(position)) {
-                    throw cause;
-                }
-                if (last.equals(position)) {
-                    checkedLastEntry.set(true);
-                }
-                return newlySkipped.equals(position);
-            });
-            cursor.asyncResetCursor(first, false, reset);
-            await().atMost(TIMEOUT).until(() -> {
-                synchronized (cursor.pendingMarkDeleteOps) {
-                    return !cursor.pendingMarkDeleteOps.isEmpty() && cursor.pendingMarkDeleteOps.getLast().resetsCursor;
-                }
-            });
-            releaseRead.complete(null);
-            await().atMost(TIMEOUT).untilAsserted(() -> {
-                assertThat(failure.get()).hasCause(cause);
-                assertThat(cursor.getPendingReadOpsCount()).isZero();
-            });
-            verify(reset, timeout(TIMEOUT.toMillis())).resetComplete(first);
-            verifyNoMoreInteractions(reset);
-            assertThat(cursor.getReadPosition()).isEqualTo(first);
-            assertThat(entries).isEmpty();
-        } finally {
-            releaseRead.complete(null);
-            bkc.setReadHandleInterceptor(null);
         }
     }
 

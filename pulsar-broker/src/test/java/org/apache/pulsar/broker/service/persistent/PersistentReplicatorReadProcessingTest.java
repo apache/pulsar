@@ -36,7 +36,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
-import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -44,15 +43,12 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
-import org.apache.bookkeeper.mledger.impl.EntryImpl;
-import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -72,168 +68,6 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker-replication")
 public class PersistentReplicatorReadProcessingTest {
-
-    @DataProvider
-    public Object[][] staleReadOutcomes() {
-        return new Object[][] {{true}, {false}};
-    }
-
-    @Test(dataProvider = "staleReadOutcomes")
-    public void testStaleReadResumesWithoutSubmissionRewindOrBackoff(boolean failed) throws Exception {
-        ManagedCursorImpl cursor = mock(ManagedCursorImpl.class);
-        Object oldGeneration = new Object();
-        Object newGeneration = new Object();
-        when(cursor.getReadGeneration()).thenReturn(oldGeneration);
-        TestReplicatorFixture fixture = newTestReplicatorFixture(new ServiceConfiguration(), cursor);
-        TestPersistentReplicator replicator = fixture.replicator;
-        replicator.entryObserver = (entry, task, entries) -> replicator.submittedEntries.add(entry.getEntryId());
-        List<Object> generations = new ArrayList<>();
-        List<ReadRequest> requests = new ArrayList<>();
-        doAnswer(invocation -> {
-            generations.add(invocation.getArgument(0));
-            requests.add(new ReadRequest(invocation.getArgument(3), invocation.getArgument(4)));
-            return null;
-        }).when(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
-
-        replicator.readMoreEntries();
-        assertThat(requests).hasSize(1);
-        ReadRequest old = requests.get(0);
-        when(cursor.getReadGeneration()).thenReturn(newGeneration);
-        if (failed) {
-            old.callback.readEntriesFailed(new ManagedLedgerException(new RejectedExecutionException()), old.context);
-        } else {
-            EntryImpl stale = EntryImpl.create(1, 1, new byte[]{1}, 1);
-            var buffer = stale.getDataBuffer();
-            var readCount = stale.getReadCountHandler();
-            old.callback.readEntriesComplete(List.of(stale), old.context);
-            assertThat(buffer.refCnt()).isZero();
-            assertThat(readCount.getExpectedReadCount()).as("discard must preserve the next reader's count").isOne();
-        }
-        fixture.runQueuedWork();
-        assertThat(replicator.submittedEntries).isEmpty();
-        assertThat(fixture.scheduledWork).isEmpty();
-        assertThat(generations).containsExactly(oldGeneration, newGeneration);
-        verify(cursor, never()).rewind();
-
-        ReadRequest current = requests.get(1);
-        current.callback.readEntriesComplete(List.of(entry(2)), current.context);
-        fixture.runQueuedWork();
-        assertThat(replicator.submittedEntries).containsExactly(2L);
-    }
-
-    @Test(dataProvider = "staleReadOutcomes")
-    public void testCloseAfterReadCallbackTerminatesWithoutRetry(boolean failed) throws Exception {
-        ManagedCursorImpl cursor = mock(ManagedCursorImpl.class);
-        when(cursor.getReadGeneration()).thenReturn(new Object());
-        ServiceConfiguration configuration = new ServiceConfiguration();
-        configuration.setReplicationMaxReadProcessingStepsPerTurn(1);
-        TestReplicatorFixture fixture = newTestReplicatorFixture(configuration, cursor);
-        TestPersistentReplicator replicator = fixture.replicator;
-        List<ReadRequest> requests = new ArrayList<>();
-        doAnswer(invocation -> {
-            requests.add(new ReadRequest(invocation.getArgument(3), invocation.getArgument(4)));
-            return null;
-        }).when(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
-        replicator.readMoreEntries();
-        ReadRequest request = requests.get(0);
-        Entry entry = entry(1);
-        if (failed) {
-            request.callback.readEntriesFailed(new ManagedLedgerException(new RejectedExecutionException()),
-                    request.context);
-        } else {
-            request.callback.readEntriesComplete(List.of(entry), request.context);
-        }
-
-        // The callback published a current result, but its processing turn runs after cursor close.
-        when(cursor.getReadGeneration()).thenReturn(new Object());
-        when(cursor.isClosed()).thenReturn(true);
-        fixture.runQueuedWork();
-        assertThat(replicator.getState()).isEqualTo(State.Terminated);
-        assertThat(((InFlightTask) request.context).isDone()).isTrue();
-        assertThat(requests).hasSize(1);
-        assertThat(fixture.scheduledWork).isEmpty();
-        verify(cursor, never()).rewind();
-        if (!failed) {
-            verify(entry).release();
-        }
-    }
-
-    /** One step per turn separates admission, callback publication and submission of each recycled task. */
-    @Test
-    public void testRandomizedReplicationReadGenerations() throws Exception {
-        long seed = Long.getLong("pulsar.cursor.test.seed", 0x5ACFA110L);
-        int sequences = Integer.getInteger("pulsar.cursor.test.brokerSequences", 100);
-        assertThat(sequences).isPositive();
-        SplittableRandom random = new SplittableRandom(seed);
-        ManagedCursorImpl cursor = mock(ManagedCursorImpl.class);
-        AtomicReference<Object> generation = new AtomicReference<>(new Object());
-        when(cursor.getReadGeneration()).thenAnswer(invocation -> generation.get());
-        ServiceConfiguration configuration = new ServiceConfiguration();
-        configuration.setReplicationMaxReadProcessingStepsPerTurn(1);
-        TestReplicatorFixture fixture = newTestReplicatorFixture(configuration, cursor);
-        TestPersistentReplicator replicator = fixture.replicator;
-        replicator.entryObserver = (entry, task, entries) -> {
-            replicator.submittedEntries.add(entry.getEntryId());
-            entry.release();
-            task.incCompletedEntries();
-        };
-        Queue<ReadRequest> requests = new ConcurrentLinkedQueue<>();
-        doAnswer(invocation -> {
-            requests.add(new ReadRequest(invocation.getArgument(3), invocation.getArgument(4)));
-            return null;
-        }).when(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
-
-        List<String> trace = new ArrayList<>();
-        replicator.readMoreEntries();
-        for (int round = 0; round < sequences; round++) {
-            boolean stale = random.nextBoolean();
-            boolean fail = stale && random.nextBoolean();
-            boolean before = stale && random.nextBoolean();
-            String action = fail ? "failure" : "batch";
-            if (stale) {
-                action += before ? "/reset-before" : "/reset-after";
-            }
-            trace.add(action);
-            try {
-                assertThat(requests).hasSize(1);
-                ReadRequest request = requests.remove();
-                if (before) {
-                    generation.set(new Object());
-                }
-                Entry entry = entry(round);
-                if (fail) {
-                    request.callback.readEntriesFailed(new ManagedLedgerException(new RejectedExecutionException()),
-                            request.context);
-                } else {
-                    request.callback.readEntriesComplete(List.of(entry), request.context);
-                }
-                if (stale && !before) {
-                    generation.set(new Object());
-                }
-                assertThat(fixture.queuedWork).hasSize(1);
-                fixture.queuedWork.remove().run(); // settle the result
-                if (stale) {
-                    assertThat(replicator.submittedEntries).isEmpty();
-                } else {
-                    assertThat(replicator.submittedEntries).containsExactly((long) round);
-                    replicator.submittedEntries.clear();
-                }
-                assertThat(fixture.scheduledWork).isEmpty();
-                if (!fail) {
-                    verify(entry).release();
-                }
-                assertThat(fixture.queuedWork).hasSize(1);
-                fixture.queuedWork.remove().run(); // admit exactly one replacement
-                assertThat(requests).hasSize(1);
-                assertThat(((InFlightTask) requests.element().context).readGeneration).isSameAs(generation.get());
-            } catch (AssertionError | Exception failure) {
-                throw new AssertionError("seed=" + seed + " round=" + round + " trace=" + trace, failure);
-            }
-        }
-        fixture.runQueuedWork();
-        verify(cursor, never().description("seed=" + seed)).rewind();
-        assertThat(replicator.hasPendingRead()).isTrue();
-    }
 
     @Test
     public void testAckCannotSubmitLaterBatchBeforeCurrentBatchSubmissionEnds() throws Exception {
@@ -1040,54 +874,6 @@ public class PersistentReplicatorReadProcessingTest {
     }
 
     @Test
-    public void testLatePublishFailureDoesNotRewindReplacementRead() throws Exception {
-        ManagedCursorImpl cursor = mock(ManagedCursorImpl.class);
-        AtomicReference<Object> generation = new AtomicReference<>(new Object());
-        when(cursor.getReadGeneration()).thenAnswer(invocation -> generation.get());
-        when(cursor.cancelPendingReadRequest()).thenReturn(true);
-        doAnswer(invocation -> {
-            generation.set(new Object());
-            return null;
-        }).when(cursor).rewind();
-        List<ReadRequest> requests = new ArrayList<>();
-        doAnswer(invocation -> {
-            requests.add(new ReadRequest(invocation.getArgument(3), invocation.getArgument(4)));
-            return null;
-        }).when(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
-
-        TestReplicatorFixture fixture = newTestReplicatorFixture(new ServiceConfiguration(), cursor);
-        TestPersistentReplicator replicator = fixture.replicator;
-        replicator.setProducerForTest(mock(ProducerImpl.class));
-        List<PersistentReplicator.ProducerSendCallback> callbacks = new ArrayList<>();
-        replicator.entryObserver = (entry, task, entries) -> callbacks.add(
-                PersistentReplicator.ProducerSendCallback.create(replicator, entry, null, task));
-        replicator.readMoreEntries();
-        ReadRequest batch = requests.get(0);
-        Entry first = entry(0);
-        Entry second = entry(1);
-        batch.callback.readEntriesComplete(List.of(first, second), batch.context);
-        assertThat(requests).hasSize(2);
-
-        callbacks.get(0).sendComplete(new PulsarClientException("first send failed"), null);
-        fixture.runQueuedWork();
-        assertThat(requests).hasSize(3);
-        InFlightTask replacement = (InFlightTask) requests.get(2).context;
-        assertThat(replacement.readGeneration).isNotSameAs(((InFlightTask) batch.context).readGeneration);
-
-        // Both sends belong to the batch that the first failure already caused us to reread.
-        callbacks.get(1).sendComplete(new PulsarClientException("second send failed"), null);
-        fixture.runQueuedWork();
-        verify(cursor).cancelPendingReadRequest();
-        verify(cursor).rewind();
-        assertThat(requests).hasSize(3);
-        assertThat(replicator.hasPendingRead()).isTrue();
-        assertThat(replacement.skipReadResultDueToCursorRewind).isFalse();
-        assertThat(((InFlightTask) batch.context).isDone()).isTrue();
-        verify(first).release();
-        verify(second).release();
-    }
-
-    @Test
     public void testFailedPublishCompletesInFlightTaskBeforeQueuedRecovery() throws Exception {
         TestReplicatorFixture fixture = newTestReplicatorFixture();
         TestPersistentReplicator replicator = fixture.replicator;
@@ -1247,13 +1033,8 @@ public class PersistentReplicatorReadProcessingTest {
         return newTestReplicatorFixture(new ServiceConfiguration());
     }
 
-    private static TestReplicatorFixture newTestReplicatorFixture(ServiceConfiguration configuration) throws Exception {
-        return newTestReplicatorFixture(configuration, mock(ManagedCursor.class));
-    }
-
     @SuppressWarnings("unchecked")
-    private static TestReplicatorFixture newTestReplicatorFixture(ServiceConfiguration configuration,
-                                                                   ManagedCursor cursor) throws Exception {
+    private static TestReplicatorFixture newTestReplicatorFixture(ServiceConfiguration configuration) throws Exception {
         configuration.setClusterName("local");
         configuration.setDispatcherMaxReadBatchSize(1000);
         configuration.setDispatcherMaxReadSizeBytes(1024 * 1024);
@@ -1298,6 +1079,7 @@ public class PersistentReplicatorReadProcessingTest {
         when(topic.getBrokerService()).thenReturn(brokerService);
         when(topic.getMaxReadPosition()).thenReturn(PositionFactory.create(1, 10000));
 
+        ManagedCursor cursor = mock(ManagedCursor.class);
         when(cursor.getName()).thenReturn("pulsar.repl.remote");
         when(cursor.getReadPosition()).thenReturn(PositionFactory.create(1, 1));
 

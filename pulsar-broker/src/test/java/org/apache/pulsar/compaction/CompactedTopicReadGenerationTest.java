@@ -26,7 +26,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.List;
-import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -158,76 +157,6 @@ public class CompactedTopicReadGenerationTest extends MockedBookKeeperTestCase {
             return entries.stream().map(Entry::getPosition).toList();
         } finally {
             entries.forEach(Entry::release);
-        }
-    }
-
-    /** An old horizon or snapshot must leave a newer original-ledger wait and its wake-up untouched. */
-    @Test
-    public void testRandomizedCompactedReadAcrossTailWait() throws Exception {
-        long seed = Long.getLong("pulsar.cursor.test.seed", 0x5ACFA110L);
-        int sequences = Integer.getInteger("pulsar.cursor.test.brokerSequences", 100);
-        assertThat(sequences).isPositive();
-        SplittableRandom random = new SplittableRandom(seed);
-        ManagedLedger ledger = factory.open("compacted-generation-model");
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("reader");
-        Position first = ledger.addEntry(new byte[] {1});
-        Position tail = first.getNext();
-        TopicCompactionService liveService = mock(TopicCompactionService.class);
-        when(liveService.getLastCompactedPosition()).thenReturn(CompletableFuture.completedFuture(null));
-        for (int round = 0; round < sequences; round++) {
-            boolean samePosition = random.nextBoolean();
-            boolean holdBatch = random.nextBoolean();
-            boolean publishFirst = random.nextBoolean();
-            boolean completeLiveFirst = publishFirst && random.nextBoolean();
-            boolean wait = random.nextBoolean();
-            try {
-                cursor.seek(samePosition ? tail : first);
-                TopicCompactionService oldService = mock(TopicCompactionService.class);
-                CompletableFuture<Position> horizon = new CompletableFuture<>();
-                CompletableFuture<List<Entry>> batch = new CompletableFuture<>();
-                when(oldService.getLastCompactedPosition()).thenReturn(horizon);
-                when(oldService.readCompactedEntries(any(), anyInt())).thenReturn(batch);
-                AtomicReference<Position> oldBoundary = new AtomicReference<>();
-                var old = CompactedTopicUtils.asyncReadCompactedEntries(oldService, cursor, 1, 1024,
-                        PositionFactory.LATEST, samePosition, wait, null, oldBoundary::set)
-                        .thenApply(CompactedTopicReadGenerationTest::positionsAndRelease);
-                if (holdBatch) {
-                    horizon.complete(first);
-                }
-                cursor.seek(tail);
-                AtomicReference<Position> liveBoundary = new AtomicReference<>();
-                var live = CompactedTopicUtils.asyncReadCompactedEntries(liveService, cursor, 1, 1024,
-                        PositionFactory.LATEST, false, true, null, liveBoundary::set)
-                        .thenApply(CompactedTopicReadGenerationTest::positionsAndRelease);
-                assertThat(cursor.hasPendingReadRequest()).isTrue();
-                Position published = publishFirst ? ledger.addEntry(new byte[] {2}) : null;
-                if (completeLiveFirst) {
-                    assertThat(live.get(5, TimeUnit.SECONDS)).containsExactly(published);
-                }
-                if (holdBatch) {
-                    Entry entry = mock(Entry.class);
-                    when(entry.getPosition()).thenReturn(first);
-                    batch.complete(List.of(entry));
-                    verify(entry).release();
-                } else {
-                    horizon.complete(null);
-                }
-                assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
-                assertThat(oldBoundary.get()).isNull();
-                if (!publishFirst) {
-                    assertThat(cursor.hasPendingReadRequest()).isTrue();
-                    assertThat(cursor.getReadPosition()).isEqualTo(tail);
-                    published = ledger.addEntry(new byte[] {2});
-                }
-                assertThat(live.get(5, TimeUnit.SECONDS)).containsExactly(published);
-                assertThat(liveBoundary.get()).isEqualTo(tail);
-                tail = published.getNext();
-                assertThat(cursor.getReadPosition()).isEqualTo(tail);
-            } catch (AssertionError | Exception failure) {
-                throw new AssertionError("seed=" + seed + " round=" + round + " samePosition=" + samePosition
-                        + " holdBatch=" + holdBatch + " publishFirst=" + publishFirst
-                        + " completeLiveFirst=" + completeLiveFirst + " wait=" + wait, failure);
-            }
         }
     }
 

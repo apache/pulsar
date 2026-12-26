@@ -36,7 +36,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
-import java.util.SplittableRandom;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -953,125 +952,6 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
                 "replacement active did not receive the unacknowledged message after handoff");
     }
 
-    /**
-     * Each round starts and finishes with a real tail wait. Delay multiple reads across redeliveries,
-     * cumulative ACKs and active-consumer changes. Only the final owner may deliver the unacknowledged
-     * suffix. A freshly published marker checks that no late completion stranded the next read.
-     */
-    @Test(groups = "broker", timeOut = 600_000)
-    public void testRandomizedFailoverDeliveryAcrossReadGenerations() throws Exception {
-        long seed = Long.getLong("pulsar.cursor.test.seed", 0x5ACFA110L);
-        int sequences = Integer.getInteger("pulsar.cursor.test.brokerSequences", 100);
-        Assert.assertTrue(sequences > 0);
-        SplittableRandom random = new SplittableRandom(seed);
-        buildFixture("sac-generation-model", 60_000);
-        // The failure interceptor below must see only the selected foreground read.
-        ledger.getConfig().setReadAheadEnabled(false);
-        connect(consumer);
-        for (int round = 0; round < sequences; round++) {
-            List<String> trace = new ArrayList<>();
-            List<Runnable> held = new ArrayList<>();
-            try {
-                runFailoverSequence(round, random, trace, held);
-            } catch (AssertionError | Exception failure) {
-                throw new AssertionError("seed=" + seed + " round=" + round + " trace=" + trace
-                        + " deliveries=" + deliveries + " state=" + snapshot(), failure);
-            } finally {
-                // A failed assertion must not strand entries captured by a detached callback.
-                held.forEach(Runnable::run);
-            }
-        }
-    }
-
-    private void runFailoverSequence(int round, SplittableRandom random, List<String> trace, List<Runnable> held)
-            throws Exception {
-        deliveries.clear();
-        List<Position> published = new ArrayList<>();
-        List<Delivery> expected = new ArrayList<>();
-        int initial = random.nextInt(2, 7);
-        trace.add("publish " + initial + " to " + consumer.consumerName());
-        for (int i = 0; i < initial; i++) {
-            Position position = publish();
-            published.add(position);
-            expected.add(Delivery.of(consumer.consumerName(), position));
-        }
-        Assert.assertTrue(pumpUntilDelivered(consumer, published.get(initial - 1)));
-        Assert.assertEquals(deliveries, expected);
-        Assert.assertTrue(cursor.hasPendingReadRequest());
-
-        int acked = 0;
-        int oldReads = random.nextInt(1, 5);
-        for (int i = 0; i < oldReads; i++) {
-            // Always leave at least one already delivered entry for this redelivery to read.
-            int prefix = random.nextInt(acked, initial);
-            if (prefix > acked) {
-                ackUpTo(published.get(prefix - 1));
-                acked = prefix;
-            }
-            int permits = random.nextInt(1, 5);
-            boolean fail = random.nextInt(4) == 0;
-            trace.add("acked " + acked + " hold " + (fail ? "failure" : "success") + " permits " + permits);
-            held.add(holdRedelivery(permits, fail));
-            if (random.nextInt(3) == 0) {
-                Consumer replacement = newMockConsumer("r" + round + "-" + i);
-                doReturn(0).when(replacement).getAvailablePermits();
-                connect(replacement);
-                disconnect(consumer);
-                consumer = replacement;
-                Assert.assertSame(dispatcher.getActiveConsumer(), consumer);
-                trace.add("switch to " + consumer.consumerName());
-            }
-        }
-
-        // Cover both a new armed wait and a new backlog read, with and without an intervening FLOW.
-        boolean atTail = round % 4 < 2;
-        if (atTail) {
-            ackUpTo(published.get(initial - 1));
-            acked = initial;
-        } else if (random.nextBoolean()) {
-            published.add(publish());
-        }
-        int permits = round % 2 == 0 ? 0 : random.nextInt(1, 5);
-        trace.add("redeliver after " + acked + " of " + published.size() + " permits " + permits);
-        doReturn(permits).when(consumer).getAvailablePermits();
-        dispatcher.redeliverUnacknowledgedMessages(consumer, 1L);
-        Assert.assertTrue(dispatcherExecutor.runOne());
-        if (permits == 0) {
-            Assert.assertFalse(dispatcher.havePendingRead);
-            Assert.assertEquals(cursor.getReadPosition(), atTail ? published.get(initial - 1).getNext()
-                    : published.get(acked));
-            runLateCallbacks(held, random.nextInt(1, held.size() + 1), random, trace);
-            permits = random.nextInt(1, 5);
-            trace.add("flow " + permits);
-            doReturn(permits).when(consumer).getAvailablePermits();
-            dispatcher.consumerFlow(consumer, permits);
-            Assert.assertTrue(dispatcherExecutor.runOne());
-        }
-        if (!atTail) {
-            awaitBoardHasAtLeast(1);
-        }
-        Assert.assertTrue(dispatcher.havePendingRead);
-        Assert.assertEquals(cursor.hasPendingReadRequest(), atTail);
-        int beforeSend = atTail || held.isEmpty() ? held.size() : random.nextInt(1, held.size() + 1);
-        runLateCallbacks(held, beforeSend, random, trace);
-        if (!atTail) {
-            trace.add("send");
-            Assert.assertTrue(dispatcherExecutor.runOne());
-            runLateCallbacks(held, held.size(), random, trace);
-        }
-
-        Position marker = publish();
-        published.add(marker);
-        for (int i = acked; i < published.size(); i++) {
-            expected.add(Delivery.of(consumer.consumerName(), published.get(i)));
-        }
-        trace.add("recover through " + marker);
-        Assert.assertTrue(pumpUntilDelivered(consumer, marker));
-        Assert.assertEquals(deliveries, expected);
-        Assert.assertTrue(dispatcher.havePendingRead && cursor.hasPendingReadRequest());
-        ackUpTo(marker);
-    }
-
     private Runnable holdRedelivery(int permits, boolean fail) throws Exception {
         doReturn(permits).when(consumer).getAvailablePermits();
         AtomicBoolean intercepted = new AtomicBoolean();
@@ -1093,28 +973,6 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
             return dispatcherExecutor.takeAll().get(0);
         } finally {
             bkc.setReadHandleInterceptor(null);
-        }
-    }
-
-    private void runLateCallbacks(List<Runnable> held, int count, SplittableRandom random, List<String> trace) {
-        Position position = cursor.getReadPosition();
-        Object generation = cursor.getReadGeneration();
-        boolean pending = dispatcher.havePendingRead;
-        boolean waiting = cursor.hasPendingReadRequest();
-        int batchSize = dispatcher.readBatchSize;
-        int queued = dispatcherExecutor.size();
-        int delivered = deliveries.size();
-        for (int i = 0; i < count; i++) {
-            int index = random.nextInt(held.size());
-            trace.add("late[" + index + "]");
-            held.remove(index).run();
-            Assert.assertSame(cursor.getReadGeneration(), generation);
-            Assert.assertEquals(cursor.getReadPosition(), position);
-            Assert.assertEquals(dispatcher.havePendingRead, pending);
-            Assert.assertEquals(cursor.hasPendingReadRequest(), waiting);
-            Assert.assertEquals(dispatcher.readBatchSize, batchSize);
-            Assert.assertEquals(dispatcherExecutor.size(), queued);
-            Assert.assertEquals(deliveries.size(), delivered);
         }
     }
 

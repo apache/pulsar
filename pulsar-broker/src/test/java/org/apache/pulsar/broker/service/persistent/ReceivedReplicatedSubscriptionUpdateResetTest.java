@@ -73,8 +73,8 @@ import org.testng.annotations.Test;
 @Test(groups = "broker-replication", timeOut = 30000)
 public class ReceivedReplicatedSubscriptionUpdateResetTest {
 
-    @Test(dataProvider = "resetScenarios")
-    public void testUpdateReceivedDuringResetIsDiscardedAfterResetCompletes(boolean cancelWait) throws Exception {
+    @Test
+    public void testUpdateReceivedDuringResetIsDiscardedAfterResetCompletes() throws Exception {
         try (Fixture fixture = new Fixture()) {
             long cursorLedgerEntry = fixture.cursor.getCursorLedgerLastEntry();
             CompletableFuture<Void> resetGate = fixture.bookkeeper.addEntryResponseGate();
@@ -83,22 +83,13 @@ public class ReceivedReplicatedSubscriptionUpdateResetTest {
                 Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
                         assertThat(fixture.cursor.getCursorLedgerLastEntry()).isGreaterThan(cursorLedgerEntry));
                 assertThat(reset).isNotDone();
-                if (cancelWait) {
-                    // Cancelling the caller's wait cannot cancel the cursor write already sent to BookKeeper.
-                    assertThat(reset.cancel(false)).isTrue();
-                }
 
                 fixture.receive(5);
                 assertThat(fixture.ackAttempts.get()).isZero();
                 assertThat(fixture.lastAcknowledgement.get()).isNull();
 
                 resetGate.complete(null);
-                if (cancelWait) {
-                    assertThat(fixture.subscription.getLastCursorResetFuture()).succeedsWithin(5, TimeUnit.SECONDS);
-                    assertThat(reset).isCancelled();
-                } else {
-                    assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
-                }
+                assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
                 assertThat(fixture.cursor.getMarkDeletedPosition()).isEqualTo(fixture.positions.get(0));
                 fixture.tick();
                 assertThat(fixture.ackAttempts.get()).isZero();

@@ -56,15 +56,6 @@ public final class CursorReadGuard {
                 : ManagedLedgerUtils.readEntries(cursor, count, bytes, max);
     }
 
-    static void readOrWait(ManagedCursor cursor, Object generation, int count, long bytes,
-                           ReadEntriesCallback callback, Object ctx, Position max) {
-        if (generation != null) {
-            ((ManagedCursorImpl) cursor).asyncReadEntriesIfCurrent(generation, count, bytes, callback, ctx, max, null);
-        } else {
-            cursor.asyncReadEntriesOrWait(count, bytes, callback, ctx, max);
-        }
-    }
-
     static void readWithSkipOrWait(ManagedCursor cursor, Object generation, int count, long bytes,
                                    ReadEntriesCallback callback, Object ctx, Position max, Predicate<Position> skip) {
         if (generation != null) {
