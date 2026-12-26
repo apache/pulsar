@@ -164,6 +164,39 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
         }
     }
 
+    @Test(timeOut = 60_000)
+    public void testLoadTopicWhenRecoveryFailsBeforeTopicIsConstructed() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tb-recovery-early-failure");
+        // Let the broker own the bundle of the topic.
+        admin.lookups().lookupTopic(topicName);
+        RuntimeException recoveryFailure = new RuntimeException("Mock recovery failed");
+        AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
+        when(processor.recoverFromSnapshot()).thenReturn(CompletableFuture.failedFuture(recoveryFailure));
+        when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        TransactionBufferProvider originalProvider = pulsar.getTransactionBufferProvider();
+        pulsar.setTransactionBufferProvider(topic -> {
+            TopicTransactionBuffer transactionBuffer = new TopicTransactionBuffer(
+                    (PersistentTopic) topic, processor, AbortedTxnProcessor.SnapshotType.Single);
+            // Let the recovery fail while the constructor of the topic is still waiting for the transaction buffer.
+            CompletableFuture.runAsync(() -> { },
+                    pulsar.getTransactionExecutorProvider().getExecutor(transactionBuffer)).join();
+            return transactionBuffer;
+        });
+        Throwable loadFailure;
+        try {
+            loadFailure = pulsar.getBrokerService().getTopic(topicName, true)
+                    .handle((__, ex) -> ex).get(30, TimeUnit.SECONDS);
+        } finally {
+            pulsar.setTransactionBufferProvider(originalProvider);
+        }
+
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topicName, true).get(30, TimeUnit.SECONDS).orElseThrow();
+        assertThat(topic.isFenced()).as("the topic is still fenced").isFalse();
+        assertThat(loadFailure).as("the load of a topic whose transaction buffer has failed")
+                .hasRootCause(recoveryFailure);
+    }
+
     /**
      * While the transaction buffer is recovering, normal publishes don't move the max read position. Recovery
      * must account for those messages when it completes. Without a replicated-subscription controller, handling
