@@ -180,6 +180,18 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     cursor.asyncDelete(entry.getPosition(), this, entry.getPosition());
                     continue;
                 }
+                if (topic.getShadowSourceTopic().isPresent()
+                        && msg.getMessageBuilder().hasMarkerType()
+                        && Markers.isReplicationMarker(msg.getMessageBuilder().getMarkerType())) {
+                    // These markers belong to the source topic and must not be applied on the remote copy of a
+                    // shadow topic, which is an ordinary topic with its own ledgers.
+                    log.debug()
+                            .attr("position", entry.getPosition())
+                            .attr("markerType", msg.getMessageBuilder().getMarkerType())
+                            .log("Skipping replicated subscription marker on a shadow topic");
+                    cursor.asyncDelete(entry.getPosition(), this, entry.getPosition());
+                    continue;
+                }
                 if (msg.getMessageBuilder().hasTxnidLeastBits() && msg.getMessageBuilder().hasTxnidMostBits()) {
                     TxnID tx = new TxnID(msg.getMessageBuilder().getTxnidMostBits(),
                             msg.getMessageBuilder().getTxnidLeastBits());
