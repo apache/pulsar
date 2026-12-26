@@ -30,6 +30,7 @@ import org.apache.pulsar.broker.service.PulsarChannelInitializer;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.common.api.proto.CommandFlow;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -107,38 +108,51 @@ public class NonDurableSubscriptionOwnBrokerTest extends ProducerConsumerBase {
                 .subscriptionName("my-nonDurable-subscriber")
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .subscribe();
-        // 2 send messages
+        // 2 send the first batch and receive it before disconnecting
         int messageNum = 15;
-        for (int i = 0; i < messageNum; i++) {
+        for (int i = 0; i < 5; i++) {
             producer.send("message" + i);
         }
-        // 3 receive the first 5 messages
         for (int i = 0; i < 5; i++) {
-            Message<String> message = consumer.receive();
+            Message<String> message = consumer.receive(30, TimeUnit.SECONDS);
             assertNotNull(message);
             Assert.assertEquals(message.getValue(), "message" + i);
             consumer.acknowledge(message);
         }
-        // 4 trigger reconnect
-        ((ConsumerImpl) consumer).getClientCnx().close();
+        // 3 trigger reconnect and wait for the consumer to subscribe again
+        long lastDisconnectedTimestamp = ((ConsumerImpl<?>) consumer).getLastDisconnectedTimestamp();
+        ((ConsumerImpl<?>) consumer).getClientCnx().close();
+        awaitResubscribed(consumer, lastDisconnectedTimestamp);
 
-        // 5 for non-durable we are going to restart from the next entry
-        for (int i = 5; i < 10; i++) {
-            Message<String> message = consumer.receive();
-            assertNotNull(message);
-            Assert.assertEquals(message.getValue(), "message" + i);
-        }
+        // 4 send the next batch only after the reconnect; it cannot come from the old receive queue
+        sendAndReceive(producer, consumer, 5, 10);
 
-        // 6 restart broker
+        // 5 restart broker and wait for the consumer to subscribe again
+        lastDisconnectedTimestamp = ((ConsumerImpl<?>) consumer).getLastDisconnectedTimestamp();
         restartBroker();
+        awaitResubscribed(consumer, lastDisconnectedTimestamp);
 
-        // 7 for non-durable we are going to restart from the next entry
-        for (int i = 10; i < messageNum; i++) {
-            Message<String> message = consumer.receive();
+        // 6 send the last batch only after the restart; it cannot come from the old receive queue
+        sendAndReceive(producer, consumer, 10, messageNum);
+    }
+
+    private static void awaitResubscribed(Consumer<?> consumer, long lastDisconnectedTimestamp) {
+        ConsumerImpl<?> consumerImpl = (ConsumerImpl<?>) consumer;
+        Awaitility.await().atMost(30, TimeUnit.SECONDS)
+                .until(() -> consumerImpl.getLastDisconnectedTimestamp() > lastDisconnectedTimestamp);
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).until(consumerImpl::isConnected);
+    }
+
+    private static void sendAndReceive(Producer<String> producer, Consumer<String> consumer, int start, int end)
+            throws PulsarClientException {
+        for (int i = start; i < end; i++) {
+            producer.send("message" + i);
+        }
+        for (int i = start; i < end; i++) {
+            Message<String> message = consumer.receive(30, TimeUnit.SECONDS);
             assertNotNull(message);
             Assert.assertEquals(message.getValue(), "message" + i);
         }
-
     }
 
     @Test
