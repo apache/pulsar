@@ -1104,7 +1104,7 @@ public class KubernetesRuntimeTest {
         assertEquals(goInstanceConfig.get("timeoutMs"), 0);
         assertEquals(goInstanceConfig.get("subscriptionName"), "");
         assertEquals(goInstanceConfig.get("name"), TEST_NAME);
-        assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), 0);
+        assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), -1);
         assertEquals(goInstanceConfig.get("deadLetterTopic"), "");
         assertEquals(goInstanceConfig.get("metricsPort"), 4331);
         // LightProto serializes JSON fields in declaration order (not field number order),

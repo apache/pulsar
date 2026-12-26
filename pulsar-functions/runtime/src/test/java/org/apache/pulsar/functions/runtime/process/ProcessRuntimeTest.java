@@ -467,6 +467,7 @@ public class ProcessRuntimeTest {
         assertEquals(goInstanceConfig.get("tlsTrustCertsFilePath"), "");
         assertEquals(goInstanceConfig.get("tlsHostnameVerificationEnable"), false);
         assertEquals(goInstanceConfig.get("tlsAllowInsecureConnection"), false);
+        assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), 30);
     }
 
     @Test
