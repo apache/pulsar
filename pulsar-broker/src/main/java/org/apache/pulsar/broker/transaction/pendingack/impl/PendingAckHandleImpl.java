@@ -665,11 +665,18 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             });
         } else {
             // A conflicting cumulative ack is logged before it is rejected, so it still needs an abort mark.
-            // Older brokers only honor a Cumulative abort for a transaction with no individual acks.
-            AckType abortAckType = individualAckOfTransaction != null && individualAckOfTransaction.containsKey(txnId)
-                    ? AckType.Individual : AckType.Cumulative;
-            pendingAckStoreFuture.thenAccept(pendingAckStore ->
-                    pendingAckStore.appendAbortMark(txnId, abortAckType).thenAcceptAsync(v -> {
+            // Older brokers only clear a rejected cumulative ack on a Cumulative abort mark, so an abort
+            // with individual acks writes an Individual mark followed by a Cumulative one.
+            boolean hasIndividualAck = individualAckOfTransaction != null
+                    && individualAckOfTransaction.containsKey(txnId);
+            pendingAckStoreFuture.thenAccept(pendingAckStore -> {
+                CompletableFuture<Void> abortMarkFuture = pendingAckStore.appendAbortMark(txnId,
+                        hasIndividualAck ? AckType.Individual : AckType.Cumulative);
+                if (hasIndividualAck) {
+                    abortMarkFuture = abortMarkFuture.thenCompose(v ->
+                            pendingAckStore.appendAbortMark(txnId, AckType.Cumulative));
+                }
+                abortMarkFuture.thenAcceptAsync(v -> {
                         synchronized (PendingAckHandleImpl.this) {
                             var pendingAckMessageForCurrentTxn = individualAckOfTransaction == null
                                     ? null : individualAckOfTransaction.get(txnId);
@@ -697,8 +704,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 .log("Transaction pending ack store abort fail!");
                         abortFuture.completeExceptionally(e);
                         return null;
-                    })
-            ).exceptionally(e -> {
+                    });
+            }).exceptionally(e -> {
                 log.error().attr("txnId", txnId).exception(e).log("abortTxn");
                 abortFuture.completeExceptionally(e);
                 return null;
@@ -884,15 +891,17 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                         AckType.Cumulative, properties);
             }
             this.cumulativeAckOfTransaction = null;
-        } else if (individualAckOfTransaction != null) {
-            var currentTxn = individualAckOfTransaction.get(txnID);
-            if (currentTxn != null) {
-                // Reset waits for replay. Submit the historical ACK now, even during a timestamp lookup.
-                if (replayedIndividualCommits == null) {
-                    replayedIndividualCommits = new HashSet<>();
+        } else {
+            if (individualAckOfTransaction != null) {
+                var currentTxn = individualAckOfTransaction.get(txnID);
+                if (currentTxn != null) {
+                    // Reset waits for replay. Submit the historical ACK now, even during a timestamp lookup.
+                    if (replayedIndividualCommits == null) {
+                        replayedIndividualCommits = new HashSet<>();
+                    }
+                    replayedIndividualCommits.add(txnID);
+                    applyIndividualAck(txnID, currentTxn, null);
                 }
-                replayedIndividualCommits.add(txnID);
-                applyIndividualAck(txnID, currentTxn, null);
             }
             if (holdsCumulativeAck(txnID)) {
                 this.cumulativeAckOfTransaction = null;

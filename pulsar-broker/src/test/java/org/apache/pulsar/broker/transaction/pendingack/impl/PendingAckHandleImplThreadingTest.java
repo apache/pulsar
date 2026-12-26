@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -334,6 +335,25 @@ public class PendingAckHandleImplThreadingTest {
 
         handle.abortTxn(rejected, null, 0).get(10, TimeUnit.SECONDS);
         verify(store).appendAbortMark(rejected, AckType.Cumulative);
+        assertThat(handle.getTransactionInPendingAckStats(holder).cumulativeAckPosition).isEqualTo("5:2");
+    }
+
+    @Test
+    public void testAbortIndividualAckWritesIndividualThenCumulativeMark() throws Exception {
+        TxnID holder = new TxnID(1, 1);
+        TxnID aborted = new TxnID(1, 2);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.cumulativeAcknowledgeMessage(holder, List.of(PositionFactory.create(5, 2)))
+                .get(10, TimeUnit.SECONDS);
+        handle.individualAcknowledgeMessage(aborted, positions(5, 5)).get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(aborted, null, 0).get(10, TimeUnit.SECONDS);
+        var inOrder = inOrder(store);
+        inOrder.verify(store).appendAbortMark(aborted, AckType.Individual);
+        inOrder.verify(store).appendAbortMark(aborted, AckType.Cumulative);
         assertThat(handle.getTransactionInPendingAckStats(holder).cumulativeAckPosition).isEqualTo("5:2");
     }
 
