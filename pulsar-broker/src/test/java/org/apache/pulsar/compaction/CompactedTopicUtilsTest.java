@@ -122,7 +122,24 @@ public class CompactedTopicUtilsTest {
         Assert.assertEquals(entries, List.of(before));
         Mockito.verify(after).release();
         Mockito.verify(before, Mockito.never()).release();
-        Mockito.verify(cursor).seek(PositionFactory.create(1, 86), true);
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 86), true, PositionFactory.create(1, -1));
+    }
+
+    @Test
+    public void testCompactedReadWithOnlyEntriesPastOriginalLedgerLimit() throws Exception {
+        Position originalLedgerReadPosition = PositionFactory.create(1, 91);
+        TopicCompactionService service = mockService(PositionFactory.create(1, 100));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 80), PositionFactory.create(1, -1));
+        Entry after = mockEntry(PositionFactory.create(1, 95));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(after))))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, originalLedgerReadPosition, null).get();
+
+        Assert.assertTrue(entries.isEmpty());
+        Mockito.verify(after).release();
+        Mockito.verify(cursor).seek(originalLedgerReadPosition, true, PositionFactory.create(1, -1));
     }
 
     @Test
@@ -138,7 +155,7 @@ public class CompactedTopicUtilsTest {
                 PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
 
         Assert.assertEquals(entries, List.of(compacted));
-        Mockito.verify(cursor).seek(PositionFactory.create(2, 6), true);
+        Mockito.verify(cursor).seek(PositionFactory.create(2, 6), true, PositionFactory.create(1, -1));
     }
 
     @Test
@@ -184,7 +201,25 @@ public class CompactedTopicUtilsTest {
         Mockito.verify(acknowledged).release();
         Mockito.verify(unacknowledged, Mockito.never()).release();
         // The next read starts after the skipped entry.
-        Mockito.verify(cursor).seek(PositionFactory.create(1, 91), true);
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 91), true, PositionFactory.create(1, 79));
+    }
+
+    @Test
+    public void testSeekUsesMarkDeleteSnapshotTakenBeforeTheRead() throws Exception {
+        Position markDeleteSnapshot = PositionFactory.create(1, 79);
+        Position advancedMarkDelete = PositionFactory.create(1, 95);
+        TopicCompactionService service = mockService(PositionFactory.create(1, 100));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 80), PositionFactory.create(1, -1));
+        Mockito.doReturn(markDeleteSnapshot, advancedMarkDelete).when(cursor).getMarkDeletedPosition();
+        Entry entry = mockEntry(PositionFactory.create(1, 80));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(entry))))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false).get();
+
+        Assert.assertEquals(entries, List.of(entry));
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 81), true, markDeleteSnapshot);
     }
 
     @Test
@@ -220,6 +255,8 @@ public class CompactedTopicUtilsTest {
         ManagedCursorImpl cursor = Mockito.mock(ManagedCursorImpl.class);
         Mockito.doReturn(managedLedger).when(cursor).getManagedLedger();
         Mockito.doReturn(readPosition).when(cursor).getReadPosition();
+        Mockito.doReturn(PositionFactory.create(readPosition.getLedgerId(), -1)).when(cursor)
+                .getMarkDeletedPosition();
         Mockito.doReturn(10).when(cursor).applyMaxSizeCap(Mockito.anyInt(), Mockito.anyLong());
         return cursor;
     }

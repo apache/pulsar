@@ -75,6 +75,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
@@ -2059,6 +2060,66 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                     long ledgerId = admin.topics().getInternalStats(dest.toString()).compactedLedger.ledgerId;
                     assertNotEquals(ledgerId, -1L);
                 });
+    }
+
+    @Test(timeOut = 30000)
+    public void testSkipAllDuringHeldCompactedReadDoesNotDeliverSkippedMessages() throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/skip-all-during-compacted-read");
+        final String subscription = "sub";
+        final int numMessages = 100;
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < numMessages; i++) {
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        triggerAndWaitCompaction(topic);
+
+        admin.topics().unload(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topic, true, Map.of()).get(5, TimeUnit.SECONDS).orElseThrow();
+        TopicCompactionService service = spy(persistentTopic.getTopicCompactionService());
+        FieldUtils.writeDeclaredField(persistentTopic, "topicCompactionService", service, true);
+
+        CountDownLatch readIssued = new CountDownLatch(1);
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        AtomicBoolean firstRead = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<List<Entry>> readResult =
+                    (CompletableFuture<List<Entry>>) invocation.callRealMethod();
+            if (firstRead.compareAndSet(true, false)) {
+                readIssued.countDown();
+                return releaseRead.thenCompose(__ -> readResult);
+            }
+            return readResult;
+        }).when(service).readCompactedEntries(any(), anyInt());
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(subscription)
+                .readCompacted(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(10)
+                .subscribe();
+
+        assertTrue(readIssued.await(10, TimeUnit.SECONDS));
+        admin.topics().skipAllMessages(topic, subscription);
+        releaseRead.complete(null);
+
+        // The held read may finish, but later reads must not deliver the messages that skip-all removed.
+        Message<String> held = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(held);
+        assertEquals(held.getKey(), "key-0");
+        producer.newMessage().key(MARKER_KEY).value("marker").send();
+        Message<String> next = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(next);
+        assertEquals(next.getKey(), MARKER_KEY);
+        assertEquals(next.getValue(), "marker");
     }
 
     @Test(timeOut = 100000)

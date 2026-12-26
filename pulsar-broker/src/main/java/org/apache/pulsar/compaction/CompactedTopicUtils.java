@@ -69,12 +69,11 @@ public class CompactedTopicUtils {
         Objects.requireNonNull(cursor);
         checkArgument(maxEntries > 0);
 
-        final Position readPosition;
-        if (readFromEarliest) {
-            readPosition = PositionFactory.EARLIEST;
-        } else {
-            readPosition = cursor.getReadPosition();
-        }
+        // Snapshot the mark-delete position before the read position: if a concurrent mark-delete advances between
+        // the two reads, the seek after the read sees that it changed and keeps the read position after it.
+        final Position markDeleteSnapshot = cursor.getMarkDeletedPosition();
+        final Position readPosition = readFromEarliest
+                ? PositionFactory.EARLIEST : cursor.getReadPosition();
 
         // Once retention has trimmed the original ledger at that position, only the compacted ledger has the data.
         final Position originalLedgerLimit = originalLedgerReadPosition != null
@@ -125,7 +124,7 @@ public class CompactedTopicUtils {
                                 }
                             }
                             if (result.isEmpty()) {
-                                cursor.seek(originalLedgerLimit, true);
+                                cursor.seek(originalLedgerLimit, true, markDeleteSnapshot);
                                 return result;
                             }
                         }
@@ -139,7 +138,7 @@ public class CompactedTopicUtils {
                         }
                         cursor.updateReadStats(result.size(), entriesSize);
 
-                        cursor.seek(nextPosition, true);
+                        cursor.seek(nextPosition, true, markDeleteSnapshot);
                         notifyIfPastHorizon(nextPosition, lastCompactedPosition, onOriginalLedgerRead);
                         return result;
                     });
