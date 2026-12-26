@@ -2684,6 +2684,31 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    public void testManagedLedgerRolloverTimesAboveDefaultMaximum() throws Exception {
+        var config = pulsar.getConfiguration();
+        int originalMin = config.getManagedLedgerMinLedgerRolloverTimeMinutes();
+        int originalMax = config.getManagedLedgerMaxLedgerRolloverTimeMinutes();
+        TopicName topic = TopicName.get(newTopicName());
+        BrokerService broker = pulsar.getBrokerService();
+        try {
+            config.setManagedLedgerMinLedgerRolloverTimeMinutes(300);
+            config.setManagedLedgerMaxLedgerRolloverTimeMinutes(600);
+            ManagedLedgerConfig ledgerConfig = broker.getManagedLedgerConfig(topic).get(10, TimeUnit.SECONDS);
+            assertThat(ledgerConfig.getMinimumRolloverTimeMs()).isEqualTo(TimeUnit.MINUTES.toMillis(300));
+            assertThat(ledgerConfig.getMaximumRolloverTimeMs()).isEqualTo(TimeUnit.MINUTES.toMillis(600));
+            pulsarClient.newProducer().topic(topic.toString()).create().close();
+
+            config.setManagedLedgerMinLedgerRolloverTimeMinutes(601);
+            assertThatThrownBy(() -> broker.getManagedLedgerConfig(topic).get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ServiceUnitNotReadyException.class)
+                    .hasMessageContaining("Minimum rollover time");
+        } finally {
+            config.setManagedLedgerMinLedgerRolloverTimeMinutes(originalMin);
+            config.setManagedLedgerMaxLedgerRolloverTimeMinutes(originalMax);
+        }
+    }
+
+    @Test
     public void testEntryFilterNamesDynamicConfigRejectsUnknownFilter() throws Exception {
         String setting = "entryFilterNames";
         BrokerService brokerService = pulsar.getBrokerService();
