@@ -91,6 +91,34 @@ public class PulsarAdminBuilderImplTest {
     }
 
     @Test
+    public void testPositiveSubSecondAutoCertRefreshTimeStaysEnabled() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.autoCertRefreshTime(500, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getAutoCertRefreshSeconds()).isEqualTo(1);
+
+        builder.autoCertRefreshTime(2, TimeUnit.MINUTES);
+        assertThat(builder.getConf().getAutoCertRefreshSeconds()).isEqualTo(120);
+
+        builder.autoCertRefreshTime(0, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getAutoCertRefreshSeconds()).as("explicitly disabled").isZero();
+    }
+
+    @Test
+    public void testPositiveSubMillisecondConnectionTimeoutStaysEnabled() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.connectionTimeout(500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getConnectionTimeoutMs()).isEqualTo(1);
+
+        builder.connectionTimeout(3, TimeUnit.SECONDS);
+        assertThat(builder.getConf().getConnectionTimeoutMs()).isEqualTo(3000);
+
+        builder.connectionTimeout(0, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getConnectionTimeoutMs()).as("explicitly disabled").isZero();
+    }
+
+    @Test
     public void testLoadConfSetsAuthUsingAuthParamsProp() {
         Map<String, Object> confProps = new HashMap<>();
         confProps.put(AUTH_PLUGIN_CLASS_PROP, MOCK_AUTH_SECRET_PLUGIN_CLASS);

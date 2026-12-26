@@ -213,7 +213,7 @@ public interface MetadataStore extends AutoCloseable {
                             LOG.info().attr("path", path).attr("expectedVersion", expectedVersion).exception(e)
                                     .log("Failed to delete path");
                         }
-                        throw FutureUtil.wrapToCompletionException(cause);
+                        throw FutureUtil.wrapToCompletionException(e);
                     }
                 });
     }
