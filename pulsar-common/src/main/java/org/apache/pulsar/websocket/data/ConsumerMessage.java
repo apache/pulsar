@@ -27,6 +27,7 @@ import org.apache.pulsar.common.api.EncryptionContext;
 public class ConsumerMessage {
     public String messageId;
     public String payload;
+    public Boolean nullValue;
     public Map<String, String> properties;
     public String publishTime;
     public int redeliveryCount;

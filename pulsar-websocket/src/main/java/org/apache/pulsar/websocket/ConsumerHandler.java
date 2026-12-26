@@ -203,7 +203,12 @@ public class ConsumerHandler extends AbstractWebSocketHandler {
 
             ConsumerMessage dm = new ConsumerMessage();
             dm.messageId = Base64.getEncoder().encodeToString(msg.getMessageId().toByteArray());
-            dm.payload = Base64.getEncoder().encodeToString(msg.getData());
+            byte[] data = msg.getData();
+            if (data == null) {
+                dm.nullValue = true;
+            } else {
+                dm.payload = Base64.getEncoder().encodeToString(data);
+            }
             dm.properties = msg.getProperties();
             dm.publishTime = DateFormatter.format(msg.getPublishTime());
             dm.redeliveryCount = msg.getRedeliveryCount();
@@ -214,7 +219,7 @@ public class ConsumerHandler extends AbstractWebSocketHandler {
             if (msg.hasKey()) {
                 dm.key = msg.getKey();
             }
-            final long msgSize = msg.getData().length;
+            final long msgSize = msg.size();
 
             final String messageId = dm.messageId;
             messageIdCache.put(messageId, msg.getMessageId());
