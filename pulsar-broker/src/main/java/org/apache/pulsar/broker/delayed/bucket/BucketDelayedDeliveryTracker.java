@@ -160,7 +160,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     // calls cannot leave a window where the second reset looks like it is not running. Mutated under
     // the tracker lock.
     private int clearInProgress;
-    private volatile boolean closed;
+    private boolean closed;
+    private final Map<ImmutableBucket, Runnable> rebuildCancellations = new HashMap<>();
 
     // Buckets no longer in immutableBuckets whose snapshot is still stored: a failed delete, or the source
     // buckets of a failed merge. clear() deletes them.
@@ -1281,6 +1282,11 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         // the round could then run before the load completes, and skip. A failed load is retried
         // at the timer's next tick.
         loadFuture.whenComplete((__, ex) -> {
+            synchronized (BucketDelayedDeliveryTracker.this) {
+                if (closed || clearInProgress > 0) {
+                    return;
+                }
+            }
             if (ex != null) {
                 rescheduleTimer(0);
             } else {
@@ -1291,7 +1297,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     // The bitmap covers the entire bucket, including positions already delivered. Recover only
     // outstanding positions, one topic entry at a time, and keep the ordering barrier until all
-    // timestamps are known. A failed read leaves the bucket unchanged for the next round.
+    // timestamps are known. Retry only the failed read so the completed prefix stays intact.
     private CompletableFuture<Void> rebuildBucket(ImmutableBucket bucket) {
         Range<Long> range = Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId());
         List<DelayedIndex> pending = new ArrayList<>();
@@ -1307,7 +1313,11 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         }
         CompletableFuture<Void> reads = CompletableFuture.completedFuture(null);
         for (DelayedIndex position : pending) {
-            reads = reads.thenCompose(__ -> readDeliveryTime(position));
+            reads = reads.thenCompose(__ -> {
+                CompletableFuture<Void> result = new CompletableFuture<>();
+                readWithRetry(bucket, position, result, 1000);
+                return result;
+            });
         }
         return reads.thenRun(() -> {
             synchronized (this) {
@@ -1315,7 +1325,10 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                     return;
                 }
                 for (DelayedIndex position : pending) {
-                    if (index.contains(position.getLedgerId(), position.getEntryId())) {
+                    if (!position.hasTimestamp() || context.getCursor().isMessageDeleted(
+                            PositionFactory.create(position.getLedgerId(), position.getEntryId()))) {
+                        removeIndexBit(position.getLedgerId(), position.getEntryId());
+                    } else if (index.contains(position.getLedgerId(), position.getEntryId())) {
                         sharedBucketPriorityQueue.add(position.getTimestamp(), position.getLedgerId(),
                                 position.getEntryId());
                     }
@@ -1327,18 +1340,54 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         });
     }
 
-    private CompletableFuture<Void> readDeliveryTime(DelayedIndex position) {
-        if (closed) {
-            return CompletableFuture.completedFuture(null);
-        }
-        Long firstLiveLedger = firstActiveLedgerId();
-        if (firstLiveLedger != null && position.getLedgerId() < firstLiveLedger) {
-            // Let the normal delivery loop discard orphaned positions without reading deleted ledgers.
-            position.setTimestamp(0);
-            return CompletableFuture.completedFuture(null);
-        }
-        CompletableFuture<Void> result = new CompletableFuture<>();
+    // Keep the load pending during backoff so neither a dispatch round nor a timer tick
+    // can start another rebuild. Each retry completes the same future, even after many failures.
+    private void readWithRetry(ImmutableBucket bucket, DelayedIndex position, CompletableFuture<Void> result,
+                               long delayMillis) {
         Position key = PositionFactory.create(position.getLedgerId(), position.getEntryId());
+        synchronized (this) {
+            if (result.isDone()) {
+                return;
+            }
+            rebuildCancellations.remove(bucket);
+            Long firstLiveLedger = firstActiveLedgerId();
+            if (closed || clearInProgress > 0 || findImmutableBucket(key.getLedgerId()) != bucket
+                    || (firstLiveLedger != null && key.getLedgerId() < firstLiveLedger)
+                    || !index.contains(key.getLedgerId(), key.getEntryId())
+                    || context.getCursor().isMessageDeleted(key)) {
+                result.complete(null);
+                return;
+            }
+        }
+        FutureUtil.supplySafely(() -> readDeliveryTime(position, key)).whenComplete((__, error) -> {
+            if (error == null) {
+                result.complete(null);
+                return;
+            }
+            synchronized (BucketDelayedDeliveryTracker.this) {
+                if (closed || clearInProgress > 0 || findImmutableBucket(key.getLedgerId()) != bucket
+                        || context.getCursor().isMessageDeleted(key)) {
+                    result.complete(null);
+                    return;
+                }
+                log.warn().attr("position", key).attr("retryDelayMillis", delayMillis).exception(error)
+                        .log("Failed to recover delayed delivery time");
+                try {
+                    Timeout retry = timer.newTimeout(ignored -> readWithRetry(bucket, position, result,
+                            Math.min(60000, delayMillis * 2)), delayMillis, TimeUnit.MILLISECONDS);
+                    rebuildCancellations.put(bucket, () -> {
+                        retry.cancel();
+                        result.complete(null);
+                    });
+                } catch (RuntimeException e) {
+                    result.completeExceptionally(e);
+                }
+            }
+        });
+    }
+
+    private CompletableFuture<Void> readDeliveryTime(DelayedIndex position, Position key) {
+        CompletableFuture<Void> result = new CompletableFuture<>();
         context.getCursor().getManagedLedger().asyncReadEntry(key, new ReadEntryCallback() {
             @Override
             public void readEntryComplete(Entry entry, Object ctx) {
@@ -1446,11 +1495,18 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         return false;
     }
 
+    private void cancelRebuildRetries() {
+        var cancellations = new ArrayList<>(rebuildCancellations.values());
+        rebuildCancellations.clear();
+        cancellations.forEach(Runnable::run);
+    }
+
     @Override
     public synchronized CompletableFuture<Void> clear() {
         // Dispatch rounds must not start new loads while the reset is in progress: those completions
         // would publish into the queue that is being emptied and would not be awaited here.
         clearInProgress++;
+        cancelRebuildRetries();
         // Wait for in-flight trim/merge and pending load/delete work before resetting state.
         CompletableFuture<Void> before = trimFuture != null && !trimFuture.isDone()
                 ? trimFuture : CompletableFuture.completedFuture(null);
@@ -1503,6 +1559,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         List<CompletableFuture<Long>> completableFutures;
         synchronized (this) {
             closed = true;
+            cancelRebuildRetries();
             super.close();
             lastMutableBucket.close();
             sharedBucketPriorityQueue.close();
@@ -1647,6 +1704,10 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         if (bucket != null) {
             // Remove even if snapshot length is 0 (for newly created buckets)
             immutableBuckets.asMapOfRanges().remove(range);
+            Runnable cancel = rebuildCancellations.remove(bucket);
+            if (cancel != null) {
+                cancel.run();
+            }
             drainedDeleteRetries.remove(bucket);
             bucketsCount.set(immutableBuckets.asMapOfRanges().size());
             totalSnapshotLengthBytes.addAndGet(-bucket.getSnapshotLength());
