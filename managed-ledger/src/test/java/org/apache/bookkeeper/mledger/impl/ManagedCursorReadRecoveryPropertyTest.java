@@ -33,6 +33,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -133,8 +134,10 @@ public class ManagedCursorReadRecoveryPropertyTest extends MockedBookKeeperTestC
             started.get(5, TimeUnit.SECONDS);
             int deleted = random.nextInt(Math.max(head, target), SIZE);
             trace.add("individual ACK " + deleted);
-            var superseded = deleteAsync(cursor, positions.get(deleted));
-            assertThat(superseded).isNotDone();
+            // Once the checkpoint has been submitted, an individual ACK cannot join that reset.
+            var rejected = deleteAsync(cursor, positions.get(deleted));
+            assertThatThrownBy(() -> rejected.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(CursorResetInProgressException.class);
             if (random.nextBoolean()) {
                 int seek = random.nextInt(head, SIZE);
                 trace.add("seek to " + seek + " before reset completes");
@@ -144,7 +147,6 @@ public class ManagedCursorReadRecoveryPropertyTest extends MockedBookKeeperTestC
             trace.add("complete reset");
             releaseReset.complete(null);
             reset.get(5, TimeUnit.SECONDS);
-            superseded.get(5, TimeUnit.SECONDS);
             assertThat(cursor.getReadPosition()).isEqualTo(positions.get(target));
             assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(previous);
             assertThat(cursor.isMessageDeleted(positions.get(deleted))).isFalse();

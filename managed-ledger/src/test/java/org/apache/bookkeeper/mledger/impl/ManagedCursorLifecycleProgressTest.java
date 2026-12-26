@@ -228,6 +228,8 @@ public class ManagedCursorLifecycleProgressTest extends MockedBookKeeperTestCase
         Position previous = ledger.getPreviousPosition(first);
         ManagedCursorImpl nonDurable = (ManagedCursorImpl) ledger.newNonDurableCursor(PositionFactory.LATEST);
         for (ManagedCursorImpl cursor : List.of(durable, nonDurable)) {
+            // Publishing the initial cursor ledger may have notified the same position.
+            clearInvocations(ledger);
             doThrow(new RejectedExecutionException()).when(ledger).onCursorMarkDeletePositionUpdated(cursor, previous);
             assertResetCompletes(cursor, first);
             verify(ledger).onCursorMarkDeletePositionUpdated(cursor, previous);
