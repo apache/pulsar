@@ -2131,7 +2131,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     protected synchronized void messageProcessed(Message<?> msg) {
         ClientCnx currentCnx = cnx();
         ClientCnx msgCnx = ((MessageImpl<?>) msg).getCnx();
-        int encryptedBatchSize = msg.getEncryptionCtx().filter(ctx -> !(msg.getMessageId() instanceof BatchMessageIdImpl))
+        int encryptedBatchSize = msg.getEncryptionCtx()
+                .filter(ctx -> !(msg.getMessageId() instanceof BatchMessageIdImpl))
                 .flatMap(EncryptionContext::getBatchSize).orElse(0);
         if (encryptedBatchSize > 1) {
             // An undecryptable batch is delivered as one message, covering the last index reported by the broker.
