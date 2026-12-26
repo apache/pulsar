@@ -340,7 +340,9 @@ public class MultiTopicsConsumerImplTest {
 
             // The number of partitions is unchanged now, this update only retries the failed subscription.
             listener.onTopicsExtended(List.of(topic)).get(5, TimeUnit.SECONDS);
-            assertThat(parent.consumers.get(retriedPartition)).isNotSameAs(failedChild);
+            ConsumerImpl<byte[]> retriedChild = parent.consumers.get(retriedPartition);
+            assertThat(retriedChild).isNotSameAs(failedChild);
+            retriedChild.subscribeFuture().get(5, TimeUnit.SECONDS);
 
             assertThat(partitions)
                     .extracting(partition -> parent.consumers.get(partition).getCurrentReceiverQueueSize())

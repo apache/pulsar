@@ -996,6 +996,9 @@ public class PatternMultiTopicsConsumerImplTest {
         try {
             listener.onTopicsAdded(List.of(partitions.get(0), partitions.get(1), nonPartitionedTopic))
                     .get(5, TimeUnit.SECONDS);
+            // The consumer builder shares this object: changing it now must not affect the added partitions.
+            conf.setReceiverQueueSize(10);
+            conf.setMaxTotalReceiverQueueSizeAcrossPartitions(5000);
             // The periodic check reports all the added partitions together, the topic list watcher one at a time.
             listener.onTopicsAdded(partitions.subList(2, 4)).get(5, TimeUnit.SECONDS);
             listener.onTopicsAdded(partitions.subList(4, 5)).get(5, TimeUnit.SECONDS);

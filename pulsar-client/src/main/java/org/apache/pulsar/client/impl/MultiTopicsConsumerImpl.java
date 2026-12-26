@@ -800,18 +800,18 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         return initInternalConsumerConfig(conf.clone());
     }
 
-    /** The internal consumers' configuration for one (partitioned) topic, without the names of the other topics. */
-    private ConsumerConfigurationData<T> getInternalConsumerConfig(String topicName) {
-        return initInternalConsumerConfig(conf.cloneForTopic(topicName));
-    }
-
-    /** The configuration for the partitions of a topic, each with its share of the total receiver queue size. */
+    /**
+     * The configuration for the partitions of a topic, each with its share of the total receiver queue size and
+     * without the names of the other topics.
+     */
     private ConsumerConfigurationData<T> getPartitionConsumerConfig(String topicName, int numPartitions) {
-        ConsumerConfigurationData<T> partitionConfig = getInternalConsumerConfig(topicName);
+        // Not a copy of conf: that can be the consumer builder's object, which may change after subscribing.
+        ConsumerConfigurationData<T> partitionConfig = internalConfig.cloneForTopic(topicName);
         // Never divide down to 0: the batch receives that read from the partitions are rejected for a queue size of 0.
         int maxReceiverQueueSizePerPartition =
-                Math.max(1, conf.getMaxTotalReceiverQueueSizeAcrossPartitions() / numPartitions);
-        partitionConfig.setReceiverQueueSize(Math.min(conf.getReceiverQueueSize(), maxReceiverQueueSizePerPartition));
+                Math.max(1, partitionConfig.getMaxTotalReceiverQueueSizeAcrossPartitions() / numPartitions);
+        partitionConfig.setReceiverQueueSize(
+                Math.min(partitionConfig.getReceiverQueueSize(), maxReceiverQueueSizePerPartition));
         return partitionConfig;
     }
 
