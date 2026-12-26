@@ -609,8 +609,7 @@ public class PersistentTopicsBase extends AdminResource {
     /**
      * Copies the durable subscriptions of {@code sourcePartition} to {@code targetPartitions}, starting at the
      * earliest position so that messages published before a consumer attaches are not skipped. A subscription
-     * that already exists on a target partition is left as is. Fails if a target partition refuses a subscription,
-     * except for the compaction subscription: compaction creates it when it runs on the partition.
+     * that already exists on a target partition is left as is. Fails if a target partition refuses a subscription.
      */
     private CompletableFuture<Void> copySubscriptionsAsync(PulsarAdmin admin, TopicName sourcePartition,
                                                            List<TopicName> targetPartitions) {
@@ -641,17 +640,15 @@ public class PersistentTopicsBase extends AdminResource {
                                                             .log("Error copying subscription");
                                                     throw FutureUtil.wrapToCompletionException(rc);
                                                 }
-                                                if (!Compactor.COMPACTION_SUBSCRIPTION.equals(entry.getKey())) {
-                                                    conflicts.computeIfAbsent(targetPartition,
-                                                            __ -> new ConcurrentHashMap<>()).put(entry.getKey(), rc);
-                                                }
+                                                conflicts.computeIfAbsent(targetPartition,
+                                                        __ -> new ConcurrentHashMap<>()).put(entry.getKey(), rc);
                                                 return null;
                                             }));
                                 }
                                 return FutureUtil.waitForAll(innerFutures);
                             }).collect(Collectors.toList());
                     // Ignore the conflicts of the subscriptions that already exist
-                    return FutureUtil.waitForAll(futures).thenCompose(__ -> FutureUtil.waitForAll(
+                    return FutureUtil.waitForAll(futures).thenCompose(__ -> waitForPartitionOperations(
                             conflicts.entrySet().stream().map(entry -> checkSubscriptionsExistAfterConflictAsync(
                                     admin, entry.getKey(), entry.getValue())).toList()));
                 });
