@@ -79,6 +79,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.state.StateValue;
 import org.apache.pulsar.functions.instance.InstanceUtils;
@@ -1819,6 +1820,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                     worker().getWorkerConfig().getMetadataStoreOperationTimeoutSeconds(), namespaceName);
             throw new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage());
         } catch (Exception e) {
+            if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                throw restException;
+            }
             log.warn("Admin-client with Role [{}] originalPrincipal [{}] failed to get function permissions for "
                             + "namespace - {}. {}", authParams.getClientRole(),
                     authParams.getOriginalPrincipal(), namespaceName, e.getMessage(), e);
