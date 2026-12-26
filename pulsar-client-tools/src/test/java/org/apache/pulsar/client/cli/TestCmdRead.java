@@ -62,7 +62,8 @@ public class TestCmdRead {
 
         String topicNameV2 = "persistent://public/default/t2";
         assertEquals(cmdRead.getWebSocketReadUri(topicNameV2),
-                "ws://localhost:8080/ws/v2/reader/persistent/public/default/t2?messageId=" + msgIdQueryParam);
+                "ws://localhost:8080/ws/v2/reader/persistent/public/default/t2?messageId=" + msgIdQueryParam
+                        + "&receiverQueueSize=1");
     }
 
     @DataProvider(name = "readCompactedValues")

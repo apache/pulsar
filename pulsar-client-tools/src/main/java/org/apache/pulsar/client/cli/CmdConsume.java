@@ -262,7 +262,7 @@ public class CmdConsume extends AbstractCmdConsume {
         String wsTopic = String.format("%s/%s/%s/%s", topicName.getDomain(), topicName.getTenant(),
                 topicName.getNamespacePortion(), topicName.getLocalName());
 
-        return String.format("%s/ws/v2/consumer/%s/%s?subscriptionType=%s&subscriptionMode=%s",
+        return String.format("%s/ws/v2/consumer/%s/%s?subscriptionType=%s&subscriptionMode=%s&pullMode=true",
                 serviceURLWithoutTrailingSlash, wsTopic, subscriptionName,
                 subscriptionType.toString(), subscriptionMode.toString());
     }
@@ -320,20 +320,27 @@ public class CmdConsume extends AbstractCmdConsume {
 
             try {
                 RateLimiter limiter = (this.consumeRate > 0) ? RateLimiter.create(this.consumeRate) : null;
+                boolean permitOutstanding = false;
                 while (this.numMessagesToConsume == 0 || numMessagesConsumed < this.numMessagesToConsume) {
                     if (limiter != null) {
                         limiter.acquire();
+                    }
+                    if (!permitOutstanding) {
+                        consumerSocket.requestPermits(1);
+                        permitOutstanding = true;
                     }
                     String msg = consumerSocket.receive(5, TimeUnit.SECONDS);
                     if (msg == null) {
                         LOG.debug("No message to consume after waiting for 5 seconds.");
                     } else {
+                        permitOutstanding = false;
                         try {
                             String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
                             System.out.println(output); // print decode
                         } catch (Exception e) {
                             System.out.println(msg);
                         }
+                        consumerSocket.acknowledge(msg);
                         numMessagesConsumed += 1;
                     }
                 }

@@ -20,10 +20,16 @@ package org.apache.pulsar.client.cli;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,6 +43,9 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.ConsumerBuilderImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -58,7 +67,39 @@ public class TestCmdConsume {
         String topicNameV2 = "persistent://public/default/issue-11067";
         assertEquals(cmdConsume.getWebSocketConsumeUri(topicNameV2),
                 "ws://localhost:8080/ws/v2/consumer/persistent/public/default/issue-11067/my-sub"
-                        + "?subscriptionType=Exclusive&subscriptionMode=Durable");
+                        + "?subscriptionType=Exclusive&subscriptionMode=Durable&pullMode=true");
+    }
+
+    @Test
+    public void testConsumerSocketAcknowledgesOnlyWhenAskedAndRequestsPermits() throws Exception {
+        CompletableFuture<Void> connected = new CompletableFuture<>();
+        AbstractCmdConsume.ConsumerSocket socket = new AbstractCmdConsume.ConsumerSocket(connected);
+        Session session = mock(Session.class);
+        socket.onConnect(session);
+        assertThat(connected).isDone();
+
+        String message = "{\"messageId\":\"message-id\",\"payload\":\"aGVsbG8=\"}";
+        socket.onMessage(message);
+        verify(session, never()).sendText(anyString(), any(Callback.class));
+        assertEquals(socket.receive(1, TimeUnit.SECONDS), message);
+
+        socket.acknowledge(message);
+        ArgumentCaptor<String> sent = ArgumentCaptor.forClass(String.class);
+        verify(session).sendText(sent.capture(), any(Callback.class));
+        JsonObject ack = new Gson().fromJson(sent.getValue(), JsonObject.class);
+        assertEquals(ack.get("messageId").getAsString(), "message-id");
+
+        socket.requestPermits(1);
+        verify(session, times(2)).sendText(sent.capture(), any(Callback.class));
+        JsonObject permit = new Gson().fromJson(sent.getValue(), JsonObject.class);
+        assertEquals(permit.get("type").getAsString(), "permit");
+        assertEquals(permit.get("permitMessages").getAsInt(), 1);
+
+        // A closed session must not turn a late acknowledge or permit into a failure.
+        socket.onClose(1000, "closed");
+        socket.acknowledge(message);
+        socket.requestPermits(1);
+        verify(session, times(2)).sendText(anyString(), any(Callback.class));
     }
 
     @DataProvider(name = "mixedCaseEnumArgs")
