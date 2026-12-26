@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -218,8 +219,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
             } else if (li.getLedgerId() != currentLedger.getId()) {
-                //do not remove the last empty ledger.
                 iterator.remove();
+            } else {
+                // Recovery sets a close time, but the empty current ledger is still open in the source.
+                li.setTimestamp(0);
             }
         }
 
@@ -385,7 +388,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         // open the last ledger.
         if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {
             ledgers.put(lastLedgerId, newLedgerInfos.get(lastLedgerId));
-            openLastSourceLedger(lastLedgerId, stat, Backoff.create());
+            openLastSourceLedger(lastLedgerId, newLedgerInfos.keySet(), stat, Backoff.create());
         }
 
         //handle old ledgers deleted.
@@ -405,15 +408,16 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
      * Opens the last ledger of the source and makes it the current ledger. If that fails, the open is retried: the adds
      * for the ledger wait until it is open, and the source may not change again to trigger another open.
      *
+     * @param sourceLedgerIds the ledgers that the source's metadata lists
      * @param sourceStat the version of the source's metadata that lists the ledger as the last one
      */
-    private void openLastSourceLedger(long ledgerId, Stat sourceStat, Backoff backoff) {
+    private void openLastSourceLedger(long ledgerId, Set<Long> sourceLedgerIds, Stat sourceStat, Backoff backoff) {
         mbean.startDataLedgerOpenOp();
         AsyncCallback.OpenCallback opencb = (rc, lh, ctx) -> executor.execute(() -> {
             mbean.endDataLedgerOpenOp();
             log.debug().attr("name", name).attr("ledgerId", ledgerId).log("Opened new source ledger");
             if (rc == BKException.Code.OK) {
-                switchToSourceLedger(lh, sourceStat);
+                switchToSourceLedger(lh, sourceLedgerIds, sourceStat);
             } else if (isNoSuchLedgerExistsException(rc)) {
                 log.warn().attr("name", name).attr("ledgerId", ledgerId).log("Source ledger not found");
                 ledgers.remove(ledgerId);
@@ -422,7 +426,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                         .attr("ledgerId", ledgerId)
                         .attr("errorMessage", BKException.getMessage(rc))
                         .log("Failed to open source ledger");
-                scheduleOpenLastSourceLedger(ledgerId, sourceStat, backoff);
+                scheduleOpenLastSourceLedger(ledgerId, sourceLedgerIds, sourceStat, backoff);
             }
         });
         //open ledger in readonly mode.
@@ -436,14 +440,15 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 .whenComplete((rh, ex) -> completeOpenCallback(log, ledgerId, opencb, rh, ex));
     }
 
-    private synchronized void scheduleOpenLastSourceLedger(long ledgerId, Stat sourceStat, Backoff backoff) {
+    private synchronized void scheduleOpenLastSourceLedger(long ledgerId, Set<Long> sourceLedgerIds, Stat sourceStat,
+                                                           Backoff backoff) {
         if (!shouldRetryOpen(sourceStat)) {
             return;
         }
         getScheduledExecutor().schedule(() -> {
             synchronized (this) {
                 if (shouldRetryOpen(sourceStat)) {
-                    openLastSourceLedger(ledgerId, sourceStat, backoff);
+                    openLastSourceLedger(ledgerId, sourceLedgerIds, sourceStat, backoff);
                 }
             }
         }, backoff.next().toMillis(), TimeUnit.MILLISECONDS);
@@ -456,7 +461,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         return state != State.Closed && !state.isFenced() && sourceLedgersStat == sourceStat;
     }
 
-    private synchronized void switchToSourceLedger(LedgerHandle lh, Stat sourceStat) {
+    private synchronized void switchToSourceLedger(LedgerHandle lh, Set<Long> sourceLedgerIds, Stat sourceStat) {
         // A newer version of the source's metadata opens its last ledger itself. It can also have the final number of
         // entries of this ledger, while this handle only knows the entries that were there when it was opened.
         if (sourceLedgersStat != sourceStat || state == State.Closed) {
@@ -465,12 +470,17 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             lh.closeAsync();
             return;
         }
+        long entries = lh.getLastAddConfirmed() + 1;
         LedgerInfo info = new LedgerInfo()
                 .setLedgerId(lh.getId())
-                .setEntries(lh.getLastAddConfirmed() + 1)
+                .setEntries(entries)
                 .setSize(lh.getLength())
-                .setTimestamp(clock.millis());
+                .setTimestamp(entries == 0 ? 0 : clock.millis());
         ledgers.put(lh.getId(), info);
+        // A source reload can replace an empty ledger without closing it in the metadata. It isn't necessarily the
+        // current ledger here: its open may have failed or been discarded.
+        ledgers.headMap(lh.getId()).entrySet()
+                .removeIf(old -> old.getValue().getEntries() == 0 && !sourceLedgerIds.contains(old.getKey()));
         currentLedger = lh;
         currentLedgerEntries = 0;
         currentLedgerSize = 0;

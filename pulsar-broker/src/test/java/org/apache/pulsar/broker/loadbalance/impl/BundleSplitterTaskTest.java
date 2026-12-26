@@ -106,6 +106,29 @@ public class BundleSplitterTaskTest {
     }
 
     @Test
+    public void testBundleBandwidthThreshold() {
+        var task = new BundleSplitterTask();
+        var loadData = new LoadData();
+        String bundle = "ten/ns/0x00000000_0x80000000";
+        var stats = new NamespaceBundleStats();
+        stats.topics = 2;
+        var brokerData = new LocalBrokerData();
+        brokerData.setLastStats(Map.of(bundle, stats));
+        loadData.getBrokerData().put("broker", new BrokerData(brokerData));
+        var bundleData = new BundleData(1, 1);
+        loadData.getBundleData().put(bundle, bundleData);
+
+        for (int limit : new int[]{2047, 2048, 4096}) {
+            pulsar.getConfiguration().setLoadBalancerNamespaceBundleMaxBandwidthMbytes(limit);
+            long bytesPerSecond = (long) limit * LoadManagerShared.MIBI;
+            bundleData.getLongTermData().setMsgThroughputIn(bytesPerSecond);
+            Assert.assertTrue(task.findBundlesToSplit(loadData, pulsar).isEmpty(), "At " + limit + " MiB/s");
+            bundleData.getLongTermData().setMsgThroughputIn(bytesPerSecond + 1);
+            Assert.assertEquals(task.findBundlesToSplit(loadData, pulsar), Map.of(bundle, "broker"));
+        }
+    }
+
+    @Test
     public void testLoadBalancerNamespaceMaximumBundles() throws Exception {
         pulsar.getConfiguration().setLoadBalancerNamespaceMaximumBundles(3);
 

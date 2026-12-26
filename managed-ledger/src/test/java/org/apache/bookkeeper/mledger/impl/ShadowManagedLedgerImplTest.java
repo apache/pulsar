@@ -673,6 +673,32 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testEmptyLedgerReplacedBeforeItIsOpenedIsRemoved() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_replaced_empty_ledger");
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        BlockingQueue<PendingOpen> opens = new LinkedBlockingQueue<>();
+        ShadowManagedLedgerImpl shadow = openShadowWithPendingOpens(shadowFactory, shadowBookKeeper, source, opens);
+
+        // The source rolls over and is reloaded before anything is written to its new ledger
+        source.addEntry(new byte[10]);
+        PendingOpen outdatedOpen = takeOpenOfEmptyLedger(opens);
+        source.close();
+        openSourceWithTwoEntriesPerLedger("source_replaced_empty_ledger");
+        PendingOpen open = takeOpenOfEmptyLedger(opens);
+        assertThat(open.handle().getId()).isGreaterThan(outdatedOpen.handle().getId());
+
+        outdatedOpen.complete();
+        open.complete();
+
+        Awaitility.await().untilAsserted(() -> assertThat(shadow.currentLedger).isSameAs(open.handle()));
+        awaitExecutorTasks(shadow);
+        assertThat(shadow.ledgers).doesNotContainKey(outdatedOpen.handle().getId());
+        assertThat(shadow.ledgers.get(open.handle().getId()).getTimestamp()).isZero();
+    }
+
+    @Test
     public void testShadowDeletionKeepsSourceLedgers() throws Exception {
         ManagedLedgerImpl sourceML = openSourceManagedLedgerWithClosedLedgers("source_ML_delete");
         Set<Long> sourceLedgerIds = ledgerIds(sourceML);
