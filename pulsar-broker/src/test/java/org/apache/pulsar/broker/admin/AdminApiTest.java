@@ -93,6 +93,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedExc
 import org.apache.pulsar.client.admin.internal.LookupImpl;
 import org.apache.pulsar.client.admin.internal.TenantsImpl;
 import org.apache.pulsar.client.admin.internal.TopicsImpl;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
@@ -107,6 +108,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.lookup.data.LookupData;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceBundleFactory;
@@ -4128,6 +4130,112 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         for (int i = 0; i < 5; i++) {
             assertEquals(peekedMessages.get(i).getMessageId(), receivedMessages.get(i).getMessageId());
             assertEquals(peekedMessages.get(i).getData(), receivedMessages.get(i).getData());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test(timeOut = 30000)
+    public void testEncryptedMessagesFromAdminHaveEncryptionContext() throws Exception {
+        final String topicName = "persistent://prop-xyz/ns1/testEncryptedAdminContext-" + UUID.randomUUID();
+        final String subName = "my-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subName, MessageId.earliest);
+
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .compressionType(CompressionType.LZ4)
+                .compressionMinMsgBodySize(1)
+                .addEncryptionKey("my-app-key")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .create();
+        MessageIdImpl sentId = (MessageIdImpl) producer.send("encrypted-message".getBytes());
+        producer.close();
+
+        Message<byte[]> peeked = admin.topics().peekMessages(topicName, subName, 1).get(0);
+        Message<byte[]> examined = admin.topics().examineMessage(topicName, "earliest", 1);
+        Message<byte[]> fetched = admin.topics().getMessageById(topicName, sentId.getLedgerId(),
+                sentId.getEntryId());
+
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName(subName)
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME)
+                .subscribe();
+        Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertNotNull(received);
+        EncryptionContext consumerCtx = received.getEncryptionCtx().orElseThrow();
+
+        for (Message<byte[]> message : List.of(peeked, examined, fetched)) {
+            EncryptionContext ctx = message.getEncryptionCtx().orElseThrow(
+                    () -> new AssertionError("EncryptionContext should be present for encrypted message"));
+            assertTrue(ctx.isEncrypted());
+            assertEquals(ctx.getKeys().keySet(), consumerCtx.getKeys().keySet());
+            assertEquals(ctx.getKeys().get("my-app-key").getKeyValue(),
+                    consumerCtx.getKeys().get("my-app-key").getKeyValue());
+            assertEquals(ctx.getKeys().get("my-app-key").getMetadata(),
+                    consumerCtx.getKeys().get("my-app-key").getMetadata());
+            assertEquals(ctx.getParam(), consumerCtx.getParam());
+            assertEquals(ctx.getAlgorithm(), consumerCtx.getAlgorithm());
+            assertEquals(ctx.getCompressionType(), CompressionType.LZ4);
+            assertEquals(ctx.getCompressionType(), consumerCtx.getCompressionType());
+            assertTrue(ctx.getUncompressedMessageSize() > 0);
+            assertEquals(ctx.getUncompressedMessageSize(), consumerCtx.getUncompressedMessageSize());
+            assertTrue(ctx.getBatchSize().isEmpty());
+            assertEquals(ctx.getBatchSize(), consumerCtx.getBatchSize());
+            assertEquals(message.getData(), received.getData());
+        }
+
+        final String plainTopicName = "persistent://prop-xyz/ns1/testPlainAdminContext-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(plainTopicName);
+        admin.topics().createSubscription(plainTopicName, subName, MessageId.earliest);
+        @Cleanup
+        Producer<byte[]> plainProducer = pulsarClient.newProducer()
+                .topic(plainTopicName)
+                .enableBatching(false)
+                .create();
+        MessageIdImpl plainId = (MessageIdImpl) plainProducer.send("plain-message".getBytes());
+        assertTrue(admin.topics().peekMessages(plainTopicName, subName, 1).get(0).getEncryptionCtx().isEmpty());
+        assertTrue(admin.topics().examineMessage(plainTopicName, "earliest", 1).getEncryptionCtx().isEmpty());
+        assertTrue(admin.topics().getMessageById(plainTopicName, plainId.getLedgerId(), plainId.getEntryId())
+                .getEncryptionCtx().isEmpty());
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test(timeOut = 30000)
+    public void testEncryptedBatchMessageFromAdminHasBatchSizeInEncryptionContext() throws Exception {
+        final String topicName = "persistent://prop-xyz/ns1/testEncryptedBatchAdminContext-" + UUID.randomUUID();
+        final String subName = "my-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subName, MessageId.earliest);
+
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(true)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(10, TimeUnit.SECONDS)
+                .addEncryptionKey("my-app-key")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .create();
+        for (int i = 0; i < 3; i++) {
+            producer.sendAsync(("batch-message-" + i).getBytes());
+        }
+        producer.flush();
+        producer.close();
+
+        List<Message<byte[]>> peekedMessages = admin.topics().peekMessages(topicName, subName, 3);
+        assertEquals(peekedMessages.size(), 1);
+        MessageIdImpl peekedId = (MessageIdImpl) peekedMessages.get(0).getMessageId();
+        Message<byte[]> fetched = admin.topics().getMessageById(topicName, peekedId.getLedgerId(),
+                peekedId.getEntryId());
+        Message<byte[]> examined = admin.topics().examineMessage(topicName, "earliest", 1);
+        for (Message<byte[]> message : List.of(peekedMessages.get(0), fetched, examined)) {
+            EncryptionContext ctx = message.getEncryptionCtx().orElseThrow(
+                    () -> new AssertionError("EncryptionContext should be present for encrypted batch message"));
+            assertTrue(ctx.isEncrypted());
+            assertEquals(ctx.getBatchSize(), Optional.of(3));
+            assertEquals(ctx.getKeys().keySet(), Set.of("my-app-key"));
         }
     }
 
