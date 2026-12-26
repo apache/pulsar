@@ -55,7 +55,9 @@ import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedExcepti
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.websocket.data.ConsumerCommand;
 import org.apache.pulsar.websocket.data.WebSocketError;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
@@ -164,8 +166,19 @@ public abstract class AbstractWebSocketHandler extends Session.Listener.Abstract
                         .attr("topic", topic)
                         .attr("message", e.getMessage())
                         .log("Got an exception when authorizing WebSocket client on topic on");
+                int errorCode = HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
+                String errorMessage = "Server error";
+                Throwable cause = FutureUtil.unwrapCompletionException(e);
+                if (cause instanceof RestException restException) {
+                    int status = restException.getResponse().getStatus();
+                    if (status >= 400 && status < 500) {
+                        errorCode = status;
+                        errorMessage = restException.getMessage() != null
+                                ? restException.getMessage() : "Not authorized";
+                    }
+                }
                 try {
-                    response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "Server error");
+                    response.sendError(errorCode, errorMessage);
                 } catch (IOException e1) {
                     log.warn()
                             .attr("remoteAddr", request.getRemoteAddr())
