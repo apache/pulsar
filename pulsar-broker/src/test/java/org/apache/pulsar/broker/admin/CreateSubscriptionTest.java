@@ -58,8 +58,10 @@ import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.policies.data.TopicType;
 import org.awaitility.Awaitility;
 import org.eclipse.jetty.http.HttpStatus;
 import org.testng.annotations.DataProvider;
@@ -165,6 +167,96 @@ public class CreateSubscriptionTest extends SharedPulsarBaseTest {
             assertEquals(
                     admin.topics().getSubscriptions(TopicName.get(topic).getPartition(i).toString()),
                     List.of("sub-1"));
+        }
+    }
+
+    @Test
+    public void createSubscriptionOnPartitionedTopicFailsWhenPartitionRefusesIt() throws Exception {
+        TopicName topic = TopicName.get(newTopicName());
+        String partition0 = topic.getPartition(0).toString();
+        String partition1 = topic.getPartition(1).toString();
+        String partition2 = topic.getPartition(2).toString();
+        admin.topics().createPartitionedTopic(topic.toString(), 3);
+        // Partition 0 already has the subscription, partition 1 refuses it and partition 2 accepts it
+        admin.topics().createSubscription(partition0, "sub-1", MessageId.earliest);
+        admin.topics().createSubscription(partition1, "other", MessageId.earliest);
+        limitSubscriptionsToOne(partition0, partition1, partition2);
+
+        assertThatThrownBy(() -> admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest))
+                .as("creation of a subscription that a partition refuses")
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("Exceed the maximum number of subscriptions of the topic: " + partition1);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("other");
+        assertThat(admin.topics().getSubscriptions(partition2)).containsExactly("sub-1");
+
+        // Every partition answers 409 now: the refusal must not be reported as an existing subscription
+        assertThatThrownBy(() -> admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest))
+                .as("repeated creation of a subscription that a partition refuses")
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("Exceed the maximum number of subscriptions of the topic: " + partition1);
+
+        admin.topics().deleteSubscription(partition1, "other");
+        admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("sub-1");
+    }
+
+    @Test
+    public void updatePartitionedTopicFailsWhenPartitionRefusesCopiedSubscription() throws Exception {
+        TopicName topic = TopicName.get(newTopicName());
+        String partition0 = topic.getPartition(0).toString();
+        String partition1 = topic.getPartition(1).toString();
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        admin.topics().createSubscription(partition0, "sub-1", MessageId.earliest);
+        admin.topics().createSubscription(partition1, "other", MessageId.earliest);
+        limitSubscriptionsToOne(partition0, partition1);
+
+        assertThatThrownBy(() -> admin.topics().updatePartitionedTopic(topic.toString(), 2))
+                .as("repair of a partition that refuses the subscription")
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("Exceed the maximum number of subscriptions of the topic: " + partition1);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("other");
+
+        // The subscription exists on partition 0, so only a missing one fails the repair
+        admin.topics().deleteSubscription(partition1, "other");
+        admin.topics().updatePartitionedTopic(topic.toString(), 2);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("sub-1");
+    }
+
+    @Test
+    public void createSubscriptionOnPartitionedTopicFailsWhenPartitionCannotBeCreated() throws Exception {
+        TopicName topic = TopicName.get(newTopicName());
+        String partition0 = topic.getPartition(0).toString();
+        String partition1 = topic.getPartition(1).toString();
+        // The partitions of an auto-created partitioned topic are only created when they are used
+        admin.namespaces().setAutoTopicCreation(getNamespace(), AutoTopicCreationOverride.builder()
+                .allowAutoTopicCreation(true)
+                .topicType(TopicType.PARTITIONED.toString())
+                .defaultNumPartitions(2)
+                .build());
+        assertThat(pulsarClient.getPartitionsForTopic(topic.toString(), true).get()).hasSize(2);
+        admin.topics().createSubscription(partition0, "other", MessageId.earliest);
+        admin.namespaces().setMaxTopicsPerNamespace(getNamespace(), 1);
+
+        // The subscriptions of partition 1 can't be listed, because it doesn't exist
+        assertThatThrownBy(() -> admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest))
+                .as("creation of a subscription on a partition that can't be created")
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("Exceed maximum number of topics in namespace");
+
+        admin.namespaces().setMaxTopicsPerNamespace(getNamespace(), 2);
+        admin.topics().createSubscription(topic.toString(), "sub-1", MessageId.earliest);
+        assertThat(admin.topics().getSubscriptions(partition1)).containsExactly("sub-1");
+    }
+
+    /**
+     * Sets maxSubscriptionsPerTopic of the namespace to 1 and waits until the partitions apply it.
+     */
+    private void limitSubscriptionsToOne(String... partitions) throws Exception {
+        admin.namespaces().setMaxSubscriptionsPerTopic(getNamespace(), 1);
+        for (String partition : partitions) {
+            PersistentTopic persistentTopic = (PersistentTopic) getTopicIfExists(partition).get().orElseThrow();
+            Awaitility.await().untilAsserted(() -> assertThat(
+                    persistentTopic.getHierarchyTopicPolicies().getMaxSubscriptionsPerTopic().get()).isEqualTo(1));
         }
     }
 
