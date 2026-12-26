@@ -24,9 +24,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -49,6 +52,7 @@ import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -61,6 +65,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
@@ -368,6 +373,102 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         }
         assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
         assertEquals(ledgerIds(shadow), ledgerIds(source));
+    }
+
+    private static LedgerHandle spyCurrentLedger(ShadowManagedLedgerImpl shadow) {
+        LedgerHandle handle = spy(shadow.currentLedger);
+        shadow.currentLedger = handle;
+        return handle;
+    }
+
+    @Test(timeOut = 20000)
+    public void testShadowDeletionClosesCurrentLedgerHandle() throws Exception {
+        openSourceManagedLedgerWithClosedLedgers("source_delete_handle");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_delete_handle", "source_delete_handle");
+        LedgerHandle handle = spyCurrentLedger(shadow);
+
+        shadow.delete();
+
+        verify(handle, timeout(5000)).closeAsync();
+    }
+
+    @Test(timeOut = 20000)
+    public void testFailedShadowDeletionClosesCurrentLedgerHandle() throws Exception {
+        openSourceManagedLedgerWithClosedLedgers("source_failed_delete_handle");
+        ShadowManagedLedgerImpl shadow =
+                openShadowManagedLedger("shadow_failed_delete_handle", "source_failed_delete_handle");
+        LedgerHandle handle = spyCurrentLedger(shadow);
+        metadataStore.failConditional(new MetadataStoreException("injected metadata failure"), (op, path) ->
+                op == FaultInjectionMetadataStore.OperationType.DELETE
+                        && path.equals("/managed-ledgers/shadow_failed_delete_handle"));
+
+        assertThatThrownBy(shadow::delete).isInstanceOf(ManagedLedgerException.MetaStoreException.class);
+
+        verify(handle, timeout(5000)).closeAsync();
+    }
+
+    @Test(timeOut = 20000)
+    public void testFailedDeletionOfReopenedShadowKeepsCurrentLedgerHandle() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_reopened_handle");
+        String shadowPath = "/managed-ledgers/shadow_reopened_handle";
+        var store = spy(metadataStore);
+        CompletableFuture<Void> metadataDelete = new CompletableFuture<>();
+        doReturn(metadataDelete).when(store).delete(eq(shadowPath), any());
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow =
+                (ShadowManagedLedgerImpl) shadowFactory.open("shadow_reopened_handle", config);
+
+        CompletableFuture<Void> shadowDelete = new CompletableFuture<>();
+        shadow.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                shadowDelete.complete(null);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                shadowDelete.completeExceptionally(exception);
+            }
+        }, null);
+        verify(store, timeout(5000)).delete(eq(shadowPath), any());
+
+        // The rollover adds an entry, closes the ledger and creates a new one. Hold the open by the shadow after that.
+        CompletableFuture<Void> ledgerOpen = bkc.promiseAfter(3);
+        long previousLedgerId = source.currentLedger.getId();
+        source.addEntry(new byte[10]);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> shadow.ledgers.lastKey() > previousLedgerId);
+
+        LedgerHandle handle;
+        synchronized (shadow) {
+            // The lock lets the shadow replace its handle, but not go back to the opened state yet
+            ledgerOpen.complete(null);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> shadow.currentLedger.getId() > previousLedgerId);
+            assertEquals(shadow.getState(), ManagedLedgerImpl.State.FencedForDeletion);
+            handle = spyCurrentLedger(shadow);
+            metadataDelete.completeExceptionally(new MetadataStoreException("injected metadata failure"));
+            assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+        }
+
+        verify(handle, after(500).never()).closeAsync();
+        assertEquals(shadow.getState(), ManagedLedgerImpl.State.LedgerOpened);
+    }
+
+    @Test(timeOut = 20000)
+    public void testCloseOfFencedShadowClosesCurrentLedgerHandle() throws Exception {
+        openSourceManagedLedgerWithClosedLedgers("source_fenced_handle");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_fenced_handle", "source_fenced_handle");
+        LedgerHandle handle = spyCurrentLedger(shadow);
+
+        shadow.setFenced();
+        verify(handle, never()).closeAsync();
+        assertThatThrownBy(shadow::close).isInstanceOf(ManagedLedgerException.ManagedLedgerFencedException.class);
+
+        verify(handle, timeout(5000)).closeAsync();
     }
 
     @Test
