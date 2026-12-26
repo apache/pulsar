@@ -39,6 +39,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
@@ -2934,6 +2935,40 @@ public class ConsumerImplTest {
         assertThat(frame.refCnt()).as("frame buffer fully released (%s)", description).isZero();
     }
 
+    private CommandMessage batchCommand(long ledgerId, long entryId, long... ackSet) {
+        CommandMessage cmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        cmd.setMessageId().setLedgerId(ledgerId).setEntryId(entryId);
+        for (long ackWord : ackSet) {
+            cmd.addAckSet(ackWord);
+        }
+        return cmd;
+    }
+
+    private static ByteBuf batchFrame(int numMessagesInBatch, byte[] payloadBytes, Commands.ChecksumType checksumType) {
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(1)
+                .setPublishTime(1)
+                .setNumMessagesInBatch(numMessagesInBatch);
+        ByteBuf payload = Unpooled.wrappedBuffer(payloadBytes);
+        try {
+            return Commands.serializeMetadataAndPayload(checksumType, metadata, payload);
+        } finally {
+            payload.release();
+        }
+    }
+
+    private static void assertDiscardAckAndFlow(List<BaseCommand> writtenCommands, ValidationError validationError,
+                                                int expectedPermits) {
+        assertThat(writtenCommands).extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK, BaseCommand.Type.FLOW);
+        CommandAck ack = writtenCommands.get(0).getAck();
+        assertThat(ack.getValidationError()).isEqualTo(validationError);
+        assertThat(ack.getMessageIdAt(0).getLedgerId()).isEqualTo(1L);
+        assertThat(ack.getMessageIdAt(0).getEntryId()).isEqualTo(1L);
+        assertThat(writtenCommands.get(1).getFlow().getMessagePermits()).isEqualTo(expectedPermits);
+    }
+
     private Message<byte[]> receiveAndAssertPayload(String expectedPayload, String description) throws Exception {
         Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
         assertThat(msg).as("received message (%s)", description).isNotNull();
@@ -3049,6 +3084,117 @@ public class ConsumerImplTest {
         assertThat(writtenCommands.get(0).getFlow().getMessagePermits()).isEqualTo(expectedPermits);
         assertThat(consumer.getUnAckedMessageTracker().contains(new MessageIdImpl(1, 2, -1)))
                 .isEqualTo(ackTimeoutMillis > 0);
+    }
+
+    @DataProvider
+    public Object[][] checksumMismatchPermits() {
+        return new Object[][] {
+                {"batch size without ack set", 5, new long[0], 5},
+                {"batch size with two outstanding ack set bits", 5, new long[] {0x14L}, 2},
+                {"single message", 1, new long[0], 1}
+        };
+    }
+
+    @Test(dataProvider = "checksumMismatchPermits", timeOut = 10000)
+    public void testChecksumMismatchReturnsChargedPermits(String description, int numMessagesInBatch, long[] ackSet,
+                                                          int expectedPermits) {
+        consumerConf.setReceiverQueueSize(2);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        @Cleanup("release")
+        ByteBuf frame = batchFrame(numMessagesInBatch, new byte[] {1, 2, 3, 4}, Commands.ChecksumType.Crc32c);
+        frame.setByte(frame.writerIndex() - 1, frame.getByte(frame.writerIndex() - 1) ^ 0x01);
+
+        consumer.messageReceived(batchCommand(1L, 1L, ackSet), frame, consumer.getClientCnx());
+
+        assertThat(frame.refCnt()).as("consumer must leave only the caller's frame reference (%s)", description)
+                .isEqualTo(1);
+        assertDiscardAckAndFlow(writtenCommands, ValidationError.ChecksumMismatch, expectedPermits);
+    }
+
+    @Test(timeOut = 10000)
+    public void testChecksumMismatchWithUnparseableMetadataFallsBackToOnePermit() {
+        consumerConf.setReceiverQueueSize(2);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        ByteBuf frame = Unpooled.buffer();
+        frame.writeShort(Commands.magicCrc32c);
+        frame.writeInt(0);
+        int bodyStart = frame.writerIndex();
+        frame.writeInt(Integer.MAX_VALUE);
+        frame.writeByte(1);
+        int checksum = Crc32cIntChecksum.computeChecksum(frame.slice(bodyStart, frame.writerIndex() - bodyStart));
+        frame.setInt(2, checksum ^ 0x01);
+        try {
+            consumer.messageReceived(batchCommand(1L, 1L), frame, consumer.getClientCnx());
+            assertThat(frame.refCnt()).isEqualTo(1);
+        } finally {
+            frame.release();
+        }
+
+        assertDiscardAckAndFlow(writtenCommands, ValidationError.ChecksumMismatch, 1);
+    }
+
+    @DataProvider
+    public Object[][] metadataParseFailurePermits() {
+        return new Object[][] {
+                {"best-effort batch size", 5, new long[0], 5},
+                {"ack set with two outstanding bits", 5, new long[] {0x14L}, 2},
+                {"unparseable metadata", 0, new long[0], 1}
+        };
+    }
+
+    @Test(dataProvider = "metadataParseFailurePermits", timeOut = 10000)
+    public void testMetadataParseFailureReturnsChargedPermits(String description, int parsedBatchSize, long[] ackSet,
+                                                              int expectedPermits) {
+        consumerConf.setReceiverQueueSize(2);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        ByteBuf frame = Unpooled.buffer();
+        if (parsedBatchSize > 0) {
+            // Field 11 (num_messages_in_batch) without the required metadata fields: full parsing fails, but
+            // the best-effort parse still extracts the batch size.
+            frame.writeInt(2);
+            frame.writeByte(0x58);
+            frame.writeByte(parsedBatchSize);
+        } else {
+            // Metadata size exceeds the frame, so no batch size can be parsed.
+            frame.writeInt(16);
+        }
+        frame.writeBytes(new byte[] {1, 2, 3, 4});
+        try {
+            consumer.messageReceived(batchCommand(1L, 1L, ackSet), frame, consumer.getClientCnx());
+            assertThat(frame.refCnt()).as("consumer leaves caller's frame reference (%s)", description).isEqualTo(1);
+        } finally {
+            frame.release();
+        }
+
+        assertDiscardAckAndFlow(writtenCommands, ValidationError.ChecksumMismatch, expectedPermits);
+    }
+
+    @DataProvider
+    public Object[][] maxMessageSizeDiscardPermits() {
+        return new Object[][] {
+                {"batch size without ack set", 5, new long[0], 5},
+                {"batch size with two outstanding ack set bits", 5, new long[] {0x14L}, 2}
+        };
+    }
+
+    @Test(dataProvider = "maxMessageSizeDiscardPermits", timeOut = 10000)
+    public void testOversizedPayloadReturnsChargedPermits(String description, int numMessagesInBatch, long[] ackSet,
+                                                          int expectedPermits) {
+        consumerConf.setReceiverQueueSize(2);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        consumer.getConnectionHandler().setMaxMessageSize(2);
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        @Cleanup("release")
+        ByteBuf frame = batchFrame(numMessagesInBatch, new byte[] {1, 2, 3, 4}, Commands.ChecksumType.Crc32c);
+
+        consumer.messageReceived(batchCommand(1L, 1L, ackSet), frame, consumer.getClientCnx());
+
+        assertThat(frame.refCnt()).as("consumer must leave only the caller's frame reference (%s)", description)
+                .isEqualTo(1);
+        assertDiscardAckAndFlow(writtenCommands, ValidationError.UncompressedSizeCorruption, expectedPermits);
     }
 
     @DataProvider

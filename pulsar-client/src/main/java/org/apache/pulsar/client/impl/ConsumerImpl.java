@@ -1827,6 +1827,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
+        final int readerIndex = headersAndPayload.readerIndex();
         long[] ackSet = EMPTY_ACK_SET;
         if (cmdMessage.getAckSetsCount() > 0) {
             ackSet = new long[cmdMessage.getAckSetsCount()];
@@ -1846,7 +1847,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (!verifyChecksum(headersAndPayload, messageId)) {
             // discard message with checksum error
-            discardCorruptedMessage(messageId, cnx, ValidationError.ChecksumMismatch);
+            discardCorruptedMessage(messageId, cnx, ValidationError.ChecksumMismatch,
+                    getChargedPermits(headersAndPayload, readerIndex, ackSet));
             return;
         }
 
@@ -1856,7 +1858,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             brokerEntryMetadata = Commands.parseBrokerEntryMetadataIfExist(headersAndPayload);
             msgMetadata = Commands.parseMessageMetadata(headersAndPayload);
         } catch (Throwable t) {
-            discardCorruptedMessage(messageId, cnx, ValidationError.ChecksumMismatch);
+            discardCorruptedMessage(messageId, cnx, ValidationError.ChecksumMismatch,
+                    getChargedPermits(headersAndPayload, readerIndex, ackSet));
             return;
         }
 
@@ -2846,7 +2849,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.error().attr("size", payloadSize)
                     .attr("messageId", messageId)
                     .log("Got corrupted payload message size at");
-            discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption);
+            discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption,
+                    chargedPermits);
             return null;
         }
         long maxUncompressedSize = effectiveMaxMessageUncompressedSize(this.maxMessageUncompressedSize,
@@ -2876,6 +2880,62 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             stats.incrementNumReceiveFailed();
             return null;
         }
+    }
+
+    private static int getChargedPermits(ByteBuf headersAndPayload, int readerIndex, long[] ackSet) {
+        if (ackSet.length > 0) {
+            return BitSet.valueOf(ackSet).cardinality();
+        }
+        return parseNumMessagesInBatchBestEffort(headersAndPayload, readerIndex);
+    }
+
+    /**
+     * Best-effort parse of {@code num_messages_in_batch} from a frame that could not be validated.
+     * Every offset is bounds-checked and a parse failure falls back to one permit.
+     */
+    private static int parseNumMessagesInBatchBestEffort(ByteBuf headersAndPayload, int readerIndex) {
+        try {
+            ByteBuf buffer = headersAndPayload.duplicate();
+            buffer.readerIndex(readerIndex);
+            if (buffer.readableBytes() >= Short.BYTES
+                    && buffer.getShort(buffer.readerIndex()) == Commands.magicBrokerEntryMetadata) {
+                if (buffer.readableBytes() < Short.BYTES + Integer.BYTES) {
+                    return 1;
+                }
+                buffer.skipBytes(Short.BYTES);
+                int brokerEntryMetadataSize = buffer.readInt();
+                if (brokerEntryMetadataSize < 0 || brokerEntryMetadataSize > buffer.readableBytes()) {
+                    return 1;
+                }
+                buffer.skipBytes(brokerEntryMetadataSize);
+            }
+            if (buffer.readableBytes() >= Short.BYTES
+                    && buffer.getShort(buffer.readerIndex()) == Commands.magicCrc32c) {
+                if (buffer.readableBytes() < Short.BYTES + Integer.BYTES) {
+                    return 1;
+                }
+                buffer.skipBytes(Short.BYTES + Integer.BYTES);
+            }
+            if (buffer.readableBytes() < Integer.BYTES) {
+                return 1;
+            }
+            int metadataSize = buffer.readInt();
+            if (metadataSize < 0 || metadataSize > buffer.readableBytes()) {
+                return 1;
+            }
+            MessageMetadata metadata = new MessageMetadata();
+            try {
+                metadata.parseFrom(buffer, metadataSize);
+            } catch (Throwable ignored) {
+                // Keep any batch size parsed before the malformed metadata tail.
+            }
+            if (metadata.hasNumMessagesInBatch() && metadata.getNumMessagesInBatch() > 0) {
+                return metadata.getNumMessagesInBatch();
+            }
+        } catch (Throwable ignored) {
+            // Fall back to one permit when the frame cannot be parsed.
+        }
+        return 1;
     }
 
     private boolean verifyChecksum(ByteBuf headersAndPayload, MessageIdData messageId) {
@@ -3033,11 +3093,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             increaseAvailablePermits(currentCnx, permits);
         }
         stats.incrementNumReceiveFailed();
-    }
-
-    private void discardCorruptedMessage(MessageIdData messageId, ClientCnx currentCnx,
-            ValidationError validationError) {
-        discardCorruptedMessage(messageId, currentCnx, validationError, 1);
     }
 
     private void discardCorruptedMessage(MessageIdData messageId, ClientCnx currentCnx,
