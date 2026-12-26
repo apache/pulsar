@@ -127,6 +127,7 @@ import org.apache.pulsar.common.policies.data.BrokerAssignment;
 import org.apache.pulsar.common.policies.data.BrokerInfo;
 import org.apache.pulsar.common.policies.data.BundlesData;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.DispatchRate;
 import org.apache.pulsar.common.policies.data.NamespaceIsolationData;
 import org.apache.pulsar.common.policies.data.NamespaceIsolationDataImpl;
 import org.apache.pulsar.common.policies.data.NamespaceOwnershipStatus;
@@ -136,7 +137,9 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PoliciesUtil;
+import org.apache.pulsar.common.policies.data.PublishRate;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
+import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.SubscriptionStats;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
@@ -149,6 +152,7 @@ import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.compaction.PulsarCompactionServiceFactory;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
@@ -4225,6 +4229,73 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
             assertThat(admin.namespaces().getPermissionOnSubscription(namespace)).containsEntry("sub", Set.of("role"));
             assertThat(admin.topics().getPermissions(topic))
                     .containsEntry("role", Set.of(AuthAction.consume, AuthAction.produce));
+        } finally {
+            store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+        }
+    }
+
+    private static void assertPoliciesReadOnly(ThrowingRunnable call) {
+        PulsarAdminException exception = Assert.expectThrows(PulsarAdminException.class, call::run);
+        assertEquals(exception.getStatusCode(), Status.FORBIDDEN.getStatusCode());
+    }
+
+    @Test
+    public void testNamespaceRateAndDeduplicationSnapshotPoliciesWhenReadOnly() throws Exception {
+        String namespace = "prop-xyz/ns1";
+        PublishRate publishRate = new PublishRate(10, 100);
+        DispatchRate dispatchRate = DispatchRate.builder()
+                .dispatchThrottlingRateInMsg(10)
+                .dispatchThrottlingRateInByte(100)
+                .build();
+        DispatchRate subscriptionDispatchRate = DispatchRate.builder()
+                .dispatchThrottlingRateInMsg(20)
+                .dispatchThrottlingRateInByte(200)
+                .build();
+        DispatchRate replicatorDispatchRate = DispatchRate.builder()
+                .dispatchThrottlingRateInMsg(30)
+                .dispatchThrottlingRateInByte(300)
+                .build();
+        SubscribeRate subscribeRate = new SubscribeRate(10, 30);
+        int deduplicationSnapshotInterval = 60;
+
+        admin.namespaces().setPublishRate(namespace, publishRate);
+        admin.namespaces().setDispatchRate(namespace, dispatchRate);
+        admin.namespaces().setSubscriptionDispatchRate(namespace, subscriptionDispatchRate);
+        admin.namespaces().setSubscribeRate(namespace, subscribeRate);
+        admin.namespaces().setReplicatorDispatchRate(namespace, replicatorDispatchRate);
+        admin.namespaces().setDeduplicationSnapshotInterval(namespace, deduplicationSnapshotInterval);
+
+        PublishRate otherPublishRate = new PublishRate(100, 1000);
+        DispatchRate otherDispatchRate = DispatchRate.builder()
+                .dispatchThrottlingRateInMsg(100)
+                .dispatchThrottlingRateInByte(1000)
+                .build();
+        SubscribeRate otherSubscribeRate = new SubscribeRate(100, 10);
+
+        var store = pulsar.getConfigurationMetadataStore();
+        store.put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0], Optional.empty()).join();
+        try {
+            assertPoliciesReadOnly(() -> admin.namespaces().setPublishRate(namespace, otherPublishRate));
+            assertPoliciesReadOnly(() -> admin.namespaces().removePublishRate(namespace));
+            assertPoliciesReadOnly(() -> admin.namespaces().setDispatchRate(namespace, otherDispatchRate));
+            assertPoliciesReadOnly(() -> admin.namespaces().removeDispatchRate(namespace));
+            assertPoliciesReadOnly(
+                    () -> admin.namespaces().setSubscriptionDispatchRate(namespace, otherDispatchRate));
+            assertPoliciesReadOnly(() -> admin.namespaces().removeSubscriptionDispatchRate(namespace));
+            assertPoliciesReadOnly(() -> admin.namespaces().setSubscribeRate(namespace, otherSubscribeRate));
+            assertPoliciesReadOnly(() -> admin.namespaces().removeSubscribeRate(namespace));
+            assertPoliciesReadOnly(() -> admin.namespaces().setReplicatorDispatchRate(namespace, otherDispatchRate));
+            assertPoliciesReadOnly(() -> admin.namespaces().removeReplicatorDispatchRate(namespace));
+            assertPoliciesReadOnly(
+                    () -> admin.namespaces().setDeduplicationSnapshotInterval(namespace, 120));
+
+            assertEquals(admin.namespaces().getPublishRate(namespace), publishRate);
+            assertEquals(admin.namespaces().getDispatchRate(namespace), dispatchRate);
+            assertEquals(admin.namespaces().getSubscriptionDispatchRate(namespace), subscriptionDispatchRate);
+            assertEquals(admin.namespaces().getSubscribeRate(namespace), subscribeRate);
+            assertEquals(admin.namespaces().getReplicatorDispatchRate(namespace), replicatorDispatchRate);
+            assertEquals(admin.namespaces().getDeduplicationSnapshotInterval(namespace),
+                    Integer.valueOf(deduplicationSnapshotInterval));
         } finally {
             store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
         }
