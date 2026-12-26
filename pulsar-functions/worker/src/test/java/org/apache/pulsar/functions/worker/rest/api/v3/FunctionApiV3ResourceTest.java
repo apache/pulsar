@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
+import static org.apache.pulsar.client.api.SubscriptionInitialPosition.Latest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -54,6 +55,7 @@ import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.SourceSpec;
+import org.apache.pulsar.functions.proto.SubscriptionPosition;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.WorkerConfig;
@@ -553,6 +555,22 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         update.setParallelism(PARALLELISM + 1);
 
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
+    }
+
+    @Test
+    public void testResetFunctionSourceOptions() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        existing.getSink().setForwardSourceMessageProperty(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setSubscriptionPosition(Latest);
+        update.setForwardSourceMessageProperty(false);
+        update.setParallelism(PARALLELISM + 1);
+
+        FunctionDetails updated = updateAndGetDetails(update);
+        assertThat(updated.getSource().getSubscriptionPosition()).isEqualTo(SubscriptionPosition.LATEST);
+        assertThat(updated.getSink().isForwardSourceMessageProperty()).isFalse();
+        assertThat(updated.getParallelism()).isEqualTo(PARALLELISM + 1);
     }
 
     @DataProvider

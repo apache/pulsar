@@ -390,6 +390,16 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             });
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
 
+            // LightProto copyFrom skips Latest and false. Apply explicit resets to the merged details.
+            if (functionConfig.getSubscriptionPosition() != null) {
+                functionMetaDataObj.getFunctionDetails().getSource()
+                        .setSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition());
+            }
+            if (functionConfig.getForwardSourceMessageProperty() != null) {
+                functionMetaDataObj.getFunctionDetails().getSink()
+                        .setForwardSourceMessageProperty(functionDetails.getSink().isForwardSourceMessageProperty());
+            }
+
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {
                 FunctionDetails finalFunctionDetails = functionDetails;
