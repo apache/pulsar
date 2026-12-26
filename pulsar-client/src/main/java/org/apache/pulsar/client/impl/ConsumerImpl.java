@@ -636,11 +636,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.takeWithTerminationSignal();
-            if (message == null) {
-                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
-                stats.incrementNumReceiveFailed();
-                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            while (true) {
+                message = incomingMessages.takeWithTerminationSignal();
+                if (message == null) {
+                    // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag
+                    // alone.
+                    stats.incrementNumReceiveFailed();
+                    throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+                }
+                if (!discardStaleQueuedMessage(message)) {
+                    break;
+                }
             }
             messageProcessed(message);
             return beforeConsume(message);
@@ -656,7 +662,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Message<T>> result = cancellationHandler.createFuture();
         internalPinnedExecutor.execute(() -> {
-            Message<T> message = incomingMessages.poll();
+            Message<T> message;
+            while ((message = incomingMessages.poll()) != null && discardStaleQueuedMessage(message)) {
+                // Drop stale messages and keep looking for a valid one.
+            }
             if (message == null) {
                 expectMoreIncomingMessages();
                 pendingReceives.add(result);
@@ -677,7 +686,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.poll(timeout, unit);
+            long deadlineNanos = System.nanoTime() + unit.toNanos(timeout);
+            while ((message = incomingMessages.poll(Math.max(0L, deadlineNanos - System.nanoTime()),
+                    TimeUnit.NANOSECONDS)) != null) {
+                if (!discardStaleQueuedMessage(message)) {
+                    break;
+                }
+            }
             if (message == null) {
                 return null;
             }
@@ -1741,7 +1756,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
         final long seekCountOnArrival = seekCount.get();
         internalPinnedExecutor.execute(() -> {
+            MessageId messageId = message.getMessageId();
             if (!isValidConsumerEpoch(message)) {
+                removeChunkMapping(messageId);
                 increaseAvailablePermits(cnx());
                 return;
             }
@@ -1749,12 +1766,84 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (interceptMsg instanceof MessageImpl) {
                 ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
             }
+            boolean epochValid = isConsumerEpochValid(message);
+            boolean seekStale = seekCount.get() != seekCountOnArrival;
+            if (!epochValid || seekStale) {
+                if (!epochValid) {
+                    logInvalidConsumerEpoch(message);
+                }
+                ClientCnx currentCnx = cnx();
+                removeChunkMapping(messageId);
+                if (currentCnx != null && message.getCnx() == currentCnx) {
+                    increaseAvailablePermits(currentCnx);
+                }
+                message.release();
+                return;
+            }
             if (hasNextPendingReceive()) {
                 notifyPendingReceivedCallback(interceptMsg, null);
             } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
                 notifyPendingBatchReceivedCallBack();
             }
         });
+    }
+
+    @Override
+    protected boolean discardStaleMessage(Message<T> message) {
+        return discardStaleQueuedMessage(message);
+    }
+
+    @Override
+    protected boolean hasEnoughMessagesForBatchReceive() {
+        while (true) {
+            Message<T> head = incomingMessages.peek();
+            if (!(head instanceof MessageImpl) || !isStaleMessage((MessageImpl<T>) head)) {
+                break;
+            }
+            Message<T> stale = incomingMessages.pollIf(message -> message == head);
+            if (stale == null) {
+                break;
+            }
+            discardKnownStaleQueuedMessage((MessageImpl<T>) stale);
+        }
+        return super.hasEnoughMessagesForBatchReceive();
+    }
+
+    private boolean isStaleMessage(MessageImpl<T> message) {
+        if (!isConsumerEpochValid(message)) {
+            logInvalidConsumerEpoch(message);
+            return true;
+        }
+        return message.getConsumerSeekCount() != seekCount.get();
+    }
+
+    private void removeChunkMapping(MessageId messageId) {
+        if (messageId != null) {
+            unAckedChunkedMessageIdSequenceMap.remove(messageId);
+        }
+    }
+
+    private boolean discardStaleQueuedMessage(Message<T> message) {
+        if (!(message instanceof MessageImpl)) {
+            return false;
+        }
+        MessageImpl<T> messageImpl = (MessageImpl<T>) message;
+        if (!isStaleMessage(messageImpl)) {
+            return false;
+        }
+        discardKnownStaleQueuedMessage(messageImpl);
+        return true;
+    }
+
+    private void discardKnownStaleQueuedMessage(MessageImpl<T> message) {
+        MessageId messageId = message.getMessageId();
+        ClientCnx msgCnx = message.getCnx();
+        removeChunkMapping(messageId);
+        discardIncomingMessage(message);
+        ClientCnx currentCnx = cnx();
+        if (currentCnx != null && msgCnx == currentCnx) {
+            increaseAvailablePermits(currentCnx);
+        }
     }
 
     protected void processPayloadByProcessor(final BrokerEntryMetadata brokerEntryMetadata,
@@ -2253,6 +2342,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      * @param message
      */
     void notifyPendingReceivedCallback(final Message<T> message, Exception exception) {
+        if (message instanceof MessageImpl) {
+            MessageImpl<T> messageImpl = (MessageImpl<T>) message;
+            if (isStaleMessage(messageImpl)) {
+                MessageId messageId = messageImpl.getMessageId();
+                ClientCnx currentCnx = cnx();
+                removeChunkMapping(messageId);
+                if (currentCnx != null && messageImpl.getCnx() == currentCnx) {
+                    increaseAvailablePermits(currentCnx);
+                }
+                messageImpl.release();
+                return;
+            }
+        }
         if (pendingReceives.isEmpty()) {
             if (getState() != State.Closing && getState() != State.Closed) {
                 log.error().attr("message", message)
