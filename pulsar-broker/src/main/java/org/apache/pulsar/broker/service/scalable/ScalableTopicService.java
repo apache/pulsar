@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarServerException;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -41,6 +42,7 @@ import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
@@ -375,13 +377,35 @@ public class ScalableTopicService {
         // eager materialization here is a happy-path latency optimization, not a correctness
         // requirement. The creation lock keeps it from interleaving with a migration of the
         // regular topic of the same name (see ScalableTopicResources#runWithCreationLock).
-        return resources.runWithCreationLock(topic, __ -> resources.createScalableTopicAsync(topic, metadata))
+        return validateNamespaceExistsAsync(topic)
+                .thenCompose(__ -> resources.runWithCreationLock(
+                        topic, ignored -> resources.createScalableTopicAsync(topic, metadata)))
                 .thenCompose(__ -> {
                     List<CompletableFuture<Void>> segmentFutures =
                             metadata.getSegments().values().stream()
                                     .map(segment -> createUnderlyingSegmentTopic(topic, segment))
                                     .toList();
                     return FutureUtil.waitForAll(segmentFutures);
+                });
+    }
+
+    private CompletableFuture<Void> validateNamespaceExistsAsync(TopicName topic) {
+        NamespaceName namespace = topic.getNamespaceObject();
+        NamespaceResources namespaceResources =
+                brokerService.getPulsar().getPulsarResources().getNamespaceResources();
+        return namespaceResources.namespaceExistsAsync(namespace)
+                .thenCompose(exists -> {
+                    if (!exists) {
+                        return CompletableFuture.failedFuture(new IllegalArgumentException("Namespace not found"));
+                    }
+                    return namespaceResources.getPoliciesAsync(namespace)
+                            .thenCompose(policies -> {
+                                if (policies.isEmpty() || policies.get().deleted) {
+                                    return CompletableFuture.failedFuture(
+                                            new IllegalArgumentException("Namespace not found"));
+                                }
+                                return CompletableFuture.completedFuture(null);
+                            });
                 });
     }
 
