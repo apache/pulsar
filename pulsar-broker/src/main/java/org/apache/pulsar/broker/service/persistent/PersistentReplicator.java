@@ -58,6 +58,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.PulsarServerException;
@@ -430,7 +431,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     return;
                 }
             }
-            entries.forEach(entry -> discardEntry(entry, null));
+            entries.forEach(this::discardUnreadEntry);
         }
     }
 
@@ -479,7 +480,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     return false;
                 }
                 if (!task.skipReadResultDueToCursorRewind && task.readException == null
-                        && state != Started && state != Terminating && state != Terminated) {
+                        && state != Started && state != Terminating && state != Terminated
+                        && CursorReadGuard.isCurrent(cursor, task.readGeneration)) {
                     retryDelayMillis = Math.max(100, estimatedTimeStampProducerConnected
                             - System.currentTimeMillis() + 100);
                 }
@@ -501,7 +503,9 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     retryDelayMillis = MESSAGE_RATE_BACKOFF_MS;
                 } else {
                     readRequested = false;
+                    Object generation = CursorReadGuard.capture(cursor);
                     task = createOrRecycleInFlightTaskIntoQueue(cursor.getReadPosition(), limits.messages);
+                    task.readGeneration = generation;
                 }
             }
             if (retryDelayMillis > 0) {
@@ -539,8 +543,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
         } else if (limits != null) {
             try {
                 diagnostics.readRequested();
-                cursor.asyncReadEntriesOrWait(task.readingEntries, limits.bytes, this, task,
-                        topic.getMaxReadPosition());
+                CursorReadGuard.readOrWait(cursor, task.readGeneration, task.readingEntries, limits.bytes,
+                        this, task, topic.getMaxReadPosition());
             } catch (Throwable e) {
                 // An unusual cursor implementation may complete its callback and then throw.
                 // Keep an already published result and its ownership in that case.
@@ -586,21 +590,38 @@ public abstract class PersistentReplicator extends AbstractReplicator
     @Override
     public void readEntriesComplete(List<Entry> entries, Object ctx) {
         synchronized (inFlightTasks) {
-            diagnostics.readCompleted();
-            ((InFlightTask) ctx).entries = entries;
+            InFlightTask task = (InFlightTask) ctx;
+            if (CursorReadGuard.isCurrent(cursor, task.readGeneration)) {
+                diagnostics.readCompleted();
+            }
+            task.entries = entries;
         }
         requestReadProcessing(false);
     }
 
     private void processReadResult(InFlightTask task) {
         try {
+            // A result can wait for the processing owner or a producer reconnect after the callback.
+            // An independent cursor reposition owns the new position, including recovery from an old failure.
+            if (!CursorReadGuard.isCurrent(cursor, task.readGeneration)) {
+                task.entries.forEach(this::discardUnreadEntry);
+                boolean closed = cursor.isClosed();
+                synchronized (inFlightTasks) {
+                    task.entries = Collections.emptyList();
+                    readRequested |= !closed && state == Started && !task.skipReadResultDueToCursorRewind;
+                }
+                if (closed && state == Started) {
+                    terminate();
+                }
+                return;
+            }
             if (task.readException != null) {
                 handleReadFailure(task.readException, task);
                 return;
             }
             latestPublishTime = System.currentTimeMillis();
             if (state == Terminated || state == Terminating || task.skipReadResultDueToCursorRewind) {
-                task.entries.forEach(entry -> discardEntry(entry, null));
+                task.entries.forEach(this::discardUnreadEntry);
                 synchronized (inFlightTasks) {
                     // Even a stale read may have advanced the cursor after recovery was requested.
                     // Keep admission closed until the owner has discarded it and rewound the cursor.
@@ -628,6 +649,14 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 task.submissionComplete = true;
             }
         }
+    }
+
+    // A batch discarded before replication still owes the cache its read after the cursor resumes.
+    private void discardUnreadEntry(Entry entry) {
+        if (entry instanceof EntryImpl impl) {
+            impl.setDecreaseReadCountOnRelease(false);
+        }
+        discardEntry(entry, null);
     }
 
     /** Settle locally owned entries independently so one cleanup failure cannot strand the remaining batch. */
@@ -681,11 +710,14 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 replicator.recordPublishFailure(exception);
                 int inFlightTaskCount;
                 synchronized (replicator.inFlightTasks) {
-                    // Unlike asynchronous schema lookup, this recovery has no outstanding stage to wait for.
-                    // Publish cancellation and rewind together, leaving cursor work to the owner.
-                    replicator.inFlightTasks.forEach(task -> task.skipReadResultDueToCursorRewind = true);
-                    replicator.cancelReadRequested = true;
-                    replicator.rewindRequested = true;
+                    // Another send from this batch may already have requested a rewind or the owner
+                    // may already be reading from the new position. Only the first failure owns recovery.
+                    if (!inFlightTask.skipReadResultDueToCursorRewind
+                            && CursorReadGuard.isCurrent(replicator.cursor, inFlightTask.readGeneration)) {
+                        replicator.inFlightTasks.forEach(task -> task.skipReadResultDueToCursorRewind = true);
+                        replicator.cancelReadRequested = true;
+                        replicator.rewindRequested = true;
+                    }
                     inFlightTaskCount = replicator.inFlightTasks.size();
                 }
                 replicator.log.error()
@@ -802,7 +834,9 @@ public abstract class PersistentReplicator extends AbstractReplicator
     // Called under the task queue lock, before a retry can recycle this batch.
     private void recordReadFailure(InFlightTask task, Throwable cause, ManagedLedgerException exception) {
         task.readException = exception;
-        task.readFailureMessage = diagnostics.readFailed(task.readPos, cause);
+        if (CursorReadGuard.isCurrent(cursor, task.readGeneration)) {
+            task.readFailureMessage = diagnostics.readFailed(task.readPos, cause);
+        }
         task.entries = Collections.emptyList();
     }
 
@@ -1144,6 +1178,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
     @Data
     protected static class InFlightTask {
         Position readPos;
+        Object readGeneration;
         int readingEntries;
         volatile List<Entry> entries;
         volatile int completedEntries;
@@ -1166,6 +1201,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         synchronized void recycle(Position readStart, int readingEntries) {
             this.readPos = readStart;
+            this.readGeneration = null;
             this.readingEntries = readingEntries;
             this.entries = null;
             this.completedEntries = 0;

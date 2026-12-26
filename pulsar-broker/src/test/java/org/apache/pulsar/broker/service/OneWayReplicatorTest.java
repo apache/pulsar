@@ -2617,9 +2617,9 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
             if (cursorName.equals(cursor.getName()) && cursor.getManagedLedger().getName()
                     .equals(TopicName.get(topicName).getPersistenceNamingEncoding())) {
                 doAnswer(invocation -> {
-                    requestedReadSizes.add(invocation.getArgument(0));
+                    requestedReadSizes.add(invocation.getArgument(1));
                     return invocation.callRealMethod();
-                }).when(cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+                }).when(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
             }
         });
         boolean topicCreated = false;

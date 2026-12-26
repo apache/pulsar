@@ -219,7 +219,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private final Map<String, byte[]> ledgerMetadata;
     protected final BookKeeper.DigestType digestType;
-    private final AtomicReference<Position> cacheEvictionPosition = new AtomicReference<>();
+    private final AtomicBoolean cacheEvictionScheduled = new AtomicBoolean();
 
     protected ManagedLedgerConfig config;
     protected volatile Map<String, String> propertiesMap;
@@ -1585,6 +1585,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             @Override
             public void operationComplete(Void result, Stat stat) {
+                // Finish any concurrent activation before reusing the name. A failed delete can still reopen.
+                cursor.setAlwaysInactive();
                 cursor.asyncDeleteCursorLedger();
                 synchronized (ManagedLedgerImpl.this) {
                     // A new cursor with this name must never see the previous cursor's pending delete.
@@ -3169,10 +3171,41 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
-    public void skipNonRecoverableLedger(long ledgerId){
+    public void skipNonRecoverableLedger(long ledgerId) {
         for (ManagedCursor managedCursor : cursors) {
             managedCursor.skipNonRecoverableLedger(ledgerId);
         }
+        recordSkippedLedger(ledgerId);
+    }
+
+    boolean skipNonRecoverableLedger(long ledgerId, OpReadEntry op, Position next) {
+        // Snapshot every destination BEFORE authorizing the source read. An intervening reset
+        // or replacement must not be picked up as a fresh destination partway through the loop.
+        record Target(ManagedCursorImpl cursor, ManagedCursorImpl.ReadGeneration generation) {
+        }
+        List<Target> targets = new ArrayList<>();
+        for (ManagedCursor managedCursor : cursors) {
+            if (managedCursor instanceof ManagedCursorImpl target) {
+                targets.add(new Target(target, target.readGeneration));
+            }
+        }
+        if (!op.updateReadPosition(next)) {
+            return false;
+        }
+        for (Target target : targets) {
+            if (op.isStale()) {
+                return false;
+            }
+            ManagedCursorImpl cursor = target.cursor();
+            if (cursors.get(cursor.getName()) == cursor) {
+                cursor.skipNonRecoverableLedger(ledgerId, target.generation());
+            }
+        }
+        recordSkippedLedger(ledgerId);
+        return true;
+    }
+
+    private void recordSkippedLedger(long ledgerId) {
         if (config.getNonRecoverableDataMetricsCallback() != null) {
             config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(ledgerId);
         }
@@ -3318,6 +3351,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     void asyncReadEntries(OpReadEntry opReadEntry) {
         try {
+            if (opReadEntry.isStale()) {
+                opReadEntry.checkReadCompletion();
+                return;
+            }
             opReadEntry.notifyReadStarted();
             asyncReadEntriesInternal(opReadEntry);
         } catch (Throwable t) {
@@ -3783,7 +3820,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private void internalReadFromLedger(ReadHandle ledger, OpReadEntry opReadEntry) {
 
-        if (opReadEntry.readPosition.compareTo(opReadEntry.maxPosition) > 0) {
+        if (opReadEntry.isStale() || opReadEntry.readPosition.compareTo(opReadEntry.maxPosition) > 0) {
             opReadEntry.checkReadCompletion();
             return;
         }
@@ -4189,44 +4226,50 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     }
                     return;
                 }
-                List<Entry> deliverableEntries = entries0;
-                if ((shouldSkipEntry != null || !mergedHoles.isEmpty()) && !entries0.isEmpty()) {
-                    // The entries of the holes that the scan merged into this range are read with it:
-                    // release them without delivering, by the scan's result. This also releases the
-                    // entries that the skip condition skips now, which the scan did not skip, e.g.
-                    // entries individually deleted while the range read was in flight.
-                    boolean anySkipped = false;
-                    for (Entry entry : entries0) {
-                        if (isSkippedOnArrival(entry.getEntryId())) {
-                            anySkipped = true;
-                            break;
-                        }
-                    }
-                    if (anySkipped) {
-                        deliverableEntries = new ArrayList<>(entries0.size() - 1);
-                        for (Entry entry : entries0) {
-                            if (isSkippedOnArrival(entry.getEntryId())) {
-                                entry.release();
-                            } else {
-                                deliverableEntries.add(entry);
-                            }
-                        }
-                    }
-                }
-                entries.addAll(deliverableEntries);
+                ManagedLedgerException filterFailure = collectEntriesLocked(entries0);
                 pendingRanges--;
-                boolean allRangesReported = submissionFinished && pendingRanges == 0;
-                // If read empty batch from Bookie, we have to complete the call.
-                // Otherwise, it maybe blocks forever, see: PR 24515.
-                // An arrival that the filters emptied is different: the ranges still in flight can
-                // deliver their entries, so keep waiting for them.
-                if (!entries0.isEmpty() && entries.size() < expectedCount && !allRangesReported) {
-                    return;
+                if (filterFailure != null) {
+                    // The read timeout has already been cancelled. Do not retry a throwing skip condition
+                    // to find a deliverable prefix, or leave the cursor's pending read blocking a reset.
+                    completed = true;
+                    action = FinalizeAction.FAIL_FILTER;
+                    failure = filterFailure;
+                } else {
+                    boolean allRangesReported = submissionFinished && pendingRanges == 0;
+                    // An empty batch from a bookie must complete the call (PR 24515). A batch emptied
+                    // by the filters can still wait for entries from the other ranges.
+                    if (!entries0.isEmpty() && entries.size() < expectedCount && !allRangesReported) {
+                        return;
+                    }
+                    action = completeLocked(null);
+                    failure = firstFailure;
                 }
-                action = completeLocked(null);
-                failure = firstFailure;
             }
             runFinalizeAction(action, failure);
+        }
+
+        private @Nullable ManagedLedgerException collectEntriesLocked(List<Entry> incoming) {
+            if (shouldSkipEntry == null && mergedHoles.isEmpty()) {
+                entries.addAll(incoming);
+                return null;
+            }
+            for (int i = 0; i < incoming.size(); i++) {
+                Entry entry = incoming.get(i);
+                boolean skipped;
+                try {
+                    skipped = isSkippedOnArrival(entry.getEntryId());
+                } catch (Throwable error) {
+                    // Earlier entries were either released or collected. Only the unprocessed tail remains.
+                    EntryImpl.releaseDiscarded(incoming.subList(i, incoming.size()));
+                    return ManagedLedgerException.getManagedLedgerException(error);
+                }
+                if (skipped) {
+                    entry.release();
+                } else {
+                    entries.add(entry);
+                }
+            }
+            return null;
         }
 
         @Override
@@ -4321,13 +4364,29 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     // is correct.
                     callback.readEntriesCompleteGuarded(entries, lastReadPosition, readCtx);
                     return;
-                case COMPLETE_PREFIX:
-                    callback.readEntriesCompleteGuarded(filterEntries(), null, readCtx);
+                case FAIL_FILTER:
+                    EntryImpl.releaseDiscarded(entries);
+                    callback.readEntriesFailed(failure, readCtx);
                     return;
+                case COMPLETE_PREFIX:
                 case FAIL_WITH_PREFIX:
-                    // If there are entries been read success, try to let the read operation success as
-                    // possible: the guarded call advances the read position past the contiguous prefix.
-                    callback.readEntriesFailedGuarded(filterEntries(), failure, readCtx);
+                    int prefixLength;
+                    try {
+                        prefixLength = contiguousPrefixLength();
+                    } catch (Throwable error) {
+                        EntryImpl.releaseDiscarded(entries);
+                        callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(error), readCtx);
+                        return;
+                    }
+                    for (int i = prefixLength; i < entries.size(); i++) {
+                        entries.get(i).release();
+                    }
+                    List<Entry> prefix = entries.subList(0, prefixLength);
+                    if (action == FinalizeAction.COMPLETE_PREFIX) {
+                        callback.readEntriesCompleteGuarded(prefix, null, readCtx);
+                    } else {
+                        callback.readEntriesFailedGuarded(prefix, failure, readCtx);
+                    }
                     return;
                 default:
                     throw new IllegalStateException("Unexpected action: " + action);
@@ -4338,6 +4397,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             NONE,
             COMPLETE_ALL,
             COMPLETE_PREFIX,
+            FAIL_FILTER,
             FAIL_WITH_PREFIX
         }
 
@@ -4370,19 +4430,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
 
         /**
-         * Filter the entries that have been read success. The entries must be sorted by position first.
-         * <p>
-         * If we want to read [1, 2, 3, 4, 5], but only read [1, 2, 4, 5] successfully, [3] is read failed,
-         * only return [1,2] to the caller, to make sure the read operation success as possible
-         * and keep the ordering guarantee.
-         *
-         * @return filtered entries
+         * Count the contiguous prefix before releasing any entries. The skip condition can fail while
+         * checking a gap, in which case the caller still owns the entire sorted batch.
          */
-        private List<Entry> filterEntries() {
+        private int contiguousPrefixLength() {
             if (entries.isEmpty()) {
-                return Collections.emptyList();
+                return 0;
             }
-            List<Entry> entries0 = new ArrayList<>();
             int rangeIdx = 0;
             long expectedEntryId = ranges.get(rangeIdx).leftLong();
             long rangeEnd = ranges.get(rangeIdx).rightLong();
@@ -4397,7 +4451,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (entry.getEntryId() != expectedEntryId) {
                     break;
                 }
-                entries0.add(entry);
                 entryIdx++;
                 if (expectedEntryId == rangeEnd) {
                     rangeIdx++;
@@ -4410,11 +4463,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     expectedEntryId++;
                 }
             }
-            // Release the entries that are not in the result.
-            for (int i = entryIdx; i < entries.size(); i++) {
-                entries.get(i).release();
-            }
-            return entries0;
+            return entryIdx;
         }
     }
 
@@ -4458,7 +4507,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long nextLastEntry = min(nextEntry + (lastEntry - firstEntry), lastVisibleEntry);
         long maxSizeBytes = opReadEntry.maxSizeBytes;
         Position readAheadPosition = PositionFactory.create(ledger.getId(), nextEntry);
+        var generation = opReadEntry.generation;
         return () -> {
+            // The pooled operation may have been recycled by the inline completion.
+            if (!cursor.isCurrentRead(generation)) {
+                return;
+            }
             // The entries read ahead are expected to be read by the cursors at their position or before it, which
             // includes the cursors between this cursor and them
             IntSupplier expectedReadCount = cacheEvictionByExpectedReadCount
@@ -4737,38 +4791,25 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // slowest reader position is earliest mark delete position when cacheEvictionByMarkDeletedPosition=true
     // it is the earliest read position when cacheEvictionByMarkDeletedPosition=false
     private void invalidateEntriesUpToSlowestReaderPosition() {
-        if (entryCache.getSize() <= 0 || cacheEvictionByExpectedReadCount) {
+        if (entryCache.getSize() <= 0 || cacheEvictionByExpectedReadCount
+                || !cacheEvictionScheduled.compareAndSet(false, true)) {
             return;
         }
-        Position slowestReaderPosition = activeCursors.getSlowestCursorPosition();
-        Position evictionPos = slowestReaderPosition != null ? slowestReaderPosition : PositionFactory.LATEST;
-        Position currentEvictionPosition = cacheEvictionPosition.getAndUpdate(currentValue -> {
-            if (currentValue == null || currentValue == PositionFactory.LATEST
-                    || currentValue.compareTo(evictionPos) < 0) {
-                return evictionPos;
-            } else {
-                return currentValue;
-            }
-        });
-        // when currentEvictionPosition is null, it means there is no eviction task in progress
-        if (currentEvictionPosition == null) {
-            // start a new eviction task that will invalidate entries up to slowest reader position when the task
-            // gets executed. The cacheEvictionPosition could get updates by other threads before the task gets
-            // executed. This minimizes the number of eviction tasks that get executed.
-            try {
-                executor.execute(() -> {
-                    Position latestEvictionPosition = cacheEvictionPosition.getAndSet(null);
-                    if (latestEvictionPosition == PositionFactory.LATEST) {
-                        entryCache.clear();
-                    } else if (latestEvictionPosition != null) {
-                        entryCache.invalidateEntries(latestEvictionPosition);
-                    }
-                });
-            } catch (RejectedExecutionException rejected) {
-                // No task owns this slot. Keep publishing cursor positions during worker shutdown.
-                cacheEvictionPosition.set(null);
-                log.debug().exception(rejected).log("Could not schedule cache eviction");
-            }
+        try {
+            executor.execute(() -> {
+                // A rewind can supersede a forward move while this task is queued. Clear the flag before
+                // sampling so an update after the snapshot can schedule the next eviction.
+                cacheEvictionScheduled.set(false);
+                Position slowest = activeCursors.getSlowestCursorPosition();
+                if (slowest == null || slowest == PositionFactory.LATEST) {
+                    entryCache.clear();
+                } else {
+                    entryCache.invalidateEntries(slowest);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            cacheEvictionScheduled.set(false);
+            log.debug().exception(rejected).log("Could not schedule cache eviction");
         }
     }
 
@@ -4828,13 +4869,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void updateActiveCursorPosition(ManagedCursorImpl cursor, Position newPosition) {
-        if (cacheEvictionByExpectedReadCount) {
+        Pair<Position, Position> slowestPositions;
+        if (!config.isCacheEvictionByMarkDeletedPosition()) {
+            slowestPositions = activeCursors.refreshReadPosition(cursor);
+        } else if (cacheEvictionByExpectedReadCount) {
             activeCursors.updateCursor(cursor, newPosition);
+            return;
         } else {
-            Pair<Position, Position> slowestPositions = activeCursors.cursorUpdated(cursor, newPosition);
-            if (slowestPositions != null && !slowestPositions.getLeft().equals(slowestPositions.getRight())) {
-                invalidateEntriesUpToSlowestReaderPosition();
-            }
+            slowestPositions = activeCursors.cursorUpdated(cursor, newPosition);
+        }
+        if (slowestPositions != null && !slowestPositions.getLeft().equals(slowestPositions.getRight())) {
+            invalidateEntriesUpToSlowestReaderPosition();
         }
     }
 
@@ -4861,8 +4906,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (waitingCursor == null) {
                 break;
             }
-            waitingCursor.notifyWaitingCursorDequeued();
-            executor.execute(waitingCursor::notifyEntriesAvailable);
+            var registration = waitingCursor.notifyWaitingCursorDequeued();
+            if (registration != null && registration != ManagedCursorImpl.WAITING_READ_FOR_CLOSED_CURSOR) {
+                try {
+                    executor.execute(() -> waitingCursor.notifyEntriesAvailable(registration));
+                } catch (RejectedExecutionException rejected) {
+                    waitingCursor.failWaitingRead(registration,
+                            ManagedLedgerException.getManagedLedgerException(rejected));
+                }
+            }
         }
     }
 
@@ -6884,19 +6936,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     public void activateCursor(ManagedCursor cursor) {
         synchronized (activeCursors) {
-            if (!isCursorActive(cursor)) {
+            if (activeCursors.get(cursor.getName()) == null) {
                 activeCursors.add(cursor, getCursorPositionForCacheEviction(cursor));
             }
         }
     }
 
     public void deactivateCursor(ManagedCursor cursor) {
-        deactivateCursorByName(cursor.getName());
-    }
-
-    private void deactivateCursorByName(String cursorName) {
         synchronized (activeCursors) {
-            if (activeCursors.removeCursor(cursorName)) {
+            if (isCursorActive(cursor) && activeCursors.removeCursor(cursor.getName())) {
                 invalidateEntriesUpToSlowestReaderPosition();
             }
         }
@@ -6922,7 +6970,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     public boolean isCursorActive(ManagedCursor cursor) {
-        return activeCursors.get(cursor.getName()) != null;
+        return activeCursors.get(cursor.getName()) == cursor;
     }
 
     @VisibleForTesting

@@ -30,13 +30,13 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ScanCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
-import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 
 @CustomLog
 class OpScan implements ReadEntriesCallback {
     private final ManagedCursorImpl cursor;
     private final ManagedLedgerImpl ledger;
+    private final ManagedCursorImpl.ReadGeneration generation;
     private final ScanCallback callback;
     private final Predicate<Entry> condition;
     private final Object ctx;
@@ -49,9 +49,10 @@ class OpScan implements ReadEntriesCallback {
     Position searchPosition;
     Position lastSeenPosition = null;
 
-    public OpScan(ManagedCursorImpl cursor, int batchSize,
+    public OpScan(ManagedCursorImpl cursor, ManagedCursorImpl.ReadGeneration generation, int batchSize,
                   Position startPosition, Predicate<Entry> condition,
                   ScanCallback callback, Object ctx, long maxEntries, long timeOutMs) {
+        this.generation = generation;
         this.batchSize = batchSize;
         if (batchSize <= 0) {
             throw new IllegalArgumentException("batchSize " + batchSize);
@@ -69,50 +70,39 @@ class OpScan implements ReadEntriesCallback {
     @Override
     public void readEntriesComplete(List<Entry> entries, Object ctx) {
         try {
-            if (entries.isEmpty()) {
-                // A scan can skip lost entries below mark-delete, where the cursor position cannot advance.
-                Position nextPosition = currentRead.getNextReadPosition();
-                if (nextPosition.compareTo(searchPosition) > 0 && cursor.hasMoreEntries(nextPosition)) {
-                    searchPosition = nextPosition;
-                    find();
-                } else {
-                    callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
-                }
+            if (!cursor.isCurrentRead(generation)) {
+                callback.scanComplete(lastSeenPosition, ScanOutcome.ABORTED, this.ctx);
                 return;
             }
-            Position lastPositionForBatch = entries.get(entries.size() - 1).getPosition();
-            lastSeenPosition = lastPositionForBatch;
             for (Entry entry : entries) {
-                if (remainingEntries.getAndDecrement() <= 0) {
-                    log.info().attr("cursor", OpScan.this.cursor).log("Scan abort after reading too many entries");
-                    callback.scanComplete(lastSeenPosition, ScanOutcome.ABORTED, OpScan.this.ctx);
+                if (!cursor.isCurrentRead(generation) || remainingEntries.getAndDecrement() <= 0) {
+                    callback.scanComplete(lastSeenPosition, ScanOutcome.ABORTED, this.ctx);
                     return;
                 }
-                if (!condition.test(entry)) {
-                    log.info().attr("cursor", OpScan.this.cursor).log("Scan abort due to user code");
-                    callback.scanComplete(lastSeenPosition, ScanOutcome.USER_INTERRUPTED, OpScan.this.ctx);
+                lastSeenPosition = entry.getPosition();
+                boolean proceed = condition.test(entry);
+                if (!cursor.isCurrentRead(generation) || !proceed) {
+                    callback.scanComplete(lastSeenPosition,
+                            cursor.isCurrentRead(generation) ? ScanOutcome.USER_INTERRUPTED : ScanOutcome.ABORTED,
+                            this.ctx);
                     return;
                 }
             }
-            searchPosition = ledger.getPositionAfterN(lastPositionForBatch, 1,
-                    PositionBound.startExcluded);
-            log.debug().attr("cursor", OpScan.this.cursor)
-                    .attr("lastPosition", lastPositionForBatch)
-                    .attr("nextPosition", searchPosition)
-                    .log("readEntryComplete");
-
-            if (searchPosition.compareTo(lastPositionForBatch) == 0) {
-                // we have reached the end of the ledger, as we are not doing progress
-                callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
+            // The operation owns its continuation even for an entirely filtered ledger.
+            Position next = currentRead.getNextReadPosition();
+            if (next.compareTo(searchPosition) <= 0) {
+                callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, this.ctx);
                 return;
             }
+            searchPosition = next;
         } catch (Throwable t) {
             log.error().exception(t).log("Unhandled error");
             callback.scanFailed(ManagedLedgerException.getManagedLedgerException(t),
                     Optional.ofNullable(lastSeenPosition), OpScan.this.ctx);
             return;
         } finally {
-            entries.forEach(Entry::release);
+            // Scanning does not advance the reader. Its next read still needs these cached entries.
+            EntryImpl.releaseDiscarded(entries);
         }
         find();
     }
@@ -123,8 +113,7 @@ class OpScan implements ReadEntriesCallback {
     }
 
     public void find() {
-        if (remainingEntries.get() <= 0) {
-            log.info().attr("cursor", OpScan.this.cursor).log("Scan abort after reading too many entries");
+        if (!cursor.isCurrentRead(generation) || remainingEntries.get() <= 0) {
             callback.scanComplete(lastSeenPosition, ScanOutcome.ABORTED, OpScan.this.ctx);
             return;
         }
@@ -133,13 +122,20 @@ class OpScan implements ReadEntriesCallback {
             callback.scanComplete(lastSeenPosition, ScanOutcome.ABORTED, OpScan.this.ctx);
             return;
         }
-        if (cursor.hasMoreEntries(searchPosition)) {
+        try {
+            if (!cursor.hasMoreEntries(searchPosition)) {
+                callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
+                return;
+            }
             currentRead = OpReadEntry.create(cursor, searchPosition, batchSize, NO_MAX_SIZE_LIMIT,
                     this, OpScan.this.ctx, null, null, false);
-            cursor.readOperationStarted();
-            ledger.asyncReadEntries(currentRead);
-        } else {
-            callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
+            currentRead.generation = generation;
+        } catch (Throwable error) {
+            // Preparing a later batch runs inside the previous read's completion callback.
+            readEntriesFailed(ManagedLedgerException.getManagedLedgerException(error), ctx);
+            return;
         }
+        cursor.readOperationStarted();
+        ledger.asyncReadEntries(currentRead);
     }
 }

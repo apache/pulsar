@@ -74,6 +74,7 @@ import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
@@ -1519,6 +1520,50 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
             assertThat(cursor.getReadPosition()).isEqualTo(second);
             verifyNoMoreInteractions(ack, reset);
         } finally {
+            releaseRead.complete(null);
+            bkc.setReadHandleInterceptor(null);
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedResetAlignmentRevokesPendingReadUntilCheckpointReapplied() throws Exception {
+        ManagedLedgerImpl original = (ManagedLedgerImpl) factory.open("reset-alignment",
+                defaultConfig().setThrottleMarkDelete(0));
+        Position first = original.addEntry("first".getBytes());
+        original.addEntry("second".getBytes());
+        // Spy after publishing so the spy sees the same last confirmed entry as the cache.
+        ManagedLedgerImpl ledger = spy(original);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor", InitialPosition.Earliest);
+        cursor.setInactive();
+        ledger.entryCache.clear();
+        cursor.markDelete(first);
+        Position previous = ledger.getPreviousPosition(first);
+        CompletableFuture<Void> releaseReset = bkc.addEntryResponseGate();
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        try {
+            var reset = resetCursor(cursor, first);
+            Awaitility.await().until(() -> previous.equals(cursor.inProgressMarkDeletePersistPosition));
+            var read = holdRead(cursor, releaseRead);
+            doThrow(new IllegalStateException("alignment failed")).doCallRealMethod()
+                    .when(ledger).comparePositions(first, previous);
+            releaseReset.complete(null);
+            assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(ManagedLedgerException.class);
+            releaseRead.complete(null);
+            read.get(5, TimeUnit.SECONDS);
+            assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(previous);
+            assertThatThrownBy(() -> cursor.readEntries(1)).isInstanceOf(ManagedLedgerException.class);
+            resetCursor(cursor, first).get(5, TimeUnit.SECONDS);
+            assertThat(cursor.getReadPosition()).isEqualTo(first);
+            assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(2);
+            List<Entry> next = cursor.readEntries(1);
+            try {
+                assertThat(next).extracting(Entry::getPosition).containsExactly(first);
+            } finally {
+                next.forEach(Entry::release);
+            }
+        } finally {
+            releaseReset.complete(null);
             releaseRead.complete(null);
             bkc.setReadHandleInterceptor(null);
             ledger.close();

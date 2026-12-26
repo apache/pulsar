@@ -112,20 +112,26 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
             Map<String, Long> propertiesToUse = properties != null ? properties : getProperties();
             mdEntry = new MarkDeleteEntry(newPosition, propertiesToUse, callback, ctx,
                     alignAcknowledgeStatusAfterPersisted);
-            lastMarkDeleteEntry = mdEntry;
-            mdEntry.alignAcknowledgeStatus();
+            if (!coveredByReset(mdEntry)) {
+                lastMarkDeleteEntry = mdEntry;
+                mdEntry.alignAcknowledgeStatus();
+            } else {
+                mdEntry = null;
+            }
         } finally {
             lock.writeLock().unlock();
         }
         // it is important to advance cursor so the retention can kick in as expected.
-        ledger.onCursorMarkDeletePositionUpdated(NonDurableCursorImpl.this, mdEntry.newPosition);
+        if (mdEntry != null) {
+            notifyMarkDeletePositionUpdated(mdEntry.newPosition);
+        }
 
         callback.markDeleteComplete(ctx);
     }
 
     @Override
     public void asyncClose(CloseCallback callback, Object ctx) {
-        STATE_UPDATER.set(this, State.Closed);
+        beginClose(State.Closed);
         closeWaitingCursor();
         setInactive();
         callback.closeComplete(ctx);
@@ -142,15 +148,7 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     @Override
     public void rewind() {
-        // For reading the compacted data,
-        // we couldn't reset the read position to the next valid position of the original topic.
-        // Otherwise, the remaining data in the compacted ledger will be skipped.
-        if (!readCompacted) {
-            super.rewind();
-        } else {
-            readPosition = markDeletePosition.getNext();
-            ledger.onCursorReadPositionUpdated(this, readPosition);
-        }
+        rewind(readCompacted);
     }
 
     @Override

@@ -57,14 +57,21 @@ public class ReadOnlyCursorImpl extends ManagedCursorImpl implements ReadOnlyCur
                 .attr("numEntriesToSkip", numEntriesToSkip)
                 .attr("cursorName", getName())
                 .log("Skipping entries on read-only cursor");
-        Position updatedReadPosition = READ_POSITION_UPDATER.updateAndGet(this, lastRead ->
-                ledger.getPositionAfterN(lastRead, numEntriesToSkip, PositionBound.startIncluded).getNext());
-        ledger.onCursorReadPositionUpdated(this, updatedReadPosition);
+        WaitingRead displaced;
+        Position next;
+        lock.writeLock().lock();
+        try {
+            next = ledger.getPositionAfterN(readPosition, numEntriesToSkip, PositionBound.startIncluded).getNext();
+            displaced = reposition(next);
+        } finally {
+            lock.writeLock().unlock();
+        }
+        finishReposition(next, displaced);
     }
 
     @Override
     public void asyncClose(final AsyncCallbacks.CloseCallback callback, final Object ctx) {
-        state = State.Closed;
+        beginClose(State.Closed);
         closeWaitingCursor();
         setInactive();
         callback.closeComplete(ctx);

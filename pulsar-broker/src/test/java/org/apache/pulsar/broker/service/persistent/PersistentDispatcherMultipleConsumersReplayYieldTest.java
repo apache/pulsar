@@ -25,7 +25,9 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -33,19 +35,26 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import io.netty.channel.EventLoopGroup;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
+import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
@@ -69,6 +78,7 @@ import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class PersistentDispatcherMultipleConsumersReplayYieldTest extends SharedPulsarBaseTest {
@@ -115,6 +125,214 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
     @AfterMethod(alwaysRun = true)
     public void restoreConfig() {
         serviceConfig.setKeySharedLookAheadMsgInReplayThresholdPerConsumer(originalPerConsumerLookAhead);
+    }
+
+    @DataProvider
+    public Object[][] staleReadOutcomes() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "staleReadOutcomes")
+    public void testStaleNormalReadDoesNotChangeNewBatchSizeOrPendingSlot(boolean failed) {
+        doReturn(new Object()).when(cursor).getReadGeneration();
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(
+                new PersistentDispatcherMultipleConsumers(topic, cursor, subscription));
+        dispatcher.readBatchSize = 7;
+        runPassAt(dispatcher, 0);
+        ArgumentCaptor<Object> ctx = ArgumentCaptor.forClass(Object.class);
+        verify(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), ctx.capture(), any(), any());
+        assertThat(dispatcher.havePendingRead).isTrue();
+
+        doReturn(new Object()).when(cursor).getReadGeneration();
+        if (failed) {
+            dispatcher.readEntriesFailed(new ManagedLedgerException("stale"), ctx.getValue());
+        } else {
+            Entry entry = mock(Entry.class);
+            dispatcher.readEntriesComplete(List.of(entry), ctx.getValue());
+            verify(entry).release();
+        }
+        assertThat(dispatcher.readBatchSize).isEqualTo(7);
+        assertThat(dispatcher.havePendingRead).isFalse();
+        dispatcher.internalReadMoreEntries();
+        assertThat(dispatcher.havePendingRead).isTrue();
+        dispatcher.readEntriesFailed(new ManagedLedgerException("late failure"), ctx.getValue());
+        assertThat(dispatcher.havePendingRead).isTrue();
+        assertThat(dispatcher.readBatchSize).isEqualTo(7);
+    }
+
+    @Test
+    public void testResetDuringInlineReplayPreservesPositionsAcknowledgedBeforeReset() {
+        AtomicReference<Object> generation = new AtomicReference<>(new Object());
+        doAnswer(invocation -> generation.get()).when(cursor).getReadGeneration();
+        Position position = PositionFactory.create(1, 1);
+        doAnswer(invocation -> {
+            // All positions were ACKed when the cursor filtered them. A reset revoked those ACKs
+            // before the empty completion and the deleted positions reached the dispatcher.
+            generation.set(new Object());
+            ReadEntriesCallback callback = invocation.getArgument(2);
+            callback.readEntriesComplete(List.of(), invocation.getArgument(3));
+            return Set.of(position);
+        }).doReturn(Collections.emptySet()).when(cursor).asyncReplayEntriesIfCurrent(
+                any(), anySet(), any(), any(), anyBoolean());
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(
+                new PersistentDispatcherMultipleConsumers(topic, cursor, subscription), 0);
+        dispatcher.addMessageToReplay(1, 1);
+        dispatcher.internalReadMoreEntries();
+        assertThat(dispatcher.havePendingReplayRead).isFalse();
+        assertThat(dispatcher.redeliveryMessages.contains(1, 1)).isTrue();
+
+        dispatcher.internalReadMoreEntries();
+        assertThat(dispatcher.havePendingReplayRead).isTrue();
+        verify(cursor).asyncReplayEntriesIfCurrent(eq(generation.get()), eq(Set.of(position)), any(), any(),
+                anyBoolean());
+    }
+
+    @Test(dataProvider = "staleReadOutcomes")
+    public void testKeySharedReplayGenerationCheckedAtCompletionAndQueuedDispatch(boolean queued) throws Exception {
+        boolean originalDispatchMode = serviceConfig.isDispatcherDispatchMessagesInSubscriptionThread();
+        serviceConfig.setDispatcherDispatchMessagesInSubscriptionThread(true);
+        try {
+            doReturn(new Object()).when(cursor).getReadGeneration();
+            doReturn(Collections.emptySet()).when(cursor).asyncReplayEntriesIfCurrent(
+                    any(), anySet(), any(), any(), anyBoolean());
+            KeySharedMeta meta = new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT);
+            PersistentStickyKeyDispatcherMultipleConsumers dispatcher =
+                    (PersistentStickyKeyDispatcherMultipleConsumers) newDispatcher(
+                            new PersistentStickyKeyDispatcherMultipleConsumers(topic, cursor, subscription,
+                                    serviceConfig, meta));
+            dispatcher.addMessageToReplay(1, 1);
+            runPassAt(dispatcher, 0);
+            ArgumentCaptor<Object> ctx = ArgumentCaptor.forClass(Object.class);
+            verify(cursor).asyncReplayEntriesIfCurrent(any(), anySet(), any(), ctx.capture(), anyBoolean());
+            assertThat(dispatcher.getReplayReadsInFlight()).isOne();
+
+            Entry entry = mock(Entry.class);
+            doReturn(10).when(entry).getLength();
+            // Keep the dispatch worker outside the monitor while invalidating the queued replay.
+            synchronized (dispatcher) {
+                if (!queued) {
+                    doReturn(new Object()).when(cursor).getReadGeneration();
+                }
+                dispatcher.readEntriesComplete(List.of(entry), ctx.getValue());
+                assertThat(dispatcher.getReplayDispatchesQueued()).isEqualTo(queued ? 1 : 0);
+                if (queued) {
+                    doReturn(new Object()).when(cursor).getReadGeneration();
+                }
+            }
+            dispatcher.dispatchMessagesThread.submit(() -> null).get(5, TimeUnit.SECONDS);
+            verify(entry).release();
+            assertThat(dispatcher.havePendingReplayRead).isFalse();
+            assertThat(dispatcher.isSendInProgress()).isFalse();
+            assertThat(dispatcher.getReplayReadsInFlight()).isZero();
+            assertThat(dispatcher.getReplayDispatchesQueued()).isZero();
+            assertThat(dispatcher.redeliveryMessages.size()).isOne();
+        } finally {
+            serviceConfig.setDispatcherDispatchMessagesInSubscriptionThread(originalDispatchMode);
+        }
+    }
+
+    /** Exercise both slots concurrently, varying the order of their completions and the reset. */
+    @Test(dataProvider = "staleReadOutcomes")
+    public void testRandomizedOverlappingReadGenerations(boolean keyShared) throws Exception {
+        long seed = Long.getLong("pulsar.cursor.test.seed", 0x5ACFA110L);
+        int sequences = Integer.getInteger("pulsar.cursor.test.brokerSequences", 100);
+        assertThat(sequences).isPositive();
+        SplittableRandom random = new SplittableRandom(seed);
+        AtomicReference<Object> generation = new AtomicReference<>(new Object());
+        AtomicReference<Object> normal = new AtomicReference<>();
+        AtomicReference<Object> normalGeneration = new AtomicReference<>();
+        AtomicReference<Object> replay = new AtomicReference<>();
+        doAnswer(invocation -> generation.get()).when(cursor).getReadGeneration();
+        doAnswer(invocation -> {
+            normal.set(invocation.getArgument(4));
+            normalGeneration.set(invocation.getArgument(0));
+            return null;
+        }).when(cursor).asyncReadEntriesIfCurrent(any(), anyInt(), anyLong(), any(), any(), any(), any());
+        doAnswer(invocation -> {
+            replay.set(invocation.getArgument(3));
+            return Collections.emptySet();
+        }).when(cursor).asyncReplayEntriesIfCurrent(any(), anySet(), any(), any(), anyBoolean());
+
+        boolean originalMode = serviceConfig.isDispatcherDispatchMessagesInSubscriptionThread();
+        serviceConfig.setDispatcherDispatchMessagesInSubscriptionThread(true);
+        try {
+            PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(keyShared
+                    ? new PersistentStickyKeyDispatcherMultipleConsumers(topic, cursor, subscription, serviceConfig,
+                            new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT))
+                    : new PersistentDispatcherMultipleConsumers(topic, cursor, subscription), 0);
+            // Run the actual coalesced continuation after the dispatch thread has released its monitor.
+            var resumptions = new ConcurrentLinkedQueue<Runnable>();
+            EventLoopGroup executor = mock(EventLoopGroup.class);
+            doAnswer(invocation -> {
+                resumptions.add(invocation.getArgument(0));
+                return null;
+            }).when(executor).execute(any(Runnable.class));
+            BrokerService brokerService = spy(getPulsar().getBrokerService());
+            doReturn(executor).when(brokerService).executor();
+            doReturn(brokerService).when(topic).getBrokerService();
+            doCallRealMethod().when(dispatcher).readMoreEntriesAsync();
+            dispatcher.readMoreEntries();
+            for (int round = 0; round < sequences; round++) {
+                boolean replayFirst = random.nextBoolean();
+                boolean queued = random.nextBoolean();
+                boolean failSecond = random.nextBoolean();
+                try {
+                    dispatcher.addMessageToReplay(1, 1);
+                    dispatcher.internalReadMoreEntries();
+                    assertThat(dispatcher.havePendingRead && dispatcher.havePendingReplayRead).isTrue();
+                    Object first = (replayFirst ? replay : normal).getAndSet(null);
+                    Object second = (replayFirst ? normal : replay).getAndSet(null);
+                    assertThat(first).isNotNull();
+                    assertThat(second).isNotNull();
+                    Entry firstEntry = mock(Entry.class);
+                    Entry secondEntry = mock(Entry.class);
+                    synchronized (dispatcher) {
+                        if (!queued) {
+                            generation.set(new Object());
+                        }
+                        dispatcher.readEntriesComplete(List.of(firstEntry), first);
+                        assertThat(dispatcher.havePendingRead).isEqualTo(replayFirst);
+                        assertThat(dispatcher.havePendingReplayRead).isEqualTo(!replayFirst);
+                        if (queued) {
+                            // The first dispatch cannot acquire the monitor until both reads have ended.
+                            generation.set(new Object());
+                        }
+                        int batchSize = dispatcher.readBatchSize;
+                        if (failSecond) {
+                            dispatcher.readEntriesFailed(new ManagedLedgerException("late"), second);
+                        } else {
+                            dispatcher.readEntriesComplete(List.of(secondEntry), second);
+                        }
+                        assertThat(dispatcher.readBatchSize).isEqualTo(batchSize);
+                    }
+                    dispatcher.dispatchMessagesThread.submit(() -> null).get(5, TimeUnit.SECONDS);
+                    verify(firstEntry).release();
+                    if (!failSecond) {
+                        verify(secondEntry).release();
+                    }
+                    assertThat(dispatcher.havePendingRead || dispatcher.havePendingReplayRead).isFalse();
+                    assertThat(dispatcher.isSendInProgress()).isFalse();
+                    assertThat(resumptions).as("coalesced read request").hasSize(1);
+                    assertThat(dispatcher.redeliveryMessages.contains(1, 1)).isTrue();
+                    if (dispatcher instanceof PersistentStickyKeyDispatcherMultipleConsumers sticky) {
+                        assertThat(sticky.getReplayReadsInFlight()).isZero();
+                        assertThat(sticky.getReplayDispatchesQueued()).isZero();
+                    }
+                    // The replay has now been ACKed. Only the scheduled continuation can arm the next normal read.
+                    dispatcher.removeFromReplayQueue(1, 1);
+                    resumptions.remove().run();
+                    assertThat(dispatcher.havePendingRead).isTrue();
+                    assertThat(normalGeneration.get()).isSameAs(generation.get());
+                    assertThat(resumptions).isEmpty();
+                } catch (AssertionError | Exception failure) {
+                    throw new AssertionError("seed=" + seed + " round=" + round + " keyShared=" + keyShared
+                            + " replayFirst=" + replayFirst + " queued=" + queued + " failSecond=" + failSecond,
+                            failure);
+                }
+            }
+        } finally {
+            serviceConfig.setDispatcherDispatchMessagesInSubscriptionThread(originalMode);
+        }
     }
 
     @Test
