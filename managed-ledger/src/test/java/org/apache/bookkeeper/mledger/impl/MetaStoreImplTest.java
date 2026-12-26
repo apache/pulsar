@@ -34,6 +34,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -186,6 +187,44 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
             }
         });
         promise.get();
+    }
+
+    @Test(timeOut = 20000)
+    void createMLNodeKeepsProperties() throws Exception {
+        String ledgerName = "my_test";
+        MetaStore store = new MetaStoreImpl(metadataStore, executor);
+        CompletableFuture<ManagedLedgerInfo> created = new CompletableFuture<>();
+        store.getManagedLedgerInfo(ledgerName, true, Map.of("owner", "team-a"), new MetaStoreCallback<>() {
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                created.completeExceptionally(e);
+            }
+
+            @Override
+            public void operationComplete(ManagedLedgerInfo result, Stat version) {
+                created.complete(result);
+            }
+        });
+        assertThat(created.get().getPropertiesList())
+                .extracting(kv -> Map.entry(kv.getKey(), kv.getValue()))
+                .containsExactly(Map.entry("owner", "team-a"));
+
+        CompletableFuture<ManagedLedgerInfo> reloaded = new CompletableFuture<>();
+        new MetaStoreImpl(metadataStore, executor).getManagedLedgerInfo(ledgerName, false,
+                new MetaStoreCallback<>() {
+                    @Override
+                    public void operationFailed(MetaStoreException e) {
+                        reloaded.completeExceptionally(e);
+                    }
+
+                    @Override
+                    public void operationComplete(ManagedLedgerInfo result, Stat version) {
+                        reloaded.complete(result);
+                    }
+                });
+        assertThat(reloaded.get().getPropertiesList())
+                .extracting(kv -> Map.entry(kv.getKey(), kv.getValue()))
+                .containsExactly(Map.entry("owner", "team-a"));
     }
 
     /**
