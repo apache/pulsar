@@ -18,7 +18,10 @@
  */
 package org.apache.pulsar.broker.loadbalance.extensions;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
@@ -26,6 +29,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateChannel;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateChannelImpl;
+import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -83,6 +87,28 @@ public class LoadManagerFailFastTest {
         }
         Awaitility.await().untilAsserted(() -> Assert.assertTrue(pulsar.getLocalMetadataStore()
                 .getChildren(LoadManager.LOADBALANCE_BROKERS_ROOT).get().isEmpty()));
+    }
+
+    @Test(timeOut = 60000)
+    public void testFailedStartClosesItsLeaderElection() throws Exception {
+        // A running broker that replaces its load manager
+        config.setLoadManagerClassName(ModularLoadManagerImpl.class.getName());
+        @Cleanup final var pulsar = new PulsarService(config);
+        pulsar.start();
+        pulsar.getLoadManager().get().stop();
+        final var store = pulsar.getLocalMetadataStore();
+        final var leaderPath = "/loadbalance/extension/leader";
+        // The first election fails, as it can't read this leader
+        store.put(leaderPath, "invalid".getBytes(StandardCharsets.UTF_8), Optional.of(-1L)).get();
+        final var loadManager = new ExtensibleLoadManagerImpl();
+        loadManager.initialize(pulsar);
+        Assert.assertThrows(CompletionException.class, loadManager::start);
+        loadManager.close();
+
+        // Once the election could succeed, the load manager that failed to start must not become the leader
+        store.delete(leaderPath, Optional.empty()).get();
+        Awaitility.await().during(8, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS)
+                .until(() -> !store.exists(leaderPath).get());
     }
 
     private static class BrokerRegistryLoadManager extends ExtensibleLoadManagerImpl {

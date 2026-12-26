@@ -65,6 +65,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -107,6 +109,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
 import org.apache.pulsar.metadata.api.coordination.LeaderElection;
+import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
@@ -645,6 +648,90 @@ public class ScalableTopicControllerTest {
 
         // By close(), and once the election it reopened failed: that one would be retried otherwise
         verify(election, times(2)).asyncClose();
+    }
+
+    @Test
+    public void testElectionReopenedWhileTheControllerClosesIsClosedWhenItFails() throws Exception {
+        LeaderElection<?> election = mock(LeaderElection.class);
+        CoordinationService mockedCoordinationService = mock(CoordinationService.class);
+        doReturn(election).when(mockedCoordinationService).getLeaderElection(any(), anyString(), any());
+        ScalableTopicController closing = new ScalableTopicController(topicName, resources, brokerService,
+                mockedCoordinationService);
+        // The first call is the one of close(), which stays in it until the election it reopens has failed
+        CompletableFuture<Void> closeClosedTheElection = new CompletableFuture<>();
+        CompletableFuture<Void> electionFailed = new CompletableFuture<>();
+        doAnswer(__ -> {
+            closeClosedTheElection.complete(null);
+            electionFailed.get(10, TimeUnit.SECONDS);
+            return CompletableFuture.completedFuture(null);
+        }).doReturn(CompletableFuture.completedFuture(null)).when(election).asyncClose();
+        AtomicReference<CompletableFuture<Void>> closeDone = new AtomicReference<>();
+        // close() runs right before the controller elects, which reopens the election it just closed
+        doAnswer(__ -> {
+            closeDone.set(CompletableFuture.supplyAsync(closing::close).thenCompose(future -> future));
+            closeClosedTheElection.get(10, TimeUnit.SECONDS);
+            return CompletableFuture.failedFuture(new MetadataStoreException("request timed out"));
+        }).when(election).elect(any());
+
+        try {
+            assertThatThrownBy(() -> closing.initialize().get(10, TimeUnit.SECONDS))
+                    .hasRootCauseMessage("request timed out");
+
+            // By close(), and once the election it reopened failed: that one would be retried otherwise
+            verify(election, times(2)).asyncClose();
+        } finally {
+            electionFailed.complete(null);
+        }
+        closeDone.get().get(10, TimeUnit.SECONDS);
+    }
+
+    /** Whether the election of a session revalidation makes the controller the leader just before it's closed. */
+    @DataProvider
+    public static Object[][] leadingJustBeforeTheClose() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * A follower's failed re-election is closed, rather than retried by the election, which wouldn't check the topic
+     * before taking the lock.
+     */
+    @Test(dataProvider = "leadingJustBeforeTheClose")
+    @SuppressWarnings("unchecked")
+    public void testFollowerClosesItsElectionWhenTheReElectionFails(boolean leadingJustBeforeTheClose)
+            throws Exception {
+        LeaderElection<String> election = mock(LeaderElection.class);
+        when(election.asyncClose()).thenReturn(CompletableFuture.completedFuture(null));
+        CoordinationService mockedCoordinationService = mock(CoordinationService.class);
+        AtomicReference<Consumer<LeaderElectionState>> listener = new AtomicReference<>();
+        doAnswer(inv -> {
+            listener.set(inv.getArgument(2));
+            return election;
+        }).when(mockedCoordinationService).getLeaderElection(any(), anyString(), any());
+        ScalableTopicController follower = new ScalableTopicController(topicName, resources, brokerService,
+                mockedCoordinationService);
+        doAnswer(__ -> {
+            listener.get().accept(LeaderElectionState.Following);
+            return CompletableFuture.completedFuture(LeaderElectionState.Following);
+        }).when(election).elect(any());
+        follower.initialize().get(5, TimeUnit.SECONDS);
+
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("request timed out")))
+                .when(election).elect(any());
+        if (leadingJustBeforeTheClose) {
+            doAnswer(__ -> {
+                listener.get().accept(LeaderElectionState.Leading);
+                return CompletableFuture.completedFuture(null);
+            }).doReturn(CompletableFuture.completedFuture(null)).when(election).asyncClose();
+        }
+        clearInvocations(election);
+        assertThatThrownBy(() -> follower.initialize().get(5, TimeUnit.SECONDS))
+                .hasRootCauseMessage("request timed out");
+
+        verify(election, atLeastOnce()).asyncClose();
+        // Closing the election released the lock it may have taken: the controller doesn't serve
+        assertThat(follower.getLeaderState()).isEqualTo(LeaderElectionState.Following);
+        assertThat(follower.takeOverInProgress()).isDone();
+        follower.close().get(5, TimeUnit.SECONDS);
     }
 
     /**

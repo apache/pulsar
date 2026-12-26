@@ -301,6 +301,41 @@ public class LeaderElectionImplTest extends BaseMetadataStoreTest {
     }
 
     @Test(timeOut = 20000)
+    public void writeAnsweredAfterARetrySettledTheElectionKeepsTheLock() throws Exception {
+        String path = "/writeAnsweredAfterARetrySettledTheElectionKeepsTheLock";
+        @Cleanup
+        var store = spy(new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build()));
+        @Cleanup
+        var cs = new CoordinationServiceImpl(store);
+        var retries = new ArrayDeque<Runnable>();
+        var states = new ArrayDeque<LeaderElectionState>();
+        @Cleanup
+        var election = new LeaderElectionImpl<>(cs, store, String.class, path, states::add,
+                manualRetryExecutor(retries, mock(ScheduledFuture.class)));
+
+        // The first cycle fails, and schedules a retry
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("request timed out")))
+                .doCallRealMethod().when(store).get(path);
+        assertThatThrownBy(() -> election.elect("broker").join()).hasRootCauseMessage("request timed out");
+        assertThat(retries).hasSize(1);
+
+        // The caller elects again: the store writes the lock, but answers late
+        var writeAnswered = new CompletableFuture<Void>();
+        doAnswer(inv -> ((CompletableFuture<?>) inv.callRealMethod()).thenCombine(writeAnswered, (stat, __) -> stat))
+                .when(store).put(eq(path), any(), eq(Optional.of(-1L)), anySet());
+        var elected = election.elect("broker");
+        // Meanwhile the retry reads the lock, and settles the election
+        retries.remove().run();
+        assertThat(election.getState()).isEqualTo(LeaderElectionState.Leading);
+        writeAnswered.complete(null);
+
+        assertThat(elected.get(5, TimeUnit.SECONDS)).isEqualTo(LeaderElectionState.Leading);
+        assertThat(store.get(path).join()).as("lock of the leader").isPresent();
+        assertThat(states).containsExactly(LeaderElectionState.Leading);
+        assertThat(retries).isEmpty();
+    }
+
+    @Test(timeOut = 20000)
     public void sessionRevalidationRetriesUntilSuccessAndCancelsOnClose() throws Exception {
         String path = "/sessionRevalidationRetry";
         @Cleanup

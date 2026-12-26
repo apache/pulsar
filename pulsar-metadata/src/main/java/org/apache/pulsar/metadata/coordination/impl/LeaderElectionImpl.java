@@ -343,6 +343,10 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
                                 }
                             }
                             result.complete(leaderElectionState);
+                        } else if (internalState == InternalState.LeaderIsPresent) {
+                            // Another cycle of this election settled it meanwhile, such as a retry that read the
+                            // lock written here: the election isn't closed, and it may lead with this very lock
+                            result.complete(leaderElectionState);
                         } else {
                             log.info().attr("path", path).attr("value", value).attr("stat", stat)
                                     .log("Leadership was lost. Conditionally deleting entry.");
