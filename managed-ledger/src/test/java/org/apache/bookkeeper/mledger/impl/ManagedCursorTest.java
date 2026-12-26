@@ -75,6 +75,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -88,6 +89,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -127,10 +129,12 @@ import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
+import org.apache.bookkeeper.mledger.NonRecoverableDataMetricsCallback;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
@@ -5539,6 +5543,227 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         } catch (ManagedLedgerException e) {
             fail("Should have not failed");
         }
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesSkipsLostLedger() throws Exception {
+        NonRecoverableDataMetricsCallback skipped = mock(NonRecoverableDataMetricsCallback.class);
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3);
+        config.setAutoSkipNonRecoverableData(true);
+        config.setNonRecoverableDataMetricsCallback(skipped);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_ledger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 6);
+        List<Position> lost = positions.subList(0, 3);
+        List<Position> remaining = positions.subList(3, 6);
+        long lostLedgerId = lost.get(0).getLedgerId();
+        assertNotEquals(remaining.get(0).getLedgerId(), lostLedgerId);
+        bkc.deleteLedger(lostLedgerId);
+
+        assertEquals(replayPositions(cursor, positions), remaining);
+        lost.forEach(position -> assertTrue(cursor.isMessageDeleted(position)));
+        remaining.forEach(position -> assertFalse(cursor.isMessageDeleted(position)));
+        verify(skipped).onSkipNonRecoverableLedger(lostLedgerId);
+
+        // the lost positions are acknowledged now: the next replay leaves them out without reading them
+        assertEquals(replayPositions(cursor, lost), List.of());
+        verify(skipped).onSkipNonRecoverableLedger(lostLedgerId);
+        verify(skipped, never()).onSkipNonRecoverableEntries(anyLong());
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesSkipsOnlyLostEntries() throws Exception {
+        NonRecoverableDataMetricsCallback skipped = mock(NonRecoverableDataMetricsCallback.class);
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        config.setNonRecoverableDataMetricsCallback(skipped);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_entry", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 5);
+        Position lost = positions.get(2);
+        failReadsOf(lost, BKException.Code.NoSuchEntryException);
+
+        // one range read takes all the positions: it fails, but the entries that aren't lost are still returned
+        List<Position> remaining = new ArrayList<>(positions);
+        remaining.remove(lost);
+        assertEquals(replayPositions(cursor, positions), remaining);
+        assertTrue(cursor.isMessageDeleted(lost));
+        remaining.forEach(position -> assertFalse(cursor.isMessageDeleted(position)));
+        verify(skipped).onSkipNonRecoverableEntries(1);
+        verify(skipped, never()).onSkipNonRecoverableLedger(anyLong());
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesKeepsReadablePositionThatJoinedFailedRangeRead() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_joins_failed_read", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        ManagedCursorImpl otherCursor = (ManagedCursorImpl) ledger.openCursor("c2");
+        cursor.setInactive(); // disable caching when adding entries, so that the replays read from storage
+        otherCursor.setInactive();
+        List<Position> positions = addEntries(ledger, 5);
+        Position lost = positions.get(2);
+        BlockingQueue<CompletableFuture<LedgerEntries>> rangeReads = holdRangeReadsAndFailReadsOf(lost);
+
+        CompletableFuture<List<Position>> otherReplay = replayPositionsAsync(otherCursor, positions);
+        CompletableFuture<LedgerEntries> otherRangeRead = rangeReads.take();
+        // the read of the single position joins the other cursor's pending range read, and fails with it
+        Position readable = positions.get(0);
+        CompletableFuture<List<Position>> replay = replayPositionsAsync(cursor, List.of(readable));
+        otherRangeRead.completeExceptionally(BKException.create(BKException.Code.NoSuchEntryException));
+
+        assertEquals(replay.get(), List.of(readable));
+        assertFalse(cursor.isMessageDeleted(readable));
+        assertOnlyLostPositionIsSkipped(otherCursor, otherReplay.get(), positions, lost);
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesKeepsReadablePositionsWhenReadsOneByOneJoinFailedRangeRead() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_rejoins_failed_read", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        ManagedCursorImpl otherCursor = (ManagedCursorImpl) ledger.openCursor("c2");
+        cursor.setInactive(); // disable caching when adding entries, so that the replays read from storage
+        otherCursor.setInactive();
+        List<Position> positions = addEntries(ledger, 5);
+        Position lost = positions.get(2);
+        BlockingQueue<CompletableFuture<LedgerEntries>> rangeReads = holdRangeReadsAndFailReadsOf(lost);
+
+        // The other cursor starts its range read after the range read of the replay failed, and before the replay
+        // reads the positions one by one: from the callback of a read that shares the failed one and joined it first
+        CompletableFuture<List<Position>> otherReplay = new CompletableFuture<>();
+        ledger.asyncReadEntries(lost.getLedgerId(), positions.get(0).getEntryId(), positions.get(4).getEntryId(),
+                positions.size(), 0, new ReadEntriesCallback() {
+                    @Override
+                    public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                        entries.forEach(Entry::release);
+                        otherReplay.completeExceptionally(new AssertionError("The shared read must fail"));
+                    }
+
+                    @Override
+                    public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                        FutureUtil.completeAfter(otherReplay, replayPositionsAsync(otherCursor, positions));
+                    }
+                }, null);
+        CompletableFuture<List<Position>> replay = replayPositionsAsync(cursor, positions);
+        rangeReads.take().completeExceptionally(BKException.create(BKException.Code.NoSuchEntryException));
+        CompletableFuture<LedgerEntries> otherRangeRead = rangeReads.take();
+        // both callbacks of the failed read run in one task of this executor: wait until the replay's reads one by
+        // one have joined the other cursor's range read
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get();
+        assertFalse(replay.isDone());
+        otherRangeRead.completeExceptionally(BKException.create(BKException.Code.NoSuchEntryException));
+
+        assertOnlyLostPositionIsSkipped(cursor, replay.get(), positions, lost);
+        assertOnlyLostPositionIsSkipped(otherCursor, otherReplay.get(), positions, lost);
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesSkipsLostPositionsOfTheCurrentLedger() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_current_ledger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 3);
+        failReadsOf(positions.get(1), BKException.Code.NoSuchLedgerExistsException);
+
+        // the entry count of the current ledger isn't known, so that skipping the ledger alone skips nothing
+        assertEquals(replayPositions(cursor, positions.subList(0, 2)), List.of());
+        assertTrue(cursor.isMessageDeleted(positions.get(0)));
+        assertTrue(cursor.isMessageDeleted(positions.get(1)));
+        assertFalse(cursor.isMessageDeleted(positions.get(2)));
+    }
+
+    @Test(timeOut = 20000)
+    void testReplayEntriesFailsOnLostLedgerWithoutAutoSkip() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("test_replay_lost_ledger_no_skip", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so that the replay reads from storage
+        List<Position> positions = addEntries(ledger, 6);
+        bkc.deleteLedger(positions.get(0).getLedgerId());
+
+        expectThrows(LedgerNotExistException.class, () -> replayPositions(cursor, positions));
+        positions.forEach(position -> assertFalse(cursor.isMessageDeleted(position)));
+    }
+
+    private static List<Position> addEntries(ManagedLedger ledger, int count) throws Exception {
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        return positions;
+    }
+
+    // Replays the positions and returns those whose entries were read, in order
+    private static List<Position> replayPositions(ManagedCursorImpl cursor, List<Position> positions)
+            throws Exception {
+        List<Entry> entries = cursor.replayEntries(new TreeSet<>(positions));
+        List<Position> replayed = entries.stream().map(Entry::getPosition).sorted().toList();
+        entries.forEach(Entry::release);
+        return replayed;
+    }
+
+    private static CompletableFuture<List<Position>> replayPositionsAsync(ManagedCursorImpl cursor,
+                                                                          List<Position> positions) {
+        CompletableFuture<List<Position>> replayed = new CompletableFuture<>();
+        cursor.asyncReplayEntries(new TreeSet<>(positions), new ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                List<Position> entryPositions = entries.stream().map(Entry::getPosition).sorted().toList();
+                entries.forEach(Entry::release);
+                replayed.complete(entryPositions);
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                replayed.completeExceptionally(exception);
+            }
+        }, null);
+        return replayed;
+    }
+
+    private static void assertOnlyLostPositionIsSkipped(ManagedCursorImpl cursor, List<Position> replayed,
+                                                        List<Position> positions, Position lost) {
+        List<Position> remaining = new ArrayList<>(positions);
+        remaining.remove(lost);
+        assertEquals(replayed, remaining);
+        positions.forEach(position -> assertEquals(cursor.isMessageDeleted(position), position.equals(lost)));
+    }
+
+    // Holds every storage read of several entries, for the test to complete it, and fails the reads of the lost entry
+    private BlockingQueue<CompletableFuture<LedgerEntries>> holdRangeReadsAndFailReadsOf(Position lost) {
+        BlockingQueue<CompletableFuture<LedgerEntries>> rangeReads = new LinkedBlockingQueue<>();
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (firstEntry == lastEntry && firstEntry != lost.getEntryId()) {
+                return CompletableFuture.completedFuture(entries);
+            }
+            entries.close();
+            if (firstEntry == lastEntry) {
+                return CompletableFuture.failedFuture(BKException.create(BKException.Code.NoSuchEntryException));
+            }
+            CompletableFuture<LedgerEntries> rangeRead = new CompletableFuture<>();
+            rangeReads.add(rangeRead);
+            return rangeRead;
+        });
+        return rangeReads;
+    }
+
+    // Fails every storage read that includes the entry
+    private void failReadsOf(Position position, int errorCode) {
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (ledgerId == position.getLedgerId() && firstEntry <= position.getEntryId()
+                    && position.getEntryId() <= lastEntry) {
+                entries.close();
+                return CompletableFuture.failedFuture(BKException.create(errorCode));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
     }
 
     @Test(timeOut = 20000)
