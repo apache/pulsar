@@ -91,6 +91,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.SubscriptionAuthMode;
 import org.apache.pulsar.common.policies.data.TenantInfo;
+import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.packages.management.core.MockedPackagesStorageProvider;
 import org.apache.pulsar.packages.management.core.common.PackageMetadata;
 import org.apache.pulsar.security.MockedPulsarStandalone;
@@ -862,6 +863,46 @@ public class NamespaceAuthZTest extends MockedPulsarStandalone {
         }
 
         superUserAdmin.topics().delete(topic, true);
+    }
+
+    @Test
+    public void testClearNamespaceBacklogForOrdinaryRoleKeepsCompactionCursor() throws Exception {
+        final String random = UUID.randomUUID().toString();
+        final String namespace = "public/" + random;
+        final String topic = "persistent://" + namespace + "/" + random;
+        final String subject = UUID.randomUUID().toString();
+        final String token = Jwts.builder()
+                .claim("sub", subject).signWith(SECRET_KEY).compact();
+        final String sub = "sub";
+        final String defaultBundle = "0x00000000_0xffffffff";
+        superUserAdmin.namespaces().createNamespace(namespace, 1);
+        superUserAdmin.topics().createNonPartitionedTopic(topic);
+        @Cleanup final PulsarAdmin subAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(token))
+                .build();
+        superUserAdmin.namespaces().grantPermissionOnNamespace(namespace, subject, Set.of(AuthAction.consume));
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .enableBatching(false).create();
+        producer.send("msg-1".getBytes());
+        superUserAdmin.topics().createSubscription(topic, sub, MessageId.earliest);
+        superUserAdmin.topics().createSubscription(topic, Compactor.COMPACTION_SUBSCRIPTION,
+                MessageId.earliest);
+        String compactionPosition = superUserAdmin.topics().getInternalStats(topic)
+                .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition;
+
+        subAdmin.namespaces().clearNamespaceBacklog(namespace);
+        assertEquals(superUserAdmin.topics().getStats(topic).getSubscriptions().get(sub).getMsgBacklog(), 0);
+        assertEquals(superUserAdmin.topics().getInternalStats(topic)
+                .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
+
+        producer.send("msg-2".getBytes());
+        subAdmin.namespaces().clearNamespaceBundleBacklog(namespace, defaultBundle);
+        assertEquals(superUserAdmin.topics().getStats(topic).getSubscriptions().get(sub).getMsgBacklog(), 0);
+        assertEquals(superUserAdmin.topics().getInternalStats(topic)
+                .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
+
+        deleteNamespaceWithRetry(namespace, true, superUserAdmin);
     }
 
     @Test

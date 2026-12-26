@@ -5105,6 +5105,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         log.info("Clearing backlog on all cursors in the topic.");
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         List<String> cursors = new ArrayList<>(getSubscriptions().keySet());
+        cursors.remove(COMPACTION_SUBSCRIPTION);
         cursors.addAll(getReplicators().keySet());
         cursors.addAll(getShadowReplicators().keySet());
         for (String cursor : cursors) {
