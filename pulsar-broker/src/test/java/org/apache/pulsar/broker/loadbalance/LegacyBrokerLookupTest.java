@@ -90,7 +90,25 @@ public class LegacyBrokerLookupTest extends MultiBrokerBaseTest {
 
     @Test
     public void testLookupLegacyOwner() throws Exception {
-        var topic = TopicName.get("lookup-legacy-owner");
+        verifyLegacyLookup("lookup-legacy-owner");
+    }
+
+    @Test
+    public void testLookupLegacyOwnerWithAdvertisedListeners() throws Exception {
+        if (explicitBinding) {
+            return;
+        }
+        String originalAdvertisedListeners = pulsar.getConfiguration().getAdvertisedListeners();
+        pulsar.getConfiguration().setAdvertisedListeners("external:pulsar://localhost:6650");
+        try {
+            verifyLegacyLookup("lookup-legacy-owner-advertised-listeners");
+        } finally {
+            pulsar.getConfiguration().setAdvertisedListeners(originalAdvertisedListeners);
+        }
+    }
+
+    private void verifyLegacyLookup(String topicName) throws Exception {
+        var topic = TopicName.get(topicName);
         var owner = additionalBrokers.get(0);
         var bundle = owner.getNamespaceService().getBundle(topic);
         if (loadManagerClass == ExtensibleLoadManagerImpl.class) {
