@@ -125,6 +125,23 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test(timeOut = 60000)
+    public void testPackagesWithEscapedNames() throws Exception {
+        File file = File.createTempFile("package-api-test", ".package");
+        List<String> names = List.of("a b", "a%b", "a<b", "a%20b", "a+b");
+        for (int i = 0; i < names.size(); i++) {
+            String name = names.get(i);
+            String version = "v" + i;
+            String packageName = "function://public/default/" + name + "@" + version;
+            admin.packages().upload(PackageMetadata.builder().description(name).build(), packageName, file.getPath());
+            assertEquals(admin.packages().getMetadata(packageName).getDescription(), name);
+            assertEquals(admin.packages().listPackageVersions(packageName), List.of(version));
+        }
+        List<String> packages = admin.packages().listPackages("function", "public/default");
+        assertEquals(packages.size(), names.size());
+        assertTrue(packages.containsAll(names), "Expected unescaped package names but got " + packages);
+    }
+
+    @Test(timeOut = 60000)
     public void testPackagesOperationsFailed() throws IOException {
         // download a non-existent package should return not found exception
         String unknownPackageName = "function://public/default/unknown@v1";
