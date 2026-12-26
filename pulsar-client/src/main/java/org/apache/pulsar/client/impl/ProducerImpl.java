@@ -124,6 +124,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
     // Variable is updated in a synchronized block
     private volatile long msgIdGenerator;
+    // Guarded by the producer lock. A chunked message keeps this ownership across all its chunks so another
+    // message cannot be assigned a higher sequence ID and reach the broker before the last chunk.
+    private Thread sendOrderOwner;
 
     protected final OpSendMsgQueue pendingMessages;
     private final Optional<Semaphore> semaphore;
@@ -677,106 +680,150 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             totalChunks = MathUtils.ceilDiv(Math.max(1, compressedPayload.readableBytes()), payloadChunkSize);
         }
 
-        // chunked message also sent individually so, try to acquire send-permits
-        for (int i = 0; i < (totalChunks - 1); i++) {
-            if (!conf.isBlockIfQueueFull() && !canEnqueueRequest(callback, message.getSequenceId(),
-                    0 /* The memory was already reserved */)) {
-                compressedPayload.release();
-                client.getMemoryLimitController().releaseMemory(uncompressedSize);
-                semaphoreRelease(i + 1);
-                return;
-            }
-        }
-
+        boolean sendOrderOwned = false;
         try {
-            int readStartIndex = 0;
-            ChunkedMessageCtx chunkedMessageCtx = totalChunks > 1 ? ChunkedMessageCtx.get(totalChunks) : null;
-            byte[] schemaVersion = totalChunks > 1 && msg.getMessageBuilder().hasSchemaVersion()
-                    ? msg.getMessageBuilder().getSchemaVersion() : null;
-            byte[] orderingKey = totalChunks > 1 && msg.getMessageBuilder().hasOrderingKey()
-                    ? msg.getMessageBuilder().getOrderingKey() : null;
-            // msg.messageId will be reset if previous message chunk is sent successfully.
-            final MessageId messageId = msg.getMessageId();
-            for (int chunkId = 0; chunkId < totalChunks; chunkId++) {
-                // Need to reset the schemaVersion, because the schemaVersion is based on a ByteBuf object in
-                // `MessageMetadata`, if we want to re-serialize the `SEND` command using a same `MessageMetadata`,
-                // we need to reset the ByteBuf of the schemaVersion in `MessageMetadata`, I think we need to
-                // reset `ByteBuf` objects in `MessageMetadata` after call the method `MessageMetadata#writeTo()`.
-                if (chunkId > 0) {
-                    if (schemaVersion != null) {
-                        msg.getMessageBuilder().setSchemaVersion(schemaVersion);
-                    }
-                    if (orderingKey != null) {
-                        msg.getMessageBuilder().setOrderingKey(orderingKey);
-                    }
-                }
-                if (chunkId > 0 && conf.isBlockIfQueueFull() && !canEnqueueRequest(callback,
-                        message.getSequenceId(), 0 /* The memory was already reserved */)) {
-                    compressedPayload.release();
-                    // In blocking mode canEnqueueRequest only fails on interruption, before taking this
-                    // chunk's permit (and the memory was reserved once for the whole message, the ops of the
-                    // earlier chunks carry no share): release the full reservation here and no permits -
-                    // the permits of the already-built chunks are released by their own operations.
+            boolean reacquireReservation = false;
+            synchronized (this) {
+                if (sendOrderOwner != null && sendOrderOwner != Thread.currentThread()) {
+                    // Give back the initial reservation while waiting so the active sender can acquire the
+                    // permits its remaining chunks need without waiting behind this message.
+                    semaphoreRelease(1);
                     client.getMemoryLimitController().releaseMemory(uncompressedSize);
-                    chunkedMessageCtx.release(totalChunks - chunkId);
+                    boolean interrupted = false;
+                    while (sendOrderOwner != null && sendOrderOwner != Thread.currentThread()) {
+                        try {
+                            wait();
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
+                    }
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    reacquireReservation = true;
+                }
+                if (sendOrderOwner == null) {
+                    sendOrderOwner = Thread.currentThread();
+                    sendOrderOwned = true;
+                }
+            }
+            if (reacquireReservation) {
+                if (!canEnqueueRequest(callback, message.getSequenceId(), uncompressedSize)) {
+                    compressedPayload.release();
                     return;
                 }
-                synchronized (this) {
-                    // Update the message metadata before computing the payload chunk size
-                    // to avoid a large message cannot be split into chunks.
-                    final long sequenceId = updateMessageMetadataSequenceId(msgMetadata);
-                    String uuid = totalChunks > 1 ? String.format("%s-%d", producerName, sequenceId) : null;
+            }
 
-                    try {
-                        serializeAndSendMessage(msg, payload, sequenceId, uuid, chunkId, totalChunks,
-                                readStartIndex, payloadChunkSize, compressedPayload, compressed,
-                                compressedPayload.readableBytes(), callback, chunkedMessageCtx, messageId);
-                    } catch (Throwable t) {
-                        // For chunked persistent messages the last chunk's slice is never retained, so the base
-                        // payload's own ref-count claim is the vehicle that releases it. A failure on any earlier
-                        // chunk orphans that claim (the failing chunk's retained slice is already released by the
-                        // send-path helper); release it here. Earlier chunks' retained slices keep the memory
-                        // alive until their operations complete.
-                        if (totalChunks > 1 && chunkId != totalChunks - 1 && TopicName.get(topic).isPersistent()) {
-                            ReferenceCountUtil.safeRelease(compressedPayload);
-                        }
-                        if (totalChunks > 1) {
-                            // The chunks after the failing one will never be built: return their pre-acquired
-                            // permits (non-blocking mode acquires them up front) and their claims on the chunked
-                            // context, which only created ops release. The failing chunk's own permit goes through
-                            // the outer catch, the earlier chunks' through their own operations.
-                            if (!conf.isBlockIfQueueFull()) {
-                                semaphoreRelease(totalChunks - chunkId - 1);
-                            }
-                            for (int i = chunkId; i < totalChunks; i++) {
-                                ReferenceCountUtil.safeRelease(chunkedMessageCtx);
-                            }
-                        }
-                        throw t;
-                    }
-                    if (chunkedMessageCtx != null && chunkId < totalChunks - 1 && chunkedMessageCtx.sendFailed) {
-                        // processOpSendMsg has failed and disposed of this op. The unbuilt chunks still
-                        // own the base payload, the memory reservation and their context/permit claims.
-                        if (TopicName.get(topic).isPersistent()) {
-                            ReferenceCountUtil.safeRelease(compressedPayload);
-                        }
-                        client.getMemoryLimitController().releaseMemory(uncompressedSize);
-                        int remainingChunks = totalChunks - chunkId - 1;
-                        if (!conf.isBlockIfQueueFull()) {
-                            semaphoreRelease(remainingChunks);
-                        }
-                        chunkedMessageCtx.release(remainingChunks);
-                        return;
-                    }
-                    readStartIndex = ((chunkId + 1) * payloadChunkSize);
+            // chunked message also sent individually so, try to acquire send-permits
+            for (int i = 0; i < (totalChunks - 1); i++) {
+                if (!conf.isBlockIfQueueFull() && !canEnqueueRequest(callback, message.getSequenceId(),
+                        0 /* The memory was already reserved */)) {
+                    compressedPayload.release();
+                    client.getMemoryLimitController().releaseMemory(uncompressedSize);
+                    semaphoreRelease(i + 1);
+                    return;
                 }
             }
-        } catch (PulsarClientException e) {
-            e.setSequenceId(msg.getSequenceId());
-            completeCallbackAndReleaseSemaphore(uncompressedSize, callback, e);
-        } catch (Throwable t) {
-            completeCallbackAndReleaseSemaphore(uncompressedSize, callback,
-                    new PulsarClientException(t, msg.getSequenceId()));
+
+            try {
+                int readStartIndex = 0;
+                ChunkedMessageCtx chunkedMessageCtx = totalChunks > 1 ? ChunkedMessageCtx.get(totalChunks) : null;
+                byte[] schemaVersion = totalChunks > 1 && msg.getMessageBuilder().hasSchemaVersion()
+                        ? msg.getMessageBuilder().getSchemaVersion() : null;
+                byte[] orderingKey = totalChunks > 1 && msg.getMessageBuilder().hasOrderingKey()
+                        ? msg.getMessageBuilder().getOrderingKey() : null;
+                // msg.messageId will be reset if previous message chunk is sent successfully.
+                final MessageId messageId = msg.getMessageId();
+                for (int chunkId = 0; chunkId < totalChunks; chunkId++) {
+                    // Need to reset the schemaVersion, because the schemaVersion is based on a ByteBuf object in
+                    // `MessageMetadata`, if we want to re-serialize the `SEND` command using a same `MessageMetadata`,
+                    // we need to reset the ByteBuf of the schemaVersion in `MessageMetadata`, I think we need to
+                    // reset `ByteBuf` objects in `MessageMetadata` after call the method `MessageMetadata#writeTo()`.
+                    if (chunkId > 0) {
+                        if (schemaVersion != null) {
+                            msg.getMessageBuilder().setSchemaVersion(schemaVersion);
+                        }
+                        if (orderingKey != null) {
+                            msg.getMessageBuilder().setOrderingKey(orderingKey);
+                        }
+                    }
+                    if (chunkId > 0 && conf.isBlockIfQueueFull() && !canEnqueueRequest(callback,
+                            message.getSequenceId(), 0 /* The memory was already reserved */)) {
+                        compressedPayload.release();
+                        // In blocking mode canEnqueueRequest only fails on interruption, before taking this
+                        // chunk's permit (and the memory was reserved once for the whole message, the ops of the
+                        // earlier chunks carry no share): release the full reservation here and no permits -
+                        // the permits of the already-built chunks are released by their own operations.
+                        client.getMemoryLimitController().releaseMemory(uncompressedSize);
+                        chunkedMessageCtx.release(totalChunks - chunkId);
+                        return;
+                    }
+                    synchronized (this) {
+                        // Update the message metadata before computing the payload chunk size
+                        // to avoid a large message cannot be split into chunks.
+                        final long sequenceId = updateMessageMetadataSequenceId(msgMetadata);
+                        String uuid = totalChunks > 1 ? String.format("%s-%d", producerName, sequenceId) : null;
+
+                        try {
+                            serializeAndSendMessage(msg, payload, sequenceId, uuid, chunkId, totalChunks,
+                                    readStartIndex, payloadChunkSize, compressedPayload, compressed,
+                                    compressedPayload.readableBytes(), callback, chunkedMessageCtx, messageId);
+                        } catch (Throwable t) {
+                            // For chunked persistent messages the last chunk's slice is never retained, so the base
+                            // payload's own ref-count claim is the vehicle that releases it. A failure on any earlier
+                            // chunk orphans that claim (the failing chunk's retained slice is already released by the
+                            // send-path helper); release it here. Earlier chunks' retained slices keep the memory
+                            // alive until their operations complete.
+                            if (totalChunks > 1 && chunkId != totalChunks - 1 && TopicName.get(topic).isPersistent()) {
+                                ReferenceCountUtil.safeRelease(compressedPayload);
+                            }
+                            if (totalChunks > 1) {
+                                // The chunks after the failing one will never be built: return their pre-acquired
+                                // permits (non-blocking mode acquires them up front) and their claims on the chunked
+                                // context, which only created ops release. The failing chunk's own permit goes through
+                                // the outer catch, the earlier chunks' through their own operations.
+                                if (!conf.isBlockIfQueueFull()) {
+                                    semaphoreRelease(totalChunks - chunkId - 1);
+                                }
+                                for (int i = chunkId; i < totalChunks; i++) {
+                                    ReferenceCountUtil.safeRelease(chunkedMessageCtx);
+                                }
+                            }
+                            throw t;
+                        }
+                        if (chunkedMessageCtx != null && chunkId < totalChunks - 1 && chunkedMessageCtx.sendFailed) {
+                            // processOpSendMsg has failed and disposed of this op. The unbuilt chunks still
+                            // own the base payload, the memory reservation and their context/permit claims.
+                            if (TopicName.get(topic).isPersistent()) {
+                                ReferenceCountUtil.safeRelease(compressedPayload);
+                            }
+                            client.getMemoryLimitController().releaseMemory(uncompressedSize);
+                            int remainingChunks = totalChunks - chunkId - 1;
+                            if (!conf.isBlockIfQueueFull()) {
+                                semaphoreRelease(remainingChunks);
+                            }
+                            chunkedMessageCtx.release(remainingChunks);
+                            return;
+                        }
+                        readStartIndex = ((chunkId + 1) * payloadChunkSize);
+                    }
+                }
+            } catch (PulsarClientException e) {
+                e.setSequenceId(msg.getSequenceId());
+                completeCallbackAndReleaseSemaphore(uncompressedSize, callback, e);
+            } catch (Throwable t) {
+                completeCallbackAndReleaseSemaphore(uncompressedSize, callback,
+                        new PulsarClientException(t, msg.getSequenceId()));
+            }
+        } finally {
+            if (sendOrderOwned) {
+                synchronized (this) {
+                    if (sendOrderOwner == Thread.currentThread()) {
+                        sendOrderOwner = null;
+                        notifyAll();
+                    }
+                }
+            }
         }
     }
 
