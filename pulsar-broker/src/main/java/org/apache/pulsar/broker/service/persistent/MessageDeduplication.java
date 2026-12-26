@@ -792,7 +792,9 @@ public class MessageDeduplication {
     }
 
     public long getLastPublishedSequenceId(String producerName) {
-        Long sequenceId = highestSequencedPushed.get(producerName);
+        // Report only persisted sequence IDs: a message that is still being written can fail to persist, and a
+        // producer that continues after its sequence ID would skip that message.
+        Long sequenceId = getHighestSequencedPersisted(producerName);
         return sequenceId != null ? sequenceId : -1;
     }
 
