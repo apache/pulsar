@@ -168,7 +168,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 brokerService.pulsar().getConfiguration().getReplicationMaxReadProcessingStepsPerTurn();
         checkArgument(maxReadProcessingStepsPerTurn > 0,
                 "replicationMaxReadProcessingStepsPerTurn must be at least 1");
-        producerQueueThreshold = (int) (producerQueueSize * 0.9);
+        // The send callback resumes reads strictly below this threshold, even for a one-entry queue.
+        producerQueueThreshold = Math.max(1, (int) (producerQueueSize * 0.9));
 
         this.initializeDispatchRateLimiterIfNeeded();
 

@@ -22,6 +22,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.ByteBuffer;
@@ -154,6 +155,50 @@ public class PrimitiveSchemaTest {
                         + " : " + npe.getMessage(), npe);
                 }
             }
+        }
+    }
+
+    @DataProvider
+    public Object[][] fixedWidthSchemas() {
+        return new Object[][] {
+                {BooleanSchema.of(), true},
+                {ByteSchema.of(), (byte) 42},
+                {ShortSchema.of(), (short) -1234},
+                {IntSchema.of(), 123456},
+                {LongSchema.of(), -123456789L},
+                {FloatSchema.of(), 1.25f},
+                {DoubleSchema.of(), -2.5d},
+                {LocalDateTimeSchema.of(), LocalDateTime.of(2024, 1, 2, 3, 4, 5, 6)}
+        };
+    }
+
+    @Test(dataProvider = "fixedWidthSchemas")
+    public <T> void testDecodeFromReaderIndex(AbstractSchema<T> schema, T value) {
+        byte[] encoded = schema.encode(value);
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            buffer.writeZero(Long.BYTES).writeBytes(encoded).skipBytes(Long.BYTES);
+            assertEquals(schema.decode(buffer), value);
+            assertEquals(schema.decode(buffer, null), value);
+            assertEquals(buffer.readerIndex(), Long.BYTES);
+            assertEquals(buffer.writerIndex(), Long.BYTES + encoded.length);
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    public void testDecodeDoesNotReadPastWriterIndex() {
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            buffer.writeByte(0).skipBytes(1);
+            assertThrows(IndexOutOfBoundsException.class, () -> BooleanSchema.of().decode(buffer));
+            buffer.writeLong(0);
+            assertThrows(IndexOutOfBoundsException.class, () -> LocalDateTimeSchema.of().decode(buffer));
+            assertEquals(buffer.readerIndex(), 1);
+            assertEquals(buffer.writerIndex(), 1 + Long.BYTES);
+        } finally {
+            buffer.release();
         }
     }
 

@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import static org.apache.bookkeeper.mledger.impl.AckSetStateUtil.createPositionWithAckSet;
+import static org.apache.bookkeeper.mledger.impl.AckSetStateUtil.getAckSetArrayOrNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -25,10 +27,13 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -38,14 +43,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.proto.PendingAckOp;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -141,6 +150,52 @@ public class PendingAckHandleImplThreadingTest {
         }
         commitFuture.get(10, TimeUnit.SECONDS);
         assertThat(handle.getStats(false).ongoingTxnSize).isEqualTo(0);
+    }
+
+    @DataProvider
+    public Object[][] replayMutations() {
+        return new Object[][]{{PendingAckOp.ACK}, {PendingAckOp.ABORT}};
+    }
+
+    @Test(dataProvider = "replayMutations")
+    public void testResetWhileReplayingIndividualAcks(PendingAckOp op) throws Exception {
+        Position first = spy(createPositionWithAckSet(5, 1, new long[]{0b10}));
+        TxnID secondTxn = new TxnID(1, 2);
+        Thread replayThread = pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(new TxnID(1, 1), List.of(MutablePair.of(first, 2)));
+            handle.handleIndividualAckRecover(secondTxn, positions(5, 2));
+            return Thread.currentThread();
+        }).get(10, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> resumeReplay = new CompletableFuture<>();
+        CompletableFuture<Void> replay = resumeReplay.thenRunAsync(() -> {
+            if (op == PendingAckOp.ABORT) {
+                handle.handleAbort(secondTxn, AckType.Individual);
+            } else {
+                handle.handleIndividualAckRecover(new TxnID(1, 3), positions(5, 3));
+            }
+        }, pinnedExecutor);
+
+        // Resume replay while the reset is copying the first transaction, before it visits the second.
+        long resetThreadId = Thread.currentThread().threadId();
+        doAnswer(invocation -> {
+            resumeReplay.complete(null);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> {
+                ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(replayThread.threadId());
+                return replay.isDone() || (info != null && info.getLockOwnerId() == resetThreadId);
+            });
+            return invocation.callRealMethod();
+        }).when(first).getExtension(AckSetState.class);
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        replay.get(10, TimeUnit.SECONDS);
+        assertThat(getAckSetArrayOrNull(handle.getPositionInPendingAck(first))).containsExactly(0b10L);
+        if (op == PendingAckOp.ABORT) {
+            assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 1));
+        } else {
+            assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(
+                    PositionFactory.create(5, 1), PositionFactory.create(5, 2), PositionFactory.create(5, 3));
+        }
     }
 
     private static List<MutablePair<Position, Integer>> positions(long ledgerId, long entryId) {

@@ -19,25 +19,19 @@
 package org.apache.pulsar.client.impl.schema.generic;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.pulsar.client.impl.schema.SchemaTestUtils.newFoo;
+import static org.apache.pulsar.client.impl.schema.SchemaTestUtils.verifyFooKeyValueRoundTrips;
+import static org.apache.pulsar.client.impl.schema.SchemaTestUtils.verifyFooRecord;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
-import com.google.common.collect.Lists;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.api.schema.GenericSchema;
 import org.apache.pulsar.client.impl.schema.AutoConsumeSchema;
-import org.apache.pulsar.client.impl.schema.KeyValueSchemaImpl;
-import org.apache.pulsar.client.impl.schema.KeyValueSchemaInfo;
-import org.apache.pulsar.client.impl.schema.SchemaTestUtils.Bar;
 import org.apache.pulsar.client.impl.schema.SchemaTestUtils.Foo;
-import org.apache.pulsar.common.schema.KeyValue;
-import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.apache.pulsar.common.schema.LongSchemaVersion;
 import org.testng.annotations.Test;
 
@@ -123,84 +117,6 @@ public class GenericSchemaImplTest {
 
     @Test
     public void testKeyValueSchema() {
-        // configure the schema info provider
-        MultiVersionSchemaInfoProvider multiVersionSchemaInfoProvider = mock(MultiVersionSchemaInfoProvider.class);
-
-        List<Schema<Foo>> encodeSchemas = Lists.newArrayList(
-            Schema.JSON(Foo.class),
-            Schema.AVRO(Foo.class)
-        );
-
-        for (Schema<Foo> keySchema : encodeSchemas) {
-            for (Schema<Foo> valueSchema : encodeSchemas) {
-                // configure encode schema
-                Schema<KeyValue<Foo, Foo>> kvSchema = KeyValueSchemaImpl.of(
-                    keySchema, valueSchema
-                );
-
-                // configure decode schema
-                Schema<KeyValue<GenericRecord, GenericRecord>> decodeSchema = KeyValueSchemaImpl.of(
-                    Schema.AUTO_CONSUME(), Schema.AUTO_CONSUME()
-                );
-                decodeSchema.configureSchemaInfo("test-topic", "topic", kvSchema.getSchemaInfo());
-
-                GenericSchema genericAvroSchema = GenericSchemaImpl.of(Schema.AVRO(Foo.class).getSchemaInfo());
-                when(multiVersionSchemaInfoProvider.getSchemaByVersion(any(byte[].class)))
-                        .thenReturn(CompletableFuture.completedFuture(
-                                KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
-                                        keySchema,
-                                        valueSchema,
-                                        KeyValueEncodingType.INLINE
-                                )
-                        ));
-                decodeSchema.setSchemaInfoProvider(multiVersionSchemaInfoProvider);
-
-                testEncodeAndDecodeKeyValues(kvSchema, decodeSchema);
-            }
-        }
-
+        verifyFooKeyValueRoundTrips(new LongSchemaVersion(0L));
     }
-
-    private void testEncodeAndDecodeKeyValues(Schema<KeyValue<Foo, Foo>> encodeSchema,
-                                              Schema<KeyValue<GenericRecord, GenericRecord>> decodeSchema) {
-        int numRecords = 10;
-        for (int i = 0; i < numRecords; i++) {
-            Foo foo = newFoo(i);
-            byte[] data = encodeSchema.encode(new KeyValue<>(foo, foo));
-
-            KeyValue<GenericRecord, GenericRecord> kv = decodeSchema.decode(data, new LongSchemaVersion(0L).bytes());
-            verifyFooRecord(kv.getKey(), i);
-            verifyFooRecord(kv.getValue(), i);
-        }
-    }
-
-    private static Foo newFoo(int i) {
-        Foo foo = new Foo();
-        foo.setField1("field-1-" + i);
-        foo.setField2("field-2-" + i);
-        foo.setField3(i);
-        Bar bar = new Bar();
-        bar.setField1(i % 2 == 0);
-        foo.setField4(bar);
-        foo.setFieldUnableNull("fieldUnableNull-1-" + i);
-
-        return foo;
-    }
-
-    private static void verifyFooRecord(GenericRecord record, int i) {
-        Object field1 = record.getField("field1");
-        assertEquals("field-1-" + i, field1, "Field 1 is " + field1.getClass());
-        Object field2 = record.getField("field2");
-        assertEquals("field-2-" + i, field2, "Field 2 is " + field2.getClass());
-        Object field3 = record.getField("field3");
-        assertEquals(i, field3, "Field 3 is " + field3.getClass());
-        Object field4 = record.getField("field4");
-        assertTrue(field4 instanceof GenericRecord);
-        GenericRecord field4Record = (GenericRecord) field4;
-        assertEquals(i % 2 == 0, field4Record.getField("field1"));
-        Object fieldUnableNull = record.getField("fieldUnableNull");
-        assertEquals("fieldUnableNull-1-" + i, fieldUnableNull,
-            "fieldUnableNull 1 is " + fieldUnableNull.getClass());
-    }
-
 }

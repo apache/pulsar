@@ -774,6 +774,30 @@ public class PulsarClientBuilderV5Test {
     }
 
     @Test
+    public void testPositiveConnectionPolicyDurationsBelowOneUnitStayEnabled() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ofNanos(500_000))
+                .keepAliveInterval(Duration.ofMillis(500))
+                .connectionMaxIdleTime(Duration.ofMillis(500))
+                .build());
+
+        ClientConfigurationData conf = builder.getConfForTesting();
+        assertThat(conf.getConnectionTimeoutMs()).as("connection timeout in ms").isEqualTo(1);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("keep-alive interval in seconds").isEqualTo(1);
+        assertThat(conf.getConnectionMaxIdleSeconds()).as("max idle time in seconds").isEqualTo(1);
+
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ZERO)
+                .keepAliveInterval(Duration.ZERO)
+                .connectionMaxIdleTime(Duration.ZERO)
+                .build());
+        assertThat(conf.getConnectionTimeoutMs()).as("explicit zero connection timeout").isZero();
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("explicit zero keep-alive interval").isZero();
+        assertThat(conf.getConnectionMaxIdleSeconds()).as("explicit zero max idle time").isZero();
+    }
+
+    @Test
     public void testTlsPolicyInsecureShortcut() {
         // TlsPolicy.insecure() is the dev convenience that disables verification.
         PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();

@@ -124,6 +124,10 @@ public class BaseResources<T> {
                 String childPath = path + "/" + child;
                 getChildrenRecursiveAsync(childPath, children, result, totalResults, child);
             }
+        }).exceptionally(ex -> {
+            // The listing is incomplete without this node, so the whole listing fails
+            result.completeExceptionally(ex);
+            return null;
         });
     }
 
@@ -212,9 +216,9 @@ public class BaseResources<T> {
             if (cause instanceof MetadataStoreException.NotFoundException) {
                 log.info().attr("path", path).log("Path did not exist in metadata store");
                 future.complete(null);
-            } else if (cause != null) {
+            } else if (ex != null) {
                 log.info().attr("path", path).exception(ex).log("Failed to delete path from metadata store");
-                future.completeExceptionally(cause);
+                future.completeExceptionally(ex);
             } else {
                 log.info().attr("path", path).log("Deleted path from metadata store");
                 future.complete(null);

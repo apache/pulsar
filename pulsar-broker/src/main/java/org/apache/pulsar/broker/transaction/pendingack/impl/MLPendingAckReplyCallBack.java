@@ -22,6 +22,7 @@ import io.github.merlimat.slog.Logger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
@@ -54,19 +55,28 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
 
     @Override
     public void replayComplete() {
-        pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
-            log.info("Pending ack state reply success");
+        try {
+            pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
+                log.info("Pending ack state reply success");
 
-            if (pendingAckHandle.changeToReadyState()) {
-                pendingAckHandle.completeHandleFuture();
-                log.info("Pending ack handle cache request success");
-            } else {
-                log.error("Pending ack state reply fail");
-                replayFailed(new BrokerServiceException.ServiceUnitNotReadyException("Failed"
-                        + " to change PendingAckHandle state to Ready, current state is : " + pendingAckHandle.state));
-            }
-            pendingAckHandle.handleCacheRequest();
-        });
+                if (pendingAckHandle.changeToReadyState()) {
+                    pendingAckHandle.completeHandleFuture();
+                    log.info("Pending ack handle cache request success");
+                } else {
+                    log.error("Pending ack state reply fail");
+                    replayFailed(new BrokerServiceException.ServiceUnitNotReadyException("Failed"
+                            + " to change PendingAckHandle state to Ready, current state is : "
+                            + pendingAckHandle.state));
+                }
+                pendingAckHandle.handleCacheRequest();
+            });
+        } catch (RejectedExecutionException e) {
+            // The transaction executor was shut down (the broker is closing) after the replay finished but
+            // before the hand-off. Report the failure here, otherwise the handle future and the requests
+            // queued while the handle was initializing would stay pending.
+            log.error().exception(e).log("Pending ack state reply fail, the executor rejected the hand-off");
+            replayFailed(e);
+        }
     }
 
     @Override

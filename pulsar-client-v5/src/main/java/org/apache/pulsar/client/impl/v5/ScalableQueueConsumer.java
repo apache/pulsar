@@ -434,8 +434,7 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         // finish (successfully or with error).
         List<CompletableFuture<?>> futures = new ArrayList<>();
         for (var seg : wantedSegments) {
-            futures.add(segmentConsumers.computeIfAbsent(seg.segmentId(),
-                    id -> createSegmentConsumerAsync(seg)));
+            futures.add(subscribeSegment(seg));
         }
 
         log.info().attr("epoch", layout.epoch())
@@ -443,6 +442,22 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                 .attr("sealed", layout.sealedSegments().size())
                 .log("Queue consumer layout applied");
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+    }
+
+    /**
+     * Register the segment's consumer future in {@link #segmentConsumers} (creating the consumer if
+     * absent). {@link #closeAsync()} sets {@code closed} before it iterates the map, so a future put
+     * after that iteration is not closed by it; re-checking {@code closed} after the put closes such
+     * a consumer here instead. A put that races with the iteration may be seen by both, and closing
+     * twice is harmless.
+     */
+    private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> subscribeSegment(ActiveSegment segment) {
+        var future = segmentConsumers.computeIfAbsent(segment.segmentId(),
+                id -> createSegmentConsumerAsync(segment));
+        if (closed) {
+            future.thenAccept(consumer -> consumer.closeAsync());
+        }
+        return future;
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(
@@ -571,8 +586,9 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             return msgBuilder.send();
         }).whenComplete((msgId, ex) -> {
             if (ex != null) {
-                // Leave the source message un-acked: it'll be redelivered and we'll
-                // try again. (Mirrors v4 ConsumerImpl behavior.)
+                if (!closed) {
+                    v4Consumer.negativeAcknowledge(v4Msg);
+                }
                 log.warn().attr("messageId", v4Msg.getMessageId()).exception(ex)
                         .log("Failed to forward message to DLQ; will retry on redelivery");
             } else {

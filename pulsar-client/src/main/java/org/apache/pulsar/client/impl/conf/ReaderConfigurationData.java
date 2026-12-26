@@ -25,6 +25,8 @@ import java.io.Serializable;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import lombok.Data;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
@@ -129,6 +131,17 @@ public class ReaderConfigurationData<T> implements Serializable, Cloneable {
     private transient MessageCrypto<?, ?> messageCrypto = null;
 
     @Schema(
+            name = "properties",
+            description = "A name or value property of this reader.\n"
+                    + "\n"
+                    + "`properties` is application defined metadata attached to the consumer that backs the reader.\n"
+                    + "\n"
+                    + "When getting a topic stats, associate this metadata with the consumer stats for easier "
+                    + "identification."
+    )
+    private SortedMap<String, String> properties = new TreeMap<>();
+
+    @Schema(
             name = "readCompacted",
             description = "If enabling `readCompacted`, a consumer reads messages from a compacted topic rather than "
                     + "a full message backlog of a topic.\n"
@@ -194,6 +207,9 @@ public class ReaderConfigurationData<T> implements Serializable, Cloneable {
         try {
             ReaderConfigurationData<T> clone = (ReaderConfigurationData<T>) super.clone();
             clone.setTopicNames(new HashSet<>(clone.getTopicNames()));
+            if (clone.getProperties() != null) {
+                clone.setProperties(new TreeMap<>(clone.getProperties()));
+            }
             return clone;
         } catch (CloneNotSupportedException e) {
             throw new RuntimeException("Failed to clone ReaderConfigurationData");

@@ -448,6 +448,8 @@ public class Consumer {
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
                         // because of race conditions, it might be resolved at the time of sending
                         totalEntries--;
+                        // the entry never entered pendingAcks, so no ack can ever decrement it
+                        unackedMessages -= remainingUnacked;
                         entries.set(i, null);
                         entry.release();
                         log.debug()
@@ -526,6 +528,11 @@ public class Consumer {
     @VisibleForTesting
     void incrementUnackedMessagesForTesting(int unackedMessages) {
         incrementUnackedMessages(unackedMessages);
+    }
+
+    @VisibleForTesting
+    void decrementUnackedMessagesAndReconcileBlockedStateForTesting(int messagesToRemove) {
+        decrementUnackedMessagesAndReconcileBlockedState(messagesToRemove);
     }
 
     void notifyChannelWritable() {
@@ -743,10 +750,8 @@ public class Consumer {
                 }
                 txnPositions.add(Pair.of(ackOwnerConsumer, MutablePair.of(position, batchSize)));
 
-                // TODO: If the transaction is later aborted, the unacked count is NOT restored, leading
-                // to an incorrect (lower) unacked message count. Fixing this requires coordinating
-                // with PendingAckHandle's commit/abort callbacks to defer consumer-level state
-                // updates until the transaction outcome is determined.
+                // If the transaction is later aborted, PendingAckHandleImpl removes the pending ack of the
+                // entry from the consumers and the dispatcher redelivers it, which counts it again.
                 if (hasAckSet && ackedCount > 0) {
                     boolean updated = ackOwnerConsumer.updateRemainingUnacked(
                             position.getLedgerId(), position.getEntryId(), (int) ackedCount);
@@ -1580,6 +1585,22 @@ public class Consumer {
         int totalUnacked = mutableTotalUnacked.intValue();
         if (totalUnacked > 0) {
             decrementUnackedMessagesAndReconcileBlockedState(totalUnacked);
+        }
+    }
+
+    /**
+     * Remove the pending ack of the given entry and decrement the consumer's unacked message counter by its remaining
+     * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
+     * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
+     * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     *
+     * @param ledgerId the ledger ID of the entry
+     * @param entryId the entry ID of the entry
+     */
+    public void removePendingAckAndDecrementUnacked(long ledgerId, long entryId) {
+        int removed = removePendingAckAndGetRemainingUnacked(ledgerId, entryId);
+        if (removed != PENDING_ACK_NOT_FOUND) {
+            decrementUnackedMessagesAndReconcileBlockedState(removed);
         }
     }
 

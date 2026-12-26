@@ -27,9 +27,12 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.PulsarClientException.InvalidServiceURL;
 import org.apache.pulsar.common.net.ServiceURI;
+import org.awaitility.Awaitility;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -188,5 +191,22 @@ public class PulsarServiceNameResolverTest {
             resolverAddresses.add(address);
         }
         assertEquals(resolverAddresses, allOriginAddresses);
+    }
+
+    @Test
+    public void testQuarantineIsLimitedToMaxDurationShorterThanInitDuration() throws InvalidServiceURL {
+        resolver = new PulsarServiceNameResolver(60_000, 1000);
+        resolver.updateServiceUrl("pulsar://host1:6650,host2:6650");
+        InetSocketAddress host1 = InetSocketAddress.createUnresolved("host1", 6650);
+        InetSocketAddress host2 = InetSocketAddress.createUnresolved("host2", 6650);
+
+        resolver.markHostAvailability(host1, false);
+        assertEquals(resolver.getAvailableAddressList(), List.of(host2));
+
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            // trigger the recovery of host1
+            resolver.markHostAvailability(host2, true);
+            assertEquals(Set.copyOf(resolver.getAvailableAddressList()), Set.of(host1, host2));
+        });
     }
 }

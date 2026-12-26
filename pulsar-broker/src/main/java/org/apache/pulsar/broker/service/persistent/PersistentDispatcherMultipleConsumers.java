@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsExcep
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableBoolean;
+import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -278,26 +279,29 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // Drop this consumer's chunk uuid mappings, otherwise its pending chunks stay unassignable forever.
         assignor.removeConsumer(consumer);
         if (removeConsumerInstance(consumer)) {
-            // decrement unack-message count for removed consumer. Only the removal that actually
-            // unregisters the consumer may debit it, otherwise removing an already-removed consumer
-            // debits the same messages again and drives the subscription counter negative.
-            addUnAckedMessages(-consumer.getUnackedMessages());
             removeConsumerInstanceFromList(consumer);
             log.info()
                     .attr("consumer", consumer)
                     .attr("pendingAcks", consumer.getPendingAcks().size())
                     .log("Removed consumer with pending acks");
-            if (consumerList.isEmpty()) {
+            // Drain under the PendingAcksMap lock and debit exactly what was drained. A later ack finds nothing
+            // (the map is closed) and skips its debit; an ack that won the lock was debited by the ack path.
+            // Only the removal that actually unregisters the consumer may debit, otherwise a repeated removal
+            // debits the same messages again and drives the subscription counter negative.
+            boolean consumersLeft = !consumerList.isEmpty();
+            MutableInt drainedUnacked = new MutableInt(0);
+            MutableBoolean notifyAddedToReplay = new MutableBoolean(false);
+            consumer.getPendingAcks().forEachAndClose((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+                drainedUnacked.add(remainingUnacked);
+                if (consumersLeft && addMessageToReplay(ledgerId, entryId, stickyKeyHash)) {
+                    notifyAddedToReplay.setTrue();
+                }
+            });
+            addUnAckedMessages(-drainedUnacked.intValue());
+            if (!consumersLeft) {
                 clearComponentsAfterRemovedAllConsumers();
             } else {
                 log.debug("Consumers are left, reading more entries");
-                MutableBoolean notifyAddedToReplay = new MutableBoolean(false);
-                consumer.getPendingAcks().forEachAndClose((ledgerId, entryId, batchSize, stickyKeyHash) -> {
-                    boolean addedToReplay = addMessageToReplay(ledgerId, entryId, stickyKeyHash);
-                    if (addedToReplay) {
-                        notifyAddedToReplay.setTrue();
-                    }
-                });
                 // Restore the invariant that the dispatcher total equals the sum of the removal balances of the
                 // remaining consumers. Exclude Flow permits that have not updated the dispatcher total yet.
                 int availablePermits = consumer.getAvailablePermitsForDispatcherRemoval();
@@ -972,6 +976,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     @Override
     public void reset() {
         resetCloseFuture();
+        // close() has closed the rate limiter. Restore it before the dispatcher accepts consumers again.
+        updateRateLimiter();
         IS_CLOSED_UPDATER.set(this, FALSE);
     }
 
@@ -1436,13 +1442,13 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumerList);
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
-                || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+                || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
             log.debug()
                     .exceptionMessage(exception)
                     .attr("readType", readType)
                     .attr("retryInSeconds", waitTimeMillis / 1000.0)
-                    .log("Error reading transaction entries - Retrying to read");
+                    .log("Error reading entries - Retrying to read");
         } else if (!(exception instanceof TooManyRequestsException)) {
             log.error()
                     .attr("readPosition", cursor.getReadPosition())
@@ -2148,25 +2154,17 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // A reset must clear regardless of the current delayed-delivery policy: an installed
         // tracker or the residual bucket cursor properties can predate a policy change, and the
         // replay re-derives the tracker from the new baseline only if the old state is gone.
-        return clearDelayedMessagesInternal();
-    }
-
-    @Override
-    public synchronized CompletableFuture<Void> clearDelayedMessages() {
-        if (!topic.isDelayedDeliveryEnabled()) {
-            return CompletableFuture.completedFuture(null);
-        }
-        return clearDelayedMessagesInternal();
+        return clearDelayedMessages();
     }
 
     /**
-     * Clears the delayed state without consulting the current delayed-delivery policy. The
-     * cursor-reset path uses it because it has to drop state derived from the pre-reset backlog
-     * even if the policy has been disabled since that state was created.
+     * Clears the delayed state whatever the current delayed-delivery policy is: disabling the policy
+     * does not remove the state created while it was enabled.
      */
-    private synchronized CompletableFuture<Void> clearDelayedMessagesInternal() {
+    @Override
+    public synchronized CompletableFuture<Void> clearDelayedMessages() {
         if (delayedDeliveryTrackerCreateFuture != null) {
-            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessagesInternal());
+            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessages());
         }
         if (delayedDeliveryTracker.isPresent()) {
             return this.delayedDeliveryTracker.get().clear();

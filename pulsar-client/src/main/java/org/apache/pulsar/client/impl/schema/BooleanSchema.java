@@ -73,7 +73,10 @@ public class BooleanSchema extends AbstractSchema<Boolean> {
         if (null == byteBuf) {
             return null;
         }
-        return byteBuf.getBoolean(0);
+        if (!byteBuf.isReadable()) {
+            throw new IndexOutOfBoundsException("No readable byte to decode a boolean");
+        }
+        return byteBuf.getBoolean(byteBuf.readerIndex());
     }
 
     @Override

@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.api.v5.Checkpoint;
 import org.apache.pulsar.client.api.v5.CheckpointConsumer;
@@ -41,6 +42,7 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
     private String consumerName;
     private String consumerGroup;
     private ConsumerEncryptionPolicy encryptionPolicy;
+    private final Map<String, String> properties = new TreeMap<>();
 
     CheckpointConsumerBuilderV5(PulsarClientV5 client, Schema<T> v5Schema) {
         this.client = client;
@@ -64,6 +66,8 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
         }
 
         TopicName topic = V5Utils.parseScalableTopicInput(topicName);
+        // Snapshot now: the builder may be reused or changed while the consumer is being created.
+        Map<String, String> readerProperties = new TreeMap<>(properties);
 
         if (consumerGroup != null && !consumerGroup.isEmpty()) {
             // Managed: register with the broker's subscription coordinator under the
@@ -83,7 +87,7 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
                         return session.start()
                                 .thenCompose(initialAssignment -> ScalableCheckpointConsumer.createManagedAsync(
                                         client, v5Schema, topic.toString(), session, initialAssignment,
-                                        resolvedStart, name, encryptionPolicy))
+                                        resolvedStart, name, encryptionPolicy, readerProperties))
                                 .whenComplete((consumer, ex) -> {
                                     if (ex != null) {
                                         // See StreamConsumerBuilderV5: a failed subscribe must still send
@@ -100,7 +104,7 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
         return dagWatch.start()
                 .thenCompose(initialLayout -> ScalableCheckpointConsumer.createUnmanagedAsync(
                         client, v5Schema, dagWatch, initialLayout, startPosition, consumerName,
-                        encryptionPolicy))
+                        encryptionPolicy, readerProperties))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
@@ -136,12 +140,13 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
 
     @Override
     public CheckpointConsumerBuilderV5<T> property(String key, String value) {
-        // Properties will be passed to readers when created
+        this.properties.put(key, value);
         return this;
     }
 
     @Override
     public CheckpointConsumerBuilderV5<T> properties(Map<String, String> properties) {
+        this.properties.putAll(properties);
         return this;
     }
 }

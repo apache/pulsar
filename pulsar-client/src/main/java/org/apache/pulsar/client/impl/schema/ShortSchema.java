@@ -89,11 +89,12 @@ public class ShortSchema extends AbstractSchema<Short> {
             return null;
         }
         validate(byteBuf);
+        int readerIndex = byteBuf.readerIndex();
         short value = 0;
 
         for (int i = 0; i < 2; i++) {
             value <<= 8;
-            value |= byteBuf.getByte(i) & 0xFF;
+            value |= byteBuf.getByte(readerIndex + i) & 0xFF;
         }
         return value;
     }

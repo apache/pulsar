@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.processor;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,13 +30,18 @@ import lombok.CustomLog;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.MessageRouter;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -64,6 +70,19 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
                 // numMessages / batchingMaxMessages
                 { 10, 1 },
                 { 10, 4 }
+        };
+    }
+
+    @DataProvider
+    public static Object[][] customBatchAcknowledgments() {
+        return new Object[][] {
+                // subscriptionType / cumulative / acknowledged / redelivered
+                { SubscriptionType.Exclusive, false, "msg-0", List.of("msg-1", "msg-2") },
+                { SubscriptionType.Exclusive, false, "msg-1", List.of("msg-0", "msg-2") },
+                { SubscriptionType.Exclusive, true, "msg-0", List.of("msg-1", "msg-2") },
+                { SubscriptionType.Exclusive, true, "msg-1", List.of("msg-2") },
+                { SubscriptionType.Shared, false, "msg-0", List.of("msg-1", "msg-2") },
+                { SubscriptionType.Shared, false, "msg-1", List.of("msg-0", "msg-2") }
         };
     }
 
@@ -140,6 +159,60 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
         }
     }
 
+    @DataProvider
+    public static Object[][] seekConfig() {
+        return new Object[][] {
+                // enableBatching / startMessageIdInclusive
+                { false, false },
+                { false, true },
+                { true, false },
+                { true, true }
+        };
+    }
+
+    @Test(dataProvider = "seekConfig")
+    public void testSeekToMessageId(boolean enableBatching, boolean startMessageIdInclusive) throws Exception {
+        final String topic = newTopicName();
+        final int numMessages = 5;
+
+        final ConsumerBuilder<String> consumerBuilder = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .messagePayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        if (startMessageIdInclusive) {
+            consumerBuilder.startMessageIdInclusive();
+        }
+        @Cleanup
+        final Consumer<String> consumer = consumerBuilder.subscribe();
+        @Cleanup
+        final Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(enableBatching)
+                .batchingMaxMessages(numMessages)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < numMessages; i++) {
+            producer.sendAsync("msg-" + i);
+        }
+        producer.flush();
+
+        final List<MessageId> messageIds = new ArrayList<>();
+        for (int i = 0; i < numMessages; i++) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s", i).isNotNull();
+            messageIds.add(message.getMessageId());
+            consumer.acknowledge(message);
+        }
+
+        consumer.seek(messageIds.get(2));
+
+        for (int i = startMessageIdInclusive ? 2 : 3; i < numMessages; i++) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s after the seek", i).isNotNull();
+            assertThat(message.getValue()).as("message after the seek").isEqualTo("msg-" + i);
+        }
+    }
+
     @Test
     public void testCustomBatchFormat() {
         final List<List<String>> inputs = new ArrayList<>();
@@ -196,5 +269,62 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
             Assert.assertEquals(message.getValue(), messagePrefix + i);
             consumer.acknowledge(message.getMessageId());
         }
+    }
+
+    /**
+     * The entries of {@link CustomBatchProducer} have no num_messages_in_batch in their metadata, so only the processor
+     * knows how many messages an entry has.
+     */
+    @Test(dataProvider = "customBatchAcknowledgments")
+    public void testAcknowledgePartOfCustomBatch(SubscriptionType subscriptionType, boolean cumulative,
+                                                 String acknowledged, List<String> redelivered) throws Exception {
+        // CustomBatchProducer writes entries without a producer name, which deduplication does not support
+        admin.namespaces().setDeduplicationStatus(getNamespace(), false);
+        final String topic = newTopicName();
+        final int numMessages = 3;
+
+        @Cleanup
+        final Consumer<String> consumer = subscribeWithCustomProcessor(topic, subscriptionType);
+        final CustomBatchProducer producer = new CustomBatchProducer(
+                (PersistentTopic) getTopicIfExists(topic).get().orElseThrow(), numMessages);
+        for (int i = 0; i < numMessages; i++) {
+            producer.sendAsync("msg-" + i);
+        }
+        for (int i = 0; i < numMessages; i++) {
+            final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s of the entry", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo("msg-" + i);
+            if (message.getValue().equals(acknowledged)) {
+                if (cumulative) {
+                    consumer.acknowledgeCumulativeAsync(message).get(10, TimeUnit.SECONDS);
+                } else {
+                    consumer.acknowledgeAsync(message).get(10, TimeUnit.SECONDS);
+                }
+            }
+        }
+        consumer.close();
+
+        @Cleanup
+        final Consumer<String> restartedConsumer = subscribeWithCustomProcessor(topic, subscriptionType);
+        for (String expected : redelivered) {
+            final Message<String> message = restartedConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("%s was not acknowledged and must be redelivered", expected).isNotNull();
+            assertThat(message.getValue()).as("next redelivered message").isEqualTo(expected);
+            restartedConsumer.acknowledgeAsync(message).get(10, TimeUnit.SECONDS);
+        }
+        Awaitility.await().untilAsserted(() ->
+                assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
+                        .as("backlog after all messages of the entry are acknowledged").isZero());
+    }
+
+    private Consumer<String> subscribeWithCustomProcessor(String topic, SubscriptionType subscriptionType)
+            throws PulsarClientException {
+        return pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(subscriptionType)
+                .isAckReceiptEnabled(true)
+                .messagePayloadProcessor(new CustomBatchPayloadProcessor())
+                .subscribe();
     }
 }

@@ -82,7 +82,8 @@ public class PerformanceTransaction extends PerformanceBaseArguments {
     public Integer partitions = null;
 
     @Option(names = {"-time",
-            "--test-duration"}, description = "Test duration (in second). 0 means keeping publishing")
+            "--test-duration"}, description = "Test duration (in second). 0 means keeping publishing",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
 
     @Option(names = {"-ss",

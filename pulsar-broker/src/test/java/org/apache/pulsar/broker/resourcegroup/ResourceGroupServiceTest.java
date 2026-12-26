@@ -25,6 +25,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
@@ -263,6 +265,38 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         Assert.assertThrows(PulsarAdminException.class, () -> rgs.getPublishRateLimiters(rgName));
 
         Assert.assertEquals(rgs.getNumResourceGroups(), 0);
+    }
+
+    @Test
+    public void testRemoteUsageLogKeepsPreviousReport() throws Exception {
+        String name = "rg-usage-log";
+        rgs.resourceGroupCreate(name, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        ResourceGroup group = rgs.getResourceGroupInternal(name);
+        var logger = LogManager.getLogger(ResourceGroup.class);
+        Level previous = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroup.class)) {
+            ResourceUsage report = new ResourceUsage();
+            report.setPublish().setBytesPerPeriod(100).setMessagesPerPeriod(2);
+            group.rgResourceUsageListener("broker-1", report);
+            report.getPublish().setBytesPerPeriod(350).setMessagesPerPeriod(7);
+            group.rgResourceUsageListener("broker-1", report);
+
+            var updates = appender.getEvents().stream()
+                    .map(event -> event.getContextData())
+                    .filter(data -> name.equals(data.getValue("resourceGroup")) && data.containsKey("oldBytes"))
+                    .toList();
+            Assert.assertEquals(updates.size(), 2);
+            Assert.assertEquals(updates.get(0).getValue("oldBytes").toString(), "-1");
+            Assert.assertEquals(updates.get(0).getValue("oldMessages").toString(), "-1");
+            Assert.assertEquals(updates.get(1).getValue("oldBytes").toString(), "100");
+            Assert.assertEquals(updates.get(1).getValue("oldMessages").toString(), "2");
+            Assert.assertEquals(updates.get(1).getValue("newBytes").toString(), "350");
+            Assert.assertEquals(updates.get(1).getValue("newMessages").toString(), "7");
+        } finally {
+            Configurator.setLevel(logger.getName(), previous);
+            rgs.resourceGroupDelete(name);
+        }
     }
 
     /**

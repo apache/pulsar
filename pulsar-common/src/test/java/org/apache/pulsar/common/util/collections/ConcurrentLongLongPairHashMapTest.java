@@ -143,6 +143,21 @@ public class ConcurrentLongLongPairHashMapTest {
     }
 
     @Test
+    public void testExpandSingleBucketWithFractionalFactor() {
+        ConcurrentLongLongPairHashMap map = ConcurrentLongLongPairHashMap.newBuilder()
+                .expectedItems(1)
+                .concurrencyLevel(1)
+                .expandFactor(1.5f)
+                .build();
+
+        map.put(1, 2, 3, 4);
+
+        assertEquals(map.capacity(), 2);
+        assertEquals(map.get(1, 2), new LongPair(3, 4));
+        assertNull(map.get(1, 3));
+    }
+
+    @Test
     public void testExpandAndShrink() {
         ConcurrentLongLongPairHashMap map = ConcurrentLongLongPairHashMap.newBuilder()
                 .expectedItems(2)

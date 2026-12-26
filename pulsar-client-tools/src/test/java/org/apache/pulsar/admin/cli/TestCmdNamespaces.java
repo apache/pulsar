@@ -18,10 +18,16 @@
  */
 package org.apache.pulsar.admin.cli;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import java.io.IOException;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -50,6 +56,24 @@ public class TestCmdNamespaces {
         verify(namespaces, times(1)).setRetention("public/default",
                 new RetentionPolicies(200 * 24 * 60, 2 * 1024 * 1024));
    }
+
+    @Test
+    public void testSetRetentionRejectsTimeOverflowingIntMinutes() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        // 4294967296 minutes does not fit in an int; (int) 4294967296L == 0, which means "no retention".
+        assertFalse(cmd.run("set-retention public/default -s 10G -t 4294967296m".split("\\s+")));
+        verify(namespaces, never()).setRetention(any(), any(RetentionPolicies.class));
+
+        // The largest value that fits is still accepted.
+        assertTrue(cmd.run("set-retention public/default -s 10G -t 2147483647m".split("\\s+")));
+        verify(namespaces, times(1)).setRetention("public/default",
+                new RetentionPolicies(Integer.MAX_VALUE, 10 * 1024));
+    }
 
     @Test
     @SuppressWarnings("deprecation")
@@ -105,5 +129,56 @@ public class TestCmdNamespaces {
 
         cmd.run("remove-subscription-pattern-max-length public/default".split("\\s+"));
         verify(namespaces, times(1)).removeSubscriptionPatternMaxLength("public/default");
+    }
+
+    @Test
+    public void testSetMessageTTLRejectsValueThatDoesNotFitInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        // 4294967296 seconds does not fit in an int; (int) 4294967296L == 0 would silently disable the TTL.
+        cmd.run("set-message-ttl public/default --messageTTL 4294967296s".split("\\s+"));
+        verify(namespaces, never()).setNamespaceMessageTTL(anyString(), anyInt());
+    }
+
+    @Test
+    public void testSetMessageTTLWithValueThatFitsInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run("set-message-ttl public/default --messageTTL 2h".split("\\s+"));
+        verify(namespaces, times(1)).setNamespaceMessageTTL("public/default", 7200);
+    }
+
+    @Test
+    public void testSetBacklogQuotaRejectsLimitTimeThatDoesNotFitInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run("set-backlog-quota public/default -t message_age -p producer_request_hold --limitTime 4294967296s"
+                .split("\\s+"));
+        verify(namespaces, never()).setBacklogQuota(anyString(), any(), any());
+    }
+
+    @Test
+    public void testSetInactiveTopicPoliciesRejectsDurationThatDoesNotFitInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run(("set-inactive-topic-policies public/default -e -m delete_when_no_subscriptions "
+                + "--max-inactive-duration 4294967296s").split("\\s+"));
+        verify(namespaces, never()).setInactiveTopicPolicies(anyString(), any());
     }
 }

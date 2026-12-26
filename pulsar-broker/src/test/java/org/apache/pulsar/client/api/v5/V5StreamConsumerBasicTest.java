@@ -39,6 +39,33 @@ import org.testng.annotations.Test;
 public class V5StreamConsumerBasicTest extends V5ClientBaseTest {
 
     @Test
+    public void testShortTopicName() throws Exception {
+        String topic = newScalableTopic(1);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic.substring("topic://".length()))
+                .subscriptionName("stream-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.LATEST)
+                .subscribe();
+
+        producer.newMessage().value("after-subscribe").send();
+        Message<String> message = consumer.receive(Duration.ofSeconds(5));
+        assertNotNull(message);
+        assertEquals(message.value(), "after-subscribe");
+    }
+
+    @Test(expectedExceptions = UnsupportedOperationException.class,
+            expectedExceptionsMessageRegExp = ".*non-persistent.*")
+    public void testRejectNonPersistentTopic() throws Exception {
+        v5Client.newStreamConsumer(Schema.string())
+                .topic("non-persistent://" + getNamespace() + "/unsupported")
+                .subscriptionName("stream-sub")
+                .subscribe();
+    }
+
+    @Test
     public void testProduceAndCumulativeAck() throws Exception {
         String topic = newScalableTopic(1);
 
