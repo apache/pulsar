@@ -335,6 +335,10 @@ public interface PulsarAdminBuilder {
     /**
      * This sets the server response read time out for the pulsar admin client for any request.
      *
+     * <p>The timeout must be positive and at most {@link Integer#MAX_VALUE} milliseconds. A zero or
+     * negative timeout is rejected with an {@link IllegalArgumentException}. Positive durations below
+     * one millisecond are rounded up to one millisecond.
+     *
      * @param readTimeout
      * @param readTimeoutUnit
      */
@@ -342,6 +346,9 @@ public interface PulsarAdminBuilder {
 
     /**
      * This sets the server request time out for the pulsar admin client for any request.
+     *
+     * <p>The timeout must be non-negative and at most {@link Integer#MAX_VALUE} milliseconds. A negative
+     * timeout or one exceeding that limit is rejected with an {@link IllegalArgumentException}.
      *
      * @param requestTimeout
      * @param requestTimeoutUnit

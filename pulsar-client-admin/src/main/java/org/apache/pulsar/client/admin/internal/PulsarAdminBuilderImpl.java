@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import java.net.InetSocketAddress;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -374,13 +375,21 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
 
     @Override
     public PulsarAdminBuilder readTimeout(int readTimeout, TimeUnit readTimeoutUnit) {
-        this.conf.setReadTimeoutMs((int) readTimeoutUnit.toMillis(readTimeout));
+        checkArgument(readTimeout > 0, "readTimeout must be greater than 0");
+        long readTimeoutMs = readTimeoutUnit.toMillis(readTimeout);
+        checkArgument(readTimeoutMs <= Integer.MAX_VALUE,
+                "readTimeout must be at most %s ms", Integer.MAX_VALUE);
+        this.conf.setReadTimeoutMs((int) Math.max(1L, readTimeoutMs));
         return this;
     }
 
     @Override
     public PulsarAdminBuilder requestTimeout(int requestTimeout, TimeUnit requestTimeoutUnit) {
-        this.conf.setRequestTimeoutMs((int) requestTimeoutUnit.toMillis(requestTimeout));
+        checkArgument(requestTimeout >= 0, "requestTimeout must be greater than or equal to 0");
+        long requestTimeoutMs = requestTimeoutUnit.toMillis(requestTimeout);
+        checkArgument(requestTimeoutMs <= Integer.MAX_VALUE,
+                "requestTimeout must be at most %s ms", Integer.MAX_VALUE);
+        this.conf.setRequestTimeoutMs((int) requestTimeoutMs);
         return this;
     }
 
