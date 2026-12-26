@@ -6881,6 +6881,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         AtomicReference<Stat> committed = new AtomicReference<>();
         FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
         CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Boolean>> nextOwnership = new AtomicReference<>();
         CountDownLatch ownershipEntered = new CountDownLatch(1);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
@@ -6896,13 +6897,18 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 opened.completeExceptionally(error);
             }
         }, () -> {
+            CompletableFuture<Boolean> next = nextOwnership.get();
+            if (next == null) {
+                return CompletableFuture.completedFuture(true);
+            }
             ownershipEntered.countDown();
-            return ownership;
+            return next;
         }, null);
         // Create the cursor through the spy so that its final ledger field also names the spy.
         ManagedLedgerImpl ledgerSpy = spy((ManagedLedgerImpl) opened.get(5, TimeUnit.SECONDS));
         ThreadBoundExecutor realExecutor = ledgerSpy.getExecutor();
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor(cursorName);
+        nextOwnership.set(ownership);
         ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
         Mockito.doThrow(new RejectedExecutionException("reconciliation executor stopped"))
                 .when(rejectingExecutor).execute(any(Runnable.class));
@@ -7161,16 +7167,22 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         String cursorName = "c1";
         String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
         CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Boolean>> nextOwnership = new AtomicReference<>();
         CountDownLatch ownershipEntered = new CountDownLatch(1);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         // Create the cursor through the spy so that its final ledger field also names the spy.
         ManagedLedgerImpl ledgerSpy = spy(openWithOwnershipChecker(isolatedFactory, ledgerName, () -> {
+            CompletableFuture<Boolean> next = nextOwnership.get();
+            if (next == null) {
+                return CompletableFuture.completedFuture(true);
+            }
             ownershipEntered.countDown();
-            return ownership;
+            return next;
         }));
         ThreadBoundExecutor realExecutor = ledgerSpy.getExecutor();
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor(cursorName);
+        nextOwnership.set(ownership);
         Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
         // Another writer advances the cursor node, so the next publication conflicts with it.
         addCursorPropertyInStore(ledgerSpy, path, "written-elsewhere", "kept");
@@ -7216,15 +7228,21 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     withCursorProperty(parser.get(), found.getValue(), "unknown", "writer"), found.getStat())));
         }).when(spyStore).get(eq(path));
         CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Boolean>> nextOwnership = new AtomicReference<>();
         CountDownLatch ownershipEntered = new CountDownLatch(1);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
         ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName, () -> {
+            CompletableFuture<Boolean> next = nextOwnership.get();
+            if (next == null) {
+                return CompletableFuture.completedFuture(true);
+            }
             ownershipEntered.countDown();
-            return ownership;
+            return next;
         });
         parser.set((MetaStoreImpl) ledger.getStore());
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        nextOwnership.set(ownership);
         long previousLedger = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
         Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
 
