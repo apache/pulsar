@@ -84,7 +84,8 @@ public class WindowConfigUtils {
             windowConfig.setSlidingIntervalDurationMs(windowConfig.getWindowLengthDurationMs());
         }
 
-        if (windowConfig.getWindowLengthCount() != null && windowConfig.getSlidingIntervalCount() == null) {
+        if (windowConfig.getWindowLengthCount() != null && windowConfig.getSlidingIntervalCount() == null
+                && windowConfig.getSlidingIntervalDurationMs() == null) {
             windowConfig.setSlidingIntervalCount(windowConfig.getWindowLengthCount());
         }
 

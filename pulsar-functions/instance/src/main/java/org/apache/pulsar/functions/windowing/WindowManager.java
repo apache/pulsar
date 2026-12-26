@@ -29,8 +29,11 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import lombok.CustomLog;
 import org.apache.pulsar.functions.api.Record;
+import org.apache.pulsar.functions.windowing.evictors.CountEvictionPolicy;
+import org.apache.pulsar.functions.windowing.triggers.TimeTriggerPolicy;
 
 /**
  * Tracks a window of events and fires {@link WindowLifecycleListener} callbacks
@@ -58,6 +61,7 @@ public class WindowManager<T> implements TriggerHandler {
     private final Set<Event<T>> prevWindowEvents;
     private final AtomicInteger eventsSinceLastExpiry;
     private final ReentrantLock lock;
+    private Consumer<T> onSkippedEvent;
 
     /**
      * Constructs a {@link WindowManager}.
@@ -84,6 +88,10 @@ public class WindowManager<T> implements TriggerHandler {
         this.triggerPolicy = triggerPolicy;
     }
 
+    void setOnSkippedEvent(Consumer<T> onSkippedEvent) {
+        this.onSkippedEvent = onSkippedEvent;
+    }
+
     /**
      * Add an event into the window, with the given ts as the tracking ts.
      *
@@ -100,15 +108,17 @@ public class WindowManager<T> implements TriggerHandler {
      * @param windowEvent the window event to track
      */
     public void add(Event<T> windowEvent) {
-        // watermark events are not added to the queue.
-        if (windowEvent.isWatermark()) {
-            log.debug()
-                    .attr("timestamp", windowEvent.getTimestamp())
-                    .log("Got watermark event");
+        if (evictionPolicy instanceof CountEvictionPolicy && triggerPolicy instanceof TimeTriggerPolicy) {
+            // The timer must see the queued event and its eviction count together.
+            lock.lock();
+            try {
+                track(windowEvent);
+            } finally {
+                lock.unlock();
+            }
         } else {
-            queue.add(windowEvent);
+            track(windowEvent);
         }
-        track(windowEvent);
         compactWindow();
     }
 
@@ -139,6 +149,14 @@ public class WindowManager<T> implements TriggerHandler {
             events.add(event);
             if (!prevWindowEvents.contains(event)) {
                 newEvents.add(event);
+            }
+        }
+        if (onSkippedEvent != null) {
+            // A burst can push events out of the window before their first activation.
+            for (Event<T> event : expired) {
+                if (!prevWindowEvents.contains(event)) {
+                    onSkippedEvent.accept(event.get());
+                }
             }
         }
         prevWindowEvents.clear();
@@ -179,6 +197,14 @@ public class WindowManager<T> implements TriggerHandler {
      * for bookkeeping and optionally firing the trigger.
      */
     private void track(Event<T> windowEvent) {
+        // watermark events are not added to the queue.
+        if (windowEvent.isWatermark()) {
+            log.debug()
+                    .attr("timestamp", windowEvent.getTimestamp())
+                    .log("Got watermark event");
+        } else {
+            queue.add(windowEvent);
+        }
         evictionPolicy.track(windowEvent);
         triggerPolicy.track(windowEvent);
     }
