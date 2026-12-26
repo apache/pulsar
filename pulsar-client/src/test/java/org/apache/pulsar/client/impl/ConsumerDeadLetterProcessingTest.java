@@ -51,6 +51,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
@@ -83,6 +84,23 @@ public class ConsumerDeadLetterProcessingTest {
     }
 
     @Test(timeOut = 30000)
+    public void testNegativeAckAtRedeliveryLimitSendsToDeadLetterTopic() throws Exception {
+        try (Fixture fixture = new Fixture(null, false)) {
+            fixture.deliver(MAX_REDELIVERIES, 0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            MessageId id = message.getMessageId();
+            message.release();
+            fixture.nack(id);
+
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.redeliveries).isZero();
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testDirectDeadLetterFailureBatchesChunkRedelivery() throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
             fixture.sourceEntries.clear();
@@ -109,6 +127,7 @@ public class ConsumerDeadLetterProcessingTest {
         private final PulsarClientImpl client = mock(PulsarClientImpl.class);
         private final ConsumerImpl<byte[]> consumer;
         private int redeliveries;
+        private Timeout lastTimeout;
         private final List<Long> sourceEntries;
         private final List<List<MessageIdData>> writtenEntries = new ArrayList<>();
 
@@ -123,7 +142,13 @@ public class ConsumerDeadLetterProcessingTest {
             when(client.getTimer()).thenReturn(timer);
             when(client.timer()).thenReturn(timer);
             when(timer.newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class)))
-                    .thenAnswer(invocation -> mock(Timeout.class));
+                    .thenAnswer(invocation -> {
+                        Timeout timeout = mock(Timeout.class);
+                        TimerTask task = invocation.getArgument(0);
+                        when(timeout.task()).thenReturn(task);
+                        lastTimeout = timeout;
+                        return timeout;
+                    });
             when(client.getCnxPool()).thenReturn(mock(ConnectionPool.class));
             EventLoopGroup eventLoopGroup = mock(EventLoopGroup.class);
             EventLoop eventLoop = mock(EventLoop.class);
@@ -178,6 +203,11 @@ public class ConsumerDeadLetterProcessingTest {
             } else {
                 sends.get(index).completeExceptionally(new IllegalStateException("Controlled DLQ send failure"));
             }
+        }
+
+        private void nack(MessageId id) throws Exception {
+            consumer.negativeAcknowledge(id);
+            lastTimeout.task().run(lastTimeout);
         }
 
         private void deliverChunks(int redeliveryCount) {

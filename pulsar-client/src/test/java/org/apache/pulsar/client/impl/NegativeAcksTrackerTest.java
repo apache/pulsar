@@ -60,7 +60,8 @@ public class NegativeAcksTrackerTest {
         @Cleanup("stop")
         Timer timer = new HashedWheelTimer(new DefaultThreadFactory("pulsar-timer", true), 1, TimeUnit.MILLISECONDS);
         List<Set<MessageId>> redeliveries = new CopyOnWriteArrayList<>();
-        ConsumerBase<byte[]> consumer = mockConsumer(timer);
+        ConsumerImpl<byte[]> consumer = mockConsumer(timer);
+        when(consumer.getPartitionIndex()).thenReturn(3);
         doAnswer(invocation -> {
             redeliveries.add(new HashSet<>((Set<MessageId>) invocation.getArgument(0)));
             return null;
@@ -69,13 +70,13 @@ public class NegativeAcksTrackerTest {
         @Cleanup
         NegativeAcksTracker tracker = new NegativeAcksTracker(consumer, newConf());
 
-        tracker.add(mockMessage(new MessageIdImpl(1L, 1L, -1), 1)); // 1 hour backoff
-        tracker.add(mockMessage(new MessageIdImpl(1L, 2L, -1), 0)); // 1 second backoff
+        tracker.add(mockMessage(new MessageIdImpl(1L, 1L, 3), 1)); // 1 hour backoff
+        tracker.add(mockMessage(new MessageIdImpl(1L, 2L, 3), 0)); // 1 second backoff
 
         // The message with the short backoff must not wait for the timer of the message with the long backoff
         Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(redeliveries).as("redeliveries within 5 seconds").hasSize(1));
-        assertThat(redeliveries.get(0)).containsExactly(new MessageIdImpl(1L, 2L, -2));
+        assertThat(redeliveries.get(0)).containsExactly(new MessageIdImpl(1L, 2L, 3));
         assertThat(tracker.getNackedMessagesCount()).as("messages still waiting for their backoff").isEqualTo(1);
     }
 
@@ -128,7 +129,7 @@ public class NegativeAcksTrackerTest {
         Timeout shortTimeout = mock(Timeout.class);
         when(timer.newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
                 .thenReturn(longTimeout, shortTimeout);
-        ConsumerBase<byte[]> consumer = mockConsumer(timer);
+        ConsumerImpl<byte[]> consumer = mockConsumer(timer);
 
         @Cleanup
         NegativeAcksTracker tracker = new NegativeAcksTracker(consumer, newConf());
@@ -152,10 +153,10 @@ public class NegativeAcksTrackerTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static ConsumerBase<byte[]> mockConsumer(Timer timer) {
+    private static ConsumerImpl<byte[]> mockConsumer(Timer timer) {
         PulsarClientImpl client = mock(PulsarClientImpl.class);
         when(client.timer()).thenReturn(timer);
-        ConsumerBase<byte[]> consumer = mock(ConsumerBase.class);
+        ConsumerImpl<byte[]> consumer = mock(ConsumerImpl.class);
         when(consumer.getClient()).thenReturn(client);
         consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
         return consumer;
