@@ -33,6 +33,16 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     private final boolean readCompacted;
+    // A seek recreates the subscription but reuses this cursor when the reader reconnects.
+    private volatile boolean resetByTimestamp;
+
+    public boolean isResetByTimestamp() {
+        return resetByTimestamp;
+    }
+
+    public void setResetByTimestamp(boolean resetByTimestamp) {
+        this.resetByTimestamp = resetByTimestamp;
+    }
 
     NonDurableCursorImpl(BookKeeper bookkeeper, ManagedLedgerImpl ledger, String cursorName,
                          Position startCursorPosition, CommandSubscribe.InitialPosition initialPosition,
