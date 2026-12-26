@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -42,6 +43,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -385,6 +387,71 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
                 callback -> store.asyncRemoveCursor(ledgerName, "non-existing-cursor", callback));
         MetaStoreImplTest.<Void>assertCallbackInvoked("removeManagedLedger",
                 callback -> store.removeManagedLedger(ledgerName, callback));
+    }
+
+    @Test(timeOut = 20000)
+    void testClosedStoreCannotReplaceNewCursor() throws Exception {
+        MetaStoreImpl old = new MetaStoreImpl(metadataStore, executor);
+        old.close();
+        MetaStoreImpl current = new MetaStoreImpl(metadataStore, executor);
+        try {
+            Stat version = writeCursorInfo(current, new ManagedCursorInfo().setCursorsLedgerId(1), null);
+            assertThatThrownBy(() -> writeCursorInfo(old, new ManagedCursorInfo().setCursorsLedgerId(2), version))
+                    .hasCauseInstanceOf(MetaStoreException.class);
+            // A rejected callback alone would still leave a committed PUT and invalidate this version.
+            Stat updated = writeCursorInfo(current, new ManagedCursorInfo().setCursorsLedgerId(3), version);
+            assertThat(updated.getVersion()).isEqualTo(version.getVersion() + 1);
+        } finally {
+            current.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    void testQueuedCursorRemovalSurvivesCloseExactlyOnce() throws Exception {
+        assertQueuedCursorCallbackSurvivesClose((store, callback) ->
+                store.asyncRemoveCursor("ledger", "missing", callback));
+    }
+
+    @Test(timeOut = 20000)
+    void testQueuedCursorPublicationSurvivesCloseExactlyOnce() throws Exception {
+        ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(1);
+        Stat version = assertQueuedCursorCallbackSurvivesClose((store, callback) ->
+                store.asyncUpdateCursorInfo("ledger", "cursor", info, null, callback));
+        assertThat(version.getVersion()).isZero();
+    }
+
+    private Stat assertQueuedCursorCallbackSurvivesClose(BiConsumer<MetaStore, MetaStoreCallback<Void>> operation)
+            throws Exception {
+        OrderedScheduler scheduler = mock(OrderedScheduler.class);
+        CompletableFuture<Runnable> queued = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            queued.complete(invocation.getArgument(1));
+            return null;
+        }).when(scheduler).executeOrdered(eq("ledger"), any(Runnable.class));
+        MetaStoreImpl store = new MetaStoreImpl(metadataStore, scheduler);
+        CompletableFuture<Stat> result = new CompletableFuture<>();
+        AtomicInteger callbacks = new AtomicInteger();
+        operation.accept(store, new MetaStoreCallback<>() {
+            @Override
+            public void operationComplete(Void ignored, Stat version) {
+                callbacks.incrementAndGet();
+                result.complete(version);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                callbacks.incrementAndGet();
+                result.completeExceptionally(e);
+            }
+        });
+        // The scheduler accepted the result but shutdownNow may discard it before it starts.
+        Runnable accepted = queued.get(5, TimeUnit.SECONDS);
+        store.close();
+        Stat version = result.get(5, TimeUnit.SECONDS);
+        // A worker that did pick the task up during close must not complete it again.
+        accepted.run();
+        assertThat(callbacks.get()).isEqualTo(1);
+        return version;
     }
 
     private static <T> void assertCallbackInvoked(String operation, Consumer<MetaStoreCallback<T>> call)

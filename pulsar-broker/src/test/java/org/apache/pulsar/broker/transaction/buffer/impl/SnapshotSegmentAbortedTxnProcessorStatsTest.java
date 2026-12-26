@@ -74,6 +74,7 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.SegmentStats;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.apache.pulsar.common.protocol.Commands;
@@ -179,6 +180,8 @@ public class SnapshotSegmentAbortedTxnProcessorStatsTest {
             when(managedLedger.getLedgersInfo()).thenReturn(new TreeMap<>());
             ManagedLedgerFactory managedLedgerFactory = mock(ManagedLedgerFactory.class);
             ReadOnlyManagedLedger readOnlyManagedLedger = mock(ReadOnlyManagedLedger.class);
+            when(brokerService.fetchPartitionedTopicMetadataAsync(any()))
+                    .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
             when(brokerService.getManagedLedgerFactoryForTopic(any()))
                     .thenReturn(CompletableFuture.completedFuture(managedLedgerFactory));
             doAnswer(invocation -> {

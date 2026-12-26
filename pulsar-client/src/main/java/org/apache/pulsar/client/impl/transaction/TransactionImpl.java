@@ -203,12 +203,25 @@ public class TransactionImpl implements Transaction , TimerTask {
      * Abort, timeout and terminal failures discard the action; retryable commit failures keep it pending.
      */
     public void registerCommitAction(Runnable action) {
+        registerTerminalAction(action, true);
+    }
+
+    /**
+     * Registers internal cleanup to run only when the transaction ends without committing (abort, timeout, or
+     * terminal failure). Retryable commit or abort failures keep the action pending until a terminal outcome.
+     */
+    public void registerAbortAction(Runnable action) {
+        registerTerminalAction(action, false);
+    }
+
+    private void registerTerminalAction(Runnable action, boolean onCommit) {
         CompletableFuture<Void> actionFuture = terminalFuture.thenAccept(terminalState -> {
-            if (terminalState == State.COMMITTED) {
+            if ((terminalState == State.COMMITTED) == onCommit) {
                 action.run();
             }
         }).exceptionally(ex -> {
-            log.debug().attr("txnId", txnId).exception(ex).log("Transaction commit cleanup failed");
+            log.debug().attr("txnId", txnId).exception(ex)
+                    .log(onCommit ? "Transaction commit cleanup failed" : "Transaction abort cleanup failed");
             return null;
         });
         commitActions.add(actionFuture);
@@ -295,8 +308,8 @@ public class TransactionImpl implements Transaction , TimerTask {
                     abortFuture.completeExceptionally(ex);
                 } else {
                     this.state = State.ABORTED;
-                    completeTerminalState(State.ABORTED);
-                    abortFuture.complete(null);
+                    completeTerminalState(State.ABORTED)
+                            .whenComplete((ignored, cleanupError) -> abortFuture.complete(null));
                 }
 
             });

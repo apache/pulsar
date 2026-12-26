@@ -3532,13 +3532,16 @@ public class BrokerService implements Closeable {
 
     @VisibleForTesting
     CompletableFuture<Void> checkBacklogQuota(PersistentTopic topic) {
-        return FutureUtil.supplySafely(topic::updateOldPositionInfo).thenCompose(__ -> {
+        return FutureUtil.supplySafely(() -> {
+            // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
                 getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return CompletableFuture.completedFuture(null);
+                return topic.updateOldPositionInfo();
             }
-            return topic.checkTimeBacklogExceeded(false).thenAccept(isExceeded -> {
+            var timeQuotaExceeded = topic.updateOldPositionInfo()
+                    .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));
+            return timeQuotaExceeded.thenAccept(isExceeded -> {
                 if (isExceeded) {
                     getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                             BacklogQuota.BacklogQuotaType.message_age,
@@ -5368,11 +5371,9 @@ public class BrokerService implements Closeable {
     }
 
     /**
-     * Adds given dispatcher's unackMessage count to broker-unack message count and if it reaches to the
-     * {@link #maxUnackedMessages} then it blocks all the dispatchers which has unack-messages higher than
-     * {@link #maxUnackedMsgsPerDispatcher}. It unblocks all dispatchers once broker-unack message counts decreased to
-     * ({@link #maxUnackedMessages}/2)
-     *
+     * When the broker reaches {@link #maxUnackedMessages}, block dispatchers above
+     * {@link #maxUnackedMsgsPerDispatcher}. Unblock them when the broker count reaches zero or falls
+     * below half the broker limit (rounded down).
      */
     public void checkUnAckMessageDispatching() {
 
@@ -5388,7 +5389,8 @@ public class BrokerService implements Closeable {
                     .attr("maxUnackedMsgsPerDispatcher", maxUnackedMsgsPerDispatcher)
                     .log("Starting blocking dispatchers with unacked msgs due to reached max broker limit");
             executor().execute(() -> blockDispatchersWithLargeUnAckMessages());
-        } else if (blockedDispatcherOnHighUnackedMsgs.get() && unAckedMessages < maxUnackedMessages / 2) {
+        } else if (blockedDispatcherOnHighUnackedMsgs.get()
+                && (unAckedMessages == 0 || unAckedMessages < maxUnackedMessages / 2)) {
             // unblock broker-dispatching if received enough acked messages back
             if (blockedDispatcherOnHighUnackedMsgs.compareAndSet(true, false)) {
                 unblockDispatchersOnUnAckMessages(blockedDispatchers.stream().toList());

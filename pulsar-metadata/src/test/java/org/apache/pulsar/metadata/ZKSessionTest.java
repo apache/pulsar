@@ -23,13 +23,19 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.EnumSet;
 import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -38,6 +44,7 @@ import org.apache.pulsar.metadata.api.coordination.LeaderElection;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.coordination.LockManager;
 import org.apache.pulsar.metadata.api.coordination.ResourceLock;
+import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
@@ -185,6 +192,49 @@ public class ZKSessionTest extends BaseMetadataStoreTest {
 
         Awaitility.await().untilAsserted(() -> assertTrue(store.get(path).join().isPresent()));
         assertFalse(lock.getLockExpiredFuture().isDone());
+    }
+
+    @Test(timeOut = 60_000)
+    public void testReleaseAfterSessionLostKeepsLockOfNewOwner() throws Exception {
+        MetadataStoreConfig config = MetadataStoreConfig.builder()
+                .sessionTimeoutMillis(6_000)
+                .build();
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(zks.getConnectionString(), config);
+        @Cleanup
+        MetadataStoreExtended otherStore = MetadataStoreExtended.create(zks.getConnectionString(), config);
+
+        String path = newKey();
+        byte[] newOwner = "\"new-owner\"".getBytes(StandardCharsets.UTF_8);
+        AtomicReference<ResourceLock<String>> lock = new AtomicReference<>();
+        CompletableFuture<Void> released = new CompletableFuture<>();
+        // Another client takes the lock while the session is lost, and the lock is released before it is revalidated.
+        // This listener is registered before the one of the lock manager, which revalidates the locks, and it blocks
+        // until the release has started.
+        store.registerCancellableSessionListener(event -> {
+            if (event == SessionEvent.Reconnected) {
+                try {
+                    otherStore.put(path, newOwner, Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral)).join();
+                    FutureUtil.completeAfter(released, lock.get().release());
+                } catch (Throwable t) {
+                    released.completeExceptionally(t);
+                }
+            }
+        });
+
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(store);
+        @Cleanup
+        LockManager<String> lockManager = coordinationService.getLockManager(String.class);
+        lock.set(lockManager.acquireLock(path, "old-owner").get(10, TimeUnit.SECONDS));
+
+        zks.expireSession(((ZKMetadataStore) ((DualMetadataStore) store).getSourceStore()).getZkSessionId());
+        released.get(30, TimeUnit.SECONDS);
+
+        assertTrue(lock.get().getLockExpiredFuture().isDone());
+        Optional<GetResult> node = otherStore.get(path).get(10, TimeUnit.SECONDS);
+        assertTrue(node.isPresent(), "the lock of the new owner was deleted");
+        assertEquals(node.get().getValue(), newOwner);
     }
 
     @Test

@@ -112,11 +112,13 @@ public class PublisherStatsTest {
         stats1.msgRateIn = 1;
         stats1.msgThroughputIn = 1;
         stats1.averageMsgSize = 1;
+        stats1.chunkedMessageRate = 0.25;
 
         PublisherStatsImpl stats2 = new PublisherStatsImpl();
         stats2.msgRateIn = 1;
         stats2.msgThroughputIn = 2;
         stats2.averageMsgSize = 3;
+        stats2.chunkedMessageRate = 0.5;
 
         PublisherStatsImpl target = new PublisherStatsImpl();
         target.add(stats1);
@@ -125,6 +127,7 @@ public class PublisherStatsTest {
         assertEquals(target.msgRateIn, 2.0);
         assertEquals(target.msgThroughputIn, 3.0);
         assertEquals(target.averageMsgSize, 2.0);
+        assertEquals(target.chunkedMessageRate, 0.75);
     }
 
 }

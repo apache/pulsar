@@ -173,7 +173,7 @@ public class MetadataCacheImpl<T> implements MetadataCache<T>, Consumer<Notifica
             }
         }, executor.chooseThread(path)).whenComplete((result, e) -> {
             if (e != null) {
-                future.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+                future.completeExceptionally(e);
             } else {
                 future.complete(result);
             }
@@ -328,7 +328,7 @@ public class MetadataCacheImpl<T> implements MetadataCache<T>, Consumer<Notifica
                         // Use already exists exception to provide more self-explanatory error message
                         future.completeExceptionally(new AlreadyExistsException(cause));
                     } else {
-                        future.completeExceptionally(cause);
+                        future.completeExceptionally(ex);
                     }
                 }
             });
@@ -435,7 +435,7 @@ public class MetadataCacheImpl<T> implements MetadataCache<T>, Consumer<Notifica
                 long elapsed = Duration.between(backoff.getFirstBackoffTime(), Instant.now()).toMillis();
                 if (backoff.isMandatoryStopMade()) {
                     if (Instant.EPOCH.equals(backoff.getFirstBackoffTime())) {
-                        result.completeExceptionally(cause);
+                        result.completeExceptionally(ex);
                     } else {
                         result.completeExceptionally(new TimeoutException(
                                 String.format("Timeout to update key %s. Elapsed time: %d ms", key, elapsed)));
@@ -449,7 +449,7 @@ public class MetadataCacheImpl<T> implements MetadataCache<T>, Consumer<Notifica
                 schedulerExecutor.schedule(() -> execute(op, key, result, backoff), nextMs, TimeUnit.MILLISECONDS);
                 return null;
             }
-            result.completeExceptionally(cause);
+            result.completeExceptionally(ex);
             return null;
         });
     }

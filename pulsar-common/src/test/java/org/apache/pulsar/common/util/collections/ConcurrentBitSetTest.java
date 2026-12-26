@@ -19,6 +19,7 @@
 package org.apache.pulsar.common.util.collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import java.util.BitSet;
 import org.testng.annotations.Test;
 
 public class ConcurrentBitSetTest {
@@ -44,5 +45,21 @@ public class ConcurrentBitSetTest {
         assertThat(bits.get(62)).isTrue();
         assertThat(bits.get(65)).isTrue();
         assertThat(bits.cardinality()).isEqualTo(2);
+    }
+
+    @Test
+    public void testEqualsWithBitSetSnapshot() {
+        ConcurrentBitSet bits = new ConcurrentBitSet();
+        bits.set(0);
+        bits.set(65);
+        BitSet snapshot = bits.get(0, 66);
+
+        assertThat(snapshot).isEqualTo(bits);
+        assertThat(bits).isEqualTo(snapshot);
+        assertThat(bits.hashCode()).isEqualTo(snapshot.hashCode());
+
+        snapshot.clear(65);
+        assertThat(bits).isNotEqualTo(snapshot);
+        assertThat(snapshot).isNotEqualTo(bits);
     }
 }
