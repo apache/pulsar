@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.BrokerTestUtil.createMockConsumer;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -439,6 +440,22 @@ public class PendingAcksMapTest {
         verify(removeHandler).startBatch();
         verify(removeHandler).endBatch();
         verifyNoMoreInteractions(removeHandler);
+    }
+
+    @Test
+    public void removeAllUpTo_RetainsTheCurrentEntryWhenTheHandlerThrows() {
+        Consumer consumer = createMockConsumer("consumer1");
+        PendingAcksMap.PendingAcksRemoveHandler removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        PendingAcksMap pendingAcksMap = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        pendingAcksMap.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        doThrow(new IllegalStateException("failing handler")).when(removeHandler)
+                .handleRemoving(consumer, 1L, 1L, 123, false);
+
+        assertThrows(IllegalStateException.class, () -> pendingAcksMap.removeAllUpTo(1L, 1L, null));
+
+        assertEquals(pendingAcksMap.size(), 1L);
+        assertTrue(pendingAcksMap.contains(1L, 1L));
+        verify(removeHandler).endBatch();
     }
 
     @Test

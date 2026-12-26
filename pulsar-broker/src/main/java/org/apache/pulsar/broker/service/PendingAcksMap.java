@@ -502,14 +502,17 @@ public class PendingAcksMap {
                         removedEntryCallback.accept(ledgerId, entryId, PendingAckValues.remainingUnacked(packedValue),
                                 PendingAckValues.stickyKeyHash(packedValue));
                     }
-                    // A reentrant remove has already notified the handler for this entry.
-                    long removedEntry = ledgerMap.remove(entryId);
-                    if (!PendingAckValues.isNotFound(removedEntry)) {
-                        size--;
-                        if (pendingAcksRemoveHandler != null) {
+                    if (pendingAcksRemoveHandler != null) {
+                        // A reentrant remove has already notified the handler. Check the live value after
+                        // the callback, but keep the entry in place until the handler succeeds.
+                        long currentValue = ledgerMap.get(entryId);
+                        if (!PendingAckValues.isNotFound(currentValue)) {
                             pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId,
-                                    PendingAckValues.stickyKeyHash(removedEntry), closed);
+                                    PendingAckValues.stickyKeyHash(currentValue), closed);
                         }
+                    }
+                    if (!PendingAckValues.isNotFound(ledgerMap.remove(entryId))) {
+                        size--;
                     }
                     entryId = ledgerMap.higherEntryId(entryId);
                 }
