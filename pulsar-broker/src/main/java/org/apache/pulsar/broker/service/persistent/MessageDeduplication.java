@@ -29,6 +29,7 @@ import io.netty.buffer.ByteBuf;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -283,9 +284,10 @@ public class MessageDeduplication {
         highestSequencedPushed.clear();
         highestSequencedPersisted.clear();
         inactiveProducers.clear();
+        Set<String> replayedProducers = ConcurrentHashMap.newKeySet();
         // Load the sequence ids from the snapshot in the cursor properties
         managedCursor.getProperties().forEach((k, v) -> {
-            producerRemoved(k);
+            replayedProducers.add(k);
             highestSequencedPushed.put(k, v);
             setHighestSequencedPersisted(k, v);
         });
@@ -305,7 +307,7 @@ public class MessageDeduplication {
             final var sequenceId = Math.max(metadata.getHighestSequenceId(), metadata.getSequenceId());
             highestSequencedPushed.put(producerName, sequenceId);
             setHighestSequencedPersisted(producerName, sequenceId);
-            producerRemoved(producerName);
+            replayedProducers.add(producerName);
         }).thenCompose(optPosition -> {
             if (optPosition.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
@@ -319,8 +321,21 @@ public class MessageDeduplication {
             }
         }).thenRun(() -> {
             status = Status.Enabled;
+            markReplayedProducersInactive(replayedProducers);
             log.info().attr("cost ms", System.currentTimeMillis() - startTimeReplayDedup).log("Enabled deduplication");
         });
+    }
+
+    private synchronized void markReplayedProducersInactive(Set<String> producerNames) {
+        long inactiveSince = System.currentTimeMillis();
+        for (String producerName : producerNames) {
+            inactiveProducers.putIfAbsent(producerName, inactiveSince);
+        }
+        // Producers connected while the cursor was replayed are active, even if producerAdded ran while recovering.
+        for (String producerName : topic.getProducers().keySet()) {
+            inactiveProducers.computeIfPresent(producerName,
+                    (name, timestamp) -> topic.getProducers().containsKey(name) ? null : timestamp);
+        }
     }
 
     public boolean isEnabled() {
