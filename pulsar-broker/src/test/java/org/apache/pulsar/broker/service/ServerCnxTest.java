@@ -2344,8 +2344,9 @@ public class ServerCnxTest {
 
     private void connectThroughListener(String listenerName) throws Exception {
         resetChannel(new ServerCnx(pulsar, listenerName));
-        setChannelConnected();
-        setConnectionVersion(ProtocolVersion.v5.getValue());
+        channel.writeInbound(Commands.newConnect("none", "", ProtocolVersion.v5.getValue(), null, null, null,
+                null, null));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
         serverCnx.cancelKeepAliveTask();
     }
 
