@@ -43,6 +43,7 @@ import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.io.core.BatchSource;
 import org.apache.pulsar.io.core.BatchSourceTriggerer;
 import org.apache.pulsar.io.core.Source;
@@ -580,5 +581,29 @@ public class SourceConfigUtilsTest {
         SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig,
                 createUpdatedSourceConfig("clientApi", FunctionConfig.ClientApi.V5));
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        SourceConfigUtils.ExtractedSourceDetails sourceDetails =
+                new SourceConfigUtils.ExtractedSourceDetails(null, null);
+        // An update starts from the config read back from the metadata.
+        SourceConfig existingConfig = SourceConfigUtils.convertFromDetails(
+                SourceConfigUtils.convert(createSourceConfig(), sourceDetails));
+        SourceConfig newConfig = new SourceConfig();
+        newConfig.setTenant(existingConfig.getTenant());
+        newConfig.setNamespace(existingConfig.getNamespace());
+        newConfig.setName(existingConfig.getName());
+
+        newConfig.setBatchBuilder("KEY_BASED");
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        ProducerSpec producerSpec =
+                SourceConfigUtils.convert(mergedConfig, sourceDetails).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        newConfig.setBatchBuilder("DEFAULT");
+        assertThat(SourceConfigUtils.validateUpdate(existingConfig, newConfig)).isEqualTo(existingConfig);
     }
 }

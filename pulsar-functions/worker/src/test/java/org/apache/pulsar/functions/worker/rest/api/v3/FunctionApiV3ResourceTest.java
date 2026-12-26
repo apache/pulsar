@@ -53,6 +53,7 @@ import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
@@ -553,6 +554,18 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         update.setParallelism(PARALLELISM + 1);
 
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
+    }
+
+    @Test
+    public void testUpdateFunctionWithOnlyBatchBuilderChange() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
+                .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        FunctionConfig update = new FunctionConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
     }
 
     @DataProvider
