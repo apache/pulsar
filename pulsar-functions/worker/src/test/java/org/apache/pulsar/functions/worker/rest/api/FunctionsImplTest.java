@@ -221,6 +221,44 @@ public class FunctionsImplTest {
     }
 
     @Test
+    public void testFunctionInstanceStatusReturnsStartupException() {
+        CompletableFuture<FunctionStatus> failedStatus = new CompletableFuture<>();
+        failedStatus.completeExceptionally(new RuntimeException("Not alive"));
+        RuntimeSpawner runtimeSpawner = mock(RuntimeSpawner.class);
+        when(runtimeSpawner.getFunctionStatus(anyInt())).thenReturn(failedStatus);
+        FunctionRuntimeInfo functionRuntimeInfo = new FunctionRuntimeInfo()
+                .setRuntimeSpawner(runtimeSpawner)
+                .setStartupException(new RuntimeException("service creation failed"));
+        when(mockedFunctionRunTimeManager.getFunctionRuntimeInfo(any())).thenReturn(functionRuntimeInfo);
+
+        var status = this.resource.getFunctionInstanceStatus(tenant, namespace, function, "0", null, null);
+
+        assertFalse(status.isRunning());
+        assertEquals(status.getError(), "service creation failed");
+        verify(runtimeSpawner, never()).getFunctionStatus(anyInt());
+    }
+
+    @Test
+    public void testFunctionStatusExternallyManagedWithoutAssignments() {
+        when(mockedRuntimeFactory.externallyManaged()).thenReturn(true);
+        mockedFunctionMetadata.setFunctionDetails().setParallelism(2);
+        when(mockedFunctionRunTimeManager.findFunctionAssignments(tenant, namespace, function))
+                .thenReturn(Collections.emptyList());
+
+        var status = this.resource.getFunctionStatus(tenant, namespace, function, null, null);
+
+        assertEquals(status.getNumInstances(), 2);
+        assertEquals(status.getNumRunning(), 0);
+        assertEquals(status.getInstances().size(), 2);
+        for (int i = 0; i < 2; i++) {
+            var instanceStatus = status.getInstances().get(i);
+            assertEquals(instanceStatus.getInstanceId(), i);
+            assertFalse(instanceStatus.getStatus().isRunning());
+            assertEquals(instanceStatus.getStatus().getError(), "Function has not been scheduled");
+        }
+    }
+
+    @Test
     public void testMetricsEmpty() throws PulsarClientException {
         FunctionDetails functionDetails = new FunctionDetails().copyFrom(createDefaultFunctionDetails());
         InstanceConfig instanceConfig = new InstanceConfig();

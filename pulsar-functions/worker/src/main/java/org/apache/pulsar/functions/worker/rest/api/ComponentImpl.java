@@ -161,8 +161,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                     return notRunning(assignedWorkerId, "");
                 }
                 RuntimeSpawner runtimeSpawner = functionRuntimeInfo.getRuntimeSpawner();
+                Exception startupException = functionRuntimeInfo.getStartupException();
 
-                if (runtimeSpawner != null) {
+                if (runtimeSpawner != null && startupException == null) {
                     try {
                         return fromFunctionStatusProto(
                                 functionRuntimeInfo.getRuntimeSpawner().getFunctionStatus(instanceId).get(),
@@ -171,8 +172,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                         throw new RuntimeException(e);
                     }
                 } else {
-                    String message = functionRuntimeInfo.getStartupException() != null
-                            ? functionRuntimeInfo.getStartupException().getMessage() : "";
+                    String message = startupException != null ? startupException.getMessage() : "";
                     return notRunning(assignedWorkerId, message);
                 }
             } else {
@@ -227,6 +227,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
 
             // TODO refactor the code for externally managed.
             if (worker().getFunctionRuntimeManager().getRuntimeFactory().externallyManaged()) {
+                if (assignments.isEmpty()) {
+                    return emptyStatus(functionMetaData.getFunctionDetails().getParallelism());
+                }
                 Assignment assignment = assignments.iterator().next();
                 boolean isOwner = worker().getWorkerConfig().getWorkerId().equals(assignment.getWorkerId());
                 if (isOwner) {
