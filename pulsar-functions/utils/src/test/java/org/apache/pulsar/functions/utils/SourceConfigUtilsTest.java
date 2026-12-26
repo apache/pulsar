@@ -33,6 +33,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.experimental.Accessors;
 import org.apache.pulsar.client.api.CompressionType;
+import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
@@ -42,7 +43,9 @@ import org.apache.pulsar.common.io.SourceConfig;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.api.Record;
+import org.apache.pulsar.functions.proto.BatchingSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.io.core.BatchSource;
 import org.apache.pulsar.io.core.BatchSourceTriggerer;
 import org.apache.pulsar.io.core.Source;
@@ -572,6 +575,89 @@ public class SourceConfigUtilsTest {
                 new SourceConfigUtils.ExtractedSourceDetails(null, null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("EFFECTIVELY_ONCE");
+    }
+
+    @Test
+    public void testUpdateBatchingConfigMergesSuppliedFields() throws Exception {
+        SourceConfig sourceConfig = createSourceConfig();
+        sourceConfig.getProducerConfig().setBatchingConfig(BatchingConfig.builder()
+                .enabled(false)
+                .batchingMaxPublishDelayMs(50)
+                .roundRobinRouterBatchingPartitionSwitchFrequency(7)
+                .batchingMaxMessages(40)
+                .batchingMaxBytes(1024)
+                .batchBuilder("DEFAULT")
+                .build());
+        SourceConfigUtils.ExtractedSourceDetails sourceDetails =
+                new SourceConfigUtils.ExtractedSourceDetails(null, null);
+        SourceConfig existingConfig =
+                SourceConfigUtils.convertFromDetails(SourceConfigUtils.convert(sourceConfig, sourceDetails));
+
+        SourceConfig update = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-source\","
+                        + "\"producerConfig\":{\"batchingConfig\":{\"batchingMaxMessages\":500}}}",
+                SourceConfig.class);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(existingConfig, update);
+
+        ProducerSpec producerSpec =
+                SourceConfigUtils.convert(mergedConfig, sourceDetails).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxPublishDelayMs()).isEqualTo(50);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(500);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxBytes()).isEqualTo(1024);
+        assertThat(producerSpec.getBatchingSpec().getRoundRobinRouterBatchingPartitionSwitchFrequency())
+                .isEqualTo(7);
+        assertThat(producerSpec.getBatchingSpec().getBatchBuilder()).isEqualTo("DEFAULT");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("DEFAULT");
+        assertThat(FunctionConfigUtils.convertProducerSpecToProducerConfig(producerSpec).getCompressionType())
+                .isEqualTo(CompressionType.ZSTD);
+    }
+
+    @Test
+    public void testUpdateBatchingConfigOverridesSuppliedFields() {
+        SourceConfig sourceConfig = createSourceConfig();
+        sourceConfig.getProducerConfig().setBatchingConfig(BatchingConfig.builder()
+                .enabled(false)
+                .batchingMaxPublishDelayMs(50)
+                .batchingMaxMessages(40)
+                .build());
+        SourceConfigUtils.ExtractedSourceDetails sourceDetails =
+                new SourceConfigUtils.ExtractedSourceDetails(null, null);
+        SourceConfig existingConfig =
+                SourceConfigUtils.convertFromDetails(SourceConfigUtils.convert(sourceConfig, sourceDetails));
+
+        SourceConfig update = new SourceConfig();
+        update.setTenant(existingConfig.getTenant());
+        update.setNamespace(existingConfig.getNamespace());
+        update.setName(existingConfig.getName());
+        update.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder()
+                        .enabled(true)
+                        .batchingMaxPublishDelayMs(20)
+                        .build())
+                .build());
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(existingConfig, update);
+
+        BatchingSpec batchingSpec = SourceConfigUtils.convert(mergedConfig, sourceDetails)
+                .getSink().getProducerSpec().getBatchingSpec();
+        assertThat(batchingSpec.isEnabled()).isTrue();
+        assertThat(batchingSpec.getBatchingMaxPublishDelayMs()).isEqualTo(20);
+        assertThat(batchingSpec.getBatchingMaxMessages()).isEqualTo(40);
+    }
+
+    @Test
+    public void testRegisterBatchingConfigDefaults() {
+        SourceConfig sourceConfig = createSourceConfig();
+        sourceConfig.getProducerConfig().setBatchingConfig(
+                BatchingConfig.builder().batchingMaxMessages(500).build());
+
+        BatchingSpec batchingSpec = SourceConfigUtils.convert(sourceConfig,
+                        new SourceConfigUtils.ExtractedSourceDetails(null, null))
+                .getSink().getProducerSpec().getBatchingSpec();
+        assertThat(batchingSpec.isEnabled()).isTrue();
+        assertThat(batchingSpec.getBatchingMaxPublishDelayMs()).isEqualTo(10);
+        assertThat(batchingSpec.getBatchingMaxMessages()).isEqualTo(500);
     }
 
     @Test

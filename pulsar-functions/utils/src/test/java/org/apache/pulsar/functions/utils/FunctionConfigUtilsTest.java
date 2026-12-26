@@ -43,6 +43,7 @@ import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.ProducerCryptoFailureAction;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.impl.schema.JSONSchema;
+import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.CryptoConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
@@ -56,6 +57,7 @@ import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
 import org.apache.pulsar.functions.api.WindowFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
+import org.apache.pulsar.functions.proto.BatchingSpec;
 import org.apache.pulsar.functions.proto.CryptoSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
@@ -1158,6 +1160,92 @@ public class FunctionConfigUtilsTest {
                 FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
         assertThat(functionDetails.getSource().getTypeClassName()).isEqualTo("new.Input");
         assertThat(functionDetails.getSink().getTypeClassName()).isEqualTo("new.Output");
+    }
+
+    @Test
+    public void testUpdateBatchingConfigMergesSuppliedFields() throws Exception {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setBatchBuilder(null);
+        functionConfig.setProducerConfig(ProducerConfig.builder()
+                .maxPendingMessages(100)
+                .batchBuilder("KEY_BASED")
+                .compressionType(CompressionType.ZLIB)
+                .batchingConfig(BatchingConfig.builder()
+                        .enabled(false)
+                        .batchingMaxPublishDelayMs(50)
+                        .roundRobinRouterBatchingPartitionSwitchFrequency(7)
+                        .batchingMaxMessages(40)
+                        .batchingMaxBytes(1024)
+                        .batchBuilder("DEFAULT")
+                        .build())
+                .build());
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        FunctionConfig update = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-function\","
+                        + "\"producerConfig\":{\"batchingConfig\":{\"batchingMaxMessages\":500}}}",
+                FunctionConfig.class);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+
+        ProducerSpec producerSpec = FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxPublishDelayMs()).isEqualTo(50);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(500);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxBytes()).isEqualTo(1024);
+        assertThat(producerSpec.getBatchingSpec().getRoundRobinRouterBatchingPartitionSwitchFrequency())
+                .isEqualTo(7);
+        assertThat(producerSpec.getBatchingSpec().getBatchBuilder()).isEqualTo("DEFAULT");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(FunctionConfigUtils.convertProducerSpecToProducerConfig(producerSpec).getCompressionType())
+                .isEqualTo(CompressionType.ZLIB);
+    }
+
+    @Test
+    public void testUpdateBatchingConfigOverridesSuppliedFields() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder()
+                        .enabled(false)
+                        .batchingMaxPublishDelayMs(50)
+                        .batchingMaxMessages(40)
+                        .build())
+                .build());
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        FunctionConfig update = new FunctionConfig();
+        update.setTenant(existingConfig.getTenant());
+        update.setNamespace(existingConfig.getNamespace());
+        update.setName(existingConfig.getName());
+        update.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder()
+                        .enabled(true)
+                        .batchingMaxPublishDelayMs(20)
+                        .build())
+                .build());
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+
+        BatchingSpec batchingSpec =
+                FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec().getBatchingSpec();
+        assertThat(batchingSpec.isEnabled()).isTrue();
+        assertThat(batchingSpec.getBatchingMaxPublishDelayMs()).isEqualTo(20);
+        assertThat(batchingSpec.getBatchingMaxMessages()).isEqualTo(40);
+    }
+
+    @Test
+    public void testRegisterBatchingConfigDefaults() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder().batchingMaxMessages(500).build())
+                .build());
+
+        BatchingSpec batchingSpec =
+                FunctionConfigUtils.convert(functionConfig).getSink().getProducerSpec().getBatchingSpec();
+        assertThat(batchingSpec.isEnabled()).isTrue();
+        assertThat(batchingSpec.getBatchingMaxPublishDelayMs()).isEqualTo(10);
+        assertThat(batchingSpec.getBatchingMaxMessages()).isEqualTo(500);
     }
 
     @Test

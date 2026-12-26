@@ -26,6 +26,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -43,6 +44,8 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.BatchingConfig;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SourceConfig;
@@ -52,6 +55,7 @@ import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.SourceConfigUtils;
 import org.apache.pulsar.functions.utils.io.ConnectorUtils;
@@ -59,6 +63,7 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SourcesImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.annotations.Test;
@@ -931,6 +936,39 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
 
         updateDefaultSource();
+    }
+
+    @Test
+    public void testUpdateSourceBatchingConfigKeepsOmittedFields() throws Exception {
+        SourceConfig existingSourceConfig = createDefaultSourceConfig();
+        existingSourceConfig.setProducerConfig(ProducerConfig.builder()
+                .maxPendingMessages(100)
+                .batchingConfig(BatchingConfig.builder()
+                        .enabled(false)
+                        .batchingMaxPublishDelayMs(50)
+                        .batchingMaxMessages(40)
+                        .build())
+                .build());
+        this.mockedFunctionMetaData = new FunctionMetaData();
+        this.mockedFunctionMetaData.setFunctionDetails().copyFrom(SourceConfigUtils.convert(existingSourceConfig,
+                new SourceConfigUtils.ExtractedSourceDetails(null, null)));
+        this.mockedFunctionMetaData.setPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        when(mockedManager.getFunctionMetaData(any(), any(), any())).thenReturn(mockedFunctionMetaData);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
+
+        SourceConfig update = new SourceConfig();
+        update.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder().batchingMaxMessages(500).build())
+                .build());
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        ProducerSpec producerSpec = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
+        assertFalse(producerSpec.getBatchingSpec().isEnabled());
+        assertEquals(producerSpec.getBatchingSpec().getBatchingMaxPublishDelayMs(), 50);
+        assertEquals(producerSpec.getBatchingSpec().getBatchingMaxMessages(), 500);
+        assertEquals(producerSpec.getMaxPendingMessages(), 100);
     }
 
     @Test
