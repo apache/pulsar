@@ -374,12 +374,11 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
         conf.setNumListenerThreads(policy.callbackThreads());
         if (policy.proxyServiceUrl() != null) {
             validatePulsarServiceUrl(policy.proxyServiceUrl(), "ConnectionPolicy.proxyServiceUrl");
-            conf.setProxyServiceUrl(policy.proxyServiceUrl());
-            if (policy.proxyProtocol() != null) {
-                conf.setProxyProtocol(
-                        org.apache.pulsar.client.api.ProxyProtocol.valueOf(policy.proxyProtocol().name()));
-            }
         }
+        conf.setProxyServiceUrl(policy.proxyServiceUrl());
+        conf.setProxyProtocol(policy.proxyProtocol() != null
+                ? org.apache.pulsar.client.api.ProxyProtocol.valueOf(policy.proxyProtocol().name())
+                : null);
         applyConnectionBackoff(policy.connectionBackoff());
         return this;
     }

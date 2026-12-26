@@ -247,9 +247,9 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> encryptionPolicy(ConsumerEncryptionPolicy policy) {
-        if (policy.privateKeyProvider() != null) {
-            conf.setCryptoKeyReader(CryptoKeyReaderAdapter.forConsumer(policy.privateKeyProvider()));
-        }
+        conf.setCryptoKeyReader(policy.privateKeyProvider() != null
+                ? CryptoKeyReaderAdapter.forConsumer(policy.privateKeyProvider())
+                : null);
         conf.setCryptoFailureAction(
                 org.apache.pulsar.client.api.ConsumerCryptoFailureAction.valueOf(
                         policy.failureAction().name()));
