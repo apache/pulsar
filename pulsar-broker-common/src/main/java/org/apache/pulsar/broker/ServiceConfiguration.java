@@ -3112,8 +3112,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
             + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
             + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
-            + " so its messages are lost; it is left in BookKeeper. If a transaction pending ack log cannot be"
-            + " read, replay stops and messages acknowledged only in the skipped entries may be redelivered."
+            + " so its messages are lost; it is left in BookKeeper. Pending ack replay records a skip through the"
+            + " recovery boundary for missing data or a ledger that stays unavailable after three retries."
+            + " Later loads honor the skip. Messages covered by a skipped ack or a discarded pending cumulative ack"
+            + " may be redelivered."
             + " Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;

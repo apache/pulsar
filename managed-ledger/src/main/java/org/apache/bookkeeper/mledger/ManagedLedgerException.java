@@ -151,6 +151,12 @@ public class ManagedLedgerException extends Exception {
         }
     }
 
+    public static class LedgerUnavailableException extends ManagedLedgerException {
+        public LedgerUnavailableException(String msg) {
+            super(msg);
+        }
+    }
+
     public static class NonRecoverableLedgerException extends ManagedLedgerException {
         public NonRecoverableLedgerException(String msg) {
             super(msg);

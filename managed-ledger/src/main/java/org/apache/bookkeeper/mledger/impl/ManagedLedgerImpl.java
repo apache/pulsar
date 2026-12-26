@@ -3194,6 +3194,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             opReadEntry.readEntriesFailed(new ManagedLedgerFencedException(), opReadEntry.ctx);
             return;
         }
+        if (opReadEntry.readPosition.compareTo(opReadEntry.maxPosition) > 0) {
+            // A bounded read can run past its limit while advancing to the next ledger.
+            opReadEntry.updateReadPosition(opReadEntry.readPosition);
+            opReadEntry.checkReadCompletion();
+            return;
+        }
 
         long ledgerId = opReadEntry.readPosition.getLedgerId();
 
@@ -3645,10 +3651,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private void internalReadFromLedger(ReadHandle ledger, OpReadEntry opReadEntry) {
 
-        if (opReadEntry.readPosition.compareTo(opReadEntry.maxPosition) > 0) {
-            opReadEntry.checkReadCompletion();
-            return;
-        }
         // Perform the read
         long firstEntry = opReadEntry.readPosition.getEntryId();
         long lastEntryInLedger;
@@ -7009,9 +7011,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 return new NonRecoverableLedgerException(BKException.getMessage(bkErrorCode));
             }
-        } else {
-            return new ManagedLedgerException(BKException.getMessage(bkErrorCode) + " error code: " + bkErrorCode);
         }
+        String message = BKException.getMessage(bkErrorCode) + " error code: " + bkErrorCode;
+        if (bkErrorCode == Code.BookieHandleNotAvailableException || bkErrorCode == Code.LedgerRecoveryException) {
+            return new ManagedLedgerException.LedgerUnavailableException(message);
+        }
+        return new ManagedLedgerException(message);
     }
 
     public static ManagedLedgerException createManagedLedgerException(Throwable t) {

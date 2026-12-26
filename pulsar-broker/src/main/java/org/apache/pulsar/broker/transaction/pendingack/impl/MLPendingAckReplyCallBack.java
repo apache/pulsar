@@ -80,6 +80,11 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
     }
 
     @Override
+    public void replaySkipped() {
+        pendingAckHandle.clearRecoveredCumulativeAck();
+    }
+
+    @Override
     public void replayFailed(Throwable t) {
         synchronized (pendingAckHandle) {
             pendingAckHandle.exceptionHandleFuture(t);

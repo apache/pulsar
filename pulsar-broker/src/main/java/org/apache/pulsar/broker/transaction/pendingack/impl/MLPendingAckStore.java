@@ -23,13 +23,19 @@ import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWrite
 import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriter.BATCHED_ENTRY_DATA_PREFIX_VERSION_LEN;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
+import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
+import com.google.common.collect.TreeRangeSet;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.FastThreadLocal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -40,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
@@ -81,6 +88,8 @@ import org.jctools.queues.SpscArrayQueue;
 public class MLPendingAckStore implements PendingAckStore {
 
     private static final Logger LOG = Logger.get(MLPendingAckStore.class);
+    private static final String SKIPPED_REPLAY_RANGES = "#pulsar_internal.pendingAckSkippedReplayRanges";
+    private static final int MAX_UNAVAILABLE_READ_RETRIES = 3;
     private final Logger log;
 
     private final ManagedLedger managedLedger;
@@ -168,8 +177,8 @@ public class MLPendingAckStore implements PendingAckStore {
 
     //TODO can control the number of entry to read
     private void readAsync(int numberOfEntriesToRead,
-                           AsyncCallbacks.ReadEntriesCallback readEntriesCallback) {
-        cursor.asyncReadEntries(numberOfEntriesToRead, readEntriesCallback, System.nanoTime(), PositionFactory.LATEST);
+                           AsyncCallbacks.ReadEntriesCallback readEntriesCallback, Position maxPosition) {
+        cursor.asyncReadEntries(numberOfEntriesToRead, readEntriesCallback, System.nanoTime(), maxPosition);
     }
 
     @Override
@@ -466,6 +475,24 @@ public class MLPendingAckStore implements PendingAckStore {
         }
     }
 
+    // Each range records (last replayed position, last skipped position] in the pending ack log.
+    private static RangeSet<Position> readSkippedReplayRanges(Map<String, String> properties) {
+        RangeSet<Position> ranges = TreeRangeSet.create();
+        String encoded = properties == null ? null : properties.get(SKIPPED_REPLAY_RANGES);
+        if (encoded != null) {
+            for (String range : encoded.split(",", -1)) {
+                String[] positions = range.split(":", -1);
+                if (positions.length != 4) {
+                    throw new IllegalArgumentException("Invalid pending ack replay skip range");
+                }
+                ranges.add(Range.openClosed(
+                        PositionFactory.create(Long.parseLong(positions[0]), Long.parseLong(positions[1])),
+                        PositionFactory.create(Long.parseLong(positions[2]), Long.parseLong(positions[3]))));
+            }
+        }
+        return ranges;
+    }
+
     class PendingAckReplay implements Runnable {
 
         private final FillEntryQueueCallback fillEntryQueueCallback;
@@ -473,6 +500,8 @@ public class MLPendingAckStore implements PendingAckStore {
         private final Executor replayExecutor;
         private final Backoff readRetryBackoff = Backoff.builder().build();
         private boolean retryingRead;
+        private int unavailableReadRetries;
+        private Deque<Range<Position>> skippedRanges;
 
         PendingAckReplay(PendingAckReplyCallBack pendingAckReplyCallBack, Executor replayExecutor) {
             this.fillEntryQueueCallback = new FillEntryQueueCallback();
@@ -489,10 +518,15 @@ public class MLPendingAckStore implements PendingAckStore {
                     log.warn("MLPendingAckStore cursor have been closed, close replay thread");
                     return;
                 }
-                while (lastConfirmedEntry.compareTo(currentLoadPosition) > 0 && fillEntryQueueCallback.fillQueue()) {
+                if (skippedRanges == null) {
+                    skippedRanges = new ArrayDeque<>(readSkippedReplayRanges(cursor.getCursorProperties()).asRanges());
+                    skippedRanges.removeIf(range -> range.upperEndpoint().compareTo(currentLoadPosition) <= 0);
+                }
+                while (fillEntryQueueCallback.fillQueue(this)) {
                     if (retryingRead && fillEntryQueueCallback.hasReadSucceededSinceFailure()) {
                         retryingRead = false;
                         readRetryBackoff.reset();
+                        unavailableReadRetries = 0;
                     }
                     Entry entry = entryQueue.poll();
                     if (entry != null) {
@@ -559,17 +593,12 @@ public class MLPendingAckStore implements PendingAckStore {
                 // A read failed before the replay caught up. If it had already caught up, the failure of a
                 // read beyond the last confirmed entry does not matter.
                 boolean nonRecoverable = readFailure instanceof ManagedLedgerException.NonRecoverableLedgerException;
-                // BookKeeper read failures without a specific managed ledger exception have no cause.
-                // Throttling has its own exception type, and executor rejections retain their cause.
-                if (managedLedger.getConfig().isLedgerForceRecovery() && !cursor.isClosed()
-                        && (nonRecoverable || (readFailure.getClass() == ManagedLedgerException.class
-                        && readFailure.getCause() == null))) {
-                    log.warn()
-                            .exception(readFailure)
-                            .attr("currentLoadPosition", currentLoadPosition)
-                            .attr("lastConfirmedEntry", lastConfirmedEntry)
-                            .log("Skipping the rest of the pending ack log because managedLedgerForceRecovery is "
-                                    + "enabled. Messages acknowledged only in the skipped entries may be redelivered");
+                boolean ledgerUnavailable = readFailure instanceof ManagedLedgerException.LedgerUnavailableException;
+                if (managedLedger.getConfig().isLedgerForceRecovery() && !cursor.isClosed() && closeFuture.get() == null
+                        && (nonRecoverable || (ledgerUnavailable
+                        && unavailableReadRetries >= MAX_UNAVAILABLE_READ_RETRIES))) {
+                    persistSkippedRange(readFailure);
+                    return;
                 } else if (nonRecoverable
                         || readFailure.getCause() instanceof RejectedExecutionException) {
                     // A non-recoverable failure means autoSkipNonRecoverableData is disabled (otherwise the
@@ -580,12 +609,53 @@ public class MLPendingAckStore implements PendingAckStore {
                     failReplay(readFailure);
                     return;
                 } else {
+                    unavailableReadRetries = ledgerUnavailable ? unavailableReadRetries + 1 : 0;
                     retryReadLater(readFailure);
                     return;
                 }
             }
+            if (!skippedRanges.isEmpty()) {
+                // The replay can run out of entries before reaching a range if the ledger tail was removed.
+                pendingAckReplyCallBack.replaySkipped();
+            }
             stopReplay();
             pendingAckReplyCallBack.replayComplete();
+        }
+
+        private void persistSkippedRange(ManagedLedgerException readFailure) {
+            Range<Position> skipped = Range.openClosed(currentLoadPosition, lastConfirmedEntry);
+            stopReplay();
+            FutureUtil.supplySafely(() -> cursor.updateCursorProperties(properties -> {
+                RangeSet<Position> ranges = readSkippedReplayRanges(properties);
+                Position checkpoint = cursor.getPersistentMarkDeletedPosition();
+                if (checkpoint != null) {
+                    ranges.remove(Range.atMost(checkpoint));
+                }
+                ranges.add(skipped);
+                properties.put(SKIPPED_REPLAY_RANGES, ranges.asRanges().stream()
+                        .map(range -> range.lowerEndpoint() + ":" + range.upperEndpoint())
+                        .collect(Collectors.joining(",")));
+                return properties;
+            })).thenRunAsync(() -> {
+                log.warn()
+                        .exception(readFailure)
+                        .attr("skippedRange", skipped)
+                        .log("Force recovery skipped pending ack log entries. Messages may be redelivered");
+                applySkippedRange(skipped.upperEndpoint());
+                pendingAckReplyCallBack.replayComplete();
+            }, replayExecutor).exceptionally(error -> {
+                // Fail this handle if the checkpoint could not be saved. A new load can replay from the start.
+                failReplay(new PersistenceException(FutureUtil.unwrapCompletionException(error)));
+                return null;
+            });
+        }
+
+        private void applySkippedRange(Position end) {
+            pendingAckReplyCallBack.replaySkipped();
+            currentLoadPosition = end;
+            if (!cursor.isClosed() && cursor.getReadPosition().compareTo(end) <= 0) {
+                cursor.seek(managedLedger.getNextValidPosition(end));
+            }
         }
 
         /**
@@ -682,20 +752,39 @@ public class MLPendingAckStore implements PendingAckStore {
         private final Object stopLock = new Object();
         private boolean stopped;
 
-        boolean fillQueue() {
+        boolean fillQueue(PendingAckReplay replay) {
+            if (lastConfirmedEntry.compareTo(currentLoadPosition) <= 0 && replay.skippedRanges.isEmpty()) {
+                return false;
+            }
             // isReadable and readFailure must be checked after outstandingReadsRequests: readEntriesFailed sets
             // them before decrementing, so no read is ever issued after a failed one.
             if (entryQueue.size() + NUMBER_OF_PER_READ_ENTRY < entryQueue.capacity()
                     && outstandingReadsRequests.get() == 0
                     && isReadable
                     && readFailure == null) {
+                var skippedRanges = replay.skippedRanges;
+                while (!skippedRanges.isEmpty()
+                        && cursor.getReadPosition().compareTo(skippedRanges.peek().lowerEndpoint()) > 0) {
+                    // Apply the entire readable prefix before crossing the gap and clearing its cumulative ack.
+                    if (!entryQueue.isEmpty()) {
+                        return true;
+                    }
+                    replay.applySkippedRange(skippedRanges.remove().upperEndpoint());
+                }
+                if (lastConfirmedEntry.compareTo(currentLoadPosition) <= 0) {
+                    return false;
+                }
                 if (cursor.hasMoreEntries()) {
                     outstandingReadsRequests.incrementAndGet();
-                    readAsync(NUMBER_OF_PER_READ_ENTRY, this);
+                    Position maxPosition = lastConfirmedEntry;
+                    if (!skippedRanges.isEmpty() && skippedRanges.peek().lowerEndpoint().compareTo(maxPosition) < 0) {
+                        maxPosition = skippedRanges.peek().lowerEndpoint();
+                    }
+                    readAsync(NUMBER_OF_PER_READ_ENTRY, this, maxPosition);
                 } else if (entryQueue.size() == 0) {
                     // Nothing left to read and everything read so far has been processed: the replay is
-                    // done. The loop condition in PendingAckReplay cannot detect this on its own because
-                    // it compares lastConfirmedEntry -- a snapshot taken when this store was created --
+                    // done. The comparison with lastConfirmedEntry (a snapshot taken when this store was created)
+                    // cannot detect this on its own because it compares that snapshot
                     // against currentLoadPosition, which starts at the cursor's mark-delete position,
                     // while whether anything can still be read is decided by the cursor's read position.
                     // Those two can disagree permanently, e.g. when the ledger holding the mark-delete

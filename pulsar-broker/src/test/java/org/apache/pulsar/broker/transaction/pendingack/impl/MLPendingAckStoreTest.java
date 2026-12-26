@@ -68,6 +68,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -607,8 +608,12 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
         List<Object[]> cases = new ArrayList<>();
         for (ManagedLedgerException failure : failures) {
             // The read can fail inline, inside asyncReadEntries, or later on a managed ledger thread.
-            cases.add(new Object[]{failure, true});
-            cases.add(new Object[]{failure, false});
+            cases.add(new Object[]{failure, true, false});
+            cases.add(new Object[]{failure, false, false});
+            if (failure.getCause() instanceof RejectedExecutionException) {
+                cases.add(new Object[]{failure, true, true});
+                cases.add(new Object[]{failure, false, true});
+            }
         }
         return cases.toArray(new Object[0][]);
     }
@@ -620,7 +625,8 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
      * assigned to it (issue #26374).
      */
     @Test(dataProvider = "unretryableReadFailures")
-    public void testUnretryableReadFailureFailsReplay(ManagedLedgerException failure, boolean failInline)
+    public void testUnretryableReadFailureFailsReplay(ManagedLedgerException failure, boolean failInline,
+                                                      boolean forceRecovery)
             throws Exception {
         ManagedCursor cursor = createReplayCursorMock();
         when(cursor.isClosed()).thenReturn(false);
@@ -629,8 +635,9 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
         AtomicReference<AsyncCallbacks.ReadEntriesCallback> pendingRead =
                 failFirstRead(cursor, failure, failInline, reads, List.of());
         Timer timer = mock(Timer.class);
-        MLPendingAckStore pendingAckStore =
-                createPendingAckStoreForReplay(cursor, new ManagedLedgerConfig(), timer, false);
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setLedgerForceRecovery(forceRecovery);
+        MLPendingAckStore pendingAckStore = createPendingAckStoreForReplay(cursor, config, timer, false);
 
         ExecutorService replayExecutor = Executors.newSingleThreadExecutor();
         try {
@@ -668,10 +675,51 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
                 new ManagedLedgerException.TooManyRequestsException("Too many concurrent reads"));
         List<Object[]> cases = new ArrayList<>();
         for (ManagedLedgerException failure : failures) {
-            cases.add(new Object[]{failure, true});
-            cases.add(new Object[]{failure, false});
+            cases.add(new Object[]{failure, true, false});
+            cases.add(new Object[]{failure, false, false});
+            if (failure instanceof ManagedLedgerException.TooManyRequestsException) {
+                cases.add(new Object[]{failure, true, true});
+                cases.add(new Object[]{failure, false, true});
+            }
         }
         return cases.toArray(new Object[0][]);
+    }
+
+    @Test
+    public void testForceRecoveryFailsReplayWhenSkipCannotBePersisted() throws Exception {
+        ManagedCursor cursor = createReplayCursorMock();
+        when(cursor.hasMoreEntries()).thenReturn(true);
+        doAnswer(invocation -> {
+            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
+            callback.readEntriesFailed(new ManagedLedgerException.LedgerNotExistException("missing ledger"), null);
+            return null;
+        }).when(cursor).asyncReadEntries(anyInt(), any(), any(), any());
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        when(cursor.updateCursorProperties(any())).thenReturn(persisted);
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setLedgerForceRecovery(true);
+        MLPendingAckStore store = createPendingAckStoreForReplay(cursor, config);
+
+        ExecutorService replayExecutor = Executors.newSingleThreadExecutor();
+        try {
+            PendingAckHandleImpl handle = mock(PendingAckHandleImpl.class);
+            when(handle.getInternalPinnedExecutor()).thenReturn(replayExecutor);
+            when(handle.changeToReadyState()).thenReturn(true);
+            store.replayAsync(handle, replayExecutor);
+
+            verify(cursor, timeout(TimeUnit.SECONDS.toMillis(10))).updateCursorProperties(any());
+            assertReplayThreadReleased(replayExecutor);
+            verify(handle, never()).completeHandleFuture();
+            verify(handle, never()).clearRecoveredCumulativeAck();
+
+            persisted.completeExceptionally(new ManagedLedgerException.MetaStoreException("cannot persist cursor"));
+            verify(handle, timeout(TimeUnit.SECONDS.toMillis(10)))
+                    .exceptionHandleFuture(any(PersistenceException.class));
+            verify(handle, never()).completeHandleFuture();
+            verify(handle, never()).clearRecoveredCumulativeAck();
+        } finally {
+            replayExecutor.shutdownNow();
+        }
     }
 
     /**
@@ -680,7 +728,8 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
      * (issue #26374).
      */
     @Test(dataProvider = "transientReadFailures")
-    public void testTransientReadFailureIsRetriedWithBackoff(ManagedLedgerException failure, boolean failInline)
+    public void testTransientReadFailureIsRetriedWithBackoff(ManagedLedgerException failure, boolean failInline,
+                                                            boolean forceRecovery)
             throws Exception {
         ManagedCursor cursor = createReplayCursorMock();
         when(cursor.isClosed()).thenReturn(false);
@@ -691,8 +740,9 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
         AtomicReference<AsyncCallbacks.ReadEntriesCallback> pendingRead =
                 failFirstRead(cursor, failure, failInline, reads, List.of(entry));
         Timer timer = mock(Timer.class);
-        MLPendingAckStore pendingAckStore =
-                createPendingAckStoreForReplay(cursor, new ManagedLedgerConfig(), timer, false);
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setLedgerForceRecovery(forceRecovery);
+        MLPendingAckStore pendingAckStore = createPendingAckStoreForReplay(cursor, config, timer, false);
 
         ExecutorService replayExecutor = Executors.newSingleThreadExecutor();
         try {
