@@ -128,6 +128,7 @@ import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.schema.LongSchemaVersion;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.zookeeper.KeeperException;
@@ -1512,6 +1513,48 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(CompressionType.LZ4.ordinal(), message.getMessageBuilder().getCompression().ordinal());
 
         Assert.assertEquals("data", new String(message.getData()));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testAdminMessageSchemaVersion() throws Exception {
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/message-schema-version";
+        admin.topics().createNonPartitionedTopic(topic);
+        String subscription = "sub";
+        admin.topics().createSubscription(topic, subscription, MessageId.earliest);
+
+        byte[] expectedSchemaVersion = new LongSchemaVersion(0).bytes();
+        MessageIdImpl messageId;
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create()) {
+            messageId = (MessageIdImpl) producer.send("with-schema");
+        }
+
+        List<Message<byte[]>> peeked = admin.topics().peekMessages(topic, subscription, 1);
+        assertThat(peeked).hasSize(1);
+        assertThat(peeked.get(0).getSchemaVersion()).isEqualTo(expectedSchemaVersion);
+
+        Message<byte[]> messageById = admin.topics().getMessageById(topic,
+                messageId.getLedgerId(), messageId.getEntryId());
+        assertThat(messageById.getSchemaVersion()).isEqualTo(expectedSchemaVersion);
+
+        Message<byte[]> examined = admin.topics().examineMessage(topic, "earliest", 1);
+        assertThat(examined.getSchemaVersion()).isEqualTo(expectedSchemaVersion);
+
+        String noSchemaTopic = "persistent://" + testTenant + "/" + testNamespace + "/message-schema-version-none";
+        admin.topics().createNonPartitionedTopic(noSchemaTopic);
+        admin.topics().createSubscription(noSchemaTopic, subscription, MessageId.earliest);
+
+        MessageIdImpl noSchemaMessageId;
+        try (Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(noSchemaTopic).enableBatching(false).create()) {
+            noSchemaMessageId = (MessageIdImpl) producer.send("without-schema".getBytes());
+        }
+
+        assertThat(admin.topics().peekMessages(noSchemaTopic, subscription, 1).get(0).getSchemaVersion()).isNull();
+        assertThat(admin.topics().getMessageById(noSchemaTopic,
+                noSchemaMessageId.getLedgerId(), noSchemaMessageId.getEntryId()).getSchemaVersion()).isNull();
+        assertThat(admin.topics().examineMessage(noSchemaTopic, "earliest", 1).getSchemaVersion()).isNull();
     }
 
     @Test

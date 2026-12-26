@@ -168,7 +168,8 @@ public class TopicsImpl extends BaseResource implements Topics {
     private static final String NULL_PARTITION_KEY = "X-Pulsar-null-partition-key";
     private static final String REPLICATED_TO = "X-Pulsar-replicated-to";
     private static final String ORDERING_KEY = "X-Pulsar-Base64-ordering-key";
-    private static final String SCHEMA_VERSION = "X-Pulsar-Base64-schema-version-b64encoded";
+    private static final String SCHEMA_VERSION = "X-Pulsar-Base64-schema-version";
+    private static final String LEGACY_SCHEMA_VERSION = "X-Pulsar-Base64-schema-version-b64encoded";
     private static final String ENCRYPTION_PARAM = "X-Pulsar-Base64-encryption-param";
     private static final String ENCRYPTION_KEYS = "X-Pulsar-Base64-encryption-keys";
     public static final String TXN_ABORTED = "X-Pulsar-txn-aborted";
@@ -1521,6 +1522,9 @@ public class TopicsImpl extends BaseResource implements Topics {
                 messageMetadata.setOrderingKey(Base64.getDecoder().decode(tmp.toString()));
             }
             tmp = headers.getFirst(SCHEMA_VERSION);
+            if (tmp == null) {
+                tmp = headers.getFirst(LEGACY_SCHEMA_VERSION);
+            }
             if (tmp != null) {
                 messageMetadata.setSchemaVersion(Base64.getDecoder().decode(tmp.toString()));
             }
