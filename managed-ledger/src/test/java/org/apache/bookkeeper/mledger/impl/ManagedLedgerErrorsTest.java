@@ -680,7 +680,6 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
             // ok
         }
 
-        bkc.failNow(BKException.Code.NotEnoughBookiesException);
         try {
             ledger.addEntry("entry-3".getBytes());
             fail("should fail");
@@ -703,6 +702,52 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         assertEquals(new String(entries.get(0).getData()), "entry-1");
         assertEquals(new String(entries.get(1).getData()), "entry-4");
         entries.forEach(Entry::release);
+    }
+
+    @DataProvider
+    public Object[][] pendingAddsOnRolloverFailure() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "pendingAddsOnRolloverFailure")
+    public void rolloverMetadataFailureRequiresReadySignalOnlyWhenAddsArePending(boolean pendingAdd)
+            throws Exception {
+        String ledgerName = "rollover-metadata-failure-pending-" + pendingAdd;
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1)
+                .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        try (MutexGuard mutex = new MutexGuard(ledger.metadataMutex)) {
+            Position firstPos = pauseRolloverOnFirstEntry(ledger);
+            CompletableFuture<Position> pendingWrite = pendingAdd
+                    ? asyncAddEntry(ledger, "entry-2".getBytes(UTF_8)) : null;
+            if (pendingAdd) {
+                Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertEquals(ledger.getPendingAddEntriesCount(), 1));
+            }
+            failNextLedgersListUpdate(ledgerName, new MetadataStoreException("rollover update failed"));
+            mutex.unlock();
+
+            if (pendingAdd) {
+                assertFailedWith(pendingWrite, MetaStoreException.class);
+                assertEquals(ledger.getState(), ManagedLedgerImpl.State.WriteFailed);
+                assertEquals(ledger.getPendingAddEntriesCount(), 0);
+
+                // A new write is rejected instead of starting another ledger before the owner is ready
+                assertFailedWith(asyncAddEntry(ledger, "entry-3".getBytes(UTF_8)),
+                        ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
+                assertEquals(ledger.getState(), ManagedLedgerImpl.State.WriteFailed);
+                ledger.readyToCreateNewLedger();
+            }
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+                assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId()));
+            });
+
+            Position nextPos = ledger.addEntry((pendingAdd ? "entry-4" : "entry-2").getBytes(UTF_8));
+            assertTrue(nextPos.getLedgerId() > firstPos.getLedgerId());
+        } finally {
+            ledger.close();
+        }
     }
 
     @Test
@@ -1194,14 +1239,17 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
             assertThat(ex.getCause(), instanceOf(MetaStoreException.class));
             assertEquals(ex.getCause().getCause().getMessage(), "injected interceptor failure");
 
-            assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.WriteFailed);
+            assertFailedWith(asyncAddEntry(ledger, "entry-3".getBytes(UTF_8)),
+                    ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
+            ledger.readyToCreateNewLedger();
             assertTrue(ledger.metadataMutex.tryLock());
             ledger.metadataMutex.unlock();
             Awaitility.await().untilAsserted(() ->
                     assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId())));
 
-            Position thirdPos = ledger.addEntry("entry-3".getBytes(UTF_8));
-            assertTrue(thirdPos.getLedgerId() > firstPos.getLedgerId());
+            Position nextPos = ledger.addEntry("entry-4".getBytes(UTF_8));
+            assertTrue(nextPos.getLedgerId() > firstPos.getLedgerId());
         } finally {
             if (holdingMutex) {
                 ledger.metadataMutex.unlock();
@@ -1256,14 +1304,17 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
             assertThat(ex.getCause(), instanceOf(MetaStoreException.class));
             assertEquals(ex.getCause().getCause().getMessage(), "injected synchronous store failure");
 
-            assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.WriteFailed);
+            assertFailedWith(asyncAddEntry(ledger, "entry-3".getBytes(UTF_8)),
+                    ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
+            ledger.readyToCreateNewLedger();
             assertTrue(ledger.metadataMutex.tryLock());
             ledger.metadataMutex.unlock();
             Awaitility.await().untilAsserted(() ->
                     assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId())));
 
-            Position thirdPos = ledger.addEntry("entry-3".getBytes(UTF_8));
-            assertTrue(thirdPos.getLedgerId() > firstPos.getLedgerId());
+            Position nextPos = ledger.addEntry("entry-4".getBytes(UTF_8));
+            assertTrue(nextPos.getLedgerId() > firstPos.getLedgerId());
         } finally {
             if (holdingMutex && ledger != null) {
                 ledger.metadataMutex.unlock();
@@ -1654,7 +1705,7 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
                     : "metadataMutex must be released exactly once before invoking addFailed callbacks");
             assertEquals(ledger.getPendingAddEntriesCount(), 0);
             assertEquals(ledger.getState(),
-                    versionConflict ? ManagedLedgerImpl.State.Fenced : ManagedLedgerImpl.State.ClosedLedger);
+                    versionConflict ? ManagedLedgerImpl.State.Fenced : ManagedLedgerImpl.State.WriteFailed);
             assertMutexReleasedExactlyOnce(ledger.metadataMutex, "metadataMutex");
             Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
                 assertEquals(bkc.getLedgers(), Set.of(ledgerId));
@@ -1686,7 +1737,7 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
             mutex.unlock();
 
             assertFailedWith(pendingWrite, MetaStoreException.class);
-            assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.WriteFailed);
             assertMutexReleasedExactlyOnce(ledger.metadataMutex, "metadataMutex");
             assertEquals(ledger.getStats().getPendingBookieOpsStats().dataLedgerDeleteOp, 0);
         } finally {
@@ -1732,8 +1783,10 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
                 assertThat(ex.getCause(), instanceOf(ManagedLedgerException.class));
                 assertThat(ex.getCause().getCause(), instanceOf(RejectedExecutionException.class));
 
-                assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+                assertEquals(ledger.getState(), ManagedLedgerImpl.State.WriteFailed);
                 assertEquals(ledger.getPendingAddEntriesCount(), 0);
+                assertFailedWith(asyncAddEntry(ledger, "entry-3".getBytes(UTF_8)),
+                        ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
                 // The rejected rollover never acquired metadataMutex, so it must not unlock the mutex held by the test
                 assertFalse(ledger.metadataMutex.tryLock(), "Deferred schedule failure must not unlock metadataMutex");
 
@@ -1744,7 +1797,8 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
                     assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId()));
                     assertEquals(ledger.getStats().getPendingBookieOpsStats().dataLedgerDeleteOp, 0);
                 });
-                assertTrue(ledger.addEntry("entry-3".getBytes(UTF_8)).getLedgerId() > firstPos.getLedgerId());
+                ledger.readyToCreateNewLedger();
+                assertTrue(ledger.addEntry("entry-4".getBytes(UTF_8)).getLedgerId() > firstPos.getLedgerId());
             }
         } finally {
             gatedFactory.shutdown();
