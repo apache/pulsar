@@ -24,6 +24,7 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.AssertionsForInterfaceTypes.assertThat;
+import static org.assertj.core.groups.Tuple.tuple;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -135,6 +136,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
+import org.apache.bookkeeper.mledger.proto.LongListMap;
 import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
@@ -10813,8 +10815,10 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // Keep entry 0 unacknowledged so the same cursor must persist every later ACK.
         cursor.delete(List.of(positions.get(1), positions.get(3)));
         PositionInfo bitmap = lastPersistedCursorPosition(cursor);
-        assertThat(bitmap.getIndividualDeletedMessageRangesCount()).isOne();
         assertThat(bitmap.getIndividualDeletedMessagesCount()).isZero();
+        assertThat(bitmap.getIndividualDeletedMessageRangesList())
+                .extracting(LongListMap::getKey, LongListMap::getValuesCount, range -> range.getValueAt(0))
+                .containsExactly(tuple(positions.get(1).getLedgerId(), 1, 0b1010L));
         assertThat(cursor.isCursorDataFullyPersistable()).isTrue();
 
         // The first entry of the next ledger creates a third range. Only the first two fit.
@@ -10830,7 +10834,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         cursor.delete(positions.get(2));
         PositionInfo complete = lastPersistedCursorPosition(cursor);
         assertThat(complete.getIndividualDeletedMessagesCount()).isZero();
-        assertThat(complete.getIndividualDeletedMessageRangesCount()).isEqualTo(2);
+        // Check the actual words before close can write another snapshot.
+        assertThat(complete.getIndividualDeletedMessageRangesList())
+                .extracting(LongListMap::getKey, LongListMap::getValuesCount, range -> range.getValueAt(0))
+                .containsExactlyInAnyOrder(tuple(positions.get(1).getLedgerId(), 1, 0b1110L),
+                        tuple(positions.get(4).getLedgerId(), 1, 0b1L));
         assertThat(cursor.isCursorDataFullyPersistable()).isTrue();
         ledger.close();
 

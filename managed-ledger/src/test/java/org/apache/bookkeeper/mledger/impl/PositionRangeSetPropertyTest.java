@@ -56,6 +56,7 @@ public class PositionRangeSetPropertyTest {
                 try {
                     applyOperation(random, actual, acknowledged, dirty);
                     assertRanges(actual, acknowledged);
+                    assertSnapshot(actual, acknowledged, actual.size());
                     assertQueries(random, actual, acknowledged);
                     for (int ledger = 0; ledger < acknowledged.length; ledger++) {
                         assertThat(actual.isDirtyLedgers(ledger)).as("dirty ledger %d", ledger)
@@ -245,38 +246,60 @@ public class PositionRangeSetPropertyTest {
     @Test
     public void testFragmentedSnapshotsRoundTripAtRangeLimit() {
         for (int seed = 0; seed < 100; seed++) {
-            Random random = new Random(seed);
-            PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, true);
-            BitSet[] acknowledged = new BitSet[random.nextInt(1, 5)];
-            int rangeCount = 0;
-            for (int ledger = 0; ledger < acknowledged.length; ledger++) {
-                acknowledged[ledger] = new BitSet();
-                // Short runs separated by short gaps favor bitmap encoding and can straddle word boundaries.
-                int runs = random.nextInt(4, 33);
-                int next = 0;
-                for (int run = 0; run < runs; run++) {
-                    int start = next + random.nextInt(8);
-                    int end = start + random.nextInt(1, 9);
-                    actual.addOpenClosed(ledger, start - 1, ledger, end - 1);
-                    acknowledged[ledger].set(start, end);
-                    next = end + 1;
-                }
-                rangeCount += runs;
+            try {
+                checkFragmentedSnapshot(new Random(seed));
+            } catch (AssertionError | RuntimeException failure) {
+                throw new AssertionError("seed=" + seed, failure);
             }
-            assertThat(actual.toRanges(rangeCount - 1)).as("over budget, seed=%d", seed).isEmpty();
-            Map<Long, long[]> snapshot = actual.toRanges(rangeCount);
-            assertThat(snapshot).as("complete snapshot, seed=%d", seed).hasSize(acknowledged.length);
-            for (int ledger = 0; ledger < acknowledged.length; ledger++) {
-                assertThat(snapshot.get((long) ledger)).as("seed=%d, ledger=%d", seed, ledger)
-                        .isEqualTo(acknowledged[ledger].toLongArray());
-            }
-            // Recovery must also replace the old ranges, cached size and dirty ledger flags.
-            PositionRangeSet restored = new PositionRangeSet(PositionFactory::create, true);
-            restored.addOpenClosed(0, -1, acknowledged.length, 0);
-            assertThat(restored.size()).isOne();
-            restored.build(snapshot);
-            assertRanges(restored, acknowledged);
-            assertThat(restored.isDirtyLedgers(acknowledged.length)).as("dirty after build, seed=%d", seed).isFalse();
         }
+    }
+
+    private static void checkFragmentedSnapshot(Random random) {
+        PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, true);
+        BitSet[] acknowledged = new BitSet[random.nextInt(1, 5)];
+        int rangeCount = 0;
+        for (int ledger = 0; ledger < acknowledged.length; ledger++) {
+            acknowledged[ledger] = new BitSet();
+            // Short runs separated by short gaps favor bitmap encoding and can straddle word boundaries.
+            int runs = random.nextInt(4, 33);
+            int next = 0;
+            for (int run = 0; run < runs; run++) {
+                int start = next + random.nextInt(8);
+                int end = start + random.nextInt(1, 9);
+                actual.addOpenClosed(ledger, start - 1, ledger, end - 1);
+                acknowledged[ledger].set(start, end);
+                next = end + 1;
+            }
+            rangeCount += runs;
+        }
+        Map<Long, long[]> snapshot = assertSnapshot(actual, acknowledged, rangeCount);
+        assertThat(snapshot).as("compact fragmented ranges should use bitmap encoding").isNotEmpty();
+        // Recovery must also replace the old ranges, cached size and dirty ledger flags.
+        PositionRangeSet restored = new PositionRangeSet(PositionFactory::create, true);
+        restored.addOpenClosed(0, -1, acknowledged.length, 0);
+        assertThat(restored.size()).isOne();
+        restored.build(snapshot);
+        assertRanges(restored, acknowledged);
+        assertThat(restored.isDirtyLedgers(acknowledged.length)).as("dirty after build").isFalse();
+    }
+
+    private static Map<Long, long[]> assertSnapshot(PositionRangeSet actual, BitSet[] acknowledged, int rangeCount) {
+        if (rangeCount > 0) {
+            assertThat(actual.toRanges(rangeCount - 1)).as("over budget").isEmpty();
+        }
+        Map<Long, long[]> snapshot = actual.toRanges(rangeCount);
+        // Sparse entries can make MessageRanges cheaper. Any nonempty bitmap must cover every ACK.
+        if (!snapshot.isEmpty()) {
+            int ledgers = 0;
+            for (int ledger = 0; ledger < acknowledged.length; ledger++) {
+                if (!acknowledged[ledger].isEmpty()) {
+                    ledgers++;
+                    assertThat(snapshot.get((long) ledger)).as("bitmap for ledger %d", ledger)
+                            .isEqualTo(acknowledged[ledger].toLongArray());
+                }
+            }
+            assertThat(snapshot).hasSize(ledgers);
+        }
+        return snapshot;
     }
 }
