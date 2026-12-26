@@ -21,6 +21,7 @@ package org.apache.pulsar.proxy.socket.client;
 import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.testclient.PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.FileInputStream;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -69,10 +71,16 @@ import picocli.CommandLine.Parameters;
 @CustomLog
 public class PerformanceClient extends CmdBase {
 
+    private static final long DEFAULT_RESPONSE_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
+
     private final LongAdder messagesSent = new LongAdder();
+    private final LongAdder messagesFailed = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
     private final LongAdder totalMessagesSent = new LongAdder();
     private final LongAdder totalBytesSent = new LongAdder();
+
+    @VisibleForTesting
+    long responseTimeoutMillis = DEFAULT_RESPONSE_TIMEOUT_MILLIS;
 
     private final Recorder recorder =
             new Recorder(SimpleTestProducerSocket.MAX_LATENCY_MICROS, LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
@@ -297,32 +305,33 @@ public class PerformanceClient extends CmdBase {
                 long testEndTime = startTime + (long) (this.testTime * 1e9);
                 // Send messages on all topics/producers
                 long totalSent = 0;
-                while (!Thread.currentThread().isInterrupted()) {
+                boolean done = false;
+                while (!Thread.currentThread().isInterrupted() && !done) {
                     for (String topic : producersMap.keySet()) {
                         if (this.testTime > 0 && System.nanoTime() > testEndTime) {
                             log.info()
                                     .attr("duration", this.testTime)
                                     .log("------------- DONE (reached the maximum duration:"
                                             + " [ seconds] of production) --------------");
-                            PerfClientUtils.exit(0);
+                            done = true;
+                            break;
                         }
 
-                        if (this.numMessages > 0) {
-                            if (totalSent >= this.numMessages) {
-                                log.trace()
-                                        .attr("number", this.numMessages)
-                                        .log("------------- DONE (reached the maximum"
-                                                + " number: [] of production) --------------");
-                                Thread.sleep(10000);
-                                PerfClientUtils.exit(0);
-                            }
+                        if (this.numMessages > 0 && totalSent >= this.numMessages) {
+                            log.trace()
+                                    .attr("number", this.numMessages)
+                                    .log("------------- DONE (reached the maximum"
+                                            + " number: [] of production) --------------");
+                            done = true;
+                            break;
                         }
 
                         rateLimiter.acquire();
 
                         if (producersMap.get(topic).getSocket().getSession() == null) {
                             Thread.sleep(10000);
-                            PerfClientUtils.exit(0);
+                            PerfClientUtils.exit(1);
+                            return;
                         }
 
                         byte[] payloadData;
@@ -336,17 +345,33 @@ public class PerformanceClient extends CmdBase {
                         } else {
                             payloadData = payloadBytes;
                         }
-                        producersMap.get(topic).getSocket().sendMsg(String.valueOf(totalSent++), payloadData);
-                        messagesSent.increment();
-                        bytesSent.add(payloadData.length);
-                        totalMessagesSent.increment();
-                        totalBytesSent.add(payloadData.length);
+                        String context = String.valueOf(totalSent);
+                        CompletableFuture<Void> publishResult =
+                                producersMap.get(topic).getSocket().sendMsgAsync(context, payloadData);
+                        totalSent++;
+                        int payloadSize = payloadData.length;
+                        publishResult.whenComplete((ignored, error) -> {
+                            if (error != null) {
+                                recordSendFailure(context, error);
+                            } else {
+                                recordSendSuccess(payloadSize);
+                            }
+                        });
                     }
                 }
 
+                if (done) {
+                    PerfClientUtils.exit(awaitOutstandingResponses(producersMap));
+                }
             } catch (Throwable t) {
-                log.error(t.getMessage());
-                PerfClientUtils.exit(0);
+                if (PerfClientUtils.hasInterruptedException(t)) {
+                    Thread.currentThread().interrupt();
+                    log.error().exception(t).log("Interrupted while producing messages");
+                } else {
+                    log.error().exception(t).log("Failed to send message");
+                    messagesFailed.increment();
+                    PerfClientUtils.exit(1);
+                }
             }
         });
 
@@ -404,6 +429,57 @@ public class PerformanceClient extends CmdBase {
 
         executor.shutdown();
 
+    }
+
+    private void recordSendSuccess(int payloadSize) {
+        messagesSent.increment();
+        bytesSent.add(payloadSize);
+        totalMessagesSent.increment();
+        totalBytesSent.add(payloadSize);
+    }
+
+    private void recordSendFailure(String context, Throwable error) {
+        messagesFailed.increment();
+        log.warn()
+                .attr("context", context)
+                .exception(error)
+                .log("Failed to publish message");
+    }
+
+    private int awaitOutstandingResponses(Map<String, Tuple> producersMap) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(responseTimeoutMillis);
+        boolean allResponsesReceived = true;
+        for (Tuple tuple : producersMap.values()) {
+            long remainingNanos = Math.max(0, deadline - System.nanoTime());
+            if (!tuple.getSocket().awaitOutstandingResponses(remainingNanos, TimeUnit.NANOSECONDS)) {
+                allResponsesReceived = false;
+                int outstanding = tuple.getSocket().getOutstandingResponseCount();
+                messagesFailed.add(outstanding);
+                log.error()
+                        .attr("outstanding", outstanding)
+                        .attr("timeoutMillis", responseTimeoutMillis)
+                        .log("Timed out waiting for WebSocket publish responses");
+            }
+        }
+        long failed = messagesFailed.sum();
+        if (!allResponsesReceived || failed > 0) {
+            log.error()
+                    .attr("failed", failed)
+                    .attr("allResponsesReceived", allResponsesReceived)
+                    .log("WebSocket producer finished with publish failures");
+            return 1;
+        }
+        return 0;
+    }
+
+    @VisibleForTesting
+    long getTotalMessagesSent() {
+        return totalMessagesSent.sum();
+    }
+
+    @VisibleForTesting
+    long getMessagesFailed() {
+        return messagesFailed.sum();
     }
 
     @SuppressWarnings("unchecked")
