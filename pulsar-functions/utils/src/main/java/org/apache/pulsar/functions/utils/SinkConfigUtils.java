@@ -634,10 +634,8 @@ public class SinkConfigUtils {
         }
 
         if (newConfig.getInputs() != null) {
-            newConfig.getInputs().forEach((topicName -> {
-                newConfig.getInputSpecs().putIfAbsent(topicName,
-                        ConsumerConfig.builder().isRegexPattern(false).build());
-            }));
+            newConfig.getInputs().forEach(topic -> newConfig.getInputSpecs().computeIfAbsent(topic,
+                    key -> literalInputSpec(null, mergedConfig, key)));
         }
         if (newConfig.getTopicsPattern() != null && !newConfig.getTopicsPattern().isEmpty()) {
             newConfig.getInputSpecs().put(newConfig.getTopicsPattern(),
@@ -741,6 +739,15 @@ public class SinkConfigUtils {
             mergedConfig.setNegativeAckRedeliveryDelayMs(newConfig.getNegativeAckRedeliveryDelayMs());
         }
         return mergedConfig;
+    }
+
+    private static ConsumerConfig literalInputSpec(ConsumerConfig spec, SinkConfig merged, String topic) {
+        // The stored spec is already cloned. An explicit spec may be shared by several topics.
+        ConsumerConfig input = spec == null
+                ? merged.getInputSpecs().getOrDefault(topic, new ConsumerConfig())
+                : ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
+        input.setRegexPattern(false);
+        return input;
     }
 
     public static void validateSinkConfig(SinkConfig sinkConfig, ValidatableFunctionPackage sinkFunction) {

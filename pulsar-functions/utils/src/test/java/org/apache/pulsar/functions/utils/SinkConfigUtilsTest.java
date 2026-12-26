@@ -22,6 +22,7 @@ import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuaran
 import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees.ATMOST_ONCE;
 import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
@@ -45,6 +46,7 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SinkConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.Function;
@@ -145,6 +147,8 @@ public class SinkConfigUtilsTest {
                 new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
         assertEquals(Function.SubscriptionType.SHARED, functionDetails.getSource().getSubscriptionType());
         SinkConfig convertedConfig = SinkConfigUtils.convertFromDetails(functionDetails);
+        // Registration resolves an omitted subscription position to Latest.
+        sinkConfig.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
         assertEquals(
                 new Gson().toJson(convertedConfig),
                 new Gson().toJson(sinkConfig)
@@ -716,6 +720,45 @@ public class SinkConfigUtilsTest {
                 () -> SinkConfigUtils.validateSinkConfig(sinkConfig, TestSinkConfig.class));
         assertTrue(e.getMessage()
                 .contains("Could not validate sink config: Field 'configParameter' cannot be null!"));
+    }
+
+    @Test
+    public void testPartialUpdateSubscriptionPosition() throws IOException {
+        SinkConfig existing = createSinkConfig();
+        existing.setSourceSubscriptionPosition(SubscriptionInitialPosition.Earliest);
+        SinkConfig update = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\","
+                        + "\"name\":\"test-sink\",\"parallelism\":2}",
+                SinkConfig.class);
+
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getSourceSubscriptionPosition())
+                .isEqualTo(SubscriptionInitialPosition.Earliest);
+        update.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getSourceSubscriptionPosition())
+                .isEqualTo(SubscriptionInitialPosition.Latest);
+    }
+
+    @Test
+    public void testRepeatedInputPreservesSettings() {
+        SinkConfig existing = createSinkConfig();
+        SinkConfig update = new SinkConfig();
+        update.setTenant(existing.getTenant());
+        update.setNamespace(existing.getNamespace());
+        update.setName(existing.getName());
+        update.setInputs(Collections.singletonList("test-input"));
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+
+        existing.setInputSpecs(Collections.singletonMap("test-input", ConsumerConfig.builder()
+                .serdeClassName("test-serde").receiverQueueSize(5).poolMessages(true).build()));
+        SinkConfig update2 = new SinkConfig();
+        update2.setTenant(existing.getTenant());
+        update2.setNamespace(existing.getNamespace());
+        update2.setName(existing.getName());
+        update2.setInputs(Collections.singletonList("test-input"));
+        assertThat(SinkConfigUtils.validateUpdate(existing, update2).getInputSpecs())
+                .isEqualTo(existing.getInputSpecs());
     }
 
     private SinkConfig createSinkConfig() {
