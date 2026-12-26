@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.tls;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.security.Security;
+import java.util.List;
 import java.util.Set;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderTls;
@@ -61,6 +62,32 @@ public class DefaultBrokerTlsPolicyTest {
         assertThat(web.jsseProvider()).isEqualTo("Conscrypt");
         assertThat(web.protocols()).containsExactly("TLSv1.3");
         assertThat(web.ciphers()).containsExactly("TLS_AES_256_GCM_SHA384");
+    }
+
+    @Test
+    public void namedGroupsMapOntoEveryPolicyInOrder() {
+        ServiceConfiguration conf = conf();
+        conf.setTlsNamedGroups(List.of("X25519MLKEM768", "x25519"));
+        conf.setBrokerClientTlsNamedGroups(List.of("secp384r1", "X25519MLKEM768"));
+
+        assertThat(DefaultBrokerTlsFactory.serverPolicy(conf).namedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+        assertThat(DefaultBrokerTlsFactory.brokerClientPolicy(conf).namedGroups())
+                .containsExactly("secp384r1", "X25519MLKEM768");
+        // The web listener falls back to tlsNamedGroups, and prefers its own key when set.
+        assertThat(DefaultBrokerTlsFactory.webPolicy(conf).namedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+        conf.setWebServiceTlsNamedGroups(List.of("X25519MLKEM768"));
+        assertThat(DefaultBrokerTlsFactory.webPolicy(conf).namedGroups()).containsExactly("X25519MLKEM768");
+        assertThat(DefaultBrokerTlsFactory.webNamedGroups(conf)).containsExactly("X25519MLKEM768");
+    }
+
+    @Test
+    public void namedGroupsDefaultToTheEngineDefaults() {
+        ServiceConfiguration conf = conf();
+        assertThat(DefaultBrokerTlsFactory.serverPolicy(conf).namedGroups()).isEmpty();
+        assertThat(DefaultBrokerTlsFactory.webPolicy(conf).namedGroups()).isEmpty();
+        assertThat(DefaultBrokerTlsFactory.brokerClientPolicy(conf).namedGroups()).isEmpty();
     }
 
     @Test

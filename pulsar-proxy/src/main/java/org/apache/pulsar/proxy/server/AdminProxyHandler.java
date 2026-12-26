@@ -287,7 +287,8 @@ class AdminProxyHandler extends ProxyServlet {
                     // on the synthesized path only; a native client owns it.
                     JettyTlsFactory.ReloadableClientTls reloadable = JettyTlsFactory.createReloadingClientFactory(
                             this.brokerClientTlsFactory, TlsPurpose.BROKER_CLIENT, sslContextRefresher,
-                            config.getBrokerClientSslProvider(), config.isTlsHostnameVerificationEnabled());
+                            config.getBrokerClientSslProvider(), config.isTlsHostnameVerificationEnabled(),
+                            config.getBrokerClientTlsNamedGroups());
                     // Replace any prior subscription (newHttpClient may be invoked more than once).
                     disposeBrokerClientTlsSubscription();
                     this.brokerClientTlsSubscription = reloadable.subscription();

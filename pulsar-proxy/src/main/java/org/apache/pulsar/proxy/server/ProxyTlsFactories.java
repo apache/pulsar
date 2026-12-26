@@ -100,6 +100,7 @@ final class ProxyTlsFactories {
                 .enableHostnameVerification(config.isTlsHostnameVerificationEnabled())
                 .protocols(toList(protocols))
                 .ciphers(toList(ciphers))
+                .namedGroups(TlsPurpose.WEB.equals(purpose) ? webNamedGroups(config) : config.getTlsNamedGroups())
                 // PIP-478: pin the JSSE (SSLContext) provider for the proxy's server-side (binary/web) material.
                 // A non-engine tlsProvider value (e.g. Conscrypt) is also routed here for v4 keystore parity,
                 // mirroring the broker's two-axis split.
@@ -125,6 +126,15 @@ final class ProxyTlsFactories {
         return builder.build();
     }
 
+    /**
+     * The TLS key exchange groups of the web server: {@code webServiceTlsNamedGroups} when set, else
+     * {@code tlsNamedGroups}.
+     */
+    static List<String> webNamedGroups(ProxyConfiguration config) {
+        List<String> web = config.getWebServiceTlsNamedGroups();
+        return web != null && !web.isEmpty() ? web : config.getTlsNamedGroups();
+    }
+
     @VisibleForTesting
     static TlsPolicy brokerClientPolicy(ProxyConfiguration config) {
         TlsPolicy.Builder builder = TlsPolicy.builder()
@@ -132,6 +142,7 @@ final class ProxyTlsFactories {
                 .enableHostnameVerification(config.isTlsHostnameVerificationEnabled())
                 .protocols(toList(config.getBrokerClientTlsProtocols()))
                 .ciphers(toList(config.getBrokerClientTlsCiphers()))
+                .namedGroups(config.getBrokerClientTlsNamedGroups())
                 // PIP-478: pin the JSSE (SSLContext) provider for the proxy's own outbound (proxy->broker) client TLS.
                 // A non-engine brokerClientSslProvider value (e.g. Conscrypt) is also routed here for v4 keystore
                 // parity, mirroring the broker's two-axis split.

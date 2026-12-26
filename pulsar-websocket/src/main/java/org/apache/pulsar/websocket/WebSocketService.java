@@ -271,6 +271,9 @@ public class WebSocketService implements Closeable {
         if (isNotBlank(config.getBrokerClientJcaProvider())) {
             conf.setJcaProvider(config.getBrokerClientJcaProvider());
         }
+        if (!config.getBrokerClientTlsNamedGroups().isEmpty()) {
+            conf.setTlsNamedGroups(config.getBrokerClientTlsNamedGroups());
+        }
     }
 
     private void applyBrokerClientTlsFactory(ClientBuilder clientBuilder) {

@@ -83,7 +83,8 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         this.conf = conf.clone();
         // The resolved client TLS factory (PIP-478) rides on the (shallow-cloned) conf.
         this.clientTlsFactory = tlsEnabled ? conf.getTlsFactory() : null;
-        this.tlsSynthesisSpec = TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable());
+        this.tlsSynthesisSpec = TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable(),
+                conf.getTlsNamedGroups());
     }
 
     /**

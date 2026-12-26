@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.conf;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -143,6 +144,30 @@ public class ConfigurationDataUtilsTest {
             assertEquals(loadedDnsServerAddresses.get(i).getHostString(), dnsServerAddresses.get(i).getHostString());
             assertEquals(loadedDnsServerAddresses.get(i).getPort(), dnsServerAddresses.get(i).getPort());
         }
+    }
+
+    /**
+     * Configuration read from a properties file, such as client.conf, has only string values: a collection-typed
+     * property takes the comma-separated elements of its string value.
+     */
+    @Test
+    public void testCommaSeparatedStringsForCollectionProperties() {
+        Map<String, Object> config = new HashMap<>();
+        config.put("tlsNamedGroups", "X25519MLKEM768, x25519,,secp256r1 ");
+        config.put("tlsProtocols", "TLSv1.3,TLSv1.2");
+        config.put("tlsCiphers", "");
+        config.put("serviceUrl", "pulsar://a,b:6650");
+
+        ClientConfigurationData updated = ConfigurationDataUtils.updateData(config, new ClientConfigurationData());
+        assertThat(updated.getTlsNamedGroups()).containsExactly("X25519MLKEM768", "x25519", "secp256r1");
+        assertThat(updated.getTlsProtocols()).containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+        assertThat(updated.getTlsCiphers()).isEmpty();
+        assertThat(updated.getServiceUrl()).as("a string property is not split").isEqualTo("pulsar://a,b:6650");
+
+        ClientConfigurationData loaded = ConfigurationDataUtils.loadData(config, new ClientConfigurationData(),
+                ClientConfigurationData.class);
+        assertThat(loaded.getTlsNamedGroups()).containsExactly("X25519MLKEM768", "x25519", "secp256r1");
+        assertThat(loaded.getTlsProtocols()).containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
     }
 
     @Test

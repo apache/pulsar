@@ -228,6 +228,8 @@ dependencies {
     // registers it from the classpath on demand, so it is a test-only dependency here. bctls ships no
     // META-INF/services entry, which is why on-demand registration exists at all.
     testImplementation(libs.bctls.jdk18on)
+    // Conscrypt is loaded reflectively by JcaProviders too; the TLS named-group tests run handshakes on it.
+    testImplementation(libs.conscrypt.openjdk.uber)
     testImplementation(libs.lz4.java)
     testImplementation(libs.zstd.jni)
     testImplementation(libs.snappy.java)

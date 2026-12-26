@@ -272,7 +272,8 @@ public class PulsarClientTool implements CommandHook {
      * an explicit {@code tlsEnableHostnameVerification=false} in the conf still opts out. When
      * {@code useKeyStoreTls=true}, the v4 keystore keys ({@code tlsTrustStorePath},
      * {@code tlsKeyStorePath}, ...) map onto a {@link TlsPolicy.Format#KEYSTORE} policy instead
-     * of the PEM paths. The {@code jsseProvider} conf key is honored in both formats so a
+     * of the PEM paths. The {@code tlsNamedGroups} conf key (a comma-separated list) applies to both
+     * formats. The {@code jsseProvider} conf key is honored in both formats so a
      * FIPS/provider-specific endpoint (e.g. {@code BCJSSE}) is not silently served by the
      * platform provider.
      */
@@ -324,6 +325,11 @@ public class PulsarClientTool implements CommandHook {
         String jcaProvider = properties.getProperty("jcaProvider");
         if (isNotBlank(jcaProvider)) {
             tls.jcaProvider(jcaProvider);
+        }
+        String namedGroups = properties.getProperty("tlsNamedGroups");
+        if (isNotBlank(namedGroups)) {
+            tls.namedGroups(Arrays.stream(namedGroups.split(",")).map(String::trim)
+                    .filter(group -> !group.isEmpty()).toList());
         }
         clientBuilder.tlsPolicy(tls.build());
     }

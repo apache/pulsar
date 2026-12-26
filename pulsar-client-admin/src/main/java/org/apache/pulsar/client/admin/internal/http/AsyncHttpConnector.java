@@ -425,7 +425,8 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
     private void configureAsyncHttpClientWithTlsFactory(DefaultAsyncHttpClientConfig.Builder confBuilder,
                                                         PulsarTlsFactory factory, ClientConfigurationData conf) {
         this.tlsFactorySubscription = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.CLIENT_DEFAULT,
-                        TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable()),
+                        TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable(),
+                                conf.getTlsNamedGroups()),
                         ctx -> this.tlsFactorySslContext = ctx)
                 .get()
                 .orElseThrow(() -> new IllegalStateException(

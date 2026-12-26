@@ -51,6 +51,7 @@ import java.util.function.Consumer;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -61,8 +62,10 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
 import org.apache.pulsar.common.tls.impl.FileBasedTlsFactory;
 import org.apache.pulsar.common.tls.impl.FileBasedTlsFactorySettings;
+import org.apache.pulsar.common.util.tls.JcaProviders;
 import org.apache.pulsar.common.util.tls.JdkSslContexts;
 import org.apache.pulsar.common.util.tls.PemReader;
+import org.apache.pulsar.common.util.tls.TlsNamedGroups;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
@@ -72,8 +75,10 @@ import org.awaitility.Awaitility;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
+import org.testng.SkipException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class JettyTlsFactoryTest {
@@ -972,6 +977,479 @@ public class JettyTlsFactoryTest {
 
         @Override
         public void close() {
+        }
+    }
+
+    // ---- TLS named groups (post-quantum key exchange) ----
+
+    private static final String HYBRID = "X25519MLKEM768";
+
+    @DataProvider
+    public static Object[][] webJsseProviders() {
+        // null: the platform JSSE provider; Conscrypt: the web listeners' default when it is usable. Conscrypt
+        // is not on this module's test classpath (it would change the web-listener default other tests here
+        // assert), so that case runs where it is, and is skipped here.
+        return new Object[][] {{null}, {"Conscrypt"}};
+    }
+
+    private static void requireHybridSupport(String jsseProvider) throws Exception {
+        String[] jdkGroups = TlsNamedGroups.isSslParametersNamedGroupsSupported()
+                ? TlsNamedGroups.getNamedGroups(SSLContext.getDefault().getSupportedSSLParameters()) : null;
+        if (jdkGroups == null || !List.of(jdkGroups).contains(HYBRID)) {
+            // The probing client below is the JDK's own TLS stack.
+            throw new SkipException("The JDK TLS client has no " + HYBRID + " support (Java "
+                    + Runtime.version() + ")");
+        }
+        if ("Conscrypt".equals(jsseProvider) && !JcaProviders.ensureConscryptRegistered()) {
+            throw new SkipException("Conscrypt is not usable on this platform");
+        }
+    }
+
+    private Server startNamedGroupsServer(FileBasedTlsFactory factory, List<String> namedGroups,
+                                          List<JettyTlsFactory.ReloadableServerTls> created) throws Exception {
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, namedGroups);
+        created.add(reloadable);
+        Server server = new Server();
+        ServerConnector connector = new ServerConnector(server, reloadable.sslContextFactory());
+        connector.setPort(0);
+        server.setConnectors(new ServerConnector[] {connector});
+        server.start();
+        return server;
+    }
+
+    private FileBasedTlsFactory webFactory(String jsseProvider) {
+        FileBasedTlsFactory factory = new FileBasedTlsFactory(
+                Map.of(TlsPurpose.WEB, TlsPolicy.builder()
+                        .trustCertsFilePath(CA).certificateFilePath(BROKER_CERT).keyFilePath(BROKER_KEY)
+                        .jsseProvider(jsseProvider)
+                        .build()),
+                FileBasedTlsFactorySettings.builder().build());
+        factory.initialize(initContext()).join();
+        return factory;
+    }
+
+    // Complete a TLS 1.3 handshake offering only the given groups (none: the JDK default groups).
+    private static void handshakeWithGroups(int port, String... namedGroups) throws Exception {
+        handshake(port, "TLSv1.3", namedGroups);
+    }
+
+    // Complete a handshake of the given protocol version, returning the version that was negotiated.
+    private static String handshake(int port, String protocol, String... namedGroups) throws Exception {
+        SSLContext clientContext = JdkSslContexts.createSslContext(false,
+                PemReader.loadCertificatesFromPemFile(CA), null);
+        try (SSLSocket socket = (SSLSocket) clientContext.getSocketFactory().createSocket("localhost", port)) {
+            SSLParameters parameters = socket.getSSLParameters();
+            parameters.setProtocols(new String[] {protocol});
+            if (namedGroups.length > 0) {
+                TlsNamedGroups.setNamedGroups(parameters, namedGroups);
+            }
+            socket.setSSLParameters(parameters);
+            socket.setSoTimeout(10000);
+            socket.startHandshake();
+            return socket.getSession().getProtocol();
+        }
+    }
+
+    /**
+     * A web listener restricted to the hybrid group accepts a client offering it by default and rejects a
+     * classical-only client, on the platform JSSE provider and on Conscrypt.
+     */
+    @Test(dataProvider = "webJsseProviders")
+    public void serverNamedGroupsRequireHybridKeyExchange(String jsseProvider) throws Exception {
+        requireHybridSupport(jsseProvider);
+        FileBasedTlsFactory factory = webFactory(jsseProvider);
+        List<JettyTlsFactory.ReloadableServerTls> created = new CopyOnWriteArrayList<>();
+        Server server = startNamedGroupsServer(factory, List.of("NoSuchGroup", HYBRID), created);
+        try {
+            int port = ((ServerConnector) server.getConnectors()[0]).getLocalPort();
+            handshakeWithGroups(port);
+            handshakeWithGroups(port, HYBRID);
+            assertThatThrownBy(() -> handshakeWithGroups(port, "x25519"))
+                    .as("a classical-only client must be rejected")
+                    .isInstanceOf(IOException.class);
+        } finally {
+            created.forEach(r -> r.subscription().dispose());
+            server.stop();
+            factory.close();
+        }
+    }
+
+    /**
+     * TLS 1.2 has no post-quantum key exchange: a listener restricted to the hybrid group would complete a
+     * TLS 1.2 handshake with a classical key exchange. It therefore enables TLS 1.3 only and a TLS 1.2 client
+     * is rejected, while the default listener and one with a classical fallback group still accept it.
+     */
+    @Test(dataProvider = "webJsseProviders")
+    public void hybridOnlyServerRejectsTls12Client(String jsseProvider) throws Exception {
+        requireHybridSupport(jsseProvider);
+        FileBasedTlsFactory factory = webFactory(jsseProvider);
+        List<JettyTlsFactory.ReloadableServerTls> created = new CopyOnWriteArrayList<>();
+        Server hybridOnly = startNamedGroupsServer(factory, List.of(HYBRID), created);
+        Server withFallback = startNamedGroupsServer(factory, List.of(HYBRID, "secp256r1"), created);
+        Server defaults = startNamedGroupsServer(factory, List.of(), created);
+        try {
+            assertThat(created.get(0).sslContextFactory().getIncludeProtocols()).containsExactly("TLSv1.3");
+            int hybridOnlyPort = ((ServerConnector) hybridOnly.getConnectors()[0]).getLocalPort();
+            assertThat(handshake(hybridOnlyPort, "TLSv1.3")).isEqualTo("TLSv1.3");
+            assertThatThrownBy(() -> handshake(hybridOnlyPort, "TLSv1.2"))
+                    .as("a TLS 1.2 client must be rejected by a hybrid-only listener")
+                    .isInstanceOf(SSLException.class);
+
+            assertThat(handshake(((ServerConnector) withFallback.getConnectors()[0]).getLocalPort(), "TLSv1.2"))
+                    .isEqualTo("TLSv1.2");
+            assertThat(handshake(((ServerConnector) defaults.getConnectors()[0]).getLocalPort(), "TLSv1.2"))
+                    .isEqualTo("TLSv1.2");
+        } finally {
+            created.forEach(r -> r.subscription().dispose());
+            hybridOnly.stop();
+            withFallback.stop();
+            defaults.stop();
+            factory.close();
+        }
+    }
+
+    /**
+     * Configured protocols that include TLS 1.2 contradict a hybrid-only group list, so the build fails
+     * instead of dropping one of the two settings; TLS 1.3 alone is accepted. The client factory is limited to
+     * TLS 1.3 in the same way.
+     */
+    @Test
+    public void hybridOnlyNamedGroupsAndConfiguredProtocols() throws Exception {
+        requireHybridSupport(null);
+        FileBasedTlsFactory factory = webFactory(null);
+        try {
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(factory, TlsPurpose.WEB,
+                    SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, Set.of("TLSv1.3", "TLSv1.2"),
+                    List.of(HYBRID)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(HYBRID)
+                    .hasMessageContaining("TLSv1.2");
+
+            JettyTlsFactory.ReloadableServerTls tls13 = JettyTlsFactory.createReloadingServerFactory(factory,
+                    TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, Set.of("TLSv1.3"),
+                    List.of(HYBRID));
+            assertThat(tls13.sslContextFactory().getIncludeProtocols()).containsExactly("TLSv1.3");
+            tls13.subscription().dispose();
+
+            JettyTlsFactory.ReloadableServerTls classical = JettyTlsFactory.createReloadingServerFactory(factory,
+                    TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null,
+                    Set.of("TLSv1.3", "TLSv1.2"), List.of(HYBRID, "x25519"));
+            assertThat(classical.sslContextFactory().getIncludeProtocols())
+                    .containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+            classical.subscription().dispose();
+
+            JettyTlsFactory.ReloadableClientTls client = JettyTlsFactory.createReloadingClientFactory(factory,
+                    TlsPurpose.WEB, SAME_THREAD, null, true, List.of(HYBRID));
+            assertThat(client.sslContextFactory().getIncludeProtocols()).containsExactly("TLSv1.3");
+            client.subscription().dispose();
+        } finally {
+            factory.close();
+        }
+    }
+
+    /**
+     * The limit to TLS 1.3 follows the groups in force for each delivery: a rotation whose companion makes
+     * the groups hybrid-only drops TLS 1.2, one that adds a classical group restores the default floor, and
+     * one whose companion enables TLS 1.2 next to hybrid-only groups is rejected as a whole.
+     */
+    @Test
+    public void serverRotationFollowsTheProtocolsOfTheNamedGroupsInForce() throws Exception {
+        requireHybridSupport(null);
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext hybridOnly = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext rejected = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext classical = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, null);
+
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null);
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+
+            factory.deferCompanions();
+            factory.deliver(hybridOnly);
+            factory.completeCompanion(0, namedGroupsCompanion(HYBRID));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(hybridOnly);
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactly("TLSv1.3");
+            assertThat(sslContextFactory.newSSLEngine().getEnabledProtocols()).containsExactly("TLSv1.3");
+
+            SSLParameters contradicting = namedGroupsCompanion(HYBRID);
+            contradicting.setProtocols(new String[] {"TLSv1.3", "TLSv1.2"});
+            factory.deliver(rejected);
+            factory.completeCompanion(1, contradicting);
+            assertThat(sslContextFactory.getSslContext()).as("the rejected rotation is not published")
+                    .isSameAs(hybridOnly);
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactly("TLSv1.3");
+
+            factory.deliver(classical);
+            factory.completeCompanion(2, namedGroupsCompanion(HYBRID, "secp256r1"));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(classical);
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /** With no configured groups the web listener accepts a client that offers only the hybrid group. */
+    @Test(dataProvider = "webJsseProviders")
+    public void defaultServerAcceptsHybridOnlyClient(String jsseProvider) throws Exception {
+        requireHybridSupport(jsseProvider);
+        FileBasedTlsFactory factory = webFactory(jsseProvider);
+        List<JettyTlsFactory.ReloadableServerTls> created = new CopyOnWriteArrayList<>();
+        Server server = startNamedGroupsServer(factory, List.of(), created);
+        try {
+            handshakeWithGroups(((ServerConnector) server.getConnectors()[0]).getLocalPort(), HYBRID);
+        } finally {
+            created.forEach(r -> r.subscription().dispose());
+            server.stop();
+            factory.close();
+        }
+    }
+
+    /** A group list the JSSE provider supports none of fails the build, not each handshake. */
+    @Test
+    public void unsupportedNamedGroupsFailTheBuild() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        FileBasedTlsFactory factory = webFactory(null);
+        try {
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(factory, TlsPurpose.WEB,
+                    SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, List.of("NoSuchGroup")))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("NoSuchGroup");
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingClientFactory(factory, TlsPurpose.WEB,
+                    SAME_THREAD, null, true, List.of("NoSuchGroup")))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("NoSuchGroup");
+        } finally {
+            factory.close();
+        }
+    }
+
+    private static SSLParameters namedGroupsCompanion(String... namedGroups) {
+        SSLParameters companion = new SSLParameters();
+        TlsNamedGroups.setNamedGroups(companion, namedGroups);
+        return companion;
+    }
+
+    private static String[] engineNamedGroups(SslContextFactory sslContextFactory) {
+        return TlsNamedGroups.getNamedGroups(sslContextFactory.newSSLEngine().getSSLParameters());
+    }
+
+    /**
+     * A rotation may change the named groups through the companion, or drop the companion: the new groups, or
+     * the consumer's, then apply to new engines together with the rotated context.
+     */
+    @Test
+    public void serverRotationAppliesChangedAndDroppedCompanionNamedGroups() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rotated = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext rotatedAgain = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, namedGroupsCompanion("secp384r1"));
+
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, List.of("x25519"));
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            assertThat(engineNamedGroups(sslContextFactory)).as("the build-time companion wins")
+                    .containsExactly("secp384r1");
+
+            factory.deferCompanions();
+            factory.deliver(rotated);
+            factory.completeCompanion(0, namedGroupsCompanion("NoSuchGroup", "secp521r1"));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(rotated);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("the rotation's companion changed the groups; the unsupported one is skipped")
+                    .containsExactly("secp521r1");
+
+            factory.deliver(rotatedAgain);
+            factory.completeCompanion(1, null);
+            assertThat(sslContextFactory.getSslContext()).isSameAs(rotatedAgain);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("a rotation without a companion reverts to the consumer's groups")
+                    .containsExactly("x25519");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /**
+     * A rotation whose companion names only groups the JSSE provider does not support must not replace the
+     * working configuration: Jetty's reload validates nothing, so the listener would fail every handshake.
+     * The running context and groups stay, and so does the retained baseline a later rotation falls back to.
+     */
+    @Test
+    public void serverRotationWithUnsupportedNamedGroupsKeepsTheRunningConfiguration() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rejected = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext next = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, namedGroupsCompanion("secp384r1"));
+
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null);
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            factory.deferCompanions();
+            factory.deliver(rejected);
+            factory.completeCompanion(0, namedGroupsCompanion("NoSuchGroup"));
+
+            assertThat(sslContextFactory.getSslContext())
+                    .as("the rejected rotation's context is not published")
+                    .isSameAs(initial);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("new engines keep the running groups")
+                    .containsExactly("secp384r1");
+
+            // The next rotation cannot fetch its companion and falls back to the retained baseline, which
+            // must still be the last one that was applied, not the rejected one.
+            factory.deliver(next);
+            factory.failCompanion(1, new IllegalStateException("companion temporarily unavailable"));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(next);
+            assertThat(engineNamedGroups(sslContextFactory)).containsExactly("secp384r1");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /**
+     * An empty named-groups array is not "the defaults" for {@code SSLParameters}: it leaves an engine
+     * without any key exchange group. A companion carrying one is rejected, as for the synthesized Netty
+     * contexts: at build time the build fails, on a rotation the running configuration stays.
+     */
+    @Test
+    public void emptyCompanionNamedGroupsAreRejected() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rotated = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+
+        ScriptableFactory emptyAtBuild = new ScriptableFactory(initial, namedGroupsCompanion());
+        assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(emptyAtBuild, TlsPurpose.WEB,
+                SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, List.of("secp384r1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+        assertThatThrownBy(() -> JettyTlsFactory.createReloadingClientFactory(emptyAtBuild,
+                TlsPurpose.BROKER_CLIENT, SAME_THREAD, null, true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+
+        ScriptableFactory factory = new ScriptableFactory(initial, null);
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null,
+                List.of("secp384r1"));
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            factory.deferCompanions();
+            factory.deliver(rotated);
+            factory.completeCompanion(0, namedGroupsCompanion());
+            assertThat(sslContextFactory.getSslContext()).isSameAs(initial);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("neither the engine defaults nor an engine without groups: the running groups stay")
+                    .containsExactly("secp384r1");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /** The same on the client factory, whose rotations go through the same coordinator. */
+    @Test
+    public void clientRotationValidatesNamedGroupsBeforeApplyingThem() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rejected = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext accepted = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, null);
+
+        JettyTlsFactory.ReloadableClientTls reloadable = JettyTlsFactory.createReloadingClientFactory(factory,
+                TlsPurpose.BROKER_CLIENT, SAME_THREAD, null, true, List.of("secp384r1"));
+        SslContextFactory.Client client = reloadable.sslContextFactory();
+        client.start();
+        try {
+            assertThat(engineNamedGroups(client)).containsExactly("secp384r1");
+
+            factory.deferCompanions();
+            factory.deliver(rejected);
+            factory.completeCompanion(0, namedGroupsCompanion("NoSuchGroup"));
+            assertThat(client.getSslContext()).isSameAs(initial);
+            assertThat(engineNamedGroups(client)).containsExactly("secp384r1");
+
+            factory.deliver(accepted);
+            factory.completeCompanion(1, namedGroupsCompanion("secp521r1"));
+            assertThat(client.getSslContext()).isSameAs(accepted);
+            assertThat(engineNamedGroups(client)).containsExactly("secp521r1");
+        } finally {
+            client.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /**
+     * The synthesized client factory applies the configured groups, and a factory-supplied
+     * {@code SSLParameters} companion with named groups overrides them.
+     */
+    @Test
+    public void clientFactoryAppliesNamedGroupsAndCompanionWins() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        FileBasedTlsFactory plain = new FileBasedTlsFactory(
+                Map.of(TlsPurpose.BROKER_CLIENT, TlsPolicy.builder().trustCertsFilePath(CA).build()),
+                FileBasedTlsFactorySettings.builder().build());
+        plain.initialize(initContext()).join();
+        JettyTlsFactory.ReloadableClientTls configured = JettyTlsFactory.createReloadingClientFactory(plain,
+                TlsPurpose.BROKER_CLIENT, SAME_THREAD, null, true, List.of("secp384r1", "NoSuchGroup"));
+        try {
+            configured.sslContextFactory().start();
+            assertThat(TlsNamedGroups.getNamedGroups(configured.sslContextFactory().customize(new SSLParameters())))
+                    .containsExactly("secp384r1");
+        } finally {
+            configured.sslContextFactory().stop();
+            configured.subscription().dispose();
+            plain.close();
+        }
+
+        SSLParameters companion = new SSLParameters();
+        TlsNamedGroups.setNamedGroups(companion, new String[] {"secp521r1"});
+        FileBasedTlsFactory delegate = new FileBasedTlsFactory(
+                Map.of(TlsPurpose.BROKER_CLIENT, TlsPolicy.builder().trustCertsFilePath(CA).build()),
+                FileBasedTlsFactorySettings.builder().build());
+        CompanionFactory factory = new CompanionFactory(delegate, companion);
+        factory.initialize(initContext()).join();
+        JettyTlsFactory.ReloadableClientTls overridden = JettyTlsFactory.createReloadingClientFactory(factory,
+                TlsPurpose.BROKER_CLIENT, SAME_THREAD, null, true, List.of("secp384r1"));
+        try {
+            overridden.sslContextFactory().start();
+            assertThat(TlsNamedGroups.getNamedGroups(overridden.sslContextFactory().customize(new SSLParameters())))
+                    .containsExactly("secp521r1");
+        } finally {
+            overridden.sslContextFactory().stop();
+            overridden.subscription().dispose();
+            factory.close();
         }
     }
 

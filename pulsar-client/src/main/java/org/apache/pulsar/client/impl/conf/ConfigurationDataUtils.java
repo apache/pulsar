@@ -21,11 +21,14 @@ package org.apache.pulsar.client.impl.conf;
 import com.fasterxml.jackson.annotation.JsonAutoDetect.Visibility;
 import com.fasterxml.jackson.annotation.JsonInclude.Include;
 import com.fasterxml.jackson.annotation.PropertyAccessor;
+import com.fasterxml.jackson.databind.BeanDescription;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -123,7 +126,7 @@ public final class ConfigurationDataUtils {
             Map<String, Object> existingConfig = MAPPER.readValue(existingConfigJson, Map.class);
             Map<String, Object> newConfig = new HashMap<>();
             newConfig.putAll(existingConfig);
-            newConfig.putAll(config);
+            newConfig.putAll(splitCommaSeparatedValues(config, dataCls));
             String configJson = MAPPER.writeValueAsString(newConfig);
             return MAPPER.readValue(configJson, dataCls);
         } catch (IOException e) {
@@ -147,11 +150,36 @@ public final class ConfigurationDataUtils {
     public static <T> T updateData(Map<String, Object> config, T target) {
         try {
             // The mapper skips null values
-            T updated = MAPPER.updateValue(target, config);
+            T updated = MAPPER.updateValue(target, splitCommaSeparatedValues(config, target.getClass()));
             return resetNullProperties(config, updated);
         } catch (IOException e) {
             throw new RuntimeException("Failed to load config into existing configuration data", e);
         }
+    }
+
+    /**
+     * Turn a string value of a collection-typed property into the list of its comma-separated elements, trimmed
+     * and without empty ones, the way the broker configuration reads them. Configuration read from a properties
+     * file, such as {@code client.conf} or the broker's {@code brokerClient_} keys, has only string values,
+     * which the mapper cannot convert to a collection. Other values are left as they are.
+     *
+     * @return {@code config}, or a copy of it with the converted values
+     */
+    static Map<String, Object> splitCommaSeparatedValues(Map<String, Object> config, Class<?> dataCls) {
+        Map<String, Object> converted = null;
+        BeanDescription description = MAPPER.getDeserializationConfig().introspect(MAPPER.constructType(dataCls));
+        for (BeanPropertyDefinition property : description.findProperties()) {
+            if (!(config.get(property.getName()) instanceof String value)
+                    || !property.getPrimaryType().isCollectionLikeType()) {
+                continue;
+            }
+            if (converted == null) {
+                converted = new HashMap<>(config);
+            }
+            converted.put(property.getName(), Arrays.stream(value.split(",")).map(String::trim)
+                    .filter(element -> !element.isEmpty()).toList());
+        }
+        return converted != null ? converted : config;
     }
 
     /**
