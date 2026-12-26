@@ -162,7 +162,8 @@ public class AutoScaledReceiverQueueSizeTest extends MockedPulsarServiceBaseTest
 
     @Test
     public void testBatchReceiveRespectsReceiverQueueSize() throws Exception {
-        String topic = "persistent://public/default/testBatchReceiveRespectsReceiverQueueSize" + System.currentTimeMillis();
+        String topic = "persistent://public/default/testBatchReceiveRespectsReceiverQueueSize"
+                + System.currentTimeMillis();
         @Cleanup
         ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
                 .topic(topic)
