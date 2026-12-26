@@ -75,7 +75,7 @@ public class LoadSheddingTask implements Runnable {
         if (!isCancel && loadManagerExecutor != null && config != null) {
             future = loadManagerExecutor.schedule(
                     this,
-                    config.getLoadBalancerSheddingIntervalMinutes(),
+                    Math.max(1, config.getLoadBalancerSheddingIntervalMinutes()),
                     TimeUnit.MINUTES);
         }
     }

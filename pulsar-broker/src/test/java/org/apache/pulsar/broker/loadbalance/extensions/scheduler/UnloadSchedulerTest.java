@@ -198,6 +198,44 @@ public class UnloadSchedulerTest {
         verify(context.brokerRegistry(), times(0)).getAvailableBrokersAsync();
     }
 
+    @Test(timeOut = 30 * 1000)
+    public void testStartClampsNonPositiveIntervalToOneMinute() {
+        for (int interval : new int[]{0, -5}) {
+            LoadManagerContext context = setupContext();
+            context.brokerConfiguration().setLoadBalancerSheddingIntervalMinutes(interval);
+            ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+            ServiceUnitStateChannel channel = mock(ServiceUnitStateChannel.class);
+            UnloadManager unloadManager = mock(UnloadManager.class);
+            NamespaceUnloadStrategy unloadStrategy = mock(NamespaceUnloadStrategy.class);
+            UnloadScheduler scheduler = new UnloadScheduler(pulsar, executor, unloadManager, context,
+                    channel, unloadStrategy, new UnloadCounter(), new AtomicReference<>());
+
+            scheduler.start();
+
+            long expectedInterval = TimeUnit.MINUTES.toMillis(1);
+            verify(executor).scheduleAtFixedRate(any(), eq(expectedInterval),
+                    eq(expectedInterval), eq(TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testStartKeepsPositiveInterval() {
+        LoadManagerContext context = setupContext();
+        context.brokerConfiguration().setLoadBalancerSheddingIntervalMinutes(5);
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        ServiceUnitStateChannel channel = mock(ServiceUnitStateChannel.class);
+        UnloadManager unloadManager = mock(UnloadManager.class);
+        NamespaceUnloadStrategy unloadStrategy = mock(NamespaceUnloadStrategy.class);
+        UnloadScheduler scheduler = new UnloadScheduler(pulsar, executor, unloadManager, context,
+                channel, unloadStrategy, new UnloadCounter(), new AtomicReference<>());
+
+        scheduler.start();
+
+        long expectedInterval = TimeUnit.MINUTES.toMillis(5);
+        verify(executor).scheduleAtFixedRate(any(), eq(expectedInterval),
+                eq(expectedInterval), eq(TimeUnit.MILLISECONDS));
+    }
+
     public LoadManagerContext getContext(){
         var ctx = mock(LoadManagerContext.class);
         var registry = mock(BrokerRegistry.class);
