@@ -268,7 +268,9 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
         ledger.asyncReadEntries(firstEntryId, lastEntryId,
                 (rc, handle, entries, ctx) -> {
                     if (rc != BKException.Code.OK) {
-                        future.completeExceptionally(bkException("Read entry", rc, ledger.getId()));
+                        BucketSnapshotPersistenceException failure = bkException("Read entry", rc, ledger.getId());
+                        failure.initCause(BKException.create(rc));
+                        future.completeExceptionally(failure);
                     } else {
                         future.complete(entries);
                     }
