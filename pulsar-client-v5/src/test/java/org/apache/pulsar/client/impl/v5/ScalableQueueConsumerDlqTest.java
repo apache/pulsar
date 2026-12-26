@@ -21,11 +21,13 @@ package org.apache.pulsar.client.impl.v5;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timer;
@@ -39,12 +41,12 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.ProducerBuilder;
+import org.apache.pulsar.client.api.v5.PulsarClientException.MemoryBufferIsFullException;
 import org.apache.pulsar.client.api.v5.async.AsyncMessageBuilder;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
@@ -61,8 +63,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 /**
- * Tests that {@code ScalableQueueConsumer} retries a failed dead-letter producer creation: a transient
- * failure on one forward must not disable dead-letter forwarding for the rest of the consumer's life.
+ * Tests that {@code ScalableQueueConsumer} retries dead-letter forwarding after creation and send failures.
  */
 public class ScalableQueueConsumerDlqTest {
 
@@ -101,7 +102,7 @@ public class ScalableQueueConsumerDlqTest {
     }
 
     @Test
-    public void retriesDlqProducerCreationAfterTransientFailure() throws Exception {
+    public void retriesDlqForwardingAfterTransientFailures() throws Exception {
         // The DLQ producer builder: the first creation attempt fails (transient), a later attempt
         // succeeds and yields a producer that can forward to the dead-letter topic.
         @SuppressWarnings("unchecked")
@@ -129,19 +130,20 @@ public class ScalableQueueConsumerDlqTest {
         when(msgBuilder.key(anyString())).thenReturn(msgBuilder);
         when(msgBuilder.eventTime(any(Instant.class))).thenReturn(msgBuilder);
         when(msgBuilder.properties(any())).thenReturn(msgBuilder);
-        when(msgBuilder.send()).thenReturn(CompletableFuture.completedFuture(null));
+        when(msgBuilder.send()).thenReturn(CompletableFuture.failedFuture(new MemoryBufferIsFullException("full")))
+                .thenReturn(CompletableFuture.completedFuture(null));
 
-        // Two already-redelivered messages, each with a distinct message id.
-        MessageId msgId1 = mock(MessageId.class);
-        Message<byte[]> first = redeliveredMessage("payload-1", 1, msgId1);
-        MessageId msgId2 = mock(MessageId.class);
-        Message<byte[]> second = redeliveredMessage("payload-2", 2, msgId2);
+        MessageId msgId = mock(MessageId.class);
+        Message<byte[]> first = redeliveredMessage("payload", 1, msgId);
+        Message<byte[]> second = redeliveredMessage("payload", 2, msgId);
+        Message<byte[]> third = redeliveredMessage("payload", 3, msgId);
 
-        // One future per receiveAsync() call; a third call (after the test) never completes.
         CompletableFuture<Message<byte[]>> firstReceive = new CompletableFuture<>();
         CompletableFuture<Message<byte[]>> secondReceive = new CompletableFuture<>();
+        CompletableFuture<Message<byte[]>> thirdReceive = new CompletableFuture<>();
         receiveFutures.add(firstReceive);
         receiveFutures.add(secondReceive);
+        receiveFutures.add(thirdReceive);
 
         @SuppressWarnings("unchecked")
         Consumer<byte[]> segmentConsumer = mock(Consumer.class);
@@ -168,25 +170,21 @@ public class ScalableQueueConsumerDlqTest {
         ScalableQueueConsumer<byte[]> consumer = ScalableQueueConsumer.createAsyncImpl(
                 client, Schema.bytes(), conf, watch, layout(0), null, dlqPolicy).join();
         try {
-            // First delivery: the DLQ producer creation fails (transient). The message is left
-            // un-acked for redelivery.
+            // Producer creation fails. Without a processing timeout, only a nack requests redelivery.
             firstReceive.complete(first);
-            // Sanity: the DLQ path is live — the first delivery did reach forwardToDlq and attempted
-            // to create the producer. (If this ever fails, the test itself is broken, not the bug.)
-            verify(builder, atLeastOnce()).createAsync();
+            verify(segmentConsumer).negativeAcknowledge(first);
+            assertTrue(ackedMessageIds.isEmpty());
 
-            // Second delivery (the message is redelivered): the forward must retry the producer
-            // creation, which now succeeds, so the message reaches the DLQ and is acked.
+            // Producer creation succeeds, but the send hits the client memory limit.
             secondReceive.complete(second);
+            verify(msgBuilder).send();
+            verify(segmentConsumer).negativeAcknowledge(second);
+            assertTrue(ackedMessageIds.isEmpty());
 
-            // Wait for the redelivered message to be forwarded to the DLQ (acked).
-            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (!ackedMessageIds.contains(msgId2) && System.nanoTime() < deadlineNanos) {
-                Thread.sleep(20);
-            }
-            assertTrue(ackedMessageIds.contains(msgId2),
-                    "The redelivered message must be forwarded to the dead-letter topic: after the first "
-                    + "DLQ producer creation failed, the next forward must retry the creation.");
+            thirdReceive.complete(third);
+            verify(msgBuilder, times(2)).send();
+            verify(segmentConsumer, never()).negativeAcknowledge(third);
+            assertEquals(ackedMessageIds, List.of(msgId));
         } finally {
             consumer.close();
         }
