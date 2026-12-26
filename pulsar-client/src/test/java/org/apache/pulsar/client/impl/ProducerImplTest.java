@@ -1248,6 +1248,42 @@ public class ProducerImplTest {
     }
 
     @Test
+    public void testReconnectRegistersMessageSchemaAgain() throws Exception {
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(true)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            CompletableFuture<?> first = producer.newMessage(Schema.STRING).value("first").sendAsync();
+            assertThat(fixture.requests).hasSize(1);
+            fixture.requests.get(0).complete(new byte[] {1});
+            producer.ackReceived(fixture.cnx, 0, 0, 1, 0);
+            assertThat(first).isCompleted();
+
+            producer.connectionClosed(fixture.cnx, Optional.empty(), Optional.empty());
+            assertThat(producer.getState()).isEqualTo(HandlerState.State.Connecting);
+            // The message queued while disconnected must register its schema on the next connection.
+            CompletableFuture<?> second = producer.newMessage(Schema.STRING).value("second").sendAsync();
+            assertThat(producer.pendingMessages.size()).isEqualTo(1);
+            assertThat(fixture.requests).hasSize(1);
+
+            when(fixture.cnx.getMaxMessageSize()).thenReturn(Commands.DEFAULT_MAX_MESSAGE_SIZE);
+            doAnswer(invocation -> {
+                parseCommand(invocation.getArgument(0));
+                return CompletableFuture.completedFuture(
+                        new ProducerResponse("schema-retry", 0, null, Optional.empty()));
+            }).when(fixture.cnx).sendRequestWithId(any(), anyLong());
+            int writesBefore = fixture.writes.get();
+            producer.connectionOpened(fixture.cnx).get(5, TimeUnit.SECONDS);
+
+            assertThat(fixture.requests).hasSize(2);
+            assertThat(producer.getState()).isEqualTo(HandlerState.State.RegisteringSchema);
+            fixture.requests.get(1).complete(new byte[] {2});
+            assertThat(producer.getState()).isEqualTo(HandlerState.State.Ready);
+            assertThat(fixture.writes).hasValue(writesBefore + 1);
+            producer.ackReceived(fixture.cnx, 1, 1, 1, 1);
+            assertThat(second).isCompleted();
+        }
+    }
+
+    @Test
     public void testReplicationSchemaRegistrationRetriesWithBackoff() throws Exception {
         try (SchemaRetryFixture fixture = new SchemaRetryFixture(true)) {
             ProducerImpl<byte[]> producer = fixture.producer;
