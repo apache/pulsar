@@ -47,6 +47,7 @@ import lombok.CustomLog;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
@@ -545,6 +546,33 @@ public class TableViewTest extends MockedPulsarServiceBaseTest {
             assertEquals(tv.size(), count);
         });
         assertEquals(tv.keySet(), keys);
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testRefreshWithLastUndecryptableEncryptedBatch() throws Exception {
+        String topic = "persistent://public/default/tableview-undecryptable-batch-refresh";
+        admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup
+        TableView<byte[]> tv = pulsarClient.newTableViewBuilder(Schema.BYTES)
+                .topic(topic)
+                .autoUpdatePartitionsInterval(60, TimeUnit.SECONDS)
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-mismatch-rsa.pem")
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME)
+                .create();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .addEncryptionKey("client-rsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .batchingMaxPublishDelay(1, TimeUnit.DAYS)
+                .batchingMaxMessages(10)
+                .create();
+        for (int i = 0; i < 10; i++) {
+            producer.newMessage().key("key" + i).value(("value" + i).getBytes()).sendAsync();
+        }
+        producer.flush();
+
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(tv.size(), 1));
+        tv.refreshAsync().get(5, TimeUnit.SECONDS);
     }
 
     @Test(timeOut = 30 * 1000)
