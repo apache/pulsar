@@ -195,6 +195,7 @@ public class NonPersistentTopicStatsImpl extends TopicStatsImpl implements NonPe
             NonPersistentReplicatorStatsImpl replStats = (NonPersistentReplicatorStatsImpl)
                     this.getNonPersistentReplicators().computeIfAbsent(entry.getKey(), k -> {
                         NonPersistentReplicatorStatsImpl r = new NonPersistentReplicatorStatsImpl();
+                        r.setConnected(true);
                         return r;
                     });
             replStats.add((NonPersistentReplicatorStatsImpl) entry.getValue());
