@@ -724,6 +724,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     private void trackPosition(String txnIdKey, Position position) {
+        boolean advanced;
         synchronized (lock) {
             TxnEntry entry = txns.get(txnIdKey);
             // Only an OPEN, non-recovery entry tracks positions. Recovery-discovered entries pin
@@ -738,7 +739,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             if (entry.lastPosition == null || position.compareTo(entry.lastPosition) > 0) {
                 entry.lastPosition = position;
             }
+            Position previous = maxReadPosition;
             recomputeMaxReadPositionLocked();
+            advanced = maxReadPosition.compareTo(previous) > 0;
+        }
+        if (advanced) {
+            topic.updateLastDispatchablePosition(null);
         }
     }
 
