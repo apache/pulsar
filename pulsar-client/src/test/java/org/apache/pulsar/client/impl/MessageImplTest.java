@@ -72,8 +72,9 @@ public class MessageImplTest {
     public void testGetDataOfDeserializedMessage(boolean skipBrokerEntryMetadata, boolean directBuffer)
             throws Exception {
         byte[] expected = {1, 2, 3, 4};
+        // The size reserved and released by the producer is the buffered payload size, not this metadata field.
         MessageMetadata metadata = new MessageMetadata().setProducerName("test-producer")
-                .setSequenceId(1).setPublishTime(1);
+                .setSequenceId(1).setPublishTime(1).setUncompressedSize(100);
         ByteBuf payload = Unpooled.wrappedBuffer(expected);
         try {
             ByteBuf serialized = Commands.serializeMetadataAndPayload(ChecksumType.Crc32c, metadata, payload);
@@ -87,6 +88,7 @@ public class MessageImplTest {
                     try {
                         assertThat(input.readerIndex()).as("metadata was consumed by the deserializer").isPositive();
                         assertThat(message.size()).isEqualTo(expected.length);
+                        assertThat(message.getUncompressedSize()).isEqualTo(expected.length);
                         assertRepeatedGetData(message, expected);
                     } finally {
                         message.recycle();
@@ -147,6 +149,46 @@ public class MessageImplTest {
             } finally {
                 serialized.release();
             }
+        }
+    }
+
+    @Test(dataProvider = "deserializedMessageBufferTypes")
+    public void testDeserializeMetadataWithEmptyPayloadResetsUncompressedSize(boolean withBrokerEntryMetadata,
+                                                                             boolean directBuffer) throws Exception {
+        byte[] expected = {1, 2, 3, 4};
+        MessageMetadata metadata = new MessageMetadata().setProducerName("test-producer")
+                .setSequenceId(1).setPublishTime(1).setUncompressedSize(expected.length);
+        ByteBuf payload = Unpooled.wrappedBuffer(expected);
+        try {
+            ByteBuf serialized = Commands.serializeMetadataAndPayload(ChecksumType.Crc32c, metadata, payload);
+            try {
+                BrokerEntryMetadata brokerMetadata = new BrokerEntryMetadata().setBrokerTimestamp(2);
+                int inputSize = serialized.readableBytes() + (withBrokerEntryMetadata
+                        ? Short.BYTES + Integer.BYTES + brokerMetadata.getSerializedSize() : 0);
+                ByteBuf input = directBuffer ? Unpooled.directBuffer(inputSize) : Unpooled.buffer(inputSize);
+                try {
+                    if (withBrokerEntryMetadata) {
+                        int brokerMetadataSize = brokerMetadata.getSerializedSize();
+                        input.writeShort(Commands.magicBrokerEntryMetadata);
+                        input.writeInt(brokerMetadataSize);
+                        brokerMetadata.writeTo(input);
+                    }
+                    input.writeBytes(serialized);
+                    MessageImpl<byte[]> message = MessageImpl.deserializeMetadataWithEmptyPayload(input);
+                    try {
+                        assertThat(message.size()).isZero();
+                        assertThat(message.getUncompressedSize()).isZero();
+                    } finally {
+                        message.recycle();
+                    }
+                } finally {
+                    input.release();
+                }
+            } finally {
+                serialized.release();
+            }
+        } finally {
+            payload.release();
         }
     }
 
