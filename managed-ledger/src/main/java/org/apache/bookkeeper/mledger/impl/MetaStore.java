@@ -76,14 +76,16 @@ public interface MetaStore {
                               MetaStoreCallback<ManagedLedgerInfo> callback);
 
     /**
-     * Watch the metadata used by the ManagedLedger.
+     * Watch the metadata used by the ManagedLedger. Several callbacks can watch the same ledgerName, and each of them
+     * is notified until it is passed to {@link #unwatchManagedLedgerInfo(String, UpdateCallback)}. A callback may miss
+     * a change that was made just before it was added, so read the metadata after adding the callback.
      * @param ledgerName
      * @param callback
      */
     void watchManagedLedgerInfo(String ledgerName, UpdateCallback<ManagedLedgerInfo> callback);
 
     /**
-     * Unwatch the metadata changes for ledgerName, if the callback is still the one watching them.
+     * Unwatch the metadata changes for ledgerName. The other callbacks that watch them are still notified.
      * @param ledgerName
      * @param callback the callback that was passed to {@link #watchManagedLedgerInfo(String, UpdateCallback)}
      */

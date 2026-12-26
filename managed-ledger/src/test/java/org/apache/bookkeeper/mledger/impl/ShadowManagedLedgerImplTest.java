@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -40,15 +41,19 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -98,6 +103,119 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertFalse(shadowLedger.isMigrated());
         assertEquals(shadowLedger.getProperties(), originalInfo.properties);
         assertEquals(factory.getManagedLedgerInfo(shadowName).version, originalInfo.version);
+    }
+
+    private ManagedLedgerImpl openSourceWithTwoEntriesPerLedger(String name) throws Exception {
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open(name, defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        source.addEntry(new byte[10]);
+        return source;
+    }
+
+    private static long rollOverSource(ManagedLedgerImpl source) throws Exception {
+        long oldLedgerId = source.currentLedger.getId();
+        source.addEntry(new byte[10]);
+        source.addEntry(new byte[10]);
+        assertNotEquals(source.currentLedger.getId(), oldLedgerId);
+        return source.currentLedger.getId();
+    }
+
+    private static void awaitCurrentLedger(ShadowManagedLedgerImpl shadow, long ledgerId) {
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(shadow.currentLedger.getId(), ledgerId, shadow.getName() + " did not follow the source"));
+    }
+
+    @Test(timeOut = 30000)
+    public void testAllShadowsOfOneSourceFollowIt() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_two_shadows");
+        ShadowManagedLedgerImpl first = openShadowManagedLedger("shadow_first", source.getName());
+        ShadowManagedLedgerImpl second = openShadowManagedLedger("shadow_second", source.getName());
+
+        long newLedgerId = rollOverSource(source);
+        awaitCurrentLedger(second, newLedgerId);
+        awaitCurrentLedger(first, newLedgerId);
+
+        // Closing one shadow must not stop the other one from following the source
+        second.close();
+        awaitCurrentLedger(first, rollOverSource(source));
+        assertEquals(second.currentLedger.getId(), newLedgerId);
+    }
+
+    @DataProvider
+    public Object[][] metadataAlreadyGone() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "metadataAlreadyGone")
+    public void testDeletedShadowDoesNotFollowSourceNextToRecreatedOne(boolean metadataAlreadyGone) throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_recreated_shadow");
+        ShadowManagedLedgerImpl deleted = openShadowManagedLedger("shadow_recreated", source.getName());
+        long oldLedgerId = deleted.currentLedger.getId();
+        if (metadataAlreadyGone) {
+            // The deletion fails with this cause, for example, when the metadata store repeats a delete that succeeded.
+            // The broker then treats the topic as deleted.
+            metadataStore.delete("/managed-ledgers/shadow_recreated", Optional.empty()).join();
+            assertThatThrownBy(deleted::delete).hasCauseInstanceOf(MetadataStoreException.NotFoundException.class);
+        } else {
+            deleted.delete();
+        }
+        ShadowManagedLedgerImpl recreated = openShadowManagedLedger("shadow_recreated", source.getName());
+
+        awaitCurrentLedger(recreated, rollOverSource(source));
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(deleted.currentLedger.getId(), oldLedgerId));
+        assertEquals(deleted.getState(), ManagedLedgerImpl.State.FencedForDeletion);
+    }
+
+    @Test(timeOut = 30000)
+    public void testAbandonedOpenDoesNotFollowSourceNextToRetriedOne() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_abandoned_open");
+        var store = spy(metadataStore);
+        // The first open hangs after it has loaded the ledgers of the source, because the read of its own metadata
+        // never completes
+        doReturn(new CompletableFuture<>()).doCallRealMethod()
+                .when(store).get("/managed-ledgers/shadow_abandoned_open");
+        List<ManagedLedgerImpl> instances = new CopyOnWriteArrayList<>();
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(store, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> mlOwnershipChecker) {
+                ManagedLedgerImpl ml = super.createManagedLedger(bk, store, name, config, mlOwnershipChecker);
+                instances.add(ml);
+                return ml;
+            }
+        };
+        ManagedLedgerConfig config = defaultConfig().setMetadataOperationsTimeoutSeconds(0);
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        CompletableFuture<ManagedLedger> firstOpen = new CompletableFuture<>();
+        shadowFactory.asyncOpen("shadow_abandoned_open", config, new AsyncCallbacks.OpenLedgerCallback() {
+            @Override
+            public void openLedgerComplete(ManagedLedger ledger, Object ctx) {
+                firstOpen.complete(ledger);
+            }
+
+            @Override
+            public void openLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                firstOpen.completeExceptionally(exception);
+            }
+        }, null, null);
+        verify(store, timeout(5000)).get("/managed-ledgers/shadow_abandoned_open");
+        long oldLedgerId = source.currentLedger.getId();
+        assertEquals(instances.get(0).currentLedger.getId(), oldLedgerId);
+        Thread.sleep(10);
+
+        // The first open is pending for longer than the timeout now, so the next one abandons it
+        ShadowManagedLedgerImpl retried =
+                (ShadowManagedLedgerImpl) shadowFactory.open("shadow_abandoned_open", config);
+        assertThatThrownBy(() -> firstOpen.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+        assertEquals(instances.size(), 2);
+
+        awaitCurrentLedger(retried, rollOverSource(source));
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(instances.get(0).currentLedger.getId(), oldLedgerId));
     }
 
     @Test(timeOut = 20000)

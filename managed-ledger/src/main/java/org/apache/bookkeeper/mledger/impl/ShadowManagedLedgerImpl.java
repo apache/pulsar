@@ -41,6 +41,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.proto.NestedPositionInfo;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 
 /**
@@ -53,7 +54,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     // The newest update of the source that arrived before its ledgers were loaded from the first read
     private ManagedLedgerInfo pendingSourceInfo;
     private Stat pendingSourceStat;
-    // Kept so that closing this instance unwatches the source only if no other instance has started watching it
+    // Kept so that this instance can stop watching the source without affecting the other instances that watch it
     private final MetaStore.UpdateCallback<ManagedLedgerInfo> sourceManagedLedgerInfoCallback =
             (managedLedgerInfo, stat) ->
                     executor.execute(() -> processSourceManagedLedgerInfo(managedLedgerInfo, stat));
@@ -66,6 +67,16 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         this.sourceMLName = config.getShadowSourceName();
         // ShadowManagedLedgerImpl does not implement add entry timeout yet, so this variable will always be false.
         this.currentLedgerTimeoutTriggered = new AtomicBoolean(false);
+    }
+
+    /**
+     * An abandoned instance is closed only once its initialization ends, which may never happen, so this already stops
+     * watching the source. Otherwise, it would follow the source next to the instance of a retried open.
+     */
+    @Override
+    void abandonInitialization() {
+        super.abandonInitialization();
+        store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
     }
 
     /**
@@ -450,6 +461,29 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
         store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
         super.asyncClose(callback, ctx);
+    }
+
+    /**
+     * Deleting a managed ledger doesn't close it, so this also stops watching the source, once it is deleted. It counts
+     * as deleted too when the deletion fails because the metadata is already gone.
+     */
+    @Override
+    public void asyncDelete(AsyncCallbacks.DeleteLedgerCallback callback, Object ctx) {
+        super.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+                callback.deleteLedgerComplete(ctx);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                if (exception.getCause() instanceof MetadataStoreException.NotFoundException) {
+                    store.unwatchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
+                }
+                callback.deleteLedgerFailed(exception, ctx);
+            }
+        }, ctx);
     }
 
     @Override
