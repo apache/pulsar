@@ -433,8 +433,12 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
             } else {
                 // eg: remove-range: [(3,5) - (5,5)] -> Delete all items from 3,6->3,N,4.*,5,0->5,5
                 if (key == lowerEndpoint.getKey()) {
-                    // remove all entries from given position to last position
-                    set.clear((int) lower, set.previousSetBit(set.size()));
+                    // remove all entries from given position to last position, if there are any
+                    int lastValue = set.previousSetBit(set.size());
+                    // the value of the bound is compared as a long too: lower is wrong if it does not fit in an int
+                    if (lower <= lastValue && lowerEndpoint.getValue() <= lastValue) {
+                        set.clear((int) lower, lastValue + 1);
+                    }
                 } else if (key == upperEndpoint.getKey()) {
                     // remove all entries from 0 to given position
                     set.clear(0, (int) upper + 1);
