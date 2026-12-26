@@ -29,9 +29,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import lombok.Cleanup;
 import org.apache.pulsar.cli.ClientApi;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.testng.annotations.Test;
 import picocli.CommandLine;
 
@@ -216,6 +219,30 @@ public class PulsarPerfTestToolTest {
         assertThat(confTls.v4.useTls).isTrue();
     }
 
+    @Test(timeOut = 60000)
+    public void testManagedLedgerWithZooKeeper() throws Exception {
+        @Cleanup("stop")
+        LocalBookkeeperEnsemble ensemble = new LocalBookkeeperEnsemble(1, 0);
+        ensemble.start();
+        ManagedLedgerWriter writer = parse("", "managed-ledger", "--metadata-store",
+                "zk:127.0.0.1:" + ensemble.getZookeeperPort(), "-m", "1");
+        List<Integer> exitCodes = new CopyOnWriteArrayList<>();
+        PerfClientUtils.setExitProcedure(code -> {
+            exitCodes.add(code);
+            if (code == 0) {
+                // Stop the writer from sending another message when exit returns in the test.
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            writer.run();
+            assertThat(writer.getTotalMessagesSent()).isEqualTo(1);
+            assertThat(exitCodes).allMatch(code -> code == 0);
+        } finally {
+            PerfClientUtils.setExitProcedure(System::exit);
+        }
+    }
+
     /** A rejected command line exits with picocli's usage-error code rather than a stack trace. */
     @Test
     public void testRejectionIsAUsageError() throws Exception {
@@ -250,6 +277,18 @@ public class PulsarPerfTestToolTest {
     }
 
     @Test
+    public void testProducerIdsAreUniqueAcrossThreadsAndProducers() throws Exception {
+        PerformanceProducer arguments = parse("", "produce", "-threads", "2", "-n", "2", "-pn", "p", "my-topic");
+        for (PerformanceProducerBase<?, ?, ?> producer : List.of(
+                new PerformanceProducerV4(arguments), new PerformanceProducerV5(arguments))) {
+            assertThat(producer.producerIdForWorker(0, 0)).isEqualTo(0);
+            assertThat(producer.producerIdForWorker(1, 0)).isEqualTo(1);
+            assertThat(producer.producerIdForWorker(0, 1)).isEqualTo(2);
+            assertThat(producer.producerIdForWorker(1, 1)).isEqualTo(3);
+        }
+    }
+
+    @Test
     public void testIsolatedClientsSpreadProducersOverWorkers() throws Exception {
         PerformanceProducer arguments = parse("", "produce", "--isolated-clients", "2", "--num-producers", "5",
                 "my-topic");
@@ -257,6 +296,16 @@ public class PulsarPerfTestToolTest {
         assertThat(distributed.workerCount()).isEqualTo(2);
         assertThat(distributed.producersForWorker(0)).isEqualTo(3);
         assertThat(distributed.producersForWorker(1)).isEqualTo(2);
+
+        // No worker is left without a producer.
+        PerformanceProducer fewProducers = parse("", "produce", "--isolated-clients", "3", "--num-producers", "2",
+                "my-topic");
+        PerformanceProducerV4 capped = new PerformanceProducerV4(fewProducers);
+        assertThat(capped.workerCount()).isEqualTo(2);
+        assertThat(capped.producersForWorker(0)).isEqualTo(1);
+        assertThat(capped.producersForWorker(1)).isEqualTo(1);
+        assertThat(capped.producerIdForWorker(0, 0)).isEqualTo(0);
+        assertThat(capped.producerIdForWorker(1, 0)).isEqualTo(1);
 
         PerformanceConsumer consumer = parse("", "consume", "--isolated-clients", "3", "my-topic");
         assertThat(new PerformanceConsumerV4(consumer).isolatedClientCount()).isEqualTo(3);

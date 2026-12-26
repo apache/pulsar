@@ -19,10 +19,12 @@
 package org.apache.pulsar.broker.admin;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.impl.auth.AuthenticationToken;
@@ -33,6 +35,7 @@ import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+import org.testng.asserts.SoftAssert;
 
 @Test(groups = "broker-admin")
 public class ScalableTopicsAuthZTest extends AuthZTest {
@@ -280,5 +283,47 @@ public class ScalableTopicsAuthZTest extends AuthZTest {
         assertNotAuthorized(() -> nobody.scalableTopics().deleteSegment(segment, true));
         assertNotAuthorized(() -> tenantManagerAdmin.scalableTopics().deleteSegment(segment, true));
         assertAuthorized(() -> superUserAdmin.scalableTopics().deleteSegment(segment, true));
+    }
+
+    @Test
+    public void testReadOnlyPolicies() throws Exception {
+        String regular = randomTopic();
+        String topic = randomTopic();
+        String partitioned = randomTopic();
+        String scalable = randomTopic();
+        String segment = segmentTopicOf(randomTopic());
+        var topics = superUserAdmin.topics();
+        var scalableTopics = superUserAdmin.scalableTopics();
+        topics.createNonPartitionedTopic(regular);
+        topics.createNonPartitionedTopic(topic);
+        topics.grantPermission(topic, "reader", Set.of(AuthAction.consume));
+        topics.createPartitionedTopic(partitioned, 2);
+        scalableTopics.createScalableTopic(scalable, 1);
+        scalableTopics.createSegment(segment, List.of());
+
+        var store = getPulsarService().getConfigurationMetadataStore();
+        String path = NamespaceResources.POLICIES_READONLY_FLAG_PATH;
+        store.put(path, new byte[0], Optional.empty()).join();
+        try {
+            SoftAssert checks = new SoftAssert();
+            checks.assertEquals(Assert.expectThrows(PulsarAdminException.class,
+                    () -> topics.delete(regular)).getStatusCode(), 403, "delete");
+            checks.assertEquals(Assert.expectThrows(PulsarAdminException.class,
+                    () -> topics.deletePartitionedTopic(partitioned)).getStatusCode(), 403, "delete partitions");
+            checks.assertEquals(Assert.expectThrows(PulsarAdminException.class,
+                    () -> scalableTopics.deleteSegment(segment, true)).getStatusCode(), 403, "delete segment");
+            checks.assertEquals(Assert.expectThrows(PulsarAdminException.class,
+                    () -> scalableTopics.deleteScalableTopic(scalable, false)).getStatusCode(), 403, "delete scalable");
+            checks.assertEquals(Assert.expectThrows(PulsarAdminException.class,
+                    () -> scalableTopics.migrateToScalable(topic, true)).getStatusCode(), 403, "migrate");
+            checks.assertAll();
+        } finally {
+            store.delete(path, Optional.empty()).join();
+        }
+        Assert.assertTrue(topics.getList(NAMESPACE).contains("persistent://" + regular));
+        Assert.assertEquals(topics.getPartitionedTopicMetadata(partitioned).partitions, 2);
+        Assert.assertTrue(getPulsarService().getBrokerService().getTopicIfExists(segment).join().isPresent());
+        Assert.assertNotNull(scalableTopics.getMetadata(scalable));
+        Assert.assertEquals(topics.getPermissions(topic).get("reader"), Set.of(AuthAction.consume));
     }
 }
