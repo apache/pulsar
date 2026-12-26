@@ -196,6 +196,9 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
 
     @Override
     protected boolean canEnqueueMessage(Message<T> message) {
+        if (!super.canEnqueueMessage(message)) {
+            return false;
+        }
         if (listener != null) {
             triggerZeroQueueSizeListener(message);
             return false;
