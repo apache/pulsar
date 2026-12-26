@@ -105,6 +105,7 @@ public class SimpleTestProducerSocket {
             sendFuture.get();
         } else {
             log.error("Session is already closed");
+            throw new IOException("Session is already closed");
         }
     }
 
