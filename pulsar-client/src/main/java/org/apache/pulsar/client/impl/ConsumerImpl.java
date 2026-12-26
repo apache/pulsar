@@ -241,6 +241,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final Map<MessageIdAdv, CompletableFuture<Boolean>> deadLetterSendsInProgress = new ConcurrentHashMap<>();
 
     private final DeadLetterPolicy deadLetterPolicy;
+    // Guarded by this. True only while unsubscribeAsync() waits for the broker and the state is Closing.
+    private boolean unsubscribeInProgress;
+    // Guarded by this. Max-redelivery entries received while unsubscribeAsync() is pending; a rejected unsubscribe
+    // restores Ready and processes them.
+    private Set<MessageId> redeliveriesOnFailedUnsubscribe;
 
     private volatile ProducerAttempt deadLetterProducer;
     private volatile int deadLetterProducerFailureCount;
@@ -581,6 +586,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         String.format("The client is not connected to the broker when unsubscribing the "
                                 + "subscription %s of the topic %s", subscription, topicName.toString())));
             }
+            unsubscribeInProgress = true;
             setState(State.Closing);
             cnxEpoch = connectionHandler.getEpoch();
         }
@@ -600,15 +606,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to unsubscribe");
+            Set<MessageId> redeliveries = null;
             synchronized (ConsumerImpl.this) {
+                unsubscribeInProgress = false;
                 if (getState() == State.Closing) {
                     setState(State.Ready);
                     // This subscription remains usable after a broker rejection. Return credits deferred
                     // by listener completion or resume(), unless a new connection attempt has replaced it.
                     if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
                         flushAvailablePermitsToBroker(cnx);
+                        redeliveries = redeliveriesOnFailedUnsubscribe;
                     }
                 }
+                redeliveriesOnFailedUnsubscribe = null;
+            }
+            if (redeliveries != null) {
+                redeliverUnacknowledgedMessages(redeliveries);
             }
             unsubscribeFuture.completeExceptionally(
                     PulsarClientException.wrap(e.getCause(),
@@ -1591,6 +1604,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 possibleSendToDeadLetterTopicMessages.clear();
                 deadLetterSendsInProgress.clear();
             }
+            unsubscribeInProgress = false;
+            redeliveriesOnFailedUnsubscribe = null;
         }
         acknowledgmentsGroupingTracker.close();
         if (batchReceiveTimeout != null) {
@@ -2010,7 +2025,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         return;
                     }
                     if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
-                        redeliverUnacknowledgedMessages(Collections.singleton(msgId));
+                        if (!deferRedeliveryWhileClosing(msgId)) {
+                            redeliverUnacknowledgedMessages(Collections.singleton(msgId));
+                        }
                         // The message is not delivered to the application, which would otherwise release it
                         message.release();
                         // The message is skipped due to reaching the max redelivery count,
@@ -2417,12 +2434,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // Publish the complete batch before an application callback can acknowledge it or close the consumer.
                 boolean cached = cachePossibleDeadLetterMessages(batchMessage, possibleToDeadLetter, cnx);
                 if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
-                    if (cached) {
+                    if (cached && !deferRedeliveryWhileClosing(batchMessage)) {
                         redeliverUnacknowledgedMessages(Collections.singleton(batchMessage));
                     }
                 } else if (cached) {
                     while (!pendingDeadLetterDeliveries.isEmpty()) {
-                        if (cnx != cnx() || getState() == State.Closing || getState() == State.Closed) {
+                        if (cnx != cnx() || isClosingOrClosedForMessage()) {
                             break;
                         }
                         executeNotifyCallback(pendingDeadLetterDeliveries.peekFirst());
@@ -3347,12 +3364,38 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         });
     }
 
+    // State.Closing is also held while unsubscribeAsync() waits for the broker. A rejected unsubscribe restores
+    // Ready, so deliveries in that window must still be processed; Closing from closeAsync or a replaced connection
+    // discards them.
+    private synchronized boolean isClosingOrClosedForMessage() {
+        State state = getState();
+        return state == State.Closed || (state == State.Closing && !unsubscribeInProgress);
+    }
+
+    // Returns true when the entry must not be redelivered now: it is either queued for a rejected unsubscribe, or
+    // the consumer is closing/closed. A pending unsubscribe cannot send the command because the consumer is not Ready.
+    private synchronized boolean deferRedeliveryWhileClosing(MessageId messageId) {
+        State state = getState();
+        if (state == State.Closed) {
+            return true;
+        }
+        if (state != State.Closing) {
+            return false;
+        }
+        if (unsubscribeInProgress) {
+            if (redeliveriesOnFailedUnsubscribe == null) {
+                redeliveriesOnFailedUnsubscribe = new HashSet<>();
+            }
+            redeliveriesOnFailedUnsubscribe.add(messageId);
+        }
+        return true;
+    }
+
     // Use the same monitor as reconnect/close cleanup so an old delivery cannot repopulate the cache.
     private synchronized boolean cachePossibleDeadLetterMessages(MessageIdAdv messageId,
                                                                  List<MessageImpl<T>> messages,
                                                                  ClientCnx sourceConnection) {
-        if (sourceConnection != cnx() || getState() == State.Closing || getState() == State.Closed
-                || messages.isEmpty()) {
+        if (sourceConnection != cnx() || isClosingOrClosedForMessage() || messages.isEmpty()) {
             return false;
         }
         possibleSendToDeadLetterTopicMessages.put(messageId, messages);
