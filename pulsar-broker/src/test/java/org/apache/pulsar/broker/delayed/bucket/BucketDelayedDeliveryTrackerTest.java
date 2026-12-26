@@ -1220,6 +1220,40 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     /**
+     * Fails every segment read of the configured bucket keys with a persistence exception.
+     */
+    private static class PermanentlyFailingSegmentStorage extends MockBucketSnapshotStorage {
+        final Set<String> failingBucketKeys = ConcurrentHashMap.newKeySet();
+        final Set<Long> failingBucketIds = ConcurrentHashMap.newKeySet();
+        final AtomicLong failedSegmentReads = new AtomicLong();
+
+        @Override
+        public CompletableFuture<Long> createBucketSnapshot(SnapshotMetadata snapshotMetadata,
+                                                            List<SnapshotSegment> bucketSnapshotSegments,
+                                                            String bucketKey, String topicName, String cursorName) {
+            return super.createBucketSnapshot(snapshotMetadata, bucketSnapshotSegments, bucketKey, topicName,
+                    cursorName).thenApply(bucketId -> {
+                if (failingBucketKeys.contains(bucketKey)) {
+                    failingBucketIds.add(bucketId);
+                }
+                return bucketId;
+            });
+        }
+
+        @Override
+        public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                long firstSegmentEntryId,
+                                                                                long lastSegmentEntryId) {
+            if (failingBucketIds.contains(bucketId)) {
+                failedSegmentReads.incrementAndGet();
+                return FutureUtil.failedFuture(
+                        new BucketSnapshotPersistenceException("Snapshot segment permanently lost"));
+            }
+            return super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId);
+        }
+    }
+
+    /**
      * Fails the creation of the bucket [1, 10] that merges the buckets [1, 5] and [6, 10].
      */
     private static class FailingMergedCreateStorage extends MockBucketSnapshotStorage {
@@ -1379,6 +1413,52 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         } finally {
             ts.close();
         }
+    }
+
+    @Test
+    public void testMergeExcludesBucketWithMissingSnapshotSegment() throws Exception {
+        PermanentlyFailingSegmentStorage storage = new PermanentlyFailingSegmentStorage();
+        storage.failingBucketKeys.add(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_5");
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 2, storage);
+        try {
+            long ledgerId = 1;
+            for (int bucket = 0; bucket < 6; bucket++) {
+                long base = bucket * 1000L;
+                for (int entry = 0; entry < 5; entry++, ledgerId++) {
+                    long deliverAt = base + (entry < 4 ? 10L : 20L);
+                    assertTrue(ts.tracker.addMessage(ledgerId, entry, deliverAt));
+                    awaitMergeIdle(ts);
+                }
+            }
+            // Seal the last bucket.
+            assertTrue(ts.tracker.addMessage(ledgerId, 0, 1_000_000L));
+            awaitMergeIdle(ts);
+
+            assertThat(ts.tracker.getImmutableBuckets().asMapOfRanges().keySet())
+                    .contains(Range.closed(1L, 5L));
+            assertThat(ts.tracker.getImmutableBuckets().asMapOfRanges().size())
+                    .as("the healthy buckets must still be merged after the failed bucket is excluded")
+                    .isLessThanOrEqualTo(2);
+            assertThat(storage.failedSegmentReads.get())
+                    .as("the unreadable bucket must not be retried by later merges")
+                    .isEqualTo(ImmutableBucket.MaxRetryTimes + 1);
+        } finally {
+            ts.close();
+        }
+    }
+
+    private static void awaitMergeIdle(TrackerWithStorage ts) {
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            synchronized (ts.tracker) {
+                assertThat(ts.tracker.getImmutableBuckets().asMapOfRanges().values())
+                        .allSatisfy(bucket -> {
+                            assertFalse(bucket.merging);
+                            assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                        });
+            }
+            CompletableFuture<Void> trimFuture = ts.tracker.getTrimFuture();
+            assertTrue(trimFuture == null || trimFuture.isDone());
+        });
     }
 
     @Test

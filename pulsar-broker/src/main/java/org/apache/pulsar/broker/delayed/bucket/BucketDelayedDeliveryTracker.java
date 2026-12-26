@@ -611,7 +611,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 // We should skip the bucket which last segment already been load to memory,
                 // avoid record replicated index.
                 return bucket.getLastSegmentEntryId() > bucket.mergeEligibilityLoadedSegments()
-                        && !bucket.merging;
+                        && !bucket.merging
+                        && !bucket.isMergeFailed();
             })) {
                 long numberMessages = immutableBuckets.stream()
                         .mapToLong(bucket -> bucket.getNumberBucketDelayedMessages())
@@ -703,7 +704,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
         return FutureUtil.waitForAll(createFutures).thenCompose(__ -> {
             List<CompletableFuture<List<SnapshotSegment>>> getAllSnapshotFutures =
-                    buckets.stream().map(ImmutableBucket::getAllSnapshotSegments).toList();
+                    buckets.stream().map(bucket -> bucket.getAllSnapshotSegments()
+                            .whenComplete((segments, ex) -> handleMergeSegmentLoadFailure(bucket, ex))).toList();
 
             return FutureUtil.waitForAll(getAllSnapshotFutures)
                     .thenApply(ignore -> {
@@ -773,6 +775,24 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         }
                     });
         });
+    }
+
+    private void handleMergeSegmentLoadFailure(ImmutableBucket bucket, Throwable ex) {
+        if (ex == null) {
+            return;
+        }
+        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+        if (!(cause instanceof BucketSnapshotPersistenceException)
+                && !(cause instanceof BucketNotExistException)) {
+            return;
+        }
+        synchronized (this) {
+            bucket.setMergeFailed(true);
+        }
+        log.warn()
+                .attr("bucketKey", bucket.bucketKey())
+                .exception(cause)
+                .log("Exclude bucket from future merges because its snapshot segments cannot be loaded");
     }
 
     @Override
