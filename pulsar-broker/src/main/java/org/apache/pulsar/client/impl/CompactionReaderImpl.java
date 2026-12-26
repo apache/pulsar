@@ -66,6 +66,8 @@ public class CompactionReaderImpl<T> extends ReaderImpl<T> {
         conf.setSubscriptionMode(SubscriptionMode.Durable);
         conf.setSubscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
         conf.setCryptoKeyReader(cryptoKeyReader);
+        // The acknowledgment publishes the compacted ledger, so wait until the broker has persisted it.
+        conf.setAckReceiptEnabled(true);
         return new CompactionReaderImpl<>(client, conf, client.externalExecutorProvider(), consumerFuture, schema);
     }
 

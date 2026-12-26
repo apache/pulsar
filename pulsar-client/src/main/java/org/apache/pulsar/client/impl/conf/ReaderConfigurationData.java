@@ -171,6 +171,9 @@ public class ReaderConfigurationData<T> implements Serializable, Cloneable {
 
     private boolean poolMessages = false;
 
+    @JsonIgnore
+    private boolean ackReceiptEnabled = false;
+
     private boolean autoUpdatePartitions = true;
     private long autoUpdatePartitionsIntervalSeconds = 60;
 
