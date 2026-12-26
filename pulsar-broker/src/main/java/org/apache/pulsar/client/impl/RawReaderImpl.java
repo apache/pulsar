@@ -114,6 +114,11 @@ public class RawReaderImpl implements RawReader {
     }
 
     @Override
+    public boolean isConnected() {
+        return consumer.isConnected();
+    }
+
+    @Override
     public void pause() {
         consumer.pause();
     }

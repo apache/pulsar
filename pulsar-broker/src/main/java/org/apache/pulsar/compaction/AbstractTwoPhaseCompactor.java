@@ -29,6 +29,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import lombok.CustomLog;
@@ -202,6 +203,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
       MessageId lastReadId, Map<String, MessageId> latestForKey, BookKeeper bk,
       LedgerHandle ledger) {
     CompletableFuture<Long> promise = new CompletableFuture<>();
+    AtomicBoolean ackSent = new AtomicBoolean();
 
     phaseTwoSeekWithRetry(reader, from).thenCompose((v) -> {
           injectionAfterSeekInPhaseTwo.run();
@@ -210,10 +212,29 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           phaseTwoLoop(reader, to, latestForKey, ledger, outstanding, loopPromise, MessageId.earliest);
           return loopPromise;
         }).thenCompose((v) -> closeLedger(ledger))
-        .thenCompose((v) -> reader.acknowledgeCumulativeAsync(lastReadId,
-            Map.of(COMPACTED_TOPIC_LEDGER_PROPERTY, ledger.getId())))
+        .thenCompose((v) -> {
+          if (!reader.isConnected()) {
+            // The acknowledgment would fail without being sent, so the ledger is safe to delete.
+            return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException(
+                "Reader is not connected, cannot acknowledge the compacted ledger"));
+          }
+          ackSent.set(true);
+          return reader.acknowledgeCumulativeAsync(lastReadId,
+              Map.of(COMPACTED_TOPIC_LEDGER_PROPERTY, ledger.getId()));
+        })
         .whenComplete((res, exception) -> {
-          if (exception != null) {
+          if (exception != null && ackSent.get()) {
+            // A failed acknowledgment does not prove that the broker dropped the reference to this ledger.
+            // The response can be lost or late, and after a failed write the cursor keeps the ledger ID and
+            // stores it with a later flush. Deleting the ledger could then lose the compacted data.
+            log.warn()
+                .attr("topic", reader.getTopic())
+                .attr("ledgerId", ledger.getId())
+                .exception(exception)
+                .log("Failed to acknowledge the compacted ledger, keeping it because the broker may still"
+                    + " reference it");
+            promise.completeExceptionally(exception);
+          } else if (exception != null) {
             deleteLedger(bk, ledger).whenComplete((res2, exception2) -> {
               if (exception2 != null) {
                 log.warn().attr("ledger", ledger).exceptionMessage(exception2).log("Cleanup of ledger failed");
