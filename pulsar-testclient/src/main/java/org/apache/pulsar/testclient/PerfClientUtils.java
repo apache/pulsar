@@ -175,6 +175,12 @@ public class PerfClientUtils {
     public static PulsarClientBuilder createV5ClientBuilderFromArguments(PerformanceBaseArguments arguments)
             throws org.apache.pulsar.client.api.v5.PulsarClientException {
 
+        if (arguments.maxConnections < 1) {
+            throw new IllegalArgumentException(
+                    "maxConnections must be >= 1 when using the V5 client; 0 (no connection pooling) is only "
+                            + "supported by the v4 client");
+        }
+
         ConnectionPolicy.Builder connectionPolicy = ConnectionPolicy.builder()
                 .connectionsPerBroker(arguments.maxConnections)
                 .ioThreads(arguments.ioThreads)
