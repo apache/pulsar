@@ -370,9 +370,15 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         executor.execute(() -> internalRedeliverUnacknowledgedMessages(consumer, consumerEpoch));
     }
 
-    private synchronized void internalRedeliverUnacknowledgedMessages(Consumer consumer, long consumerEpoch) {
-
-        if (consumerEpoch > consumer.getConsumerEpoch()) {
+    @VisibleForTesting
+    synchronized void internalRedeliverUnacknowledgedMessages(Consumer consumer, long consumerEpoch) {
+        if (consumer == null) {
+            consumer = getActiveConsumer();
+            if (consumer == null) {
+                log.debug("Ignoring reDeliverUnAcknowledgedMessages: no active consumer");
+                return;
+            }
+        } else if (consumerEpoch > consumer.getConsumerEpoch()) {
             log.debug()
                     .attr("consumer", consumer)
                     .attr("oldEpoch", consumer.getConsumerEpoch())
