@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.common.util.CleanupTask;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
 
 /**
@@ -162,9 +163,12 @@ final class V5ReceiveQueue<T> {
         }
     }
 
-    /** Resume paused producers once the buffer has drained to the low watermark. */
+    /**
+     * Resume paused producers once the buffer has drained to the low watermark. Does nothing after the
+     * close, which releases them itself: the executor may already be shut down.
+     */
     private void maybeResumeProducers() {
-        if (buffer.size() <= lowWatermark && !capacityWaiters.isEmpty()) {
+        if (!closed && buffer.size() <= lowWatermark && !capacityWaiters.isEmpty()) {
             CompletableFuture<Void> capacity;
             while ((capacity = capacityWaiters.poll()) != null) {
                 // Post each completion as its own task (as v4 does) instead of completing
@@ -186,8 +190,12 @@ final class V5ReceiveQueue<T> {
 
     /** Receive a message, completing as soon as one is available. Never blocks a thread. */
     CompletableFuture<Message<T>> receiveAsync() {
+        if (closed) {
+            // The executor may already be shut down.
+            return CompletableFuture.failedFuture(alreadyClosed());
+        }
         CompletableFuture<Message<T>> result = new CompletableFuture<>();
-        executor.execute(() -> {
+        executor.execute((CleanupTask) () -> {
             if (closed) {
                 result.completeExceptionally(alreadyClosed());
                 return;
@@ -213,8 +221,12 @@ final class V5ReceiveQueue<T> {
      * The timeout is armed on the client timer; no thread is parked while waiting.
      */
     CompletableFuture<Message<T>> receiveAsync(Duration timeout) {
+        if (closed) {
+            // The executor may already be shut down.
+            return CompletableFuture.failedFuture(alreadyClosed());
+        }
         CompletableFuture<Message<T>> result = new CompletableFuture<>();
-        executor.execute(() -> {
+        executor.execute((CleanupTask) () -> {
             if (closed) {
                 result.completeExceptionally(alreadyClosed());
                 return;
@@ -231,6 +243,11 @@ final class V5ReceiveQueue<T> {
                 return;
             }
             if (result.isDone()) {
+                return;
+            }
+            if (closed) {
+                // Closed while the callback of an older receive ran above: the timer may already be stopped.
+                result.completeExceptionally(alreadyClosed());
                 return;
             }
             long millis = timeout.toMillis();
@@ -333,8 +350,12 @@ final class V5ReceiveQueue<T> {
     /** Move whatever is already buffered into {@code batch} (up to {@code max} total). */
     private CompletableFuture<Void> drainReady(List<Message<T>> batch, int max,
                                                CompletableFuture<List<Message<T>>> result) {
+        if (closed) {
+            // The executor may already be shut down. The batch fails on its next receive.
+            return READY;
+        }
         CompletableFuture<Void> done = new CompletableFuture<>();
-        executor.execute(() -> {
+        executor.execute((CleanupTask) () -> {
             Message<T> m;
             while (batch.size() < max && !result.isDone() && (m = pollBehindPendingReceives(result)) != null) {
                 batch.add(m);
@@ -400,12 +421,20 @@ final class V5ReceiveQueue<T> {
         }
     }
 
-    /** Fail any outstanding receives so blocked/awaiting callers wake instead of hanging forever. */
+    /**
+     * Fail any outstanding receives so blocked/awaiting callers wake instead of hanging forever. Does
+     * nothing the second time, when the client may have been closed and the executor with it.
+     */
     void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
         // Wake blocking receivers parked on the buffer; anything offered from now on is dropped.
         buffer.terminate(null);
-        executor.execute(() -> {
+        // A CleanupTask, like the ones registering a receive: a client that is closed while the executor
+        // is busy discards the other tasks still queued there, and a receive would never complete.
+        executor.execute((CleanupTask) () -> {
             CompletableFuture<Message<T>> waiter;
             while ((waiter = pendingReceives.poll()) != null) {
                 if (!waiter.isDone()) {

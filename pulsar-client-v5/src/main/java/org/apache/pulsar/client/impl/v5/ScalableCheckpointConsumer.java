@@ -75,7 +75,7 @@ import org.apache.pulsar.common.util.FutureUtil;
  *       Consumers in the same group share segments and rebalance on join/leave.</li>
  * </ul>
  */
-final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
+final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T>, PulsarClientV5.TrackedConsumer {
 
     private static final Logger LOG = Logger.get(ScalableCheckpointConsumer.class);
     /** Buffer bound for backpressure. The checkpoint consumer has no ConsumerConfigurationData;
@@ -251,6 +251,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         ScalableCheckpointConsumer<T> consumer = new ScalableCheckpointConsumer<>(
                 client, v5Schema, dagWatch.topicName().toString(), dagWatch, startPosition, consumerName,
                 encryptionPolicy, properties);
+        client.registerConsumer(consumer);
         return consumer.applyAssignment(allSegmentsOf(initialLayout), initialLayout)
                 .thenApply(__ -> {
                     dagWatch.setListener((newLayout, oldLayout) -> consumer.onAssignmentChange(
@@ -307,6 +308,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
             Map<String, String> properties) {
         ScalableCheckpointConsumer<T> consumer = new ScalableCheckpointConsumer<>(
                 client, v5Schema, topicName, session, startPosition, consumerName, encryptionPolicy, properties);
+        client.registerConsumer(consumer);
         return consumer.applyAssignment(initialAssignment, null)
                 .thenApply(__ -> {
                     session.setListener((newSegments, oldSegments) ->
@@ -422,7 +424,8 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         return CompletableFuture.completedFuture(checkpoint());
     }
 
-    CompletableFuture<Void> closeAsync() {
+    @Override
+    public CompletableFuture<Void> closeAsync() {
         List<Timeout> probes = new ArrayList<>();
         synchronized (this) {
             closed = true;
@@ -452,7 +455,10 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                             : CompletableFuture.completedFuture(null)));
         }
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                .whenComplete((__, ___) -> segmentReaders.clear())
+                .whenComplete((__, ___) -> {
+                    segmentReaders.clear();
+                    client.deregisterConsumer(this);
+                })
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 

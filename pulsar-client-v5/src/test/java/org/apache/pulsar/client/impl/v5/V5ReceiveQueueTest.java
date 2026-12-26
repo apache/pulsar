@@ -45,6 +45,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -285,6 +286,123 @@ public class V5ReceiveQueueTest {
         queue.close();
         ExecutionException ex = expectThrows(ExecutionException.class,
                 () -> queue.receiveAsync().get(5, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof PulsarClientException.AlreadyClosedException);
+    }
+
+    @Test
+    public void closeFailsReceivesWhenTheBusyExecutorIsShutDown() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        ExecutorService busyExecutor = provider.getExecutor();
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(busyExecutor, timer, 4);
+        CompletableFuture<Message<Integer>> registered = q.receiveAsync();
+        busyExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        // A receive callback of the application that is still running when the client is closed.
+        busyExecutor.execute(V5ReceiveQueueTest::blockUntilInterrupted);
+        List<CompletableFuture<?>> receives = List.of(registered, q.receiveAsync(),
+                q.receiveAsync(Duration.ofMinutes(1)), q.receiveMultiAsync(2, Duration.ofMinutes(1)));
+
+        closeWithClient(q, provider);
+
+        for (CompletableFuture<?> receive : receives) {
+            assertFailsWithAlreadyClosed(receive);
+        }
+        // The executor is gone now.
+        q.close();
+        assertFailsWithAlreadyClosed(q.receiveAsync());
+        assertFailsWithAlreadyClosed(q.receiveAsync(Duration.ofMinutes(1)));
+        assertFailsWithAlreadyClosed(q.receiveMultiAsync(2, Duration.ofMinutes(1)));
+    }
+
+    @Test
+    public void closeFailsABatchThatTakesAMessageWhileTheExecutorIsShutDown() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(provider.getExecutor(), timer, 4);
+        CountDownLatch callbackRunning = new CountDownLatch(1);
+        q.receiveAsync().thenRun(() -> {
+            callbackRunning.countDown();
+            blockUntilInterrupted();
+        });
+        CompletableFuture<?> batch = q.receiveMultiAsync(10, Duration.ofMinutes(1));
+        provider.getExecutor().submit(() -> { }).get(5, TimeUnit.SECONDS);
+        q.offer(msg(1));
+        assertTrue(callbackRunning.await(5, TimeUnit.SECONDS));
+        // The batch gets this one when the interrupted callback returns.
+        q.offer(msg(2));
+
+        closeWithClient(q, provider);
+
+        assertFailsWithAlreadyClosed(batch);
+    }
+
+    @Test
+    public void closeFailsABatchThatIsStillDrainingWhenTheExecutorIsShutDown() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        ExecutorService busyExecutor = provider.getExecutor();
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(busyExecutor, timer, 4);
+        CompletableFuture<Void> capacity = null;
+        for (int i = 0; i < 4; i++) {
+            capacity = q.offer(msg(i));
+        }
+        busyExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertTrue(!capacity.isDone(), "the producer must be paused");
+        CountDownLatch start = new CountDownLatch(1);
+        busyExecutor.submit(() -> start.await(5, TimeUnit.SECONDS));
+        // Takes the first message, and queues draining the others behind the callback.
+        CompletableFuture<?> batch = q.receiveMultiAsync(10, Duration.ofMinutes(1));
+        CountDownLatch callbackRunning = new CountDownLatch(1);
+        busyExecutor.execute(() -> {
+            callbackRunning.countDown();
+            blockUntilInterrupted();
+        });
+        start.countDown();
+        assertTrue(callbackRunning.await(5, TimeUnit.SECONDS));
+
+        closeWithClient(q, provider);
+
+        assertFailsWithAlreadyClosed(batch);
+        capacity.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void closeFailsATimedReceiveThatIsBeingRegisteredWhenTheTimerIsStopped() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "receive-queue-test");
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(provider.getExecutor(), timer, 4);
+        CountDownLatch callbackRunning = new CountDownLatch(1);
+        q.receiveAsync().thenRun(() -> {
+            callbackRunning.countDown();
+            blockUntilInterrupted();
+        });
+        provider.getExecutor().submit(() -> { }).get(5, TimeUnit.SECONDS);
+        // Registering the timed receive hands this message to the older one, which runs its callback.
+        assertTrue(q.enqueueToBuffer(msg(1)));
+        CompletableFuture<?> timed = q.receiveAsync(Duration.ofMinutes(1));
+        assertTrue(callbackRunning.await(5, TimeUnit.SECONDS));
+
+        closeWithClient(q, provider);
+
+        assertFailsWithAlreadyClosed(timed);
+    }
+
+    /**
+     * Closes the queue as closing the client does: the timer is stopped next, and the executor interrupts the
+     * running task and discards the queued ones.
+     */
+    private void closeWithClient(V5ReceiveQueue<Integer> q, ExecutorProvider provider) {
+        q.close();
+        timer.stop();
+        provider.shutdownNow();
+    }
+
+    private static void blockUntilInterrupted() {
+        try {
+            new CountDownLatch(1).await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void assertFailsWithAlreadyClosed(CompletableFuture<?> receive) {
+        ExecutionException ex = expectThrows(ExecutionException.class, () -> receive.get(5, TimeUnit.SECONDS));
         assertTrue(ex.getCause() instanceof PulsarClientException.AlreadyClosedException);
     }
 

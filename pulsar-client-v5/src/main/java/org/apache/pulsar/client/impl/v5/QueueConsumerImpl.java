@@ -28,8 +28,6 @@ import org.apache.pulsar.client.api.v5.QueueConsumer;
  * {@link ScalableQueueConsumer} (single-topic) and {@link MultiTopicQueueConsumer}
  * so the async wrapper works against either without duplication.
  */
-interface QueueConsumerImpl<T> extends QueueConsumer<T> {
+interface QueueConsumerImpl<T> extends QueueConsumer<T>, PulsarClientV5.TrackedConsumer {
     CompletableFuture<Message<T>> receiveAsync();
-
-    CompletableFuture<Void> closeAsync();
 }

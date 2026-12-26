@@ -62,7 +62,7 @@ import org.apache.pulsar.common.naming.TopicName;
  * topic's per-topic consumer is simply detached; anything delivered-but-unacked
  * is redelivered if the topic is later re-added (at-least-once).
  */
-final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
+final class MultiTopicStreamConsumer<T> implements StreamConsumer<T>, PulsarClientV5.TrackedConsumer {
 
     private static final Logger LOG = Logger.get(MultiTopicStreamConsumer.class);
     /**
@@ -133,7 +133,11 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         MultiTopicStreamConsumer<T> consumer = new MultiTopicStreamConsumer<>(
                 client, v5Schema, consumerConf, namespace, propertyFilters, watcher);
         return watcher.start()
-                .thenCompose(initial -> consumer.openInitial(initial))
+                .thenCompose(initial -> {
+                    // Not before: a watcher that is closed while it starts never completes its start.
+                    client.registerConsumer(consumer);
+                    return consumer.openInitial(initial);
+                })
                 .thenApply(__ -> {
                     watcher.setListener(consumer.new WatcherListener());
                     return (StreamConsumer<T>) consumer;
@@ -405,7 +409,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         }
     }
 
-    CompletableFuture<Void> closeAsync() {
+    @Override
+    public CompletableFuture<Void> closeAsync() {
         if (closed) {
             return CompletableFuture.completedFuture(null);
         }
@@ -416,7 +421,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         for (var topic : new HashSet<>(perTopic.keySet())) {
             closes.add(closeTopic(topic));
         }
-        return CompletableFuture.allOf(closes.toArray(CompletableFuture[]::new));
+        return CompletableFuture.allOf(closes.toArray(CompletableFuture[]::new))
+                .whenComplete((__, ___) -> client.deregisterConsumer(this));
     }
 
     // --- Watcher listener ---
