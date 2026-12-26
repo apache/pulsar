@@ -35,6 +35,8 @@ import org.apache.pulsar.transaction.coordinator.proto.TransactionMetadataEntry;
 public class MLTransactionSequenceIdGenerator implements ManagedLedgerInterceptor {
     private static final long TC_ID_NOT_USED = -1L;
     public static final String MAX_LOCAL_TXN_ID = "max_local_txn_id";
+    // Far more IDs than a single ledger of the transaction log can hold
+    private static final long LOST_LEDGER_SEQUENCE_ID_GAP = 1L << 40;
     private final AtomicLong sequenceId = new AtomicLong(TC_ID_NOT_USED);
 
     @Override
@@ -66,13 +68,25 @@ public class MLTransactionSequenceIdGenerator implements ManagedLedgerIntercepto
                     if (!CollectionUtils.isEmpty(transactionLogs)) {
                         TransactionMetadataEntry lastConfirmEntry =
                                 transactionLogs.get(transactionLogs.size() - 1);
-                        this.sequenceId.set(lastConfirmEntry.getMaxLocalTxnId());
+                        // The properties can be ahead of this entry, if IDs were skipped after a later ledger was lost
+                        this.sequenceId.accumulateAndGet(lastConfirmEntry.getMaxLocalTxnId(), Math::max);
                     }
                 } finally {
                     lastEntry.release();
                 }
             }
         });
+    }
+
+    // The properties can be older than the lost ledger, so the IDs that were only recorded in it are unknown. Skip
+    // them: a topic that remembers such an ID as aborted would drop the messages of a new transaction that reuses it.
+    @Override
+    public void onManagedLedgerLastLedgerLost(String name) {
+        long previousSequenceId = sequenceId.getAndAdd(LOST_LEDGER_SEQUENCE_ID_GAP);
+        log.warn().attr("managedLedger", name)
+                .attr("previousSequenceId", previousSequenceId)
+                .attr("sequenceId", sequenceId.get())
+                .log("The last ledger of the transaction log is lost, skipping the transaction IDs it may contain");
     }
 
     // roll over ledger will update sequenceId to managedLedger properties
