@@ -5456,75 +5456,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // After an asynchronous failure, only deletion excludes concurrent cursor creation.
             final boolean restoreOnAsyncFailure = currentState == State.FencedForDeletion;
             final AtomicBoolean callbackCompleted = new AtomicBoolean();
-            final MetaStoreCallback<Void> callback = new MetaStoreCallback<Void>() {
-                @Override
-                public void operationComplete(Void result, Stat stat) {
-                    if (!callbackCompleted.compareAndSet(false, true)) {
-                        return;
-                    }
-                    try {
-                        log.info().attr("ledgerCount", ledgers.size())
-                                .attr("totalSize", TOTAL_SIZE_UPDATER.get(ManagedLedgerImpl.this))
-                                .log("End TrimConsumedLedgers");
-                        ledgersStat = stat;
-                    } finally {
-                        metadataMutex.unlock();
-                        trimmerMutex.unlock();
-                    }
-
-                    try {
-                        for (LedgerInfo ls : ledgersToDelete) {
-                            log.info().attr("ledgerId", ls.getLedgerId()).attr("size", ls.getSize())
-                                    .log("Removing ledger");
-                            asyncDeleteLedger(ls.getLedgerId(), ls);
-                        }
-                        for (LedgerInfo ls : offloadedLedgersToDelete) {
-                            log.info().attr("ledgerId", ls.getLedgerId())
-                                    .attr("size", ls.getSize())
-                                    .log("Deleting offloaded ledger from bookkeeper");
-                            invalidateReadHandle(ls.getLedgerId());
-                            asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()).thenAccept(__ -> {
-                                log.info().attr("ledgerId", ls.getLedgerId())
-                                        .attr("size", ls.getSize())
-                                        .log("Deleted and invalidated offloaded ledger from bookkeeper");
-                            }).exceptionally(ex -> {
-                                log.error().attr("ledgerId", ls.getLedgerId())
-                                        .attr("size", ls.getSize()).exception(ex)
-                                        .log("Failed to delete offloaded ledger from bookkeeper");
-                                return null;
-                            });
-                        }
-                        promise.complete(null);
-                    } catch (Throwable t) {
-                        // Do not let the metadata store report this as a failure of the update: the update succeeded,
-                        // and a second completion of the callback would release the mutexes twice
-                        promise.completeExceptionally(t);
-                    }
-                }
-
-                @Override
-                public void operationFailed(MetaStoreException e) {
-                    if (!callbackCompleted.compareAndSet(false, true)) {
-                        return;
-                    }
-                    log.warn().exception(e).log("Failed to update the list of ledgers after trimming");
-                    try {
-                        handleBadVersion(e);
-                    } catch (Throwable t) {
-                        log.error().exception(t).log("Failed to fence the managed ledger");
-                    } finally {
-                        if (restoreOnAsyncFailure) {
-                            synchronized (ManagedLedgerImpl.this) {
-                                restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
-                            }
-                        }
-                        metadataMutex.unlock();
-                        trimmerMutex.unlock();
-                    }
-
-                    promise.completeExceptionally(e);
-                }
-            };
 
             try {
                 doDeleteLedgers(ledgersToDelete);
@@ -5541,8 +5472,31 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     ledgers.put(ls.getLedgerId(), newInfo);
                 }
 
+                final ManagedLedgerInfo trimmedInfo = getManagedLedgerInfo();
+                trimmedInfo.setPublication(UUID.randomUUID().toString());
+                final Stat expectedStat = ledgersStat;
+                final MetaStoreCallback<Void> callback = new MetaStoreCallback<Void>() {
+                    @Override
+                    public void operationComplete(Void result, Stat stat) {
+                        if (!callbackCompleted.compareAndSet(false, true)) {
+                            return;
+                        }
+                        completeTrimUpdate(stat, ledgersToDelete, offloadedLedgersToDelete, promise);
+                    }
+
+                    @Override
+                    public void operationFailed(MetaStoreException e) {
+                        if (!callbackCompleted.compareAndSet(false, true)) {
+                            return;
+                        }
+                        log.warn().exception(e).log("Failed to update the list of ledgers after trimming");
+                        resolveTrimUpdateFailure(e, restoreOnAsyncFailure, ledgersToDelete,
+                                offloadedLedgersToDelete, promise, trimmedInfo, expectedStat);
+                    }
+                };
+
                 log.debug("Updating of ledgers list after trimming");
-                store.asyncUpdateLedgerIds(name, getManagedLedgerInfo(), ledgersStat, callback);
+                store.asyncUpdateLedgerIds(name, trimmedInfo, expectedStat, callback);
             } catch (Throwable t) {
                 if (callbackCompleted.compareAndSet(false, true)) {
                     // Submission failed while we still hold the monitor. No new cursor has seen the trimmed list.
@@ -5577,6 +5531,125 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         for (LedgerInfo ls : offloadedLedgersToDelete) {
             ledgers.put(ls.getLedgerId(), ls);
         }
+    }
+
+    private void completeTrimUpdate(Stat stat, List<LedgerInfo> ledgersToDelete,
+                                    List<LedgerInfo> offloadedLedgersToDelete, CompletableFuture<?> promise) {
+        try {
+            log.info().attr("ledgerCount", ledgers.size())
+                    .attr("totalSize", TOTAL_SIZE_UPDATER.get(this))
+                    .log("End TrimConsumedLedgers");
+            ledgersStat = stat;
+        } finally {
+            metadataMutex.unlock();
+            trimmerMutex.unlock();
+        }
+
+        try {
+            for (LedgerInfo ls : ledgersToDelete) {
+                log.info().attr("ledgerId", ls.getLedgerId()).attr("size", ls.getSize())
+                        .log("Removing ledger");
+                asyncDeleteLedger(ls.getLedgerId(), ls);
+            }
+            for (LedgerInfo ls : offloadedLedgersToDelete) {
+                log.info().attr("ledgerId", ls.getLedgerId())
+                        .attr("size", ls.getSize())
+                        .log("Deleting offloaded ledger from bookkeeper");
+                invalidateReadHandle(ls.getLedgerId());
+                asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()).thenAccept(__ -> {
+                    log.info().attr("ledgerId", ls.getLedgerId())
+                            .attr("size", ls.getSize())
+                            .log("Deleted and invalidated offloaded ledger from bookkeeper");
+                }).exceptionally(ex -> {
+                    log.error().attr("ledgerId", ls.getLedgerId())
+                            .attr("size", ls.getSize()).exception(ex)
+                            .log("Failed to delete offloaded ledger from bookkeeper");
+                    return null;
+                });
+            }
+            promise.complete(null);
+        } catch (Throwable t) {
+            // Do not let the metadata store report this as a failure of the update: the update succeeded,
+            // and a second completion of the callback would release the mutexes twice
+            promise.completeExceptionally(t);
+        }
+    }
+
+    private void resolveTrimUpdateFailure(MetaStoreException failure, boolean restoreOnAsyncFailure,
+                                          List<LedgerInfo> ledgersToDelete,
+                                          List<LedgerInfo> offloadedLedgersToDelete,
+                                          CompletableFuture<?> promise, ManagedLedgerInfo attemptedInfo,
+                                          Stat expectedStat) {
+        AtomicBoolean resolved = new AtomicBoolean();
+        Runnable fail = () -> {
+            if (resolved.compareAndSet(false, true)) {
+                failTrimUpdate(failure, restoreOnAsyncFailure, ledgersToDelete, offloadedLedgersToDelete, promise);
+            }
+        };
+        try {
+            store.getManagedLedgerInfo(name, false, new MetaStoreCallback<>() {
+                @Override
+                public void operationComplete(ManagedLedgerInfo storedInfo, Stat storedStat) {
+                    if (isTrimUpdateCommitted(attemptedInfo, expectedStat, storedInfo, storedStat)) {
+                        if (resolved.compareAndSet(false, true)) {
+                            log.info().attr("version", storedStat.getVersion())
+                                    .log("Trim metadata update was committed before its failure was reported");
+                            completeTrimUpdate(storedStat, ledgersToDelete, offloadedLedgersToDelete, promise);
+                        }
+                    } else {
+                        log.debug().attr("expectedVersion", expectedStat != null ? expectedStat.getVersion() : -1)
+                                .attr("storedVersion", storedStat != null ? storedStat.getVersion() : -1)
+                                .log("Ledger metadata does not match the failed trim update");
+                        fail.run();
+                    }
+                }
+
+                @Override
+                public void operationFailed(MetaStoreException readError) {
+                    log.debug().exceptionMessage(readError)
+                            .log("Could not read back ledger metadata after a failed trim update");
+                    fail.run();
+                }
+            });
+        } catch (Throwable t) {
+            log.debug().exception(t).log("Could not start reading back ledger metadata after a failed trim update");
+            fail.run();
+        }
+    }
+
+    private void failTrimUpdate(MetaStoreException e, boolean restoreOnAsyncFailure,
+                                List<LedgerInfo> ledgersToDelete, List<LedgerInfo> offloadedLedgersToDelete,
+                                CompletableFuture<?> promise) {
+        try {
+            handleBadVersion(e);
+        } catch (Throwable t) {
+            log.error().exception(t).log("Failed to fence the managed ledger");
+        } finally {
+            if (restoreOnAsyncFailure) {
+                synchronized (this) {
+                    restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                }
+            }
+            metadataMutex.unlock();
+            trimmerMutex.unlock();
+        }
+
+        promise.completeExceptionally(e);
+    }
+
+    private static boolean isTrimUpdateCommitted(ManagedLedgerInfo attemptedInfo, Stat expectedStat,
+                                                  ManagedLedgerInfo storedInfo, Stat storedStat) {
+        if (expectedStat == null || storedStat == null || storedInfo == null) {
+            return false;
+        }
+        if (!attemptedInfo.getPublication().equals(storedInfo.getPublication())) {
+            return false;
+        }
+        if (storedStat.getVersion() != expectedStat.getVersion() + 1) {
+            return false;
+        }
+        return expectedStat.getCreationTimestamp() <= 0
+                || storedStat.getCreationTimestamp() == expectedStat.getCreationTimestamp();
     }
 
     @Override
