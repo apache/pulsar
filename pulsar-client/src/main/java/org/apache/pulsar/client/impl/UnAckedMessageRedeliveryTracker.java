@@ -60,8 +60,7 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         this.redeliveryMessageIdPartitionMap = new HashMap<>();
         this.redeliveryTimePartitions = new ArrayDeque<>();
 
-        int blankPartitions = (int) Math.ceil((double) this.ackTimeoutMillis / this.tickDurationInMs);
-        for (int i = 0; i < blankPartitions + 1; i++) {
+        for (int i = 0; i < timePartitionCount; i++) {
             redeliveryTimePartitions.add(new HashSet<>(16, 1));
         }
 

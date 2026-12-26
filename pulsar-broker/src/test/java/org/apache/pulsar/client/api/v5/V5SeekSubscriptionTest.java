@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -26,6 +27,7 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
 import lombok.Cleanup;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.awaitility.Awaitility;
@@ -38,6 +40,25 @@ import org.testng.annotations.Test;
  * controller-level mock-based tests do not cover.
  */
 public class V5SeekSubscriptionTest extends V5ClientBaseTest {
+
+    @Test
+    public void testSubscriptionAndSegmentOperationsOnMissingTopic() {
+        String topic = "topic://" + getNamespace() + "/missing";
+        var topics = admin.scalableTopics();
+
+        assertSoftly(softly -> {
+            softly.assertThatThrownBy(() -> topics.seekSubscription(topic, "sub", System.currentTimeMillis()))
+                    .as("seek").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.clearBacklog(topic, "sub"))
+                    .as("skip-all").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.splitSegment(topic, 0))
+                    .as("split").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.rebucketSegment(topic, 0, 4))
+                    .as("rebucket").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.mergeSegments(topic, 0, 1))
+                    .as("merge").isInstanceOf(PulsarAdminException.NotFoundException.class);
+        });
+    }
 
     @Test
     public void testSeekRewindsCursorAcrossSingleSegment() throws Exception {

@@ -218,8 +218,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
             } else if (li.getLedgerId() != currentLedger.getId()) {
-                //do not remove the last empty ledger.
                 iterator.remove();
+            } else {
+                // Recovery sets a close time, but the empty current ledger is still open in the source.
+                li.setTimestamp(0);
             }
         }
         LedgerInfo currentLedgerInfo = currentLedger != null ? ledgers.get(currentLedger.getId()) : null;
@@ -432,11 +434,12 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                         mbean.endDataLedgerOpenOp();
                         log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened new source ledger");
                         if (rc == BKException.Code.OK) {
+                            long entries = lh.getLastAddConfirmed() + 1;
                             LedgerInfo info = new LedgerInfo()
                                     .setLedgerId(lastLedgerId)
-                                    .setEntries(lh.getLastAddConfirmed() + 1)
+                                    .setEntries(entries)
                                     .setSize(lh.getLength())
-                                    .setTimestamp(clock.millis());
+                                    .setTimestamp(entries == 0 ? 0 : clock.millis());
                             synchronized (ShadowManagedLedgerImpl.this) {
                                 // Source updates that arrive before a new ledger is opened open it again. Don't switch
                                 // to a handle that has no more entries than already counted: it can be behind them.
@@ -444,6 +447,16 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                                         && info.getEntries() <= currentLedgerEntries) {
                                     lh.closeAsync();
                                     return;
+                                }
+                                // A source reload can replace an empty ledger without closing it in the metadata.
+                                if (currentLedger != null) {
+                                    long previousId = currentLedger.getId();
+                                    if (previousId < lastLedgerId && !newLedgerInfos.containsKey(previousId)) {
+                                        LedgerInfo previousInfo = ledgers.get(previousId);
+                                        if (previousInfo != null && previousInfo.getEntries() == 0) {
+                                            removeLedgerInfo(previousId);
+                                        }
+                                    }
                                 }
                                 currentLedger = lh;
                                 putLedgerInfo(info);
