@@ -1120,6 +1120,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public void negativeAcknowledge(MessageId messageId) {
+        if (isTerminalState()) {
+            return;
+        }
         consumerNacksCounter.increment();
         negativeAcksTracker.add(messageId);
 
@@ -1129,6 +1132,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public void negativeAcknowledge(Message<?> message) {
+        if (isTerminalState()) {
+            return;
+        }
         consumerNacksCounter.increment();
         negativeAcksTracker.add(message);
 
@@ -3105,7 +3111,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ClientCnx cnx = cnx();
             // V1 don't support redeliverUnacknowledgedMessages
             if (cnx != null && cnx.getRemoteEndpointProtocolVersion() < ProtocolVersion.v2.getValue()) {
-                if ((getState() == State.Connecting)) {
+                if (!isConnected(cnx)) {
                     log.warn("Client Connection needs to be established"
                                     + " for redelivery of unacknowledged"
                                     + " messages");
@@ -3201,7 +3207,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (deferred != null) {
             deferred.forEach(tracker::removeChunkSequenceIfNotPending);
         }
-        if (cnx == null || (getState() == State.Connecting)) {
+        if (cnx == null || !isConnected(cnx)) {
             log.warn("Client Connection needs to be established for redelivery of unacknowledged messages");
         } else {
             log.warn("Reconnecting the client to redeliver the messages.");

@@ -148,6 +148,27 @@ public class NegativeAcksTrackerTest {
         assertThat(tracker.getNackedMessagesCount()).isEqualTo(2);
     }
 
+    @Test
+    public void testAddAfterCloseIsIgnored() {
+        Timer timer = mock(Timer.class);
+        Timeout timeout = mock(Timeout.class);
+        when(timer.newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(timeout);
+
+        @Cleanup
+        NegativeAcksTracker tracker = new NegativeAcksTracker(mockConsumer(timer), newConf());
+
+        tracker.add(mockMessage(new MessageIdImpl(1L, 1L, -1), 1));
+        verify(timer, times(1)).newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+        tracker.close();
+
+        tracker.add(new MessageIdImpl(1L, 2L, -1));
+        tracker.add(mockMessage(new MessageIdImpl(1L, 3L, -1), 1));
+
+        verify(timer, times(1)).newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+        verify(timeout, times(1)).cancel();
+        assertThat(tracker.getNackedMessagesCount()).isZero();
+    }
+
     @DataProvider
     public Object[][] chunkedNegativeAckCases() {
         return new Object[][]{
