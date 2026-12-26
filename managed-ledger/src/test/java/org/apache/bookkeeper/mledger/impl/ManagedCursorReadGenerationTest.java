@@ -281,6 +281,26 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         assertThat(normal.get(5, TimeUnit.SECONDS)).containsExactly(first);
     }
 
+    @Test(timeOut = 30000)
+    public void testScanSkipsMissingLedgerWithoutAcknowledgingIt() throws Exception {
+        ledger.getConfig().setAutoSkipNonRecoverableData(true);
+        ManagedCursor other = ledger.openCursor("other", InitialPosition.Earliest);
+        Position before = cursor.getMarkDeletedPosition();
+        Position otherBefore = other.getMarkDeletedPosition();
+        holdReadAt(first);
+        List<Position> scanned = new ArrayList<>();
+        var scan = cursor.scan(Optional.of(first), entry -> scanned.add(entry.getPosition()), 2, 10, 10000);
+        started.get(5, TimeUnit.SECONDS);
+        release.completeExceptionally(BKException.create(BKException.Code.NoSuchLedgerExistsException));
+        assertThat(scan.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(scanned).containsExactly(fourth);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(before);
+        assertThat(other.getMarkDeletedPosition()).isEqualTo(otherBefore);
+        assertThat(other.isMessageDeleted(first)).isFalse();
+    }
+
     private CompletableFuture<List<Position>> waitForEntries() {
         return ManagedLedgerUtils.readEntriesWithSkipOrWait(cursor, 1, ManagedLedgerUtils.NO_MAX_SIZE_LIMIT,
                 PositionFactory.LATEST, null).thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);

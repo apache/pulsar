@@ -269,7 +269,7 @@ class OpReadEntry implements ReadEntriesCallback {
             complete(ctx);
             return;
         }
-        if (!(callback instanceof OpScan) && cursor.getConfig().isAutoSkipNonRecoverableData()
+        if (cursor.getConfig().isAutoSkipNonRecoverableData()
                 && exception instanceof NonRecoverableLedgerException) {
             log.warn()
                     .attr("managedLedger", cursor.ledger.getName())
@@ -289,7 +289,10 @@ class OpReadEntry implements ReadEntriesCallback {
                     // Skip this read operation
                     nextPosition = ledger.getValidPositionAfterSkippedEntries(readPosition, count);
                 }
-                boolean advanced = nextPosition != null && (lostLedger == null
+                // A scan can skip a lost range, but only its private continuation moves. It cannot
+                // acknowledge the skipped entries for this cursor or the other readers of a lost ledger.
+                boolean scan = callback instanceof OpScan;
+                boolean advanced = nextPosition != null && (scan || lostLedger == null
                         ? updateReadPosition(nextPosition)
                         : ledger.skipNonRecoverableLedger(lostLedger, this, nextPosition));
                 if (!advanced) {
@@ -297,7 +300,7 @@ class OpReadEntry implements ReadEntriesCallback {
                     fail(exception, ctx);
                     return;
                 }
-                if (lostLedger == null) {
+                if (!scan && lostLedger == null) {
                     cursor.skipNonRecoverableEntries(readPosition, nextPosition, generation);
                 }
                 // The read continues on the next ledger and keeps the pending-read count: its terminal
