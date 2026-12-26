@@ -51,6 +51,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
@@ -209,6 +210,101 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
 
         assertReceived(consumer, MessageChunkingSharedTest::getUuid, List.of("B-0", "A-0", "D-0"));
         assertEquals(consumer.pendingChunkedMessageCount, 0);
+    }
+
+    /**
+     * The connection closes again before the unread message is complete. The messages that are not complete yet and
+     * were received again until then must not count twice on the next attempt.
+     */
+    @Test
+    public void testIncompleteChunkedMessageIsKeptWhenReconnectingDuringReplay() throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .maxPendingChunkedMessage(3)
+                .subscribe();
+        PersistentTopic persistentTopic = (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        assertNotNull(persistentTopic);
+        sendChunk(persistentTopic, "A", 0, 0, 2);
+        sendNonChunk(persistentTopic, "C", 0);
+        sendChunk(persistentTopic, "B", 0, 0, 2); // the unread chunked message starts here
+        sendChunk(persistentTopic, "Y", 0, 0, 2);
+        sendChunk(persistentTopic, "Y", 0, 1, 2);
+        sendChunk(persistentTopic, "D", 0, 0, 2);
+        sendChunk(persistentTopic, "B", 0, 1, 2);
+        for (String expected : List.of("C-0", "Y-0")) {
+            final Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(getUuid(message), expected);
+            consumer.acknowledge(message);
+        }
+        Awaitility.await().until(() -> consumer.chunkedMessagesMap.keySet().equals(Set.of("A-0", "D-0"))
+                && consumer.numMessagesInQueue() == 1);
+
+        consumer.pause();
+        unloadAndWaitForReconnect(topic);
+        // Ask for the entries from B-0 up to D-0, but not for the last chunk of B-0
+        Awaitility.await().until(consumer::isConnected);
+        final ClientCnx cnx = consumer.cnx();
+        cnx.ctx().writeAndFlush(Commands.newFlow(consumer.consumerId, 4), cnx.ctx().voidPromise());
+        Awaitility.await().until(() -> consumer.chunkedMessagesMap.keySet().equals(Set.of("A-0", "B-0", "D-0")));
+        unloadAndWaitForReconnect(topic);
+        consumer.resume();
+        persistentTopic = (PersistentTopic) getTopicIfExists(topic).get().orElse(null);
+        assertNotNull(persistentTopic);
+        sendChunk(persistentTopic, "A", 0, 1, 2);
+        sendChunk(persistentTopic, "D", 0, 1, 2);
+
+        assertReceived(consumer, MessageChunkingSharedTest::getUuid, List.of("B-0", "A-0", "D-0"));
+        assertEquals(consumer.pendingChunkedMessageCount, 0);
+    }
+
+    @DataProvider(name = "sharedSubscriptionTypes")
+    public Object[][] sharedSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Failover}, {SubscriptionType.Shared}};
+    }
+
+    /**
+     * Another consumer keeps the subscription alive, so the broker doesn't restart from the position that the consumer
+     * asks for, but redelivers what was not acknowledged. That includes the message before the unread chunked one.
+     */
+    @Test(dataProvider = "sharedSubscriptionTypes")
+    public void testUnacknowledgedMessageBeforeUnreadChunkedMessageIsRedelivered(SubscriptionType subscriptionType)
+            throws Exception {
+        final String topic = newTopicName();
+        @Cleanup final Producer<String> producer = createProducer(topic);
+        // A separate client, so that only the connection of this consumer is closed
+        @Cleanup final PulsarClient client = newPulsarClient();
+        @Cleanup final ConsumerImpl<String> consumer = (ConsumerImpl<String>) client.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(subscriptionType)
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .subscribe();
+        // The other consumer has a lower priority and never asks for a message
+        @Cleanup final Consumer<String> other = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(subscriptionType)
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .priorityLevel(1)
+                .receiverQueueSize(0)
+                .subscribe();
+        producer.send("first");
+        final Message<String> first = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(first);
+        assertEquals(first.getValue(), "first");
+        final String chunkedMessage = createChunkedMessage(4);
+        producer.send(chunkedMessage);
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+
+        final ClientCnx cnx = consumer.cnx();
+        cnx.ctx().close();
+        Awaitility.await().until(() -> consumer.isConnected() && consumer.cnx() != cnx);
+
+        assertReceived(consumer, Message::getValue, List.of("first", chunkedMessage));
     }
 
     @Test

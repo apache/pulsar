@@ -208,7 +208,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final int priorityLevel;
     private final SubscriptionMode subscriptionMode;
     private volatile MessageIdAdv startMessageId;
-    // Set when the subscription restarts before startMessageId to receive all the chunks of an unread message
+    // Set when the subscription restarts at the first chunk of an unread message to receive all of its chunks again
     private volatile ChunkReplay chunkReplay;
 
     private volatile MessageIdAdv seekMessageId;
@@ -1443,18 +1443,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             if (updateStartMessageId) {
                 startMessageId = previousMessage;
-                if (firstUnreadEntry == nextMessageInQueue) {
-                    chunkReplay = null;
-                } else {
-                    MessageIdAdv beforeFirstChunk = MessageIdAdvUtils.prevMessageId(firstUnreadEntry);
-                    chunkReplay = new ChunkReplay(beforeFirstChunk,
-                            MessageIdAdvUtils.prevMessageId(nextMessageInQueue));
-                    // On other subscription types, another consumer can keep the subscription alive, and the broker
-                    // then doesn't restart from this position.
-                    if (getSubType() == SubType.Exclusive) {
-                        discardIncompleteChunkedMessagesAfter(beforeFirstChunk);
-                    }
-                }
+                chunkReplay = firstUnreadEntry == nextMessageInQueue ? null
+                        : new ChunkReplay(firstUnreadEntry, MessageIdAdvUtils.prevMessageId(nextMessageInQueue));
             }
         } else if (updateStartMessageId && !lastDequeuedMessageId.equals(MessageId.earliest)) {
             // Once a message after startMessageId is dequeued, all the first chunks have been received again. Until
@@ -1467,6 +1457,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             // in the past
             startMessageId = new BatchMessageIdImpl((MessageIdImpl) lastDequeuedMessageId);
         } // else: No message was received or dequeued by this consumer. Next message would still be the startMessageId
+
+        // Also when the replay of an earlier connection is kept. On other subscription types, another consumer can keep
+        // the subscription alive, and the broker then doesn't restart from this position.
+        ChunkReplay replay = chunkReplay;
+        if (updateStartMessageId && replay != null && getSubType() == SubType.Exclusive) {
+            discardIncompleteChunkedMessagesFrom(replay.restartMessageId());
+        }
     }
 
     /**
@@ -1489,15 +1486,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
-     * Discards the incomplete chunked messages that start after the position the subscription restarts from. All their
-     * chunks are received again. Until then they would count towards {@code maxPendingChunkedMessage} together with the
-     * messages that are replayed first, and an older incomplete message could be removed.
+     * Discards the incomplete chunked messages that start at or after the position the subscription restarts from. All
+     * their chunks are received again. Until then they would count towards {@code maxPendingChunkedMessage} together
+     * with the messages that are replayed first, and an older incomplete message could be removed.
      */
-    private void discardIncompleteChunkedMessagesAfter(MessageIdAdv restartMessageId) {
+    private void discardIncompleteChunkedMessagesFrom(MessageIdAdv restartMessageId) {
         synchronized (chunkedMessageLock) {
             chunkedMessagesMap.entrySet().removeIf(entry -> {
                 ChunkedMessageCtx chunkedMsgCtx = entry.getValue();
-                if (chunkedMsgCtx.chunkedMessageIds[0].compareTo(restartMessageId) <= 0) {
+                if (chunkedMsgCtx.chunkedMessageIds[0].compareTo(restartMessageId) < 0) {
                     return false;
                 }
                 pendingChunkedMessageUuidQueue.remove(entry.getKey());
@@ -1515,7 +1512,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      * subscription they are skipped. On other subscription types, another consumer can keep the subscription alive, and
      * the broker then redelivers what was not acknowledged, so only acknowledged messages are filtered out.
      *
-     * @param restartMessageId the position to subscribe from
+     * @param restartMessageId the position to subscribe from, which is the first chunk of an unread message
      * @param lastReadEntry the last entry before the first message that was in the queue
      */
     private record ChunkReplay(MessageIdAdv restartMessageId, MessageIdAdv lastReadEntry) {
@@ -2070,9 +2067,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
             final boolean isBeforeStart;
             if (isReplayed) {
-                // The broker also sends the entry at the restart position
-                isBeforeStart = isReadBeforeReplay || msgId.equals(replay.restartMessageId())
-                        || acknowledgmentsGroupingTracker.isDuplicate(msgId);
+                isBeforeStart = isReadBeforeReplay || acknowledgmentsGroupingTracker.isDuplicate(msgId);
                 if (isBeforeStart) {
                     log.debug().attr("messageId", msgId)
                             .log("Ignoring message that was read or acknowledged before the reconnection");
