@@ -86,6 +86,7 @@ public class DagWatchSessionMetricsTest {
         ServerCnx cnx = mock(ServerCnx.class);
         when(brokerService.getScalableTopicMetrics()).thenReturn(metrics);
         when(cnx.ctx()).thenReturn(ctx);
+        when(ctx.executor()).thenReturn(ImmediateEventExecutor.INSTANCE);
         when(resources.topicPath(TOPIC)).thenReturn("/topics/tenant/ns/topic");
         when(resources.controllerLockPath(TOPIC)).thenReturn("/topics/tenant/ns/topic/controller");
         when(resources.getStore()).thenReturn(store);
@@ -251,7 +252,7 @@ public class DagWatchSessionMetricsTest {
 
         initialRead.complete(Optional.of(ScalableTopicMetadata.builder().build()));
         session.pushInitialResponse(started.getNow(null));
-        writes.remove().setSuccess();
+        assertThat(writes).isEmpty();
         verify(request).success();
         verify(metrics, never()).recordWatchUpdate(true);
 

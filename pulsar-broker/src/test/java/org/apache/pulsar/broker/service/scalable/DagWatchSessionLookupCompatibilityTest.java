@@ -94,6 +94,30 @@ public class DagWatchSessionLookupCompatibilityTest {
     }
 
     @Test
+    public void slowInitialLookupCannotOverwriteSplitLayout() {
+        try (Fixture fixture = new Fixture()) {
+            HashRange full = HashRange.of(0, 0xffff);
+            var original = ScalableTopicMetadata.builder().epoch(0).nextSegmentId(1)
+                    .segments(Map.of(0L, SegmentInfo.active(0, full, 0, 1))).build();
+            when(fixture.resources.getScalableTopicMetadataAsync(TOPIC, true))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(original)))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(METADATA)));
+            var owner = new CompletableFuture<Optional<LookupResult>>();
+            when(fixture.namespace.getBrokerServiceUrlAsync(eq(SegmentTopicName.fromParent(TOPIC, full, 0)), any()))
+                    .thenReturn(owner);
+
+            var initial = fixture.session.start().thenAccept(fixture.session::pushInitialResponse);
+            assertThat(initial).isNotDone();
+            fixture.notifyChange();
+            assertThat(fixture.writes).hasSize(1);
+            owner.complete(Optional.of(fixture.lookup));
+            assertThat(initial).isCompleted();
+            assertThat(fixture.writes).hasSize(1);
+            fixture.writes.remove().setSuccess();
+        }
+    }
+
+    @Test
     public void failedInitialWriteDoesNotStopOriginalNotificationWorkload() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.session.pushInitialResponse(fixture.session.start().get(10, TimeUnit.SECONDS));
@@ -168,6 +192,7 @@ public class DagWatchSessionLookupCompatibilityTest {
             when(pulsar.getNamespaceService()).thenReturn(namespace);
             when(broker.getScalableTopicMetrics()).thenReturn(metrics);
             when(cnx.ctx()).thenReturn(ctx);
+            when(ctx.executor()).thenReturn(ImmediateEventExecutor.INSTANCE);
             when(resources.topicPath(TOPIC)).thenReturn(PATH);
             when(resources.controllerLockPath(TOPIC)).thenReturn(PATH + "/controller");
             when(resources.getStore()).thenReturn(store);

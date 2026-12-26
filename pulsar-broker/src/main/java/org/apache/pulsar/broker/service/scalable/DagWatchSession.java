@@ -80,6 +80,8 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     /** When false, a {@code topic://} lookup of a non-existent scalable topic must not auto-create
      *  it (set by namespace consumers so a deleted topic isn't resurrected on a per-topic reconnect). */
     private final boolean createIfMissing;
+    // Accessed on the connection event loop as soon as a layout is submitted for writing.
+    private long lastSubmittedEpoch = -1;
     private volatile boolean closed = false;
     private final AtomicBoolean metricsTrackingStopped = new AtomicBoolean();
     private final AtomicBoolean initialResponseCompleted = new AtomicBoolean();
@@ -340,7 +342,8 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                 recordWatchUpdate(false);
             }
         });
-        response.thenAccept(this::pushUpdate);
+        // ServerCnx also submits the initial response on this executor.
+        response.thenAcceptAsync(this::pushUpdate, cnx.ctx().executor());
     }
 
     /**
@@ -359,7 +362,9 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     }
 
     private void pushResponse(ScalableTopicLayoutResponse response, boolean initial) {
-        if (closed) {
+        // A migration can replace a synthetic layout with a real one at the same epoch (0).
+        // Only filter the initial snapshot. A recreated topic can restart at a lower epoch.
+        if (closed || (initial && response.epoch() <= lastSubmittedEpoch)) {
             return;
         }
         try {
@@ -369,6 +374,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             // via persistent://... or short-form know the resolved name.
             ChannelFuture write = cnx.ctx().writeAndFlush(Commands.newScalableTopicUpdate(
                     sessionId, resolvedTopicName, dag));
+            lastSubmittedEpoch = response.epoch();
             write.addListener(future -> responseWritten(initial, future.isSuccess()));
         } catch (RuntimeException e) {
             responseWritten(initial, false);
