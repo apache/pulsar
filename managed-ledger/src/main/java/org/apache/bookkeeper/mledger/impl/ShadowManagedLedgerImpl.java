@@ -191,8 +191,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
             } else if (li.getLedgerId() != currentLedger.getId()) {
-                //do not remove the last empty ledger.
                 iterator.remove();
+            } else {
+                // Recovery sets a close time, but the empty current ledger is still open in the source.
+                ledgers.put(li.getLedgerId(), li.toBuilder().setTimestamp(0).build());
             }
         }
 
@@ -345,12 +347,21 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             log.debug("[{}] Opened new source ledger {}", name, lastLedgerId);
                         }
                         if (rc == BKException.Code.OK) {
+                            long entries = lh.getLastAddConfirmed() + 1;
                             LedgerInfo info = LedgerInfo.newBuilder()
                                     .setLedgerId(lastLedgerId)
-                                    .setEntries(lh.getLastAddConfirmed() + 1)
+                                    .setEntries(entries)
                                     .setSize(lh.getLength())
-                                    .setTimestamp(clock.millis()).build();
+                                    .setTimestamp(entries == 0 ? 0 : clock.millis()).build();
                             ledgers.put(lastLedgerId, info);
+                            // A source reload can replace an empty ledger without closing it in the metadata.
+                            if (currentLedger != null) {
+                                long previousId = currentLedger.getId();
+                                if (previousId < lastLedgerId && !newLedgerInfos.containsKey(previousId)) {
+                                    ledgers.computeIfPresent(previousId,
+                                            (id, old) -> old.getEntries() == 0 ? null : old);
+                                }
+                            }
                             currentLedger = lh;
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
