@@ -1081,7 +1081,8 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
-    CompletableFuture<Void> getLastCursorResetFuture() {
+    /** The latest admitted reset, including after completion, or null if none was admitted. */
+    public CompletableFuture<Void> getLastCursorResetFuture() {
         return lastCursorResetFuture;
     }
 
@@ -1199,6 +1200,8 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
+                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();

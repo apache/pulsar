@@ -1875,7 +1875,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 cnx);
 
         if (decryptResult.shouldDiscard()) {
-            // Message was discarded or CryptoKeyReader isn't implemented
+            // DISCARD already returns permits in discardMessage. FAIL leaves the message unacknowledged.
+            if (conf.getCryptoFailureAction() == ConsumerCryptoFailureAction.FAIL) {
+                increaseAvailablePermits(cnx, ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages);
+            }
             return;
         }
 

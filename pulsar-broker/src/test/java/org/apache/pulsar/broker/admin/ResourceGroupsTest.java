@@ -131,12 +131,8 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest {
         assertEquals(gotRgNames, expectedRgNames);
 
         // delete a non existent resourcegroup
-        try {
-            resourcegroups.deleteResourceGroup("test-resourcegroup-invalid");
-            fail("should have failed");
-        } catch (RestException e) {
-            //Ok
-        }
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-invalid"));
 
         // delete the ResourceGroups we created.
         Iterator<String> rgIterator = expectedRgNames.iterator();
