@@ -1260,6 +1260,17 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testTopicPriorityLevelOnPartitionConsumer() {
+        ConsumerConfigurationData<byte[]> consumerConf2 = new ConsumerConfigurationData<>();
+        consumerConf2.getTopicConfigurations().add(
+                TopicConsumerConfigurationData.ofTopicName(topic, 1));
+
+        createConsumer(consumerConf2, topic + "-partition-0");
+
+        assertThat(consumer.getPriorityLevel()).isEqualTo(1);
+    }
+
+    @Test
     public void testSeekAsyncInternal() {
         ClientCnx cnx = mock(ClientCnx.class);
         CompletableFuture<ProducerResponse> clientReq = new CompletableFuture<>();
