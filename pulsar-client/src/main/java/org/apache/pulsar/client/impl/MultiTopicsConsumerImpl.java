@@ -316,6 +316,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 } else if (skipDueToSeek) {
                     log.info().attr("messageId", msg.getMessageId())
                             .log("Skip processing message received during seek");
+                    // Only a listener's message still holds its permit here; see discardIncomingMessage().
+                    if (listener != null) {
+                        consumer.increaseAvailablePermits(msgImpl);
+                    }
                     // The application never gets this message, so it can never be acknowledged: drop its chunk
                     // mapping, which the sub consumer registered when it received the message.
                     consumer.unAckedChunkedMessageIdSequenceMap.remove(msg.getMessageId());
@@ -390,11 +394,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     @Override
     protected void discardIncomingMessage(Message<?> message) {
         TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
-        if (listener != null && !seekingConsumers.contains(topicMessage.receivedByconsumer)) {
+        if (listener != null) {
             // With a listener, the consumer that received the message gives back its permit only when the listener
             // gets the message, see callMessageListener(). Give it back before the release clears the connection
-            // that a pooled message was received on. Not for a consumer that is seeking: afterSeek() refills its
-            // receiver queue.
+            // that a pooled message was received on.
             topicMessage.receivedByconsumer.increaseAvailablePermits((MessageImpl<?>) topicMessage.getMessage());
         }
         super.discardIncomingMessage(message);
@@ -1047,11 +1050,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             if (getState() != State.Ready || consumers.get(topic) != consumer) {
                 return;
             }
-            // Refill the consumers that sought, whose seek dropped their queued messages without giving back their
-            // permits. A seek disconnects a consumer of a persistent topic, whose reconnection resets its permits,
-            // but not one of a non-persistent topic.
-            consumer.increaseAvailablePermits(consumer.getConnectionHandler().cnx(),
-                    consumer.getCurrentReceiverQueueSize());
+            // Discarded messages return their own permits; a successful seek of a persistent topic also reconnects
+            // and resets its permits, so no full receiver queue is granted here.
             // Restart only the receive loops that stopped for the seek. A loop that still waits for a receive goes on
             // when the receive completes, and a second loop on the same consumer could hand its messages over out of
             // order.
