@@ -147,6 +147,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private boolean cancelReadRequested;
     private boolean rewindRequested;
     private boolean readRetryScheduled;
+    private long readRetryDelayMillis;
 
     public PersistentReplicator(String localCluster, PersistentTopic localTopic, ManagedCursor cursor,
                                 String remoteCluster, String remoteTopic,
@@ -562,6 +563,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 return;
             }
             readRetryScheduled = true;
+            readRetryDelayMillis = delayMillis;
         }
         try {
             brokerService.executor().schedule(() -> {
@@ -610,14 +612,13 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 return;
             }
             readBatchSize = Math.min(readBatchSize * 2, getMaxReadBatchSize());
-            synchronized (inFlightTasks) {
-                readFailureBackoff.reduceToHalf();
-            }
             boolean sent = replicateEntries(task.entries, task);
             synchronized (inFlightTasks) {
                 // Recovery decides when to resume. In particular, an immediately failed schema
                 // lookup must not turn this callback into another attempt in the same drain.
                 if (!task.skipReadResultDueToCursorRewind) {
+                    // A batch that has to be read again must not shorten the delay of its own retry.
+                    readFailureBackoff.reduceToHalf();
                     readRequested |= !sent || isWritable();
                 }
             }
@@ -837,6 +838,12 @@ public abstract class PersistentReplicator extends AbstractReplicator
     protected long delayReadRetry() {
         long waitTimeMillis;
         synchronized (inFlightTasks) {
+            if (readRetryScheduled) {
+                // Acknowledgements can cause many failing reads before the pending retry. Only a new retry
+                // grows the backoff, otherwise these reads would raise it to the maximum at once.
+                // Return under this lock. After it, the timer can expire, and its old delay would start again.
+                return readRetryDelayMillis;
+            }
             waitTimeMillis = readFailureBackoff.next().toMillis();
         }
         try {
