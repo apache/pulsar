@@ -21,6 +21,7 @@ package org.apache.pulsar.client.api.v5;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.time.Duration;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -31,6 +32,7 @@ import org.apache.pulsar.common.api.proto.ScalableConsumerAssignment;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -40,6 +42,23 @@ import org.testng.annotations.Test;
  * consumers against the deleted layout, or serve a topic re-created with the same name.
  */
 public class V5ScalableTopicDeleteTest extends V5ClientBaseTest {
+
+    @Test
+    public void deleteIncludesPrunedSegmentsPendingCleanup() throws Exception {
+        String topic = newScalableTopic(2);
+        TopicName tn = TopicName.get(topic);
+        ScalableTopicResources resources = scalableTopicResources();
+        var segments = resources.getScalableTopicMetadataAsync(tn, true).get().orElseThrow().getSegments();
+        String ledger = TopicName.get(SegmentTopicName.backingTopicName(tn, segments.get(0L)))
+                .getPersistenceNamingEncoding();
+        var factory = getPulsar().getDefaultManagedLedgerFactory();
+        assertThat(factory.asyncExists(ledger).get()).isTrue();
+        resources.updateScalableTopicAsync(tn, md -> md.toBuilder().segments(Map.of(1L, segments.get(1L)))
+                .pendingSegmentDeletes(Map.of(0L, segments.get(0L))).build()).get();
+
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+        assertThat(factory.asyncExists(ledger).get()).isFalse();
+    }
 
     @Test
     public void deleteReleasesElectedController() throws Exception {

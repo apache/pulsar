@@ -2466,13 +2466,57 @@ public class ScalableTopicControllerTest {
         controller.initialize().get();
         controller.splitSegment(0).get();
         when(scalableTopics.deleteSegmentAsync(anyString(), anyBoolean()))
-                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("delete failed")));
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("delete failed")))
+                .thenReturn(CompletableFuture.completedFuture(null));
         clock.set(clock.millis() + 1000);
         controller.runGcTickAsync().get();
         ScalableTopicStats stats = controller.getStats().get();
         assertOperation(stats, "prune", "auto", "partial", List.of(0L));
         assertThat(stats.getLayout().getLastOperation().getError()).contains("delete failed");
         assertThat(stats.getLayout().getSegments()).doesNotContainKey(0L);
+        assertThat(readMetadata().getPendingSegmentDeletes()).containsOnlyKeys(0L);
+        controller.runGcTickAsync().get();
+        assertThat(readMetadata().getPendingSegmentDeletes()).isEmpty();
+        controller.runGcTickAsync().get();
+        verify(scalableTopics, times(2)).deleteSegmentAsync(anyString(), eq(true));
+    }
+
+    @Test
+    public void testPruneRetryAfterTakeover() throws Exception {
+        installGcMocks(0);
+        controller.initialize().get();
+        controller.splitSegment(0).get();
+        String segment = backingTopicOf(0);
+        when(scalableTopics.deleteSegmentAsync(segment, true))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("delete failed")))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarAdminException.NotFoundException(
+                        new RuntimeException("gone"), "Segment topic not found", 404)));
+        controller.runGcTickAsync().get();
+        controller.close().get();
+        controller.runGcTickAsync().get();
+        verify(scalableTopics).deleteSegmentAsync(segment, true);
+
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.runGcTickAsync().get();
+        verify(scalableTopics, times(2)).deleteSegmentAsync(segment, true);
+        assertThat(readMetadata().getPendingSegmentDeletes()).isEmpty();
+    }
+
+    @Test
+    public void testPruneRetryRejectsRecreatedTopic() throws Exception {
+        installGcMocks(0);
+        controller.initialize().get();
+        controller.splitSegment(0).get();
+        when(scalableTopics.deleteSegmentAsync(anyString(), anyBoolean()))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("delete failed")));
+        controller.runGcTickAsync().get();
+        resources.getCache().readModifyUpdate(resources.topicPath(topicName),
+                md -> md.toBuilder().incarnationId(UUID.randomUUID().toString()).build()).get();
+
+        assertThatThrownBy(() -> controller.runGcTickAsync().get()).hasCauseInstanceOf(IllegalStateException.class);
+        verify(scalableTopics).deleteSegmentAsync(anyString(), anyBoolean());
+        assertThat(readMetadata().getPendingSegmentDeletes()).containsOnlyKeys(0L);
     }
 
     @Test
