@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -63,6 +64,7 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -88,7 +90,7 @@ public class AbstractBaseDispatcherTest {
 
     @Test(dataProvider = "consumerNotificationFailures")
     public void testTopicMigrationContinuesAfterConsumerFailure(Throwable failure) {
-        PersistentTopic topic = mock(PersistentTopic.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
         when(topic.isMigrated()).thenReturn(true);
         CompletableFuture<Optional<ClusterUrl>> lookup = new CompletableFuture<>();
         when(topic.getMigratedClusterUrlAsync()).thenReturn(lookup);
@@ -113,6 +115,7 @@ public class AbstractBaseDispatcherTest {
         AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, List.of(a, b, c));
         assertThat(attempts).as("Notifications wait for the migration URL").isEmpty();
         lookup.complete(url);
+        runMigrationNotification(topic);
 
         assertThat(attempts).as("A failed consumer must not prevent later notifications")
                 .containsExactly(a, b, c);
@@ -158,7 +161,7 @@ public class AbstractBaseDispatcherTest {
 
     @Test
     public void testMigrationUrlFailureDoesNotNotifyConsumers() {
-        PersistentTopic topic = mock(PersistentTopic.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
         when(topic.isMigrated()).thenReturn(true);
         CompletableFuture<Optional<ClusterUrl>> lookup = new CompletableFuture<>();
         when(topic.getMigratedClusterUrlAsync()).thenReturn(lookup);
@@ -169,6 +172,7 @@ public class AbstractBaseDispatcherTest {
         AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, List.of(a, b, c));
         lookup.completeExceptionally(new CompletionException(new IllegalStateException("URL lookup failed")));
 
+        verify(topic.getBrokerService().getPulsar().getExecutor(), never()).execute(any());
         verifyNoInteractions(a, b, c);
     }
 
@@ -183,12 +187,19 @@ public class AbstractBaseDispatcherTest {
 
     @Test(dataProvider = "successfulConsumerNotifications")
     public void testSuccessfulConsumerNotifications(boolean migrated, Optional<ClusterUrl> url) {
-        PersistentTopic topic = mock(PersistentTopic.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
         when(topic.isMigrated()).thenReturn(migrated);
         when(topic.getMigratedClusterUrlAsync()).thenReturn(CompletableFuture.completedFuture(url));
+        when(subscriptionMock.getTopic()).thenReturn(topic);
         List<Consumer> consumers = List.of(mock(Consumer.class), mock(Consumer.class), mock(Consumer.class));
 
-        AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, consumers);
+        synchronized (helper) {
+            helper.checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+        }
+        if (migrated) {
+            verifyNoInteractions(consumers.toArray());
+            runMigrationNotification(topic);
+        }
 
         for (Consumer consumer : consumers) {
             if (migrated) {
@@ -198,6 +209,12 @@ public class AbstractBaseDispatcherTest {
             }
             verifyNoMoreInteractions(consumer);
         }
+    }
+
+    private static void runMigrationNotification(PersistentTopic topic) {
+        ArgumentCaptor<Runnable> notification = ArgumentCaptor.forClass(Runnable.class);
+        verify(topic.getBrokerService().getPulsar().getExecutor()).execute(notification.capture());
+        notification.getValue().run();
     }
 
     @Test

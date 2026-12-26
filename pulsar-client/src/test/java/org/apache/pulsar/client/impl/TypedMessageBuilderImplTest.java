@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -27,6 +28,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Base64;
+import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
@@ -289,6 +291,58 @@ public class TypedMessageBuilderImplTest {
             assertTrue(e.getMessage()
                     .contains("This method is not allowed to set keys when in encoding type is SEPARATED"));
         }
+    }
+
+    @Test
+    public void testClearedKeyUsesRoundRobinRouting() {
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES);
+        builder.key("a").key(null).value(new byte[] {1});
+        var message = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            // "a" hashes to partition 1, whereas the first unkeyed message goes to partition 0.
+            var router = new RoundRobinPartitionMessageRouterImpl(HashingScheme.JavaStringHash, 0, false, 1);
+            assertThat(router.choosePartition(message, new TopicMetadataImpl(2))).isZero();
+            assertThat(message.hasKey()).isFalse();
+            assertThat(message.getKey()).isNull();
+            assertThat(message.getMessageBuilder().isNullPartitionKey()).isTrue();
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testReplaceNullKeyWithBytes() {
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES);
+        builder.key(null).keyBytes(new byte[] {1, 2}).value(new byte[] {1});
+        var message = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(message.getKey()).isEqualTo("AQI=");
+            assertThat(message.getKeyBytes()).containsExactly(1, 2);
+            assertThat(message.hasBase64EncodedKey()).isTrue();
+            assertThat(message.getMessageBuilder().hasNullPartitionKey()).isFalse();
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testClearBinaryKeyAndSetEmptyStringKey() {
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES);
+        builder.orderingKey(new byte[] {3}).keyBytes(new byte[] {1, 2}).keyBytes(null);
+        var metadata = builder.getMetadataBuilder();
+        assertThat(metadata.hasPartitionKey()).isFalse();
+        assertThat(metadata.hasPartitionKeyB64Encoded()).isFalse();
+        assertThat(metadata.isNullPartitionKey()).isTrue();
+        assertThat(metadata.getOrderingKey()).containsExactly(3);
+
+        builder.key("");
+        assertThat(metadata.hasPartitionKey()).isTrue();
+        assertThat(metadata.getPartitionKey()).isEmpty();
+        assertThat(metadata.isPartitionKeyB64Encoded()).isFalse();
+        assertThat(metadata.hasNullPartitionKey()).isFalse();
+        assertThat(metadata.getOrderingKey()).containsExactly(3);
     }
 
     @Test

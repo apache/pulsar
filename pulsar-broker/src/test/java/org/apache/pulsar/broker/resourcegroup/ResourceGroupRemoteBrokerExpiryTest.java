@@ -179,6 +179,37 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
                 "the global usage stats must not include the expired broker's frozen usage");
     }
 
+    @Test
+    public void testNonPositiveIntervalKeepsRemoteBrokerUsage() throws Exception {
+        final String suffix = UUID.randomUUID().toString();
+        final String localRgName = "rg-non-positive-interval-" + suffix;
+        final String remoteBroker = "pulsar://remote-broker-" + suffix + ".test:8080";
+        ResourceGroup rgConfig = new ResourceGroup();
+        rgConfig.setPublishRateInBytes(10000L);
+        rgConfig.setPublishRateInMsgs(1000);
+        rgs.resourceGroupCreate(localRgName, rgConfig);
+        NamespaceName ns = NamespaceName.get("rg-npi-tenant", "rg-npi-ns-" + suffix);
+        rgs.registerNameSpace(localRgName, ns);
+        org.apache.pulsar.broker.resourcegroup.ResourceGroup rg = rgs.getNamespaceResourceGroup(ns);
+        Assert.assertNotNull(rg, "the live resource group must be retrievable via the namespace");
+
+        ResourceUsage usage = new ResourceUsage();
+        usage.setOwner(localRgName);
+        usage.setPublish().setBytesPerPeriod(1234).setMessagesPerPeriod(12);
+        rg.rgResourceUsageListener(remoteBroker, usage);
+        PerMonitoringClassFields publishFields = rg.getMonitoredEntity(ResourceGroupMonitoringClass.Publish);
+
+        pulsar.getConfiguration().setResourceUsageTransportPublishIntervalInSecs(0);
+        try {
+            Thread.sleep(5);
+            rgs.calculateQuotaForAllResourceGroups();
+            Assert.assertTrue(publishFields.usageFromOtherBrokers.containsKey(remoteBroker),
+                    "remote broker usage must survive a non-positive publish interval");
+        } finally {
+            pulsar.getConfiguration().setResourceUsageTransportPublishIntervalInSecs(PUBLISH_INTERVAL_SECS);
+        }
+    }
+
     private ResourceUsage buildUsage(long bytes, long messages) {
         ResourceUsage usage = new ResourceUsage();
         usage.setOwner(rgName);
