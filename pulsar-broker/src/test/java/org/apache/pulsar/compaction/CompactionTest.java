@@ -3412,6 +3412,56 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(timeOut = 60000)
+    public void testClearNamespaceBacklogKeepsCompactionCursor() throws Exception {
+        String namespace = "my-tenant/clear-backlog-" + UUID.randomUUID();
+        String topic = "persistent://" + namespace + "/topic";
+        admin.namespaces().createNamespace(namespace, Set.of(configClusterName));
+        try {
+            admin.topics().createNonPartitionedTopic(topic);
+            @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic).enableBatching(false).create();
+            producer.newMessage().key("key").value("value").send();
+            triggerAndWaitCompaction(topic);
+
+            PersistentTopicInternalStats stats = admin.topics().getInternalStats(topic);
+            String compactionPosition = stats.cursors.get(COMPACTION_SUBSCRIPTION).markDeletePosition;
+            Long compactedLedger = stats.cursors.get(COMPACTION_SUBSCRIPTION).properties.get(
+                    Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY);
+            assertNotNull(compactedLedger);
+
+            admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+            producer.newMessage().key("key").value(null).send();
+
+            admin.namespaces().clearNamespaceBacklog(namespace);
+
+            assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0);
+            stats = admin.topics().getInternalStats(topic);
+            assertEquals(stats.cursors.get(COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
+            assertEquals(stats.cursors.get(COMPACTION_SUBSCRIPTION).properties.get(
+                    Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY), compactedLedger);
+
+            admin.topics().unload(topic);
+            @Cleanup Reader<String> reader = pulsarClient.newReader(Schema.STRING)
+                    .topic(topic).readCompacted(true).startMessageId(MessageId.earliest).create();
+            Map<String, String> values = new HashMap<>();
+            while (true) {
+                Message<String> message = reader.readNext(2, TimeUnit.SECONDS);
+                if (message == null) {
+                    break;
+                }
+                if (message.getValue() == null) {
+                    values.remove(message.getKey());
+                } else {
+                    values.put(message.getKey(), message.getValue());
+                }
+            }
+            assertThat(values).isEmpty();
+        } finally {
+            deleteNamespaceWithRetry(namespace, true, admin);
+        }
+    }
+
     private byte[] buildBatchEntry(int batchSize, List<Pair<String, byte[]>> records, Set<Integer> compactedOutIndexes,
                                    CompressionType compressionType, long publishTime, long sequenceId) {
         return buildBatchEntry(batchSize, records, compactedOutIndexes, compressionType, publishTime, sequenceId, -1);
