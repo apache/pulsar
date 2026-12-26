@@ -593,6 +593,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
+            failPendingSeek();
             closeInterceptors();
             // fail all pending-receive futures to notify application, as the close path does
             CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
@@ -1502,7 +1503,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     // A parent retaining another child with this schema owns its eventual close.
-    synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
+    CompletableFuture<Void> closeAsync(boolean closeSchema) {
+        CompletableFuture<Void> closeFuture = closeInternal(closeSchema);
+        failPendingSeek();
+        return closeFuture;
+    }
+
+    private synchronized CompletableFuture<Void> closeInternal(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
         ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(3);
@@ -3640,7 +3647,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.PENDING)) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        final boolean started;
+        // A concurrent close must not see the new status with the future of an earlier seek
+        synchronized (this) {
+            started = seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.PENDING);
+            if (started) {
+                seekFuture = future;
+            }
+        }
+        if (!started) {
             final String message = String.format(
                     "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
                     topic, subscription, seekBy);
@@ -3648,8 +3664,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Attempting to seek operation that is already in progress, cancelling");
             return FutureUtil.failedFuture(new IllegalStateException(message));
         }
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        seekFuture = future;
         attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, opTimeoutMs);
         return future;
     }
@@ -3667,7 +3681,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 requestId = client.newRequestId();
                 seek = encodeCommand.apply(requestId);
             } catch (Throwable t) {
-                failSeek(t);
+                failSeek(SeekStatus.PENDING, t);
                 return;
             }
             // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
@@ -3679,13 +3693,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             seek.release();
         }
         if (state == State.Closing || state == State.Closed) {
-            failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            failSeek(SeekStatus.PENDING,
+                    new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
             return;
         }
 
         long nextDelay = Math.min(backoff.next().toMillis(), remainingTime);
         if (nextDelay <= 0) {
-            failSeek(new PulsarClientException.TimeoutException(
+            failSeek(SeekStatus.PENDING, new PulsarClientException.TimeoutException(
                     String.format("The subscription %s of the topic %s could not seek "
                             + "withing configured timeout", subscription, topicName.toString())));
             return;
@@ -3698,7 +3713,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, remainingTime - nextDelay);
             }, nextDelay, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
-            failSeek(new PulsarClientException(
+            failSeek(SeekStatus.PENDING, new PulsarClientException(
                     String.format("Seek retry for subscription %s of topic %s was rejected",
                             subscription, topicName.toString()), e));
         }
@@ -3708,7 +3723,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                           boolean byTimestamp, String seekBy) {
         // Set the position before the status: a reconnection that sees the seek as sent subscribes at this position.
         seekMessageId = seekId;
-        seekStatus.set(SeekStatus.IN_PROGRESS);
+        if (!seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.IN_PROGRESS)) {
+            // The consumer was closed in the meantime, which failed the seek
+            seek.release();
+            return;
+        }
         log.info().attr("seekBy", seekBy)
                 .log("Seeking subscription to");
 
@@ -3748,7 +3767,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
 
-            failSeek(
+            failSeek(SeekStatus.IN_PROGRESS,
                     PulsarClientException.wrap(e.getCause(),
                             String.format("Failed to seek the subscription %s of the topic %s to %s",
                                     subscription, topicName.toString(), seekBy)));
@@ -3756,12 +3775,31 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         });
     }
 
-    private void failSeek(Throwable throwable) {
-        CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.NOT_STARTED)
-                || seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
-            seekFuture.completeExceptionally(throwable);
+    /**
+     * After the consumer was closed, fail a seek that has not been sent yet. This can't be left to its retry, because
+     * closing the client shuts down the executor that would run it.
+     */
+    private void failPendingSeek() {
+        CompletableFuture<Void> future = endSeek(SeekStatus.PENDING);
+        if (future != null) {
+            // Not on this thread, since the application's callbacks may wait for the close that it is running. The
+            // client's own executors may already have stopped, so use an executor that the client doesn't own.
+            CLOSE_FAILURE_EXECUTOR.execute(() -> future.completeExceptionally(
+                    new PulsarClientException.AlreadyClosedException("Consumer was already closed")));
         }
+    }
+
+    private void failSeek(SeekStatus expectedStatus, Throwable throwable) {
+        CompletableFuture<Void> future = endSeek(expectedStatus);
+        // Outside the lock, since this runs the application's callbacks
+        if (future != null) {
+            future.completeExceptionally(throwable);
+        }
+    }
+
+    // Returns the future of the seek, for the caller to fail it, or null if there is no seek in the expected status
+    private synchronized CompletableFuture<Void> endSeek(SeekStatus expectedStatus) {
+        return seekStatus.compareAndSet(expectedStatus, SeekStatus.NOT_STARTED) ? seekFuture : null;
     }
 
     /**
