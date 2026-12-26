@@ -998,6 +998,104 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
     }
 
+    private FunctionMetaData createBuiltinFunctionMetaData() throws IOException {
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+        SinkConfig config = createDefaultSinkConfig();
+        config.setArchive("builtin://data-generator");
+        FunctionMetaData metadata = new FunctionMetaData();
+        metadata.setFunctionDetails().copyFrom(SinkConfigUtils.convert(config,
+                new SinkConfigUtils.ExtractedSinkDetails(null, null, null)));
+        metadata.setPackageLocation().setPackagePath("builtin://data-generator");
+        return metadata;
+    }
+
+    private void mockBuiltinSink() throws IOException {
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, sink)).thenReturn(true);
+        FunctionMetaData metadata = createBuiltinFunctionMetaData();
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, sink)).thenReturn(metadata);
+    }
+
+    @Test
+    public void testUpdateBuiltinSinkWithUrlAndArchive() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSink();
+        String packageUrl = getPulsarIODataGenNar().toURI().toString();
+        SinkConfig update = createDefaultSinkConfig();
+        update.setArchive(packageUrl);
+        update.setParallelism(PARALLELISM + 1);
+
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, packageUrl, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertTrue(updated.getFunctionDetails().getSink().getBuiltin().isEmpty());
+        assertEquals(updated.getPackageLocation().getPackagePath(), packageUrl);
+        assertEquals(updated.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+    }
+
+    @Test
+    public void testUpdateBuiltinSinkWithUrlAndNoArchive() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSink();
+        String packageUrl = getPulsarIODataGenNar().toURI().toString();
+        SinkConfig update = createDefaultSinkConfig();
+
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, packageUrl, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertTrue(updated.getFunctionDetails().getSink().getBuiltin().isEmpty());
+        assertEquals(updated.getPackageLocation().getPackagePath(), packageUrl);
+    }
+
+    @Test
+    public void testUpdateBuiltinSinkWithUploadedPackageAndNoArchive() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSink();
+        SinkConfig update = createDefaultSinkConfig();
+
+        try (InputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
+            resource.updateSink(TENANT, NAMESPACE, sink, inputStream, mockedFormData, null, update, null, null);
+        }
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertTrue(updated.getFunctionDetails().getSink().getBuiltin().isEmpty());
+        assertTrue(!updated.getPackageLocation().getPackagePath().isEmpty());
+        assertTrue(!updated.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN));
+    }
+
+    @Test
+    public void testUpdateBuiltinSinkKeepsPackageWithoutReplacement() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSink();
+        SinkConfig update = createDefaultSinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertEquals(updated.getFunctionDetails().getSink().getBuiltin(), "data-generator");
+        assertEquals(updated.getPackageLocation().getPackagePath(), "builtin://data-generator");
+    }
+
+    @Test(expectedExceptions = RestException.class,
+            expectedExceptionsMessageRegExp = "Sink Package is not provided")
+    public void testUpdateBuiltinSinkUploadWithoutFileName() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSink();
+        SinkConfig update = createDefaultSinkConfig();
+
+        try (InputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
+            resource.updateSink(TENANT, NAMESPACE, sink, inputStream, null, null, update, null, null);
+        }
+    }
+
     @Test
     public void testUpdateSinkWithUrl() throws Exception {
         Configurator.setRootLevel(Level.DEBUG);
