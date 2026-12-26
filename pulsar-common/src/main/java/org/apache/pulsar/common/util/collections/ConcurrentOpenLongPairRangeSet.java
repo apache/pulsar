@@ -433,7 +433,8 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
                 if (key == lowerEndpoint.getKey()) {
                     // remove all entries from given position to last position, if there are any
                     int lastValue = set.previousSetBit(set.size());
-                    if (lower <= lastValue) {
+                    // the value of the bound is compared as a long too: lower is wrong if it does not fit in an int
+                    if (lower <= lastValue && lowerEndpoint.getValue() <= lastValue) {
                         set.clear((int) lower, lastValue + 1);
                     }
                 } else if (key == upperEndpoint.getKey()) {

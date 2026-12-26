@@ -501,6 +501,9 @@ public class PositionRangeSetTest {
                 {Range.closed(pos(1, 20), pos(3, 2)), "[(1:0..1:10],(3:2..3:5]]"},
                 {Range.atLeast(pos(1, 20)), "[(1:0..1:10]]"},
                 {Range.greaterThan(pos(1, 10)), "[(1:0..1:10]]"},
+                // the lower bound does not fit in an int
+                {Range.atLeast(pos(1, (1L << 32) + 3)), "[(1:0..1:10]]"},
+                {Range.greaterThan(pos(1, Long.MAX_VALUE)), "[(1:0..1:10]]"},
         };
     }
 
