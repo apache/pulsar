@@ -1,0 +1,207 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.bookkeeper.mledger.impl;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import com.google.common.collect.Range;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.testng.annotations.Test;
+
+/** Checks the cursor's range operations against individual acknowledged entries in JDK bit sets. */
+public class PositionRangeSetPropertyTest {
+
+    private static final int ENTRY_COUNT = 130;
+    private static final int[] BOUNDARIES = {0, 1, 63, 64, 65, 127, 128, 129};
+
+    private static int entryId(Random random) {
+        return random.nextBoolean() ? random.nextInt(ENTRY_COUNT) : BOUNDARIES[random.nextInt(BOUNDARIES.length)];
+    }
+
+    private static int endpoint(Random random) {
+        return random.nextInt(8) == 0 ? -1 : entryId(random);
+    }
+
+    @Test(dataProvider = "multiEntry", dataProviderClass = PositionRangeSetTest.class)
+    public void testMixedOperationsMatchAcknowledgedEntries(boolean enableMultiEntry) {
+        for (int seed = 0; seed < 32; seed++) {
+            Random random = new Random(seed);
+            PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, enableMultiEntry);
+            BitSet[] acknowledged = {new BitSet(), new BitSet(), new BitSet(), new BitSet()};
+            BitSet dirty = new BitSet();
+            for (int step = 0; step < 128; step++) {
+                try {
+                    applyOperation(random, actual, acknowledged, dirty);
+                    assertRanges(actual, acknowledged);
+                    assertQueries(random, actual, acknowledged);
+                    for (int ledger = 0; ledger < acknowledged.length; ledger++) {
+                        assertThat(actual.isDirtyLedgers(ledger)).as("dirty ledger %d", ledger)
+                                .isEqualTo(enableMultiEntry && dirty.get(ledger));
+                    }
+                } catch (AssertionError | RuntimeException failure) {
+                    throw new AssertionError("seed=" + seed + ", step=" + step + ", multiEntry=" + enableMultiEntry,
+                            failure);
+                }
+            }
+        }
+    }
+
+    private static void applyOperation(Random random, PositionRangeSet actual, BitSet[] acknowledged, BitSet dirty) {
+        int ledger = random.nextInt(acknowledged.length);
+        switch (random.nextInt(16)) {
+            case 0 -> {
+                actual.clear();
+                for (BitSet entries : acknowledged) {
+                    entries.clear();
+                }
+                dirty.clear();
+            }
+            case 1 -> {
+                actual.resetDirtyKeys();
+                dirty.clear();
+            }
+            case 2, 3, 4 -> {
+                int through = endpoint(random);
+                actual.removeAtMost(ledger, through);
+                for (int i = 0; i < ledger; i++) {
+                    acknowledged[i].clear();
+                }
+                acknowledged[ledger].clear(0, through + 1);
+                dirty.clear(0, ledger + 1);
+            }
+            case 5, 6 -> {
+                int lower = random.nextInt(acknowledged.length - 1);
+                int upper = random.nextInt(lower + 1, acknowledged.length);
+                int start = entryId(random);
+                int through = endpoint(random);
+                actual.addOpenClosed(lower, start - 1, upper, through);
+                // Only fill gaps up to the last known ACK on the lower ledger. Intervening ledgers
+                // are marked dirty but acquire no entries because their lengths are unknown.
+                int end = acknowledged[lower].length();
+                if (start < end) {
+                    acknowledged[lower].set(start, end);
+                }
+                acknowledged[upper].set(0, through + 1);
+                dirty.set(lower + 1, upper + 1);
+            }
+            case 7, 8, 9, 10 -> {
+                int start = entryId(random);
+                int through = endpoint(random);
+                actual.addOpenClosed(ledger, start - 1, ledger, through);
+                if (start <= through) {
+                    acknowledged[ledger].set(start, through + 1);
+                }
+            }
+            default -> {
+                int entry = entryId(random);
+                assertThat(actual.addIfAbsent(ledger, entry)).as("addIfAbsent(%d, %d)", ledger, entry)
+                        .isEqualTo(!acknowledged[ledger].get(entry));
+                acknowledged[ledger].set(entry);
+            }
+        }
+    }
+
+    private static void assertRanges(PositionRangeSet actual, BitSet[] acknowledged) {
+        List<Range<Position>> ranges = new ArrayList<>();
+        for (int ledger = 0; ledger < acknowledged.length; ledger++) {
+            BitSet entries = acknowledged[ledger];
+            int start = entries.nextSetBit(0);
+            while (start >= 0) {
+                int end = entries.nextClearBit(start);
+                ranges.add(Range.openClosed(PositionFactory.create(ledger, start - 1),
+                        PositionFactory.create(ledger, end - 1)));
+                start = entries.nextSetBit(end);
+            }
+        }
+        assertThat(actual.asRanges()).isEqualTo(ranges);
+        assertThat(actual.size()).isEqualTo(ranges.size());
+        assertThat(actual.isEmpty()).isEqualTo(ranges.isEmpty());
+        assertThat(actual.firstRange()).isEqualTo(ranges.isEmpty() ? null : ranges.getFirst());
+        assertThat(actual.lastRange()).isEqualTo(ranges.isEmpty() ? null : ranges.getLast());
+        assertThat(actual.span()).isEqualTo(ranges.isEmpty() ? null
+                : Range.openClosed(ranges.getFirst().lowerEndpoint(), ranges.getLast().upperEndpoint()));
+    }
+
+    private static void assertQueries(Random random, PositionRangeSet actual, BitSet[] acknowledged) {
+        int ledger = random.nextInt(acknowledged.length);
+        int entry = entryId(random);
+        BitSet entries = acknowledged[ledger];
+        assertThat(actual.contains(ledger, entry)).isEqualTo(entries.get(entry));
+        Range<Position> containing = entries.get(entry)
+                ? Range.closed(PositionFactory.create(ledger, entries.previousClearBit(entry) + 1),
+                        PositionFactory.create(ledger, entries.nextClearBit(entry) - 1)) : null;
+        assertThat(actual.rangeContaining(ledger, entry)).isEqualTo(containing);
+
+        int lastLedger = random.nextInt(ledger, acknowledged.length);
+        int lastEntry = lastLedger == ledger ? random.nextInt(entry, ENTRY_COUNT) : entryId(random);
+        int count = 0;
+        for (int i = ledger; i <= lastLedger; i++) {
+            int from = i == ledger ? entry : 0;
+            int to = i == lastLedger ? lastEntry + 1 : ENTRY_COUNT;
+            count += acknowledged[i].get(from, to).cardinality();
+        }
+        assertThat(actual.cardinality(ledger, entry, lastLedger, lastEntry)).isEqualTo(count);
+        if (ledger == lastLedger) {
+            assertThat(actual.containsAny(ledger, entry, lastEntry)).isEqualTo(count > 0);
+        }
+    }
+
+    @Test
+    public void testFragmentedSnapshotsRoundTripAtRangeLimit() {
+        for (int seed = 0; seed < 100; seed++) {
+            Random random = new Random(seed);
+            PositionRangeSet actual = new PositionRangeSet(PositionFactory::create, true);
+            BitSet[] acknowledged = new BitSet[random.nextInt(1, 5)];
+            int rangeCount = 0;
+            for (int ledger = 0; ledger < acknowledged.length; ledger++) {
+                acknowledged[ledger] = new BitSet();
+                // Short runs separated by short gaps favor bitmap encoding and can straddle word boundaries.
+                int runs = random.nextInt(4, 33);
+                int next = 0;
+                for (int run = 0; run < runs; run++) {
+                    int start = next + random.nextInt(8);
+                    int end = start + random.nextInt(1, 9);
+                    actual.addOpenClosed(ledger, start - 1, ledger, end - 1);
+                    acknowledged[ledger].set(start, end);
+                    next = end + 1;
+                }
+                rangeCount += runs;
+            }
+            assertThat(actual.toRanges(rangeCount - 1)).as("over budget, seed=%d", seed).isEmpty();
+            Map<Long, long[]> snapshot = actual.toRanges(rangeCount);
+            assertThat(snapshot).as("complete snapshot, seed=%d", seed).hasSize(acknowledged.length);
+            for (int ledger = 0; ledger < acknowledged.length; ledger++) {
+                assertThat(snapshot.get((long) ledger)).as("seed=%d, ledger=%d", seed, ledger)
+                        .isEqualTo(acknowledged[ledger].toLongArray());
+            }
+            // Recovery must also replace the old ranges, cached size and dirty ledger flags.
+            PositionRangeSet restored = new PositionRangeSet(PositionFactory::create, true);
+            restored.addOpenClosed(0, -1, acknowledged.length, 0);
+            assertThat(restored.size()).isOne();
+            restored.build(snapshot);
+            assertRanges(restored, acknowledged);
+            assertThat(restored.isDirtyLedgers(acknowledged.length)).as("dirty after build, seed=%d", seed).isFalse();
+        }
+    }
+}
