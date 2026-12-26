@@ -1210,13 +1210,14 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             future.exceptionally(ex -> {
                 decrementUsageCount();
+                Throwable cause = FutureUtil.unwrapCompletionException(ex);
 
-                if (ex.getCause() instanceof ConsumerBusyException) {
+                if (cause instanceof ConsumerBusyException) {
                     log.warn()
                             .attr("subscription", subscriptionName)
                             .attr("consumerId", consumerId)
                             .attr("consumerName", consumerName)
-                            .exceptionMessage(ex.getCause())
+                            .exceptionMessage(cause)
                             .log("Consumer already connected");
                     Consumer consumer = null;
                     try {
@@ -1231,17 +1232,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 .exceptionMessage(be)
                                 .log("Failed to clean up consumer on closed connection");
                     }
-                } else if (ex.getCause() instanceof SubscriptionBusyException) {
+                } else if (cause instanceof SubscriptionBusyException) {
                     log.warn()
                             .attr("subscription", subscriptionName)
                             .exceptionMessage(ex)
                             .log("");
-                } else if (ex.getCause() instanceof BrokerServiceException.SubscriptionFencedException
+                } else if (cause instanceof BrokerServiceException.SubscriptionFencedException
                         && isCompactionSubscription(subscriptionName)) {
                     log.warn()
                             .exceptionMessage(ex)
                             .log("Failed to create compaction subscription");
-                } else if (ex.getCause() instanceof ManagedLedgerFencedException) {
+                } else if (cause instanceof ManagedLedgerFencedException
+                        || cause instanceof PersistenceException
+                        && cause.getCause() instanceof ManagedLedgerFencedException) {
                     // If the topic has been fenced, we cannot continue using it. We need to close and reopen
                     brokerService.requireFreshOwnershipBeforeTopicReadmission(this);
                     log.warn()
@@ -1249,14 +1252,14 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                             .exceptionMessage(ex)
                             .log("has been fenced. closing the topic");
                     close();
-                } else if (ex.getCause() instanceof BrokerServiceException.ConnectionClosedException) {
+                } else if (cause instanceof BrokerServiceException.ConnectionClosedException) {
                     log.warn()
                             .attr("subscription", subscriptionName)
                             .log("Connection was closed while the opening the cursor");
-                } else if (ex.getCause() instanceof BrokerServiceException.NotAllowedException) {
+                } else if (cause instanceof BrokerServiceException.NotAllowedException) {
                     log.info()
                             .attr("subscription", subscriptionName)
-                            .exceptionMessage(ex.getCause())
+                            .exceptionMessage(cause)
                             .log("Not allowed to create subscription");
                 } else {
                     log.error()
