@@ -5143,6 +5143,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private synchronized void checkReplicatedSubscriptionControllerState(boolean shouldBeEnabled) {
+        if (shadowSourceTopic != null) {
+            // A shadow ledger only accepts entries with a source position. Local snapshot markers have none.
+            return;
+        }
         boolean isCurrentlyEnabled = replicatedSubscriptionsController.isPresent();
         boolean isEnableReplicatedSubscriptions =
                 brokerService.pulsar().getConfiguration().isEnableReplicatedSubscriptions();
@@ -5166,6 +5170,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     void receivedReplicatedSubscriptionMarker(Position position, int markerType, ByteBuf payload) {
+        if (shadowSourceTopic != null) {
+            // Markers read from the shared ledger belong to the source topic.
+            return;
+        }
         ReplicatedSubscriptionsController ctrl = replicatedSubscriptionsController.orElse(null);
         if (ctrl == null) {
             // Force to start the replication controller
