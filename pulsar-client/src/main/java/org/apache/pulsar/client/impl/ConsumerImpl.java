@@ -1733,6 +1733,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void executeNotifyCallback(final MessageImpl<T> message) {
+        // A message received after an end-of-topic notification means the topic is available again, for example after
+        // an admin reset-cursor or a seek by another consumer. Clear the flag before scheduling delivery in receive
+        // order, so a later end-of-topic notification is not overwritten.
+        hasReachedEndOfTopic = false;
         messagesPrefetchedGauge.increment();
         bytesPrefetchedGauge.add(message.size());
 
