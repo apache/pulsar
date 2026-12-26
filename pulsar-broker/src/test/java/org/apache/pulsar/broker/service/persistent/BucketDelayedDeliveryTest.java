@@ -92,6 +92,9 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
     @Test(dataProvider = "delayedSubscriptionTypes")
     public void testNonDurableDelayedSnapshots(SubscriptionType type) throws Exception {
         String topic = BrokerTestUtil.newUniqueName("persistent://public/default/non-durable-delayed");
+        // A non-durable cursor doesn't retain data: without a durable one, a ledger rollover can trim messages that
+        // the dispatcher hasn't read yet, and they never reach the delayed delivery tracker.
+        admin.topics().createSubscription(topic, "retain-data", MessageId.earliest);
         List<Long> snapshots;
         PersistentTopic persistentTopic;
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
@@ -108,6 +111,7 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
                     .map(e -> Long.valueOf(e.getValue())).toList();
         }
         Awaitility.await().until(() -> persistentTopic.getSubscription("sub") == null);
+        admin.topics().deleteSubscription(topic, "retain-data");
         admin.topics().delete(topic);
         byte[] delayedIndexTopic = topic.getBytes(StandardCharsets.UTF_8);
         Awaitility.await().untilAsserted(() -> {
