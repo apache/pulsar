@@ -189,6 +189,12 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
         // arrives before the listing completes may or may not be reflected in it: it is only
         // recorded in changedDuringListing, and settled once the listing is in place.
         resources.registerNamespaceListener(this);
+        if (closed.get()) {
+            // close() ran before the registration above (the watcher was replaced, or its
+            // connection closed, right after it was created) and had nothing to deregister:
+            // undo the registration, or the listener stays for the broker's lifetime.
+            resources.deregisterNamespaceListener(this);
+        }
 
         return resources.findScalableTopicsByPropertiesAsync(namespace, propertyFilters)
                 .thenAccept(listedTopics -> {

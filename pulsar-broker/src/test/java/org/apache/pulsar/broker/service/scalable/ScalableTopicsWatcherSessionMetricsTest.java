@@ -114,6 +114,16 @@ public class ScalableTopicsWatcherSessionMetricsTest {
         writes.forEach(promise -> promise.tryFailure(new IllegalStateException("Test finished")));
     }
 
+    /** Backs the mocked listener registry with a set, so a test can see what stays registered. */
+    private Set<ScalableTopicResources.NamespaceListener> trackNamespaceListeners() {
+        Set<ScalableTopicResources.NamespaceListener> listeners = new HashSet<>();
+        doAnswer(invocation -> listeners.add(invocation.getArgument(0)))
+                .when(resources).registerNamespaceListener(any());
+        doAnswer(invocation -> listeners.remove(invocation.getArgument(0)))
+                .when(resources).deregisterNamespaceListener(any());
+        return listeners;
+    }
+
     private void createSession(String clientHash) {
         session = new ScalableTopicsWatcherSession(1L, NAMESPACE, Map.of(), clientHash,
                 cnx, resources, scheduler, metrics, request);
@@ -141,37 +151,32 @@ public class ScalableTopicsWatcherSessionMetricsTest {
     }
 
     @Test
-    public void closeBeforeStartRetainsOriginalRegistrationBehavior() {
+    public void closeBeforeStartLeavesNoListenerRegistered() {
         createSession(null);
+        Set<ScalableTopicResources.NamespaceListener> listeners = trackNamespaceListeners();
         session.close();
         CompletableFuture<Void> started = session.start();
         initialListing.complete(List.of());
         assertThat(started).isCompleted();
+        assertThat(listeners).as("a watcher closed before start must not stay registered").isEmpty();
         verify(resources).registerNamespaceListener(session);
-        verify(resources).deregisterNamespaceListener(session);
         verify(metrics).sessionClosed(ScalableTopicMetrics.WatchType.NAMESPACE);
         verify(request).failure();
     }
 
     @Test
-    public void closeRacingRegistrationRetainsOriginalLateListenerBehavior() {
+    public void closeRacingRegistrationLeavesNoListenerRegistered() {
         createSession(null);
-        Set<ScalableTopicResources.NamespaceListener> listeners = new HashSet<>();
+        Set<ScalableTopicResources.NamespaceListener> listeners = trackNamespaceListeners();
         doAnswer(invocation -> {
             session.close(); // The close wins before the registration becomes visible.
             listeners.add(session);
             return null;
         }).when(resources).registerNamespaceListener(session);
-        doAnswer(invocation -> {
-            listeners.remove(session);
-            return null;
-        }).when(resources).deregisterNamespaceListener(session);
 
         CompletableFuture<Void> started = session.start();
         assertThat(started).isNotDone();
-        assertThat(listeners).as("metrics must not repair the pre-existing late-registration leak")
-                .containsExactly(session);
-        verify(resources).deregisterNamespaceListener(session);
+        assertThat(listeners).as("a listener registered after close must be removed").isEmpty();
         verify(metrics).sessionClosed(ScalableTopicMetrics.WatchType.NAMESPACE);
         verify(request).failure();
     }
