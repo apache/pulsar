@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -41,8 +42,10 @@ import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
+import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
@@ -197,6 +200,28 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     public void testReadMessageWithBatching() throws Exception {
         String topic = "persistent://my-property/my-ns/my-reader-topic-with-batching";
         testReadMessages(topic, true);
+    }
+
+    @Test
+    public void testHasMessageAvailableAfterConsumingUndecryptableBatch() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/undecryptable-batch");
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .addEncryptionKey("client-rsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .batchingMaxPublishDelay(1, TimeUnit.DAYS).batchingMaxMessages(10).create();
+        for (int i = 0; i < 10; i++) {
+            producer.sendAsync(new byte[] {(byte) i});
+        }
+        producer.flush();
+
+        @Cleanup Reader<byte[]> reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-mismatch-rsa.pem")
+                .cryptoFailureAction(ConsumerCryptoFailureAction.CONSUME).create();
+        Message<byte[]> message = reader.readNext(5, TimeUnit.SECONDS);
+        assertNotNull(message);
+        var encryptionContext = message.getEncryptionCtx().orElseThrow();
+        assertEquals(encryptionContext.getBatchSize().orElseThrow().intValue(), 10);
+        assertFalse(reader.hasMessageAvailable());
     }
 
     @DataProvider
