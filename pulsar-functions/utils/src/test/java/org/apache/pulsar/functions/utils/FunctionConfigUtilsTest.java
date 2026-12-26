@@ -30,6 +30,7 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import com.google.common.primitives.Bytes;
 import com.google.gson.Gson;
+import com.google.gson.JsonParser;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collection;
@@ -1170,5 +1171,35 @@ public class FunctionConfigUtilsTest {
         functionConfig.setClientApi(FunctionConfig.ClientApi.V5);
         mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, createFunctionConfig());
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testUpdatePreservesIntegerUserConfigAndSecrets() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        Map<String, Object> userConfig = new HashMap<>();
+        userConfig.put("big", 1234567890123456789L);
+        userConfig.put("n", 5);
+        functionConfig.setUserConfig(userConfig);
+        Map<String, Object> secret = new HashMap<>();
+        secret.put("path", "p");
+        secret.put("key", 7);
+        functionConfig.setSecrets(Collections.singletonMap("s", secret));
+
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+        FunctionConfig update = new FunctionConfig();
+        update.setTenant(existingConfig.getTenant());
+        update.setNamespace(existingConfig.getNamespace());
+        update.setName(existingConfig.getName());
+        update.setParallelism(2);
+        FunctionDetails updatedDetails =
+                FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
+
+        assertEquals(JsonParser.parseString(updatedDetails.getUserConfig()).getAsJsonObject()
+                .get("big").getAsString(), "1234567890123456789");
+        assertEquals(JsonParser.parseString(updatedDetails.getUserConfig()).getAsJsonObject()
+                .get("n").getAsString(), "5");
+        assertEquals(JsonParser.parseString(updatedDetails.getSecretsMap()).getAsJsonObject()
+                .getAsJsonObject("s").get("key").getAsString(), "7");
     }
 }

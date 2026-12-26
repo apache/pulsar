@@ -20,6 +20,8 @@ package org.apache.pulsar.functions.utils;
 
 import static org.apache.commons.lang3.StringUtils.isEmpty;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -37,6 +39,10 @@ import org.apache.pulsar.functions.proto.CryptoSpec;
 
 public final class CryptoUtils {
 
+    private static final Gson GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
+
     public static CryptoSpec convert(CryptoConfig config) {
         CryptoSpec cryptoSpec = new CryptoSpec()
                 .setCryptoKeyReaderClassName(config.getCryptoKeyReaderClassName());
@@ -44,7 +50,7 @@ public final class CryptoUtils {
         if (config.getCryptoKeyReaderConfig() != null) {
             Type type = new TypeToken<Map<String, Object>>() {
             }.getType();
-            String readerConfigString = new Gson().toJson(config.getCryptoKeyReaderConfig(), type);
+            String readerConfigString = GSON.toJson(config.getCryptoKeyReaderConfig(), type);
             cryptoSpec.setCryptoKeyReaderConfig(readerConfigString);
         }
 
@@ -72,7 +78,7 @@ public final class CryptoUtils {
 
         Type type = new TypeToken<Map<String, Object>>() {
         }.getType();
-        Map<String, Object> cryptoReaderConfig = new Gson().fromJson(spec.getCryptoKeyReaderConfig(), type);
+        Map<String, Object> cryptoReaderConfig = GSON.fromJson(spec.getCryptoKeyReaderConfig(), type);
 
         List<String> keyNames = new ArrayList<>();
         for (int i = 0; i < spec.getProducerEncryptionKeyNamesCount(); i++) {

@@ -22,6 +22,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import com.google.gson.JsonParser;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -121,7 +122,7 @@ public class MessagePayloadProcessorUtilsTest {
 
     @Test
     public void testConvertFromSpecValid() {
-        String json = "{\"threshold\": 10}";
+        String json = "{\"threshold\": 10, \"big\": 1234567890123456789, \"ratio\": 1.5}";
         MessagePayloadProcessorSpec spec = new MessagePayloadProcessorSpec()
                 .setClassName("com.example.MyProcessor")
                 .setConfigs(json);
@@ -129,7 +130,15 @@ public class MessagePayloadProcessorUtilsTest {
         MessagePayloadProcessorConfig config = MessagePayloadProcessorUtils.convertFromSpec(spec);
         assertNotNull(config);
         assertEquals(config.getClassName(), "com.example.MyProcessor");
-        assertEquals(config.getConfig().get("threshold"), 10.0); // Gson uses Double for numbers
+        assertEquals(config.getConfig().get("threshold"), 10L);
+        assertEquals(config.getConfig().get("big"), 1234567890123456789L);
+        assertEquals(config.getConfig().get("ratio"), 1.5);
+
+        MessagePayloadProcessorSpec convertedSpec = MessagePayloadProcessorUtils.convert(config);
+        assertEquals(JsonParser.parseString(convertedSpec.getConfigs()).getAsJsonObject()
+                .get("threshold").getAsString(), "10");
+        assertEquals(JsonParser.parseString(convertedSpec.getConfigs()).getAsJsonObject()
+                .get("big").getAsString(), "1234567890123456789");
     }
 
     @Test

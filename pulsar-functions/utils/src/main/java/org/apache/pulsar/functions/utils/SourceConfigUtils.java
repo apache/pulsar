@@ -25,6 +25,8 @@ import static org.apache.pulsar.functions.utils.FunctionConfigUtils.convertProdu
 import static org.apache.pulsar.functions.utils.FunctionConfigUtils.convertProducerSpecToProducerConfig;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.io.IOException;
 import java.lang.reflect.Type;
@@ -57,6 +59,10 @@ import org.apache.pulsar.io.core.Source;
 
 @CustomLog
 public class SourceConfigUtils {
+
+    private static final Gson GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
 
     @Getter
     @Setter
@@ -117,16 +123,16 @@ public class SourceConfigUtils {
         // Batch source handling
         if (sourceConfig.getBatchSourceConfig() != null) {
             configs.put(BatchSourceConfig.BATCHSOURCE_CONFIG_KEY,
-                    new Gson().toJson(sourceConfig.getBatchSourceConfig()));
+                    GSON.toJson(sourceConfig.getBatchSourceConfig()));
             configs.put(BatchSourceConfig.BATCHSOURCE_CLASSNAME_KEY, sourceSpec.getClassName());
             sourceSpec.setClassName("org.apache.pulsar.functions.source.batch.BatchSourceExecutor");
         }
 
-        sourceSpec.setConfigs(new Gson().toJson(configs));
+        sourceSpec.setConfigs(GSON.toJson(configs));
 
 
         if (sourceConfig.getSecrets() != null && !sourceConfig.getSecrets().isEmpty()) {
-            functionDetails.setSecretsMap(new Gson().toJson(sourceConfig.getSecrets()));
+            functionDetails.setSecretsMap(GSON.toJson(sourceConfig.getSecrets()));
         }
 
         if (sourceDetails.getTypeArg() != null) {
@@ -228,7 +234,7 @@ public class SourceConfigUtils {
         if (!isEmpty(functionDetails.getSecretsMap())) {
             Type type = new TypeToken<Map<String, Object>>() {
             }.getType();
-            Map<String, Object> secretsMap = new Gson().fromJson(functionDetails.getSecretsMap(), type);
+            Map<String, Object> secretsMap = GSON.fromJson(functionDetails.getSecretsMap(), type);
             sourceConfig.setSecrets(secretsMap);
         }
         SinkSpec sinkSpec = functionDetails.getSink();
@@ -481,7 +487,7 @@ public class SourceConfigUtils {
     public static BatchSourceConfig extractBatchSourceConfig(Map<String, Object> configMap) {
         if (configMap.containsKey(BatchSourceConfig.BATCHSOURCE_CONFIG_KEY)) {
             String batchSourceConfigJson = (String) configMap.get(BatchSourceConfig.BATCHSOURCE_CONFIG_KEY);
-            return new Gson().fromJson(batchSourceConfigJson, BatchSourceConfig.class);
+            return GSON.fromJson(batchSourceConfigJson, BatchSourceConfig.class);
         } else {
             return null;
         }
