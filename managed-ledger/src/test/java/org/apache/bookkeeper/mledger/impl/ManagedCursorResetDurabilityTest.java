@@ -21,18 +21,29 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
@@ -46,14 +57,21 @@ import org.apache.bookkeeper.mledger.proto.PositionInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
+import org.mockito.ArgumentMatchers;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /** Verifies that a completed reset persists the acknowledgment state it exposes in memory. */
 @Test(timeOut = 30000)
 public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
+
+    /** Changes the reply to the next write of the cursor node, which commits only if the function runs the write. */
+    private final AtomicReference<Function<Supplier<CompletableFuture<Stat>>, CompletableFuture<Stat>>> nextReply =
+            new AtomicReference<>();
 
     @DataProvider(name = "successfulResetCases")
     public Object[][] successfulResetCases() {
@@ -63,6 +81,14 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
     @DataProvider(name = "batchIndexPersistenceSettings")
     public Object[][] batchIndexPersistenceSettings() {
         return new Object[][] {{true, 0}, {false, 10000}};
+    }
+
+    @DataProvider(name = "errorsOfCommittedWrites")
+    public Object[][] errorsOfCommittedWrites() {
+        return new Object[][] {
+                {new MetadataStoreException("reply lost")},
+                // A client that retries after a lost reply conflicts with its own write.
+                {new MetadataStoreException.BadVersionException("retried after the reply was lost")}};
     }
 
     @Test(dataProvider = "successfulResetCases")
@@ -263,6 +289,102 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
         assertBatchAck(seed.getBatchedEntryDeletionIndexInfoAt(1), laterBatch, 2L);
     }
 
+    @Test(dataProvider = "errorsOfCommittedWrites")
+    public void testResetSucceedsWhenCommittedMetadataStoreFallbackReportsError(MetadataStoreException error)
+            throws Exception {
+        String ledgerName = "reset-committed-fallback-" + error.getClass().getSimpleName();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl resettingFactory =
+                new ManagedLedgerFactoryImpl(storeWithInjectedReplies(ledgerName), bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) resettingFactory.open(ledgerName,
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 10);
+        cursor.markDelete(positions.get(0));
+
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        nextReply.set(write -> write.get().thenCompose(stat -> CompletableFuture.failedFuture(error)));
+        cursor.resetCursor(positions.get(6));
+
+        assertThat(nextReply).as("the reset used the metadata-store fallback").hasValue(null);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(5));
+        assertThat(cursor.getReadPosition()).isEqualTo(positions.get(6));
+        // Recover from the stored snapshot before the cursor writes again.
+        ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(ledgerName).openCursor("sub");
+        assertThat(recovered.getReadPosition()).as("read position after recovery").isEqualTo(positions.get(6));
+        // The closing write succeeds only if the cursor knows the version of its committed write.
+        cursor.close();
+    }
+
+    @Test(dataProvider = "errorsOfCommittedWrites")
+    public void testResetSucceedsWhenPropertyUpdateFollowsCommittedMetadataStoreFallback(
+            MetadataStoreException error) throws Exception {
+        String ledgerName = "reset-fallback-property-update-" + error.getClass().getSimpleName();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl resettingFactory =
+                new ManagedLedgerFactoryImpl(storeWithInjectedReplies(ledgerName), bkc);
+        ManagedLedgerImpl ledger = openOwnedLedger(resettingFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 10);
+        cursor.markDelete(positions.get(0));
+
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        CompletableFuture<Stat> delayedReply = new CompletableFuture<>();
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        nextReply.set(write -> write.get().thenCompose(stat -> {
+            committed.complete(null);
+            return delayedReply;
+        }));
+        CompletableFuture<Void> reset = asyncReset(cursor, positions.get(6));
+        assertThat(committed).succeedsWithin(5, TimeUnit.SECONDS);
+        // The first update conflicts with the reset and takes over its record. The second one replaces the
+        // publication ID of that record.
+        assertThat(cursor.putCursorProperty("k", "v")).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(cursor.putCursorProperty("k", "v")).succeedsWithin(5, TimeUnit.SECONDS);
+        delayedReply.completeExceptionally(error);
+
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(5));
+        assertThat(cursor.getReadPosition()).isEqualTo(positions.get(6));
+        // Recover from the stored snapshot before the cursor writes again.
+        ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(ledgerName).openCursor("sub");
+        assertThat(recovered.getReadPosition()).as("read position after recovery").isEqualTo(positions.get(6));
+        assertThat(recovered.getCursorProperties()).containsExactly(Map.entry("k", "v"));
+        cursor.close();
+    }
+
+    @Test
+    public void testResetFailsWhenOnlyPropertyUpdatesCommit() throws Exception {
+        String ledgerName = "reset-rejected-fallback-property-update";
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl resettingFactory =
+                new ManagedLedgerFactoryImpl(storeWithInjectedReplies(ledgerName), bkc);
+        ManagedLedgerImpl ledger = openOwnedLedger(resettingFactory, ledgerName);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 10);
+        cursor.markDelete(positions.get(0));
+
+        CompletableFuture<Void> rejected = new CompletableFuture<>();
+        CompletableFuture<Stat> delayedReply = new CompletableFuture<>();
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        nextReply.set(write -> {
+            rejected.complete(null);
+            return delayedReply;
+        });
+        CompletableFuture<Void> reset = asyncReset(cursor, positions.get(6));
+        assertThat(rejected).succeedsWithin(5, TimeUnit.SECONDS);
+        // Two updates move the node past the only version that the reset could have committed as.
+        assertThat(cursor.putCursorProperty("k", "v1")).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(cursor.putCursorProperty("k", "v2")).succeedsWithin(5, TimeUnit.SECONDS);
+        delayedReply.completeExceptionally(new MetadataStoreException("write rejected"));
+
+        // The node still has the old position.
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(0));
+        ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(ledgerName).openCursor("sub");
+        assertThat(recovered.getReadPosition()).as("read position after recovery").isEqualTo(positions.get(1));
+    }
+
     @Test(dataProvider = "batchIndexPersistenceSettings")
     public void testResetHonorsBatchIndexPersistenceSettings(boolean batchIndexAckEnabled, int maxIndexes)
             throws Exception {
@@ -287,6 +409,55 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
         assertThat(persisted.getBatchedEntryDeletionIndexInfosCount())
                 .as("a reset must respect the configured batch ACK persistence limit and feature switch")
                 .isZero();
+    }
+
+    /** Returns a store that applies {@link #nextReply} to the writes of the cursor node. */
+    private FaultInjectionMetadataStore storeWithInjectedReplies(String ledgerName) {
+        nextReply.set(null);
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doAnswer(invocation -> {
+            Supplier<CompletableFuture<Stat>> write = () -> metadataStore.put(invocation.getArgument(0),
+                    invocation.getArgument(1), invocation.<Optional<Long>>getArgument(2),
+                    invocation.<Set<Option>>getArgument(3));
+            Function<Supplier<CompletableFuture<Stat>>, CompletableFuture<Stat>> reply = nextReply.getAndSet(null);
+            return reply == null ? write.get() : reply.apply(write);
+        }).when(store).put(eq("/managed-ledgers/" + ledgerName + "/sub"), any(byte[].class), any(),
+                ArgumentMatchers.<Set<Option>>any());
+        return store;
+    }
+
+    /** Opens a ledger with an ownership checker, like a topic does. */
+    private static ManagedLedgerImpl openOwnedLedger(ManagedLedgerFactoryImpl ledgerFactory, String ledgerName)
+            throws Exception {
+        CompletableFuture<ManagedLedger> opened = new CompletableFuture<>();
+        ledgerFactory.asyncOpen(ledgerName, defaultConfig().setThrottleMarkDelete(0), new OpenLedgerCallback() {
+            @Override
+            public void openLedgerComplete(ManagedLedger ledger, Object ctx) {
+                opened.complete(ledger);
+            }
+
+            @Override
+            public void openLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                opened.completeExceptionally(exception);
+            }
+        }, () -> CompletableFuture.completedFuture(true), null);
+        return (ManagedLedgerImpl) opened.get(5, TimeUnit.SECONDS);
+    }
+
+    private static CompletableFuture<Void> asyncReset(ManagedCursorImpl cursor, Position position) {
+        CompletableFuture<Void> reset = new CompletableFuture<>();
+        cursor.asyncResetCursor(position, false, new ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                reset.complete(null);
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                reset.completeExceptionally(exception);
+            }
+        });
+        return reset;
     }
 
     private static void assertBatchAck(BatchedEntryDeletionIndexInfo info, Position position, long ackSet) {
