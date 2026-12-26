@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableInt;
@@ -176,6 +177,28 @@ public class PositionRangeSetTest {
         PositionRangeSet set = newSet();
         set.add(range);
         assertEquals(set.toString(), expected);
+    }
+
+    @DataProvider
+    public static Object[][] emptyRangesWithOpenUpperBound() {
+        return new Object[][] {
+                {Range.open(pos(1, 5), pos(1, 6))},
+                {Range.closedOpen(pos(1, 5), pos(1, 5))},
+        };
+    }
+
+    @Test(dataProvider = "emptyRangesWithOpenUpperBound")
+    public void testAddEmptyRangeRefreshesCachedResults(Range<Position> range) {
+        PositionRangeSet set = newSet();
+        assertEquals(set.size(), 0);
+        assertEquals(set.toString(), "[]");
+
+        set.add(range);
+
+        // size() and toString() are cached, and must agree with asRanges(), which is not
+        List<Range<Position>> ranges = set.asRanges();
+        assertEquals(set.size(), ranges.size());
+        assertEquals(set.toString(), ranges.stream().map(String::valueOf).collect(Collectors.joining(",", "[", "]")));
     }
 
     @Test

@@ -454,6 +454,8 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 .add(lowerEntryIdOpen + 1);
         addOpenClosed(lowerEndpoint.getLedgerId(), lowerEntryIdOpen,
                 upperEndpoint.getLedgerId(), upperEntryIdClosed);
+        // addOpenClosed returns early for an empty range, without invalidating the caches for the entry added above
+        invalidateCaches();
     }
 
     @VisibleForTesting
