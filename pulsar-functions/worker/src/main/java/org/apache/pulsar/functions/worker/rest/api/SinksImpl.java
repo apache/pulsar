@@ -158,13 +158,13 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                 if (isNotBlank(sinkPkgUrl)) {
                     componentPackageFile = getPackageFile(componentType, sinkPkgUrl);
                     functionDetails = validateUpdateRequestParams(tenant, namespace, sinkName,
-                            sinkConfig, componentPackageFile);
+                            sinkConfig, componentPackageFile, null);
                 } else {
                     if (uploadedInputStream != null) {
                         componentPackageFile = WorkerUtils.dumpToTmpFile(uploadedInputStream);
                     }
                     functionDetails = validateUpdateRequestParams(tenant, namespace, sinkName,
-                            sinkConfig, componentPackageFile);
+                            sinkConfig, componentPackageFile, null);
                     if (!isFunctionCodeBuiltin(functionDetails)
                             && (componentPackageFile == null || fileDetail == null)) {
                         throw new IllegalArgumentException(
@@ -349,7 +349,8 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                         existingComponent.getPackageLocation().getPackagePath(),
                         uploadedInputStream);
                 functionDetails = validateUpdateRequestParams(tenant, namespace, sinkName,
-                        mergedConfig, componentPackageFile);
+                        mergedConfig, componentPackageFile, existingComponent.hasTransformFunctionPackageLocation()
+                                ? existingComponent.getTransformFunctionPackageLocation().getPackagePath() : null);
                 if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
                         && !isFunctionCodeBuiltin(functionDetails)
                         && (componentPackageFile == null || fileDetail == null)) {
@@ -760,7 +761,8 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                                                                  final String namespace,
                                                                  final String sinkName,
                                                                  final SinkConfig sinkConfig,
-                                                                 final File sinkPackageFile)
+                                                                 final File sinkPackageFile,
+                                                                 final String existingTransformPath)
             throws IOException, PulsarAdminException {
 
         // The rest end points take precedence over whatever is there in sinkConfig
@@ -787,7 +789,9 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
 
         boolean shouldCloseFunctionPackage = false;
         ValidatableFunctionPackage transformFunctionPackage = null;
-        boolean shouldCloseTransformFunctionPackage = false;
+        String transformPath = isNotBlank(sinkConfig.getTransformFunction())
+                ? sinkConfig.getTransformFunction() : existingTransformPath;
+        File functionPackageFile = null;
         try {
 
             // if sink is not builtin, attempt to extract classloader from package file if it exists
@@ -803,16 +807,14 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                 throw new IllegalArgumentException("Sink package is not provided");
             }
 
-            if (isNotBlank(sinkConfig.getTransformFunction())) {
-                transformFunctionPackage =
-                        getBuiltinFunctionPackage(sinkConfig.getTransformFunction());
+            if (isNotBlank(transformPath)) {
+                transformFunctionPackage = getBuiltinFunctionPackage(transformPath);
                 if (transformFunctionPackage == null) {
-                    File functionPackageFile = getPackageFile(FunctionDetails.ComponentType.FUNCTION,
-                            sinkConfig.getTransformFunction());
+                    functionPackageFile = getPackageFile(FunctionDetails.ComponentType.FUNCTION,
+                            sinkConfig.getTransformFunction(), existingTransformPath, null);
                     transformFunctionPackage =
                             new FunctionFilePackage(functionPackageFile, workerConfig.getNarExtractionDirectory(),
                                     workerConfig.getEnableClassloadingOfExternalFiles(), ConnectorDefinition.class);
-                    shouldCloseTransformFunctionPackage = true;
                 }
                 if (transformFunctionPackage == null) {
                     throw new IllegalArgumentException("Transform Function package not found");
@@ -832,12 +834,15 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                     log.error().exception(e).log("Failed to connector function file");
                 }
             }
-            if (shouldCloseTransformFunctionPackage && transformFunctionPackage instanceof AutoCloseable) {
+            if (functionPackageFile != null && transformFunctionPackage instanceof AutoCloseable) {
                 try {
                     ((AutoCloseable) transformFunctionPackage).close();
                 } catch (Exception e) {
                     log.error().exception(e).log("Failed to close transform function file");
                 }
+            }
+            if (functionPackageFile != null && !transformPath.startsWith(Utils.FILE)) {
+                functionPackageFile.delete();
             }
         }
     }
