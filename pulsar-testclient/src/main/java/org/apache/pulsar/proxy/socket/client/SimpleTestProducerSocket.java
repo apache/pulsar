@@ -48,14 +48,17 @@ public class SimpleTestProducerSocket {
 
     // Shared by every socket of one PerformanceClient run so that latencies aggregate.
     private final Recorder recorder;
+    // Keeps the latencies of the whole run for the final summary.
+    private final Recorder cumulativeRecorder;
 
     private final CountDownLatch closeLatch;
     private volatile Session session;
     private ConcurrentHashMap<String, Long> startTimeMap = new ConcurrentHashMap<>();
     private static final String CONTEXT = "context";
 
-    public SimpleTestProducerSocket(Recorder recorder) {
+    public SimpleTestProducerSocket(Recorder recorder, Recorder cumulativeRecorder) {
         this.recorder = recorder;
+        this.cumulativeRecorder = cumulativeRecorder;
         this.closeLatch = new CountDownLatch(2);
     }
 
@@ -85,7 +88,13 @@ public class SimpleTestProducerSocket {
             startTime = startTimeMap.get(json.get(CONTEXT).getAsString());
         }
         long latencyNs = endTimeNs - startTime;
-        recorder.recordValue(Math.min(NANOSECONDS.toMicros(latencyNs), MAX_LATENCY_MICROS));
+        recordLatencyMicros(NANOSECONDS.toMicros(latencyNs));
+    }
+
+    void recordLatencyMicros(long latencyMicros) {
+        long clampedLatencyMicros = Math.min(latencyMicros, MAX_LATENCY_MICROS);
+        recorder.recordValue(clampedLatencyMicros);
+        cumulativeRecorder.recordValue(clampedLatencyMicros);
     }
 
     public Session getSession() {

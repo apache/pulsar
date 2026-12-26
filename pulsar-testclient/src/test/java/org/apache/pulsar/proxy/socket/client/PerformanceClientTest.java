@@ -18,9 +18,13 @@
  */
 package org.apache.pulsar.proxy.socket.client;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.utils.TestLogAppender;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class PerformanceClientTest {
@@ -57,6 +61,82 @@ public class PerformanceClientTest {
         client.parse(getArgs("ws://broker0.pulsar.apache.org:8080", null));
         client.loadArguments();
         assertEquals(client.proxyURL, "ws://broker0.pulsar.apache.org:8080/");
+    }
+
+    @DataProvider
+    public Object[][] summaryModes() {
+        return new Object[][] {
+            {"-m", "128"},
+            {"-time", "2"}
+        };
+    }
+
+    /**
+     * The final summary is printed after the shutdown wait (5 s before sending and, with -m, 10 s after
+     * the last message), but its throughput must cover only the first-send..last-send window.
+     */
+    @Test(dataProvider = "summaryModes", timeOut = 5000)
+    public void testFinalThroughputUsesSendingWindow(String mode, String value) throws Exception {
+        PerformanceClient client = new PerformanceClient();
+        client.parse(new String[]{mode, value, "ws://localhost:8080/", "persistent://public/default/dummy"});
+
+        byte[] payload = new byte[1024];
+        long firstSend = 10_000_000_000L;
+        long lastSend = firstSend + 2_000_000_000L;
+        for (int i = 0; i < 128; i++) {
+            long sendStart = firstSend + (lastSend - firstSend) * i / 127;
+            long sendEnd = i == 127 ? lastSend : sendStart + 1_000_000L;
+            client.recordSendSuccess(payload, sendStart, sendEnd);
+        }
+
+        try (TestLogAppender appender = TestLogAppender.create(PerformanceClient.class)) {
+            client.printAggregatedThroughput();
+            String summary = findLine(appender, "Aggregated throughput stats");
+            assertThat(summary).contains("128 records sent --- 64.000 msg/s --- 0.500 Mbit/s");
+        }
+    }
+
+    /**
+     * The final latency summary must include samples from before the last periodic report and print
+     * microseconds as milliseconds, like the periodic report.
+     */
+    @Test(timeOut = 5000)
+    public void testFinalLatencyUsesCumulativeHistogramInMilliseconds() throws Exception {
+        PerformanceClient client = new PerformanceClient();
+        SimpleTestProducerSocket firstSocket = client.newProducerSocket();
+        SimpleTestProducerSocket secondSocket = client.newProducerSocket();
+        firstSocket.recordLatencyMicros(10_000);
+        // Simulate a periodic report consuming the interval recorder.
+        client.getIntervalHistogram(null);
+        secondSocket.recordLatencyMicros(5_000);
+
+        try (TestLogAppender appender = TestLogAppender.create(PerformanceClient.class)) {
+            client.printAggregatedStats();
+            String summary = findLine(appender, "Aggregated latency stats");
+            double meanMs = Double.parseDouble(
+                    StringUtils.substringBetween(summary, "Latency: mean: ", " ms").trim());
+            double maxMs = Double.parseDouble(StringUtils.substringAfter(summary, "Max: ").trim());
+            assertThat(meanMs).as("mean latency in ms").isBetween(7.4, 7.6);
+            assertThat(maxMs).as("max latency in ms").isBetween(9.9, 10.1);
+        }
+    }
+
+    @Test(timeOut = 5000)
+    public void testFinalSummaryWithoutMessagesReportsZero() throws Exception {
+        PerformanceClient client = new PerformanceClient();
+        try (TestLogAppender appender = TestLogAppender.create(PerformanceClient.class)) {
+            client.printAggregatedThroughput();
+            String summary = findLine(appender, "Aggregated throughput stats");
+            assertThat(summary).contains("0 records sent --- 0.000 msg/s --- 0.000 Mbit/s");
+        }
+    }
+
+    private static String findLine(TestLogAppender appender, String prefix) {
+        return appender.getEvents().stream()
+                .map(event -> event.getMessage().getFormattedMessage())
+                .filter(line -> line.startsWith(prefix))
+                .findFirst()
+                .orElseThrow();
     }
 
     private String[] getArgs(String proxyUrl, String confFile) {

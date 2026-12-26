@@ -21,6 +21,7 @@ package org.apache.pulsar.proxy.socket.client;
 import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.testclient.PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.FileInputStream;
@@ -76,6 +77,10 @@ public class PerformanceClient extends CmdBase {
 
     private final Recorder recorder =
             new Recorder(SimpleTestProducerSocket.MAX_LATENCY_MICROS, LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
+    private final Recorder cumulativeRecorder =
+            new Recorder(SimpleTestProducerSocket.MAX_LATENCY_MICROS, LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
+    private volatile long firstSendTime;
+    private volatile long lastSendTime;
     private static IMessageFormatter messageFormatter = null;
 
     @Option(names = { "-cf", "--conf-file" }, description = "Configuration file")
@@ -268,7 +273,7 @@ public class PerformanceClient extends CmdBase {
                 }
             }
 
-            SimpleTestProducerSocket produceSocket = new SimpleTestProducerSocket(recorder);
+            SimpleTestProducerSocket produceSocket = newProducerSocket();
 
             try {
                 produceClient.start();
@@ -336,11 +341,9 @@ public class PerformanceClient extends CmdBase {
                         } else {
                             payloadData = payloadBytes;
                         }
+                        long sendStartTime = System.nanoTime();
                         producersMap.get(topic).getSocket().sendMsg(String.valueOf(totalSent++), payloadData);
-                        messagesSent.increment();
-                        bytesSent.add(payloadData.length);
-                        totalMessagesSent.increment();
-                        totalBytesSent.add(payloadData.length);
+                        recordSendSuccess(payloadData, sendStartTime, System.nanoTime());
                     }
                 }
 
@@ -380,7 +383,7 @@ public class PerformanceClient extends CmdBase {
             double rate = messagesSent.sumThenReset() / elapsed;
             double throughput = bytesSent.sumThenReset() / elapsed / 1024 / 1024 * 8;
 
-            reportHistogram = recorder.getIntervalHistogram(reportHistogram);
+            reportHistogram = getIntervalHistogram(reportHistogram);
 
             log.infof("Throughput produced: %7d msg --- %8.1f msg/s --- %8.1f Mbit/s"
                             + " --- Latency: mean: %7.3f ms - med: %7.3f ms"
@@ -424,9 +427,8 @@ public class PerformanceClient extends CmdBase {
     public void run() throws Exception {
         loadArguments();
         PerfClientUtils.printJVMInformation(log);
-        long start = System.nanoTime();
         Thread shutdownHookThread = PerfClientUtils.addShutdownHook(() -> {
-            printAggregatedThroughput(start);
+            printAggregatedThroughput();
             printAggregatedStats();
         });
         runPerformanceTest();
@@ -451,29 +453,55 @@ public class PerformanceClient extends CmdBase {
 
     }
 
-    private void printAggregatedThroughput(long start) {
-        double elapsed = (System.nanoTime() - start) / 1e9;
-        double rate = totalMessagesSent.sum() / elapsed;
-        double throughput = totalBytesSent.sum() / elapsed / 1024 / 1024 * 8;
+    @VisibleForTesting
+    SimpleTestProducerSocket newProducerSocket() {
+        return new SimpleTestProducerSocket(recorder, cumulativeRecorder);
+    }
+
+    @VisibleForTesting
+    Histogram getIntervalHistogram(Histogram reportHistogram) {
+        return recorder.getIntervalHistogram(reportHistogram);
+    }
+
+    @VisibleForTesting
+    void recordSendSuccess(byte[] payloadData, long sendStartTime, long sendEndTime) {
+        messagesSent.increment();
+        bytesSent.add(payloadData.length);
+        totalMessagesSent.increment();
+        totalBytesSent.add(payloadData.length);
+        if (firstSendTime == 0) {
+            firstSendTime = sendStartTime;
+        }
+        lastSendTime = sendEndTime;
+    }
+
+    @VisibleForTesting
+    void printAggregatedThroughput() {
+        long last = lastSendTime;
+        long first = firstSendTime;
+        double elapsed = (last - first) / 1e9;
+        double rate = elapsed > 0 ? totalMessagesSent.sum() / elapsed : 0;
+        double throughput = elapsed > 0 ? totalBytesSent.sum() / elapsed / 1024 / 1024 * 8 : 0;
         log.infof("Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s",
                 totalMessagesSent.sum(), rate, throughput);
     }
 
-    private void printAggregatedStats() {
-        Histogram reportHistogram = recorder.getIntervalHistogram();
+    @VisibleForTesting
+    void printAggregatedStats() {
+        Histogram reportHistogram = cumulativeRecorder.getIntervalHistogram();
 
         log.infof("Aggregated latency stats --- Latency: mean: %7.3f ms"
-                        + " - med: %d - 95pct: %d - 99pct: %d"
-                        + " - 99.9pct: %d - 99.99pct: %d"
-                        + " - 99.999pct: %d - Max: %d",
-                reportHistogram.getMean(),
-                reportHistogram.getValueAtPercentile(50),
-                reportHistogram.getValueAtPercentile(95),
-                reportHistogram.getValueAtPercentile(99),
-                reportHistogram.getValueAtPercentile(99.9),
-                reportHistogram.getValueAtPercentile(99.99),
-                reportHistogram.getValueAtPercentile(99.999),
-                reportHistogram.getMaxValue());
+                        + " - med: %7.3f - 95pct: %7.3f - 99pct: %7.3f"
+                        + " - 99.9pct: %7.3f - 99.99pct: %7.3f"
+                        + " - 99.999pct: %7.3f - Max: %7.3f",
+                reportHistogram.getMean() / 1000.0,
+                reportHistogram.getValueAtPercentile(50) / 1000.0,
+                reportHistogram.getValueAtPercentile(95) / 1000.0,
+                reportHistogram.getValueAtPercentile(99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.9) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.999) / 1000.0,
+                reportHistogram.getMaxValue() / 1000.0);
     }
 
 }
