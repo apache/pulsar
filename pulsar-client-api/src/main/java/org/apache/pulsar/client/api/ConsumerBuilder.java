@@ -709,7 +709,7 @@ public interface ConsumerBuilder<T> extends Cloneable {
      * enabled.
      *
      * @param interval
-     *            the interval of updating partitions
+     *            the interval of updating partitions, at least 1 second
      * @param unit
      *            the time unit of the interval.
      * @return the consumer builder instance

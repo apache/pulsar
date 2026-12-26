@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -769,6 +770,16 @@ public class ConsumerBuilderImplTest {
                                 java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
 
         }
+    }
+
+    @Test
+    public void testAutoUpdatePartitionsIntervalBelowOneSecondIsRejected() {
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        assertThatThrownBy(() -> builder.autoUpdatePartitionsInterval(500, TimeUnit.MILLISECONDS))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        builder.autoUpdatePartitionsInterval(1000, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getAutoUpdatePartitionsIntervalSeconds()).isEqualTo(1);
     }
 
     @JsonIgnoreType
