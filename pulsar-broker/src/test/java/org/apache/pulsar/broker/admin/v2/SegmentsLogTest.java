@@ -60,7 +60,7 @@ public class SegmentsLogTest {
                         segments.terminateSegment(response, TENANT, NAMESPACE, TOPIC, DESCRIPTOR, false)},
                 {"createSubscription", (BiConsumer<Segments, AsyncResponse>) (segments, response) ->
                         segments.createSubscription(response, TENANT, NAMESPACE, TOPIC, DESCRIPTOR, SUBSCRIPTION,
-                                false, null)},
+                                false, false, null)},
                 {"deleteSubscription", (BiConsumer<Segments, AsyncResponse>) (segments, response) ->
                         segments.deleteSubscription(response, TENANT, NAMESPACE, TOPIC, DESCRIPTOR, SUBSCRIPTION,
                                 false)},

@@ -1729,7 +1729,8 @@ public class ScalableTopicController {
     /**
      * Create the topic of a successor with {@code subscriptions}. Those with properties are created one by one after
      * the topic, through the endpoint that takes them, before the successor can take a message. Each of those
-     * creates checks first that {@code pending} is still current, as the successor's topic did.
+     * creates checks first that {@code pending} is still current, as the successor's topic did. Both kinds are
+     * copies of existing subscriptions and skip the {@code maxSubscriptionsPerTopic} check.
      */
     private CompletableFuture<Void> createSuccessorTopic(SegmentInfo successor,
                                                          Map<String, Map<String, String>> subscriptions,
@@ -1748,7 +1749,7 @@ public class ScalableTopicController {
                             try {
                                 return brokerService.getPulsar().getAdminClient().scalableTopics()
                                         .createSegmentSubscriptionAsync(toSegmentPersistentName(successor),
-                                                subscription.getKey(), subscription.getValue());
+                                                subscription.getKey(), subscription.getValue(), true);
                             } catch (PulsarServerException e) {
                                 return CompletableFuture.failedFuture(e);
                             }
