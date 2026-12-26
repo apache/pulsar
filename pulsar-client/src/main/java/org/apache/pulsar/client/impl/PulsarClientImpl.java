@@ -1127,6 +1127,15 @@ public class PulsarClientImpl implements PulsarClient {
                     "Active consumer listener is only supported for failover subscription"));
         }
 
+        if (conf.getAckTimeoutMillis() != 0) {
+            try {
+                UnAckedMessageTracker.getTimePartitionCount(conf.getAckTimeoutMillis(), conf.getTickDurationMillis());
+            } catch (IllegalArgumentException e) {
+                return failedSubscribeFuture(interceptors,
+                        new PulsarClientException.InvalidConfigurationException(e.getMessage()));
+            }
+        }
+
         if (conf.getTopicsPattern() != null) {
             // If use topicsPattern, we should not use topic(), and topics() method.
             if (!conf.getTopicNames().isEmpty()){
