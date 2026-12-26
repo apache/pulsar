@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.impl.oxia;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -42,6 +43,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -103,6 +105,23 @@ public class OxiaMetadataStoreScanByIndexTest {
         store.scanByIndex("/p", "idx", "k", "k", r -> true, ScanConsumer.collectInto(results)).get();
 
         assertEquals(paths(results), List.of("/p/a", "/p/c"));
+    }
+
+    @Test
+    public void scanByIndexPreservesWrappedClientFailure() throws Exception {
+        // IndexScan.onError must pass the client's wrapper to both the consumer and the future.
+        var clientScanFailure = new CompletionException(new TimeoutException("range scan failed"));
+        doAnswer(rangeScanInvocation -> {
+            RangeScanConsumer rangeScanConsumer = rangeScanInvocation.getArgument(2);
+            rangeScanConsumer.onError(clientScanFailure);
+            return null;
+        }).when(client).rangeScan(anyString(), anyString(), any(RangeScanConsumer.class), anySet());
+
+        var metadataScanConsumer = mock(ScanConsumer.class);
+        var indexScanFuture = store.scanByIndex("/p", "idx", "k", "k", metadataEntry -> true, metadataScanConsumer);
+        assertThat(indexScanFuture.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS))
+                .isSameAs(clientScanFailure);
+        verify(metadataScanConsumer).onError(clientScanFailure);
     }
 
     @Test

@@ -31,12 +31,15 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Option.VerifyPublication;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.zookeeper.AsyncCallback.DataCallback;
@@ -74,6 +77,69 @@ public class ZKMetadataStoreTest {
                     callback.processResult(Code.CONNECTIONLOSS.intValue(), path, ctx, null), invocation.getArgument(2));
             return null;
         }).doAnswer(delegatesTo(server)).when(client).multi(any(), any(MultiCallback.class), any());
+    }
+
+    @Test(timeOut = 30_000)
+    public void unversionedPutRetriesOnWrappedCreateConflict() throws Exception {
+        var configuration = MetadataStoreConfig.builder().build();
+        try (var zooKeeperServer = new TestZKServer();
+             var competingWriter = new ZKMetadataStore(zooKeeperServer.getConnectionString(), configuration, false);
+             var metadataStore = new ZKMetadataStore(zooKeeperServer.getConnectionString(), configuration, false) {
+                 @Override
+                 protected CompletableFuture<Stat> storePut(String nodePath, byte[] nodeValue,
+                                                             Optional<Long> expectedVersion, Set<Option> options) {
+                     if (!expectedVersion.equals(Optional.of(-1L))) {
+                         return super.storePut(nodePath, nodeValue, expectedVersion, options);
+                     }
+                     var competingCreate = competingWriter.put(nodePath, new byte[0], expectedVersion);
+                     return competingCreate.thenCompose(ignored -> {
+                         // Wrap only the losing create so the retry must recognize a nested version conflict.
+                         var create = super.storePut(nodePath, nodeValue, expectedVersion, options);
+                         return create.exceptionallyCompose(createFailure ->
+                                 CompletableFuture.failedFuture(new ExecutionException(createFailure)));
+                     });
+                 }
+             }) {
+            byte[] updatedValue = "updated".getBytes(StandardCharsets.UTF_8);
+            var writeResult = metadataStore.put("/race", updatedValue, Optional.empty()).get(5, TimeUnit.SECONDS);
+            assertThat(writeResult.getVersion()).isOne();
+            assertThat(metadataStore.get("/race").get(5, TimeUnit.SECONDS).orElseThrow().getValue())
+                    .isEqualTo(updatedValue);
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void unversionedPutPreservesWrappedMetadataException() throws Exception {
+        // A permission failure already translated by the store must keep its original async wrapper.
+        var createFailure = new CompletionException(new MetadataStoreException(new KeeperException.NoAuthException()));
+        assertThat(unversionedPutFailure(createFailure)).isSameAs(createFailure);
+    }
+
+    @Test(timeOut = 30_000)
+    public void unversionedPutWrapsNonMetadataFailure() throws Exception {
+        var backendFailure = new IllegalStateException("store unavailable");
+        // Add an async layer so conversion must unwrap it to keep the backend failure as the direct cause.
+        assertThat(unversionedPutFailure(new ExecutionException(backendFailure)))
+                .cause().isInstanceOf(MetadataStoreException.class)
+                .cause().isSameAs(backendFailure);
+    }
+
+    private static Throwable unversionedPutFailure(Throwable createFailure) throws Exception {
+        try (var zooKeeper = MockZooKeeper.newInstance();
+             var metadataStore = new ZKMetadataStore(zooKeeper, false) {
+                 @Override
+                 protected CompletableFuture<Stat> storePut(String nodePath, byte[] nodeValue,
+                                                             Optional<Long> expectedVersion, Set<Option> options) {
+                     // Let the unversioned write discover the missing node. Fail only the subsequent create.
+                     if (expectedVersion.equals(Optional.of(-1L))) {
+                         return CompletableFuture.failedFuture(createFailure);
+                     }
+                     return super.storePut(nodePath, nodeValue, expectedVersion, options);
+                 }
+             }) {
+            return metadataStore.put("/missing", new byte[0], Optional.empty())
+                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test(timeOut = 30_000)

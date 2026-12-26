@@ -444,7 +444,7 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
         } else if (actEx instanceof AlreadyClosedException || actEx instanceof IllegalStateException) {
             return CompletableFuture.failedFuture(new MetadataStoreException.AlreadyClosedException(actEx));
         } else if (actEx instanceof MetadataStoreException) {
-            return CompletableFuture.failedFuture(actEx);
+            return CompletableFuture.failedFuture(ex);
         } else {
             return CompletableFuture.failedFuture(new MetadataStoreException(actEx));
         }
@@ -472,10 +472,10 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
                         })
                 .exceptionallyCompose(
                         ex -> {
-                            if (ex.getCause() instanceof KeyAlreadyExistsException) {
+                            if (FutureUtil.unwrapCompletionException(ex) instanceof KeyAlreadyExistsException) {
                                 return CompletableFuture.completedFuture(null);
                             }
-                            return CompletableFuture.failedFuture(ex.getCause());
+                            return CompletableFuture.failedFuture(ex);
                         });
     }
 
@@ -555,7 +555,7 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
 
         @Override
         public void onError(Throwable throwable) {
-            fail(FutureUtil.unwrapCompletionException(throwable));
+            fail(throwable);
         }
 
         @Override

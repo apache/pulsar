@@ -624,12 +624,14 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
                                 put(opPut.getPath(), opPut.getData(), Optional.of(-1L), opPut.getOptions())
                                         .thenAccept(s -> future.complete(s))
                                         .exceptionally(ex -> {
-                                            if (ex.getCause() instanceof BadVersionException) {
+                                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                            if (cause instanceof BadVersionException) {
                                                 // The z-node exist now, let's overwrite it
                                                 internalStorePut(opPut);
+                                            } else if (cause instanceof MetadataStoreException) {
+                                                future.completeExceptionally(ex);
                                             } else {
-                                                future.completeExceptionally(
-                                                        MetadataStoreException.wrap(ex.getCause()));
+                                                future.completeExceptionally(MetadataStoreException.wrap(cause));
                                             }
                                             return null;
                                         });
