@@ -124,6 +124,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     private final Set<ConsumerImpl<T>> consumersPausedForSeek = ConcurrentHashMap.newKeySet();
     private final long startMessageRollbackDurationInSec;
     private final ConsumerInterceptors<T> internalConsumerInterceptors;
+    private final Object reachedEndOfTopicLock = new Object();
+    private boolean reachedEndOfTopicNotified;
+    private final AtomicInteger pendingSubscribeOperations = new AtomicInteger();
     MultiTopicsConsumerImpl(PulsarClientImpl client, ConsumerConfigurationData<T> conf,
             ExecutorProvider executorProvider, CompletableFuture<Consumer<T>> subscribeFuture, Schema<T> schema,
             ConsumerInterceptors<T> interceptors, boolean createTopicIfDoesNotExist) {
@@ -1071,6 +1074,54 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         return consumers.values().stream().allMatch(Consumer::hasReachedEndOfTopic);
     }
 
+    private void onInternalConsumerReachedEndOfTopic() {
+        maybeNotifyReachedEndOfTopic();
+    }
+
+    private void onInternalConsumerAdded() {
+        synchronized (reachedEndOfTopicLock) {
+            reachedEndOfTopicNotified = false;
+        }
+        maybeNotifyReachedEndOfTopic();
+    }
+
+    void onInternalConsumerRemoved() {
+        maybeNotifyReachedEndOfTopic();
+    }
+
+    private void trackSubscribeOperation(CompletableFuture<Void> subscription) {
+        beginSubscribeOperation();
+        subscription.whenComplete((__, ___) -> endSubscribeOperation());
+    }
+
+    private void beginSubscribeOperation() {
+        pendingSubscribeOperations.incrementAndGet();
+    }
+
+    private void endSubscribeOperation() {
+        pendingSubscribeOperations.decrementAndGet();
+        maybeNotifyReachedEndOfTopic();
+    }
+
+    private void maybeNotifyReachedEndOfTopic() {
+        boolean notify;
+        synchronized (reachedEndOfTopicLock) {
+            State state = getState();
+            notify = listener != null
+                    && pendingSubscribeOperations.get() == 0
+                    && !reachedEndOfTopicNotified
+                    && state != State.Closing && state != State.Closed
+                    && !consumers.isEmpty()
+                    && consumers.values().stream().allMatch(Consumer::hasReachedEndOfTopic);
+            if (notify) {
+                reachedEndOfTopicNotified = true;
+            }
+        }
+        if (notify) {
+            listener.reachedEndOfTopic(this);
+        }
+    }
+
     public boolean hasMessageAvailable() throws PulsarClientException {
         try {
             return hasMessageAvailableAsync().get();
@@ -1211,6 +1262,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         }
 
         CompletableFuture<Void> subscribeResult = new CompletableFuture<>();
+        trackSubscribeOperation(subscribeResult);
 
         client.getPartitionedTopicMetadata(topicName, true, false)
                 .thenAccept(metadata -> subscribeTopicPartitions(subscribeResult, fullTopicName, metadata.partitions,
@@ -1290,6 +1342,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         }
 
         CompletableFuture<Void> subscribeResult = new CompletableFuture<>();
+        trackSubscribeOperation(subscribeResult);
         subscribeTopicPartitions(subscribeResult, fullTopicName, numberPartitions,
                 true /* createTopicIfDoesNotExist */);
 
@@ -1405,6 +1458,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             CompletableFuture<Consumer<T>> subscribeFuture = new CompletableFuture<>();
             subscribedToPartitions = subscribeFuture.thenApply(__ -> false);
 
+            AtomicBoolean created = new AtomicBoolean();
             ConsumerImpl<T> consumer;
             try {
                 consumer = consumers.compute(topicName, (key, existingValue) -> {
@@ -1416,6 +1470,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                         subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
                         return existingValue;
                     } else {
+                        created.set(true);
                         ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
                                 -1, subscribeFuture, createIfDoesNotExist, schema);
                         return newConsumer;
@@ -1423,6 +1478,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 });
             } finally {
                 completeChildPublication(publication);
+            }
+            if (created.get()) {
+                onInternalConsumerAdded();
             }
             synchronizeConsumerPauseState(consumer);
         }
@@ -1478,7 +1536,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 configurationData, client.externalExecutorProvider(),
                 partitionIndex, true, listener != null, subFuture,
                 startMessageId, schema, this.internalConsumerInterceptors,
-                createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId);
+                createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId,
+                this::onInternalConsumerReachedEndOfTopic);
     }
 
     // The child must already be published. Sharing the parent transition lock ensures that either
@@ -1528,6 +1587,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     consumer2.subscribeFuture().completeExceptionally(error);
                     allTopicPartitionsNumber.decrementAndGet();
                     consumers.remove(consumer2.getTopic());
+                    onInternalConsumerRemoved();
                     if (toCloseNum.decrementAndGet() == 0) {
                         log.warn().attr("topic", topicName)
                                 .exceptionMessage(error)
@@ -1574,6 +1634,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                         pausedConsumers.remove(consumer1);
                         allTopicPartitionsNumber.decrementAndGet();
                     });
+                    onInternalConsumerRemoved();
 
                     removeTopic(topicName);
                     removeTopicMessagesFromUnackedTracker(topicName);
@@ -1678,7 +1739,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             return CompletableFuture.completedFuture(null);
         }
 
-        return client.getPartitionsForTopic(topicName, false).thenCompose(list -> {
+        beginSubscribeOperation();
+        CompletableFuture<Void> result = client.getPartitionsForTopic(topicName, false).thenCompose(list -> {
             if (getState() != State.Ready || !topicsForPartitionUpdate.contains(topicName)) {
                 return CompletableFuture.completedFuture(null);
             }
@@ -1708,6 +1770,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                         consumers.remove(e.getKey());
                     }
                 }
+                onInternalConsumerRemoved();
 
                 return FutureUtil.waitForAll(futures)
                         .thenRun(() -> removeTopicMessagesFromUnackedTracker(topicName));
@@ -1751,6 +1814,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                             + " if new partitions are added");
             return null;
         });
+        result.whenComplete((__, ___) -> endSubscribeOperation());
+        return result;
     }
 
     /**
@@ -1829,6 +1894,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             created.set(true);
             return newConsumerSupplier.get();
         });
+        if (created.get()) {
+            onInternalConsumerAdded();
+        }
         // Reconcile after compute publishes the child, without holding a map lock together with pauseMutex.
         synchronizeConsumerPauseState(consumer);
         if (childrenPublished != null && created.get()) {
