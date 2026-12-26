@@ -23,7 +23,9 @@ import java.util.function.Predicate;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.common.classification.InterfaceStability;
 
@@ -32,6 +34,12 @@ public class ManagedLedgerImplUtils {
 
     /**
      * Reverse find last valid position one-entry by one-entry.
+     *
+     * <p>With "autoSkipNonRecoverableData" enabled, a ledger is skipped when reading one of its entries fails with a
+     * {@link LedgerNotExistException}. BookKeeper also reports this when only the bookies of that entry don't have the
+     * ledger, so entries of the ledger that can still be read may be skipped too. A single lost entry isn't skipped and
+     * fails the search: a cursor skips all entries of the read that fails on it, so the entry before it may never be
+     * delivered.
      */
     public static CompletableFuture<Position> asyncGetLastValidPosition(final ManagedLedgerImpl ledger,
                                                                         final Predicate<Entry> predicate,
@@ -69,7 +77,19 @@ public class ManagedLedgerImplUtils {
 
             @Override
             public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                future.completeExceptionally(exception);
+                if (!(exception instanceof LedgerNotExistException)
+                        || !ledger.getConfig().isAutoSkipNonRecoverableData()) {
+                    future.completeExceptionally(exception);
+                    return;
+                }
+                try {
+                    // Continue with the last entry of the previous ledger
+                    Position previousPosition =
+                            ledger.getPreviousPosition(PositionFactory.create(position.getLedgerId(), -1));
+                    internalAsyncReverseFindPositionOneByOne(ledger, predicate, previousPosition, future);
+                } catch (Exception e) {
+                    future.completeExceptionally(e);
+                }
             }
         }, null);
     }
