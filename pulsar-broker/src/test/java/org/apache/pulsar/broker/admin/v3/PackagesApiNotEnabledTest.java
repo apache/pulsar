@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.admin.v3;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -46,6 +47,19 @@ public class PackagesApiNotEnabledTest extends MockedPulsarServiceBaseTest {
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test(timeOut = 60000)
+    public void testUploadToMissingNamespaceWithPackagesDisabled() throws IOException {
+        Path file = Files.createTempFile("package-api-test", ".package");
+        try {
+            PackageMetadata metadata = PackageMetadata.builder().description("test").build();
+            PulsarAdminException error = expectThrows(PulsarAdminException.class, () ->
+                    admin.packages().upload(metadata, "function://unknown/unknown/test@v1", file.toString()));
+            assertEquals(error.getStatusCode(), 503);
+        } finally {
+            Files.deleteIfExists(file);
+        }
     }
 
     @Test(timeOut = 60000)

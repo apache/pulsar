@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.admin.v3;
 
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -51,6 +53,7 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
         conf.setEnablePackagesManagement(true);
         conf.setPackagesManagementStorageProvider(MockedPackagesStorageProvider.class.getName());
         super.internalSetup();
+        setupDefaultTenantAndNamespace();
     }
 
     @AfterMethod(alwaysRun = true)
@@ -73,6 +76,38 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
             fail();
         } catch (PulsarAdminException e) {
             assertEquals(e.getStatusCode(), 409);
+        }
+    }
+
+    @DataProvider
+    public static Object[][] tenantExists() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "tenantExists", timeOut = 60000)
+    public void testUploadRequiresExistingNamespace(boolean tenantExists) throws Exception {
+        String tenant = tenantExists ? "public" : "package-tenant";
+        String namespace = tenant + "/package-namespace";
+        String packageName = "function://" + namespace + "/test@v1";
+
+        Path file = Files.createTempFile("package-api-test", ".package");
+        try {
+            PackageMetadata metadata = PackageMetadata.builder().description("test").build();
+            Throwable uploadError = catchThrowable(
+                    () -> admin.packages().upload(metadata, packageName, file.toString()));
+
+            if (!tenantExists) {
+                admin.tenants().createTenant(tenant, createDefaultTenantInfo());
+            }
+            admin.namespaces().createNamespace(namespace);
+            List<String> packages = admin.packages().listPackages("function", namespace);
+            assertSoftly(softly -> {
+                softly.assertThat(uploadError).as("upload error")
+                        .isInstanceOf(PulsarAdminException.NotFoundException.class);
+                softly.assertThat(packages).as("packages after creating the namespace").isEmpty();
+            });
+        } finally {
+            Files.deleteIfExists(file);
         }
     }
 
