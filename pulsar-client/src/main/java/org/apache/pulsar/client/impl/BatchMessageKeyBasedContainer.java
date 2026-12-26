@@ -163,6 +163,12 @@ class BatchMessageKeyBasedContainer extends AbstractBatchMessageContainer {
         return batchMessageContainer == null || batchMessageContainer.hasSameSchema(msg);
     }
 
+    @Override
+    public boolean hasSameReplication(MessageImpl<?> msg) {
+        BatchMessageContainerImpl batchMessageContainer = batches.get(getKey(msg));
+        return batchMessageContainer == null || batchMessageContainer.hasSameReplication(msg);
+    }
+
     private String getKey(MessageImpl<?> msg) {
         if (!msg.hasOrderingKey() && msg.hasKey() && !msg.hasBase64EncodedKey()) {
             String key = msg.getKey();

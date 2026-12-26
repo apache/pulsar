@@ -79,6 +79,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerCryptoFailureAction;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.interceptor.ProducerInterceptor;
 import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsg;
 import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsgQueue;
@@ -222,6 +223,78 @@ public class ProducerImplTest {
             } finally {
                 super.close();
             }
+        }
+    }
+
+    @DataProvider
+    public Object[][] replicationBatchBuilders() {
+        List<Object[]> cases = new ArrayList<>();
+        for (BatcherBuilder builder : List.of(BatcherBuilder.DEFAULT, BatcherBuilder.KEY_BASED,
+                new EntryBucketBatcherBuilder(List.of(0x4000, 0x8000, 0xC000)))) {
+            for (boolean disableReplicationFirst : new boolean[] {true, false}) {
+                cases.add(new Object[] {builder, disableReplicationFirst});
+            }
+        }
+        return cases.toArray(Object[][]::new);
+    }
+
+    /**
+     * A batch takes replicate_to from its first message only, so messages that differ on it must be sent in
+     * different batches. Otherwise a local-only first message drops the following replicated messages, and an
+     * ordinary first message replicates the following local-only messages.
+     */
+    @Test(dataProvider = "replicationBatchBuilders")
+    public void testReplicationBoundarySplitsBatch(BatcherBuilder builder, boolean disableReplicationFirst) {
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatcherBuilder(builder);
+        conf.setProducerName("replication-boundary-test");
+        conf.setMaxPendingMessages(10);
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        try {
+            TypedMessageBuilder<byte[]> first = producer.newMessage().key("key-1").value(new byte[] {1});
+            if (disableReplicationFirst) {
+                first.disableReplication();
+            }
+            CompletableFuture<MessageId> firstSend = first.sendAsync();
+
+            TypedMessageBuilder<byte[]> second = producer.newMessage().key("key-1").value(new byte[] {2});
+            if (!disableReplicationFirst) {
+                second.disableReplication();
+            }
+            CompletableFuture<MessageId> secondSend = second.sendAsync();
+            producer.flushAsync();
+
+            assertThat(producer.pendingMessages).hasSize(2);
+            OpSendMsg firstOp = producer.pendingMessages.peek();
+            assertThat(firstOp).isNotNull();
+            assertThat(firstOp.msgs).hasSize(1);
+            assertReplication(metadataOf(firstOp), disableReplicationFirst);
+            producer.ackReceived(null, firstOp.sequenceId, firstOp.highestSequenceId, 1L, 0L);
+            assertThat(firstSend).isCompleted();
+
+            OpSendMsg secondOp = producer.pendingMessages.peek();
+            assertThat(secondOp).isNotNull();
+            assertThat(secondOp.msgs).hasSize(1);
+            assertReplication(metadataOf(secondOp), !disableReplicationFirst);
+            producer.ackReceived(null, secondOp.sequenceId, secondOp.highestSequenceId, 1L, 1L);
+            assertThat(secondSend).isCompleted();
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(memory.currentUsage()).isZero();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    private static void assertReplication(MessageMetadata metadata, boolean localOnly) {
+        if (localOnly) {
+            assertThat(metadata.getReplicateTosList()).containsExactly("__local__");
+        } else {
+            assertThat(metadata.getReplicateTosCount()).isZero();
         }
     }
 

@@ -1235,7 +1235,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private boolean canAddToCurrentBatch(MessageImpl<?> msg) {
         return batchMessageContainer.haveEnoughSpace(msg)
                 && (!isMultiSchemaEnabled(false) || batchMessageContainer.hasSameSchema(msg))
-                && batchMessageContainer.hasSameTxn(msg);
+                && batchMessageContainer.hasSameTxn(msg)
+                && batchMessageContainer.hasSameReplication(msg);
     }
 
     private void triggerSendIfFullOrScheduleFlush(boolean isBatchFull) {
