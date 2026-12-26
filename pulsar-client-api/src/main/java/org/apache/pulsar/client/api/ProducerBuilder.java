@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerQueueIsFullError;
+import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException;
 import org.apache.pulsar.common.classification.InterfaceAudience;
 import org.apache.pulsar.common.classification.InterfaceStability;
 
@@ -638,6 +639,16 @@ public interface ProducerBuilder<T> extends Cloneable {
      * like PartialRoundRobinMessageRouterImpl is used without keyed messages.
      * Because producer connection can be on demand, this can produce extra send latency
      * for the first messages of a given partition.
+     *
+     * <p>A send to a partition whose internal producer is still starting waits for it, unless it is made on a
+     * thread of the client itself, for example in the callback of another send. Such a send does not wait: it is
+     * sent once the producer has started, and it has to fit the pending message and memory limits when it is made.
+     * If it does not, it fails with {@link PulsarClientException.ProducerQueueIsFullError} or
+     * {@link PulsarClientException.MemoryBufferIsFullError}, also with {@link #blockIfQueueFull(boolean)}. If it is
+     * part of a transaction, it does not wait for the transaction coordinator client either: when that has too many
+     * requests pending to register the partition with the transaction, the send fails with a
+     * {@link TransactionCoordinatorClientException}. While it still waits for that registration after the producer
+     * has started, the later sends of its transaction to the partition follow it in the same way, from any thread.
      *
      * @param lazyStartPartitionedProducers
      *            enable or disable starting partition producers lazily
