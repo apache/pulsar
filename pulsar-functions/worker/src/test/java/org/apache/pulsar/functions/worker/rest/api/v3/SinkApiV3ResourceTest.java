@@ -53,6 +53,7 @@ import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SinkConfig;
 import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.functions.api.SerDe;
 import org.apache.pulsar.functions.api.examples.RecordFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.instance.InstanceUtils;
@@ -1073,6 +1074,43 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
             assertEquals(re.getResponse().getStatusInfo(), Response.Status.INTERNAL_SERVER_ERROR);
             throw re;
         }
+    }
+
+    public abstract static class StringSerDe implements SerDe<String> {
+    }
+
+    @DataProvider
+    public Object[][] transformSerdes() {
+        return new Object[][] {{DEFAULT_SERDE}, {StringSerDe.class.getName()}};
+    }
+
+    @Test(dataProvider = "transformSerdes")
+    public void testUpdateSinkWithExternalTransform(String serde) throws Exception {
+        mockWorkerUtils();
+        SinkConfig config = createDefaultSinkConfig();
+        config.setTopicToSerdeClassName(Map.of("test_src", serde));
+        String transform = getPulsarApiExamplesJar().toURI().toString();
+        config.setTransformFunction(transform);
+        config.setTransformFunctionClassName(RecordFunction.class.getName());
+        resource.registerSink(TENANT, NAMESPACE, sink, null, null, getPulsarIODataGenNar().toURI().toString(),
+                config, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var existing = metadata.getValue();
+        assertEquals(existing.getFunctionDetails().getSource().getTypeClassName(), String.class.getName());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, sink)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, sink)).thenReturn(existing);
+
+        SinkConfig update = new SinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        Mockito.verify(mockedManager, times(2)).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertEquals(updated.getTransformFunctionPackageLocation().getPackagePath(), transform);
+        assertEquals(updated.getFunctionDetails().getSource().getTypeClassName(), String.class.getName());
+        assertEquals(updated.getFunctionDetails().getSink().getTypeClassName(), String.class.getName());
     }
 
     @Test

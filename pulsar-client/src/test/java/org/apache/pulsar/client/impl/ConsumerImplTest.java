@@ -1131,6 +1131,27 @@ public class ConsumerImplTest {
         assertThat(memoryLimitController.currentUsage()).isZero();
     }
 
+    @DataProvider
+    public Object[][] adjustedBatchReceiveTimeouts() {
+        return new Object[][] {
+                {0, 25, TimeUnit.DAYS, 2_160_000_000L},
+                {20, 25, TimeUnit.DAYS, 2_160_000_000L},
+                {0, 1, TimeUnit.MICROSECONDS, 1L},
+                {20, 1, TimeUnit.MICROSECONDS, 1L}
+        };
+    }
+
+    @Test(dataProvider = "adjustedBatchReceiveTimeouts")
+    public void testBatchReceiveTimeoutAfterPolicyAdjustment(int maxNumMessages, int timeout, TimeUnit timeoutUnit,
+                                                             long expectedTimeoutMs) {
+        consumerConf.setReceiverQueueSize(10);
+        consumerConf.setBatchReceivePolicy(BatchReceivePolicy.builder()
+                .maxNumMessages(maxNumMessages).timeout(timeout, timeoutUnit).build());
+        createConsumer(consumerConf);
+
+        assertThat(consumer.batchReceivePolicy.getTimeoutMs()).isEqualTo(expectedTimeoutMs);
+    }
+
     @Test(timeOut = 30000)
     public void testBatchReceiveChecksAndDequeuesMessageAtomically() throws Exception {
         // A batch receive checks whether the message at the head of the queue fits in the batch before dequeuing
@@ -2432,7 +2453,7 @@ public class ConsumerImplTest {
         consumer.incomingMessages.add(nacked);
         consumer.incomingMessages.add(remaining);
 
-        // NegativeAcksTracker uses DUMMY_PARTITION_INDEX (-2)
+        // NegativeAcksTracker used to rebuild message IDs with a placeholder partition index.
         MessageId nackedId = new MessageIdImpl(3, 30, -2);
         consumer.redeliverUnacknowledgedMessages(Collections.singleton(nackedId));
 
