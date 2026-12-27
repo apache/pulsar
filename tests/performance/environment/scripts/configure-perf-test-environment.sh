@@ -46,10 +46,13 @@ set -euo pipefail
 PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 
 PERF_PROFILE="performance-testing"
-PERF_PROFILE_DIR="/etc/tuned/${PERF_PROFILE}"
 RESTORE_PROFILE="${RESTORE_PROFILE:-balanced}"
 TUNED_SERVICE="tuned.service"
 TUNED_MAIN_CONFIG="/etc/tuned/tuned-main.conf"
+# TuneD 2.24 moved the profiles from /usr/lib/tuned and /etc/tuned into their profiles directories
+TUNED_PROFILE_DIRS=(/etc/tuned/profiles /usr/lib/tuned/profiles)
+TUNED_OLD_PROFILE_DIR="/etc/tuned"
+PERF_PROFILE_FILES=(tuned.conf profiling-and-thp.sh)
 THERMALD_SERVICE="thermald.service"
 SYSTEM76_POWER_SERVICE="com.system76.PowerDaemon.service"
 DOCKER_SERVICE="docker.service"
@@ -253,12 +256,54 @@ configure_docker_logging() {
     fi
 }
 
-# Writes the performance-testing TuneD profile, which includes latency-performance
-write_perf_profile() {
-    echo "Creating TuneD profile ${PERF_PROFILE} in ${PERF_PROFILE_DIR}"
-    mkdir -p "${PERF_PROFILE_DIR}"
+# The directory of the host's own profiles that the installed TuneD searches: the last one under /etc
+# in its configuration's profile_dirs, whose later directories take precedence, or else the default of
+# its version. Fails when profile_dirs is set without a directory under /etc, since TuneD wouldn't find
+# a profile anywhere else there. Like TuneD, it takes a # after whitespace as the start of a comment
+tuned_user_profile_dir() {
+    local configured dir found=""
+    configured="$(sed -n -e '/^[[:space:]]*profile_dirs[[:space:]]*=/!d' -e 's/[[:space:]]#.*$//' \
+        -e 's/^[[:space:]]*//' -e p "${TUNED_MAIN_CONFIG}" 2>/dev/null | tail -n 1)"
+    if [[ -n "${configured}" ]]; then
+        configured="${configured#*=}"
+        while read -r dir; do
+            if [[ "${dir}" == /etc/* ]]; then
+                found="${dir%/}"
+            fi
+        done <<<"${configured//[,;]/$'\n'}"
+        if [[ -z "${found}" ]]; then
+            echo "ERROR: profile_dirs in ${TUNED_MAIN_CONFIG} has no directory under /etc for the host's own" \
+                "profiles. Add one, such as ${TUNED_PROFILE_DIRS[0]}, or remove the setting." >&2
+            return 1
+        fi
+    else
+        found="${TUNED_OLD_PROFILE_DIR}"
+        for dir in "${TUNED_PROFILE_DIRS[@]}"; do
+            if [[ -d "${dir}" ]]; then
+                found="${TUNED_PROFILE_DIRS[0]}"
+            fi
+        done
+    fi
+    echo "${found}"
+}
 
-    cat >"${PERF_PROFILE_DIR}/tuned.conf" <<'EOF'
+# The files of the profile that its directory, the argument, lacks: tuned.conf runs the script
+missing_perf_profile_files() {
+    local file
+    for file in "${PERF_PROFILE_FILES[@]}"; do
+        if [[ ! -f "$1/${file}" ]]; then
+            echo "$1/${file}"
+        fi
+    done
+}
+
+write_perf_profile() {
+    local perf_profile_dir
+    perf_profile_dir="$(tuned_user_profile_dir)/${PERF_PROFILE}"
+    echo "Creating TuneD profile ${PERF_PROFILE} in ${perf_profile_dir}"
+    mkdir -p "${perf_profile_dir}"
+
+    cat >"${perf_profile_dir}/tuned.conf" <<'EOF'
 [main]
 include=latency-performance
 
@@ -280,9 +325,18 @@ replace=1
 vm.swappiness=1
 kernel.numa_balancing=0
 
+# TuneD 2.25 has the dirty-page ratios of latency-performance here instead. TuneD
+# applies the host's own sysctls after them, and then finds that the ratios differ
+# when it verifies the profile
+[vm]
+enabled=0
+
 # Kyber throttles requests to meet its latency targets, which adds a feedback
-# loop on top of the fsync'd BookKeeper journal writes
+# loop on top of the fsync'd BookKeeper journal writes. Device mapper, RAID and
+# zram devices have no scheduler of their own: TuneD fails on those without a
+# scheduler file, and then doesn't verify the profile
 [disk]
+devices=!dm-* !md* !zram*
 elevator=none
 
 # Missing files are skipped
@@ -302,9 +356,9 @@ script=${i:PROFILE_DIR}/profiling-and-thp.sh
 EOF
 
     # Earlier versions of the profile set the dirty-page ratios with this script
-    rm -f "${PERF_PROFILE_DIR}/dirty-pages.sh"
+    rm -f "${perf_profile_dir}/dirty-pages.sh"
 
-    cat >"${PERF_PROFILE_DIR}/profiling-and-thp.sh" <<'EOF'
+    cat >"${perf_profile_dir}/profiling-and-thp.sh" <<'EOF'
 #!/bin/sh
 set -eu
 
@@ -334,7 +388,7 @@ case "${1:-}" in
 esac
 EOF
 
-    chmod 755 "${PERF_PROFILE_DIR}/profiling-and-thp.sh"
+    chmod 755 "${perf_profile_dir}/profiling-and-thp.sh"
 }
 
 print_perf_settings() {
@@ -520,8 +574,16 @@ perf_profile_active() {
 }
 
 check_perf_profile_installed() {
-    if ! command -v tuned-adm >/dev/null || [[ ! -d "/etc/tuned/${PERF_PROFILE}" ]]; then
-        echo "ERROR: TuneD or the ${PERF_PROFILE} profile is missing. Run \"sudo $0 install\" first." >&2
+    local profile_dir missing
+    if ! command -v tuned-adm >/dev/null; then
+        echo "ERROR: TuneD is missing. Run \"sudo $0 install\" first." >&2
+        exit 1
+    fi
+    profile_dir="$(tuned_user_profile_dir)" || exit 1
+    missing="$(missing_perf_profile_files "${profile_dir}/${PERF_PROFILE}")"
+    if [[ -n "${missing}" ]]; then
+        echo "ERROR: The ${PERF_PROFILE} profile isn't complete where this version of TuneD searches it. Missing:" \
+            "${missing//$'\n'/, }. Run \"sudo $0 install\" first, also after an upgrade of TuneD." >&2
         exit 1
     fi
 }
@@ -814,7 +876,7 @@ validate_disk_space() {
 }
 
 validate_tuned_profile() {
-    local active_profile state
+    local active_profile state profile_dir missing
     active_profile="$(cat /etc/tuned/active_profile 2>/dev/null || true)"
     state="$(systemctl is-active "${TUNED_SERVICE}" 2>/dev/null || true)"
     if [[ "${state}" == "active" && "${active_profile}" == "${PERF_PROFILE}" ]]; then
@@ -822,6 +884,19 @@ validate_tuned_profile() {
     else
         check_failed "the ${PERF_PROFILE} TuneD profile is active" \
             "TuneD is ${state:-not installed}, and its profile is ${active_profile:-not set}. $(configure_hint)"
+        return
+    fi
+    # TuneD applies the profile at the next start of its service too, which needs its files
+    if ! profile_dir="$(tuned_user_profile_dir 2>&1)"; then
+        check_failed "the ${PERF_PROFILE} TuneD profile is installed" "${profile_dir#ERROR: }"
+        return
+    fi
+    missing="$(missing_perf_profile_files "${profile_dir}/${PERF_PROFILE}")"
+    if [[ -n "${missing}" ]]; then
+        check_failed "the ${PERF_PROFILE} TuneD profile is installed" \
+            "Missing: ${missing//$'\n'/, }. Run \"sudo $0 install\"."
+    else
+        check_passed "the ${PERF_PROFILE} TuneD profile is installed (${profile_dir}/${PERF_PROFILE})"
     fi
 }
 
