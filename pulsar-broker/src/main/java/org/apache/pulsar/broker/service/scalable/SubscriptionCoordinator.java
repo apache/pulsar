@@ -232,6 +232,11 @@ public class SubscriptionCoordinator {
         if (existing != null) {
             // Reconnect: attach the new connection, cancel any grace timer, and push the
             // current assignment without rebalancing other consumers.
+            if (!cnx.isActive()) {
+                // The connection closed while the registration was on its way: the consumer may
+                // be on a newer one, and the report of this one's close may be past already.
+                return CompletableFuture.completedFuture(computeAssignment(currentLayout, sessions.values()));
+            }
             existing.attach(consumerId, cnx);
             Map<ConsumerSession, ConsumerAssignment> current =
                     computeAssignment(currentLayout, sessions.values());
@@ -263,6 +268,11 @@ public class SubscriptionCoordinator {
                             // The registration is persisted: the next leader restores it.
                             throw notServing();
                         }
+                        // Under the monitor, so that either this sees a closed connection or the report of
+                        // its close, which comes after, sees the session.
+                        if (!cnx.isActive()) {
+                            session.markDisconnected();
+                        }
                         ConsumerSession previous = sessions.put(consumerName, session);
                         Map<ConsumerSession, ConsumerAssignment> result = rebalanceAndNotify(
                                 previous == null ? RebalanceReason.CONSUMER_JOIN : null);
@@ -273,6 +283,12 @@ public class SubscriptionCoordinator {
                         return result;
                     }
                 });
+    }
+
+    /** {@link #unregisterConsumer(String, long, TransportCnx)} for whatever connection owns the session. */
+    public CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> unregisterConsumer(
+            String consumerName, long expectedConsumerId) {
+        return unregisterConsumer(consumerName, expectedConsumerId, null);
     }
 
     /**
@@ -288,11 +304,14 @@ public class SubscriptionCoordinator {
      * id no longer matches when the delete completes, the departed consumer's leave must not
      * take the rejoined consumer down with it — the session is kept and the persisted
      * registration the delete just erased is restored.
+     *
+     * <p>{@code cnx} is the connection that asked: a session that another connection owns isn't removed, whatever
+     * its consumer ID.
      */
     public synchronized CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> unregisterConsumer(
-            String consumerName, long expectedConsumerId) {
+            String consumerName, long expectedConsumerId, TransportCnx cnx) {
         ConsumerSession session = sessions.get(consumerName);
-        if (session == null || session.getConsumerId() != expectedConsumerId) {
+        if (session == null || !session.isOwnedBy(expectedConsumerId, cnx)) {
             return CompletableFuture.completedFuture(snapshotAssignments());
         }
         return resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
@@ -302,7 +321,7 @@ public class SubscriptionCoordinator {
                             return Map.<ConsumerSession, ConsumerAssignment>of();
                         }
                         ConsumerSession current = sessions.get(consumerName);
-                        if (current != null && current.getConsumerId() != expectedConsumerId) {
+                        if (current != null && !current.isOwnedBy(expectedConsumerId, cnx)) {
                             // A same-name consumer rejoined while the delete was in flight
                             // (the reconnect branch attached a new id). Keep it, and restore
                             // the persisted registration the delete just erased so a

@@ -130,6 +130,12 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
                 Assert.assertEquals(timeMillis, index.getTimestamp());
             }
         }
+
+        pulsarTestContext.getMockBookKeeper().failAfter(0, BKException.Code.NoSuchEntryException);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotSegment(bucketId, 1, 1))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withRootCauseInstanceOf(BKException.BKNoSuchEntryException.class);
     }
 
     @Test
