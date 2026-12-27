@@ -279,12 +279,9 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
                             ((TransactionImpl) lowWaterMarkTxn).getTxnIdLeastBits())));
             lowWaterMarkTxn.commit().get();
 
-            assertFalse(individualAckOfTransaction.containsKey(new TxnID(((TransactionImpl) txn).getTxnIdMostBits(),
-                    ((TransactionImpl) txn).getTxnIdLeastBits())));
-
-            assertFalse(individualAckOfTransaction
-                    .containsKey(new TxnID(((TransactionImpl) lowWaterMarkTxn).getTxnIdMostBits(),
-                            ((TransactionImpl) lowWaterMarkTxn).getTxnIdLeastBits())));
+            assertFalse(checkTxnIsOngoingInTP(lowWaterMarkTxn.getTxnID(), subName));
+            // Low water mark cleanup aborts the older transaction asynchronously after commit.
+            Awaitility.await().untilAsserted(() -> assertFalse(checkTxnIsOngoingInTP(txn.getTxnID(), subName)));
 
         } else {
             fail();
@@ -452,7 +449,9 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
         @SuppressWarnings("unchecked")
         LinkedMap<TxnID, HashMap<Position, Position>> individualAckOfTransaction =
                 (LinkedMap<TxnID, HashMap<Position, Position>>) field2.get(pendingAckHandle);
-        return individualAckOfTransaction.containsKey(txnID);
+        synchronized (pendingAckHandle) {
+            return individualAckOfTransaction.containsKey(txnID);
+        }
     }
 
     private boolean checkTxnIsOngoingInTB(TxnID txnID) throws Exception {
