@@ -987,6 +987,7 @@ message CommandScalableTopicSubscribe {
     required string consumer_name               = 4;
     required uint64 consumer_id                 = 5;
     required ScalableConsumerType consumer_type = 6;
+    optional bool read_compacted = 7 [default = false];
 }
 
 // Broker -> Client: response to CommandScalableTopicSubscribe. On success, carries

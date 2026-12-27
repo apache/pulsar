@@ -112,9 +112,10 @@ public class V5StaleSubscribeResponseTest extends MockedPulsarServiceBaseTest {
         @Override
         protected CompletableFuture<ConsumerAssignment> registerScalableConsumer(
                 ScalableTopicService scalableTopicService, TopicName topicName, String subscription,
-                String consumerName, long consumerId, ScalableConsumerType consumerType) {
+                String consumerName, long consumerId, ScalableConsumerType consumerType, boolean readCompacted) {
             CompletableFuture<ConsumerAssignment> registration = super.registerScalableConsumer(
-                    scalableTopicService, topicName, subscription, consumerName, consumerId, consumerType);
+                    scalableTopicService, topicName, subscription, consumerName, consumerId,
+                    consumerType, readCompacted);
             HeldRegistration held = heldRegistrations.get(consumerName);
             if (held == null) {
                 return registration;
