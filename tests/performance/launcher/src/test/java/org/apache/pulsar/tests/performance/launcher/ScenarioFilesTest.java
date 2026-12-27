@@ -61,7 +61,9 @@ public class ScenarioFilesTest {
         assertThat(cluster.brokers().env()).containsKey(PerformanceLauncher.PULSAR_MEM)
                 .containsEntry("brokerDeduplicationEnabled", "true");
         assertThat(cluster.bookies().env()).containsKey(PerformanceLauncher.PULSAR_MEM)
-                .containsEntry("gcWaitTime", "86400000");
+                .containsEntry("gcWaitTime", "86400000")
+                // Not the 0 of the integration tests' cluster
+                .containsEntry("journalMaxGroupWaitMSec", "1");
         // The broker can create ledgers only when the bookies can hold their ensemble
         int ensembleSize = ledgerSetting(cluster, "managedLedgerDefaultEnsembleSize");
         int writeQuorum = ledgerSetting(cluster, "managedLedgerDefaultWriteQuorum");

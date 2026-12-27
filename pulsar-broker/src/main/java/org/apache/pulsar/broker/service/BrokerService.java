@@ -1144,6 +1144,9 @@ public class BrokerService implements Closeable {
     public CompletableFuture<Void> closeAsync() {
         try {
             log.info("Shutting down Pulsar Broker service");
+            if (scalableTopicService != null) {
+                scalableTopicService.stopControllerOwnerChecks();
+            }
             var requestMemoryStopped = requestFrameMemoryController == null
                     ? CompletableFuture.<Void>completedFuture(null)
                     : requestFrameMemoryController.closeAsync();
@@ -3122,10 +3125,10 @@ public class BrokerService implements Closeable {
                     serviceConfig.getManagedLedgerMaxUnackedRangesToPersistInMetadataStore());
             managedLedgerConfig.setMaxEntriesPerLedger(serviceConfig.getManagedLedgerMaxEntriesPerLedger());
             managedLedgerConfig
-                    .setMinimumRolloverTime(serviceConfig.getManagedLedgerMinLedgerRolloverTimeMinutes(),
+                    .setMaximumRolloverTime(serviceConfig.getManagedLedgerMaxLedgerRolloverTimeMinutes(),
                             TimeUnit.MINUTES);
             managedLedgerConfig
-                    .setMaximumRolloverTime(serviceConfig.getManagedLedgerMaxLedgerRolloverTimeMinutes(),
+                    .setMinimumRolloverTime(serviceConfig.getManagedLedgerMinLedgerRolloverTimeMinutes(),
                             TimeUnit.MINUTES);
             managedLedgerConfig.setMaxSizePerLedgerMb(serviceConfig.getManagedLedgerMaxSizePerLedgerMbytes());
 
@@ -3558,13 +3561,16 @@ public class BrokerService implements Closeable {
 
     @VisibleForTesting
     CompletableFuture<Void> checkBacklogQuota(PersistentTopic topic) {
-        return FutureUtil.supplySafely(topic::updateOldPositionInfo).thenCompose(__ -> {
+        return FutureUtil.supplySafely(() -> {
+            // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
                 getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return CompletableFuture.completedFuture(null);
+                return topic.updateOldPositionInfo();
             }
-            return topic.checkTimeBacklogExceeded(false).thenAccept(isExceeded -> {
+            var timeQuotaExceeded = topic.updateOldPositionInfo()
+                    .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));
+            return timeQuotaExceeded.thenAccept(isExceeded -> {
                 if (isExceeded) {
                     getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                             BacklogQuota.BacklogQuotaType.message_age,
@@ -3786,10 +3792,9 @@ public class BrokerService implements Closeable {
     }
 
     /**
-     * Like {@link #cleanUnloadedTopicFromCache(NamespaceBundle, Map)}, but only removes the topics that are still
-     * being closed (fenced), and leaves a topic whose close failed open and cached. Use it when the unload failed
-     * and the bundle ownership stays with this broker, so that the topic keeps serving until a later unload of the
-     * bundle closes it.
+     * Cleans up a failed transfer while the bundle remains on this broker. Finish closing transferring topics
+     * even if a failed close unfenced them, since they still ignore sends and acknowledgments. Leave other
+     * unfenced topics cached so they can keep serving clients.
      */
     public void cleanFencedTopicsFromCache(NamespaceBundle serviceUnit,
             Map<String, CompletableFuture<Optional<Topic>>> topicFutures) {
@@ -3807,11 +3812,11 @@ public class BrokerService implements Closeable {
                 // Not loaded, or already removed or superseded by a newer ownership generation.
                 return;
             }
-            if (!(topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced())) {
-                if (!closeFailedTopics) {
-                    return;
-                }
+            boolean fenced = topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced();
+            if (closeFailedTopics ? !fenced : topicRef.get().isTransferring()) {
                 forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
+            } else if (!fenced) {
+                return;
             }
             log.info()
                     .attr("value", serviceUnit.toString())
@@ -4666,7 +4671,7 @@ public class BrokerService implements Closeable {
      * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
      */
     private void updateRelativeToPublishRateDispatchRates() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (!(topic instanceof AbstractTopic abstractTopic)) {
                 return;
             }
