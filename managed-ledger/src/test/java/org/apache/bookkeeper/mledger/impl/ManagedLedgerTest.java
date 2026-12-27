@@ -1177,6 +1177,29 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testAsyncDeletePreservesContextOnCursorRemovalFailure() throws Exception {
+        String name = "async-delete-cursor-failure";
+        String cursorName = "test-cursor";
+        MetadataStoreException removalFailure = new MetadataStoreException("cursor removal failed");
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(
+                gateCursorRemoval(name, cursorName, CompletableFuture.failedFuture(removalFailure)), bkc);
+        ManagedLedger ledger = factory.open(name, initManagedLedgerConfig(defaultConfig()));
+        ledger.openCursor(cursorName);
+        Object expectedCtx = new Object();
+        DeleteLedgerCallback callback = mock(DeleteLedgerCallback.class);
+
+        ledger.asyncDelete(callback, expectedCtx);
+
+        ArgumentCaptor<MetaStoreException> failure = ArgumentCaptor.forClass(MetaStoreException.class);
+        ArgumentCaptor<Object> context = ArgumentCaptor.forClass(Object.class);
+        verify(callback, timeout(5000)).deleteLedgerFailed(failure.capture(), context.capture());
+        assertThat(failure.getValue()).hasRootCause(removalFailure);
+        assertThat(context.getValue()).isSameAs(expectedCtx);
+        verifyNoMoreInteractions(callback);
+    }
+
+    @Test(timeOut = 20000)
     public void asyncDeleteWithError() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ledger.openCursor("test-cursor");
