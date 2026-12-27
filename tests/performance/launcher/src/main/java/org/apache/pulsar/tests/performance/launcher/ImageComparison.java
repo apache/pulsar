@@ -50,9 +50,10 @@ import org.apache.pulsar.tests.performance.report.MarkdownPages;
  *
  * <p>Each run is a {@link PerformanceLauncher} in a JVM of its own, with this JVM's classpath and its
  * {@code performance.*} system properties. A side with a released Pulsar image runs ZooKeeper, the bookies and the
- * brokers in the test image built on it, as {@code -Pperformance.clusterPulsarImage} does; the gateways and the
- * applications always run this checkout's test image, and with it its Pulsar client. The arguments are the
- * launcher's, such as {@code --scenario} and {@code --name}.
+ * brokers in the test image built on it, as {@code -Pperformance.clusterPulsarImage} does. With
+ * {@code cluster.metadataStore: oxia}, Oxia runs in its own image, {@code cluster.oxiaImage}, instead of ZooKeeper. The
+ * gateways and the applications always run this checkout's test image, and with it its Pulsar client. The arguments
+ * are the launcher's, such as {@code --scenario} and {@code --name}.
  *
  * <p>System properties, which {@code :tests:performance:launcher:compareImages} and {@code compareImageWithCheckout}
  * set from Gradle properties:

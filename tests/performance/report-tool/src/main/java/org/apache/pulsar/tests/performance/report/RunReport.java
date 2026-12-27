@@ -1076,10 +1076,11 @@ public final class RunReport {
         long[] first = samples.get(0);
         long[] last = samples.get(samples.size() - 1);
         double seconds = (last[0] + last[1] - first[0] - first[1]) / 2000.0;
-        report.append(String.format(Locale.ROOT, "%nThe brokers made %s gets, %s puts and %s deletes per second in the"
-                        + " metadata store, and %s puts and %s deletes per second failed, over %.0f s of the measured"
-                        + " time until the last commit. The brokers' metric doesn't count other operations, such as the"
-                        + " range scan of each commit. [The samples](%s)%n", rate(last[2] - first[2], seconds),
+        report.append(String.format(Locale.ROOT, "%nThe brokers made %s gets, %s puts and %s deletes per second in"
+                        + " their metadata stores, the configuration metadata store included, and %s puts and %s"
+                        + " deletes per second failed, over %.0f s of the measured time until the last commit. The"
+                        + " brokers' metric doesn't count other operations, such as the range scan of each commit."
+                        + " [The samples](%s)%n", rate(last[2] - first[2], seconds),
                 rate(last[3] - first[3], seconds), rate(last[4] - first[4], seconds),
                 rate(last[5] - first[5], seconds), rate(last[6] - first[6], seconds), seconds,
                 METADATA_OPERATIONS_FILE));
