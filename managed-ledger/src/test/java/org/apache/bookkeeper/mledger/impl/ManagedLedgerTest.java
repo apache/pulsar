@@ -23,6 +23,8 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.AdditionalMatchers.geq;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -183,6 +185,7 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 import org.testng.Assert;
@@ -3556,20 +3559,31 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         conf.setMinimumRolloverTime(1, TimeUnit.SECONDS);
         conf.setMaximumRolloverTime(1, TimeUnit.SECONDS);
 
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_equal_rollover_scheduled", conf);
+        // Hold the one-shot rollover check until the mock clock reaches the exact boundary.
+        ArgumentCaptor<Runnable> rollover = ArgumentCaptor.forClass(Runnable.class);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl testFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                                                            ManagedLedgerConfig config,
+                                                            Supplier<CompletableFuture<Boolean>> mlOwnershipChecker) {
+                OrderedScheduler scheduler = mock(OrderedScheduler.class, delegatesTo(scheduledExecutor));
+                // The rollover delay includes non-negative jitter.
+                doReturn(mock(ScheduledFuture.class)).when(scheduler).schedule(
+                        rollover.capture(), geq(config.getMaximumRolloverTimeMs()), eq(TimeUnit.MILLISECONDS));
+                return new ManagedLedgerImpl(this, bk, store, config, scheduler, name, mlOwnershipChecker);
+            }
+        };
+        @Cleanup ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) testFactory.open("my_test_equal_rollover_scheduled", conf);
         ledger.openCursor("c1");
         ledger.addEntry("data".getBytes());
 
-        ScheduledFuture<?> rollTask = ledger.getCheckLedgerRollTask();
-        assertNotNull(rollTask);
-
+        assertThat(rollover.getAllValues()).hasSize(1);
         clock.advance(1, TimeUnit.SECONDS);
-        rollTask.get(5, TimeUnit.SECONDS);
+        rollover.getValue().run();
 
-        Awaitility.await().untilAsserted(() -> {
-            assertEquals(ledger.getLedgersInfoAsList().size(), 2);
-        });
-        ledger.close();
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfoAsList()).hasSize(2));
     }
 
     @Test

@@ -7595,11 +7595,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         });
     }
 
-    @VisibleForTesting
-    ScheduledFuture<?> getCheckLedgerRollTask() {
-        return checkLedgerRollTask;
-    }
-
     protected void updateLastLedgerCreatedTimeAndScheduleRolloverTask() {
         this.lastLedgerCreatedTimestamp = clock.millis();
         if (config.getMaximumRolloverTimeMs() > 0) {
