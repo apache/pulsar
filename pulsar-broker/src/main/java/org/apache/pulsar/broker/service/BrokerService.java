@@ -1548,7 +1548,8 @@ public class BrokerService implements Closeable {
      *
      * @param topicName The topic name to validate
      * @return CompletableFuture that completes normally if validation passes, or
-     * completes exceptionally with NotAllowedException if validation fails
+     * completes exceptionally with NotAllowedException if validation fails or with
+     * TopicNotFoundException when a non-persistent partition's parent is being deleted
      */
     private CompletableFuture<Void> validateTopicConsistency(TopicName topicName) {
         if (NamespaceService.isHeartbeatNamespace(topicName.getNamespaceObject())) {
