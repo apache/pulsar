@@ -231,6 +231,17 @@ public class MessageChunkingSharedTest extends ProducerConsumerBase {
         assertNotNull(msg1);
     }
 
+    @Test
+    public void testExpireBeforeChunkedMessage() throws Exception {
+        String topic = newTopicName();
+        String value = createChunkedMessage(4);
+        MessageIdAdv id = sendChunkedMessageBetweenOthers(topic, value);
+
+        admin.topics().expireMessages(topic, "sub", id, true);
+
+        assertReceivedFirst(topic, "sub", value, "last");
+    }
+
     // Issue #28630
     @Test
     public void testResetCursorToChunkedMessage() throws Exception {
