@@ -811,15 +811,17 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getReadPosition(), positions.get(1));
         assertEstimatedBacklog(cursor, 2);
 
-        // The next entry, in the other trimmed ledger, is already acknowledged, but the one after it is not
+        // The next entry, in the other trimmed ledger, is already acknowledged. The mark-delete position isn't extended
+        // over it from a trimmed ledger, and the read position doesn't skip that ledger.
         cursor.markDelete(positions.get(1));
-        assertEquals(cursor.getMarkDeletedPosition(), positions.get(2));
-        assertEquals(cursor.getReadPosition(), positions.get(3));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(1));
+        assertEquals(cursor.getReadPosition(), positions.get(2));
         assertEstimatedBacklog(cursor, 1);
 
-        // The next entry is already acknowledged in the retained ledger
+        // All the entries are acknowledged now, including the one in the retained ledger
         cursor.markDelete(positions.get(3));
-        assertEquals(cursor.getMarkDeletedPosition(), positions.get(4));
+        assertEquals(cursor.getMarkDeletedPosition(), positions.get(3));
+        assertEquals(cursor.getReadPosition(), positions.get(4));
         assertEstimatedBacklog(cursor, 0);
 
         ledger.close();
