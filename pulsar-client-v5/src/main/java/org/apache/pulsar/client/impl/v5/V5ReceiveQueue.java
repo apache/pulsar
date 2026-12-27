@@ -53,7 +53,7 @@ import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
  * mark too, so active producers can't hold the buffer above the resume threshold and starve the
  * paused ones.
  */
-final class V5ReceiveQueue<T> {
+final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
 
     /** Shared pre-completed capacity grant for the fast path — no allocation, no executor hop. */
     private static final CompletableFuture<Void> READY = CompletableFuture.completedFuture(null);
@@ -112,7 +112,8 @@ final class V5ReceiveQueue<T> {
      * reader generation. A successful caller must invoke {@link #afterEnqueue()} outside its lifecycle lock.
      * The caller retains ownership of the message when this returns false.
      */
-    boolean enqueueToBuffer(Message<T> msg) {
+    @Override
+    public boolean enqueueToBuffer(Message<T> msg) {
         if (closed) {
             return false;
         }
@@ -121,7 +122,8 @@ final class V5ReceiveQueue<T> {
     }
 
     /** Wake asynchronous receivers and apply backpressure after a successful buffer handoff. */
-    CompletableFuture<Void> afterEnqueue() {
+    @Override
+    public CompletableFuture<Void> afterEnqueue() {
         if (hasPendingReceives) {
             // A receiver registering concurrently re-checks the buffer after publishing the
             // flag, and we read the flag after appending, so one side always sees the other.

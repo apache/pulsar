@@ -27,13 +27,16 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.MultiBrokerBaseTest;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.naming.NamespaceBundle;
@@ -41,6 +44,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -134,6 +138,50 @@ public class TopicDeleteOwnershipCheckTest extends MultiBrokerBaseTest {
         assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
                 .get(10, TimeUnit.SECONDS))
                 .as("whether the topic's managed ledger exists after the delete on the owner").isFalse();
+    }
+
+    @DataProvider
+    public Object[][] withSubscription() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /** A fenced managed ledger can mean that another broker has opened it: the topic is still loaded here. */
+    @Test(dataProvider = "withSubscription", timeOut = 60_000)
+    public void testDeleteOfTopicWithFencedLedgerChecksOwnership(boolean withSubscription) throws Exception {
+        String topic = "persistent://public/default/delete-fenced-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(topic);
+        admin.topics().createNonPartitionedTopic(topic);
+        if (withSubscription) {
+            admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        }
+        PersistentTopic loaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        ((ManagedLedgerImpl) loaded.getManagedLedger()).setFenced();
+        String bundle = pulsar.getNamespaceService().getBundle(topicName).toString();
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) ServiceUnitStateChannelImpl.get(pulsar);
+        ServiceUnitStateTableView view = channel.getTableView();
+        ServiceUnitStateTableView viewAfterTransfer = spy(view);
+        doReturn(new ServiceUnitStateData(Owned, ANOTHER_BROKER, pulsar.getBrokerId(), 2))
+                .when(viewAfterTransfer).get(bundle);
+        channel.setTableView(viewAfterTransfer);
+        try {
+            assertThat(pulsar.getBrokerService().deleteTopic(topic, true)).failsWithin(Duration.ofSeconds(30))
+                    .withThrowableOfType(ExecutionException.class);
+        } finally {
+            channel.setTableView(view);
+        }
+        assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the managed ledger exists after the refused delete").isTrue();
+        assertThat(pulsar.getLocalMetadataStore()
+                .exists("/managed-ledgers/" + topicName.getPersistenceNamingEncoding() + "/sub")
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the cursor exists after the refused delete").isEqualTo(withSubscription);
+
+        pulsar.getBrokerService().deleteTopic(topic, true).get(30, TimeUnit.SECONDS);
+        assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the managed ledger exists after the delete on the owner").isFalse();
     }
 
     /**

@@ -65,6 +65,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ManagedLedgerInfoCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -1711,9 +1712,8 @@ public class PersistentTopicsBase extends AdminResource {
                         FutureUtil.waitForAll(futures).whenComplete((result, exception) -> {
                             if (exception != null) {
                                 Throwable t = exception.getCause();
-                                if (t instanceof NotFoundException) {
-                                    asyncResponse.resume(new RestException(Status.NOT_FOUND,
-                                            getTopicNotFoundErrorMessage(topicName.toString())));
+                                if (t instanceof NotFoundException notFound) {
+                                    asyncResponse.resume(new RestException(notFound));
                                 } else {
                                     log.error()
                                             .attr("topic", topicName)
@@ -1782,7 +1782,23 @@ public class PersistentTopicsBase extends AdminResource {
 
                                             @Override
                                             public void getInfoFailed(ManagedLedgerException exception, Object ctx) {
-                                                asyncResponse.resume(exception);
+                                                if (!(exception instanceof MetadataNotFoundException)) {
+                                                    asyncResponse.resume(exception);
+                                                    return;
+                                                }
+                                                // Metadata-not-found can mean the topic has no managed ledger, or that
+                                                // an existing topic's metadata changed while its info was being read
+                                                // (for example a cursor was deleted). Check the ledger still exists.
+                                                managedLedgerFactory.asyncExists(managedLedger)
+                                                        .whenComplete((exists, error) -> {
+                                                            if (error == null && !exists) {
+                                                                asyncResponse.resume(new RestException(
+                                                                        Status.NOT_FOUND, getTopicNotFoundErrorMessage(
+                                                                                topicName.toString())));
+                                                            } else {
+                                                                asyncResponse.resume(exception);
+                                                            }
+                                                        });
                                             }
                                         }, null);
                             })
@@ -4758,11 +4774,24 @@ public class PersistentTopicsBase extends AdminResource {
                     return;
                 }
 
+                Position requestedPosition = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+                if (requestedPosition.compareTo(topic.getManagedLedger().getLastConfirmedEntry()) > 0) {
+                    throw new RestException(Status.CONFLICT, "Expire message by position not issued on topic "
+                            + topicName + " for subscription " + subName
+                            + " due to invalid message position provided.");
+                }
                 CompletableFuture<Integer> batchSizeFuture = new CompletableFuture<>();
                 getEntryBatchSize(batchSizeFuture, topic, messageId, batchIndex);
 
-                batchSizeFuture.thenAccept(bi -> {
-                    Position position = calculatePositionAckSet(isExcluded, bi, batchIndex, messageId);
+                batchSizeFuture.thenAccept(batchSize -> {
+                    // Mark-delete includes its boundary. Only a partial batch needs an ack set.
+                    Position position = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+                    int firstRetainedIndex = isExcluded ? batchIndex : batchIndex + 1;
+                    if (isExcluded && (batchSize == 0 || batchIndex == 0)) {
+                        position = topic.getManagedLedger().getPreviousPosition(position);
+                    } else if (firstRetainedIndex > 0 && firstRetainedIndex < batchSize) {
+                        position = calculatePositionAckSet(false, batchSize, firstRetainedIndex, messageId);
+                    }
                     try {
                         if (messageExpirer.expireMessages(position)) {
                             log.info()
