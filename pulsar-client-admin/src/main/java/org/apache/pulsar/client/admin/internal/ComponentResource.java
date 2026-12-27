@@ -18,16 +18,24 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import static org.asynchttpclient.Dsl.get;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import jakarta.ws.rs.client.WebTarget;
+import jakarta.ws.rs.core.Response;
+import java.io.IOException;
 import java.net.URI;
+import java.nio.channels.FileChannel;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpRequestExecutor;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.asynchttpclient.AsyncCompletionHandlerBase;
+import org.asynchttpclient.HttpResponseBodyPart;
+import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 
 /**
@@ -95,6 +103,87 @@ public class ComponentResource extends BaseResource {
             future.completeExceptionally(new PulsarAdminException.GettingAuthenticationDataException(t));
         }
         return future;
+    }
+
+    /**
+     * Opens the destination file of a download.
+     */
+    @FunctionalInterface
+    protected interface DownloadDestination {
+        FileChannel open() throws IOException;
+    }
+
+    /**
+     * Download {@code url} into the file that {@code destination} opens, authenticating for {@code authTarget}.
+     *
+     * <p>The file is opened only once the auth headers are known, since adding them can fail and nothing would
+     * close a file opened before. It is opened on {@link #blockingExecutor()}: the auth headers can arrive on
+     * the connector's IO thread, after a SASL warmup over that connector, and creating directories and opening
+     * a file there would stall every request that loop serves. The file is closed once the response completes,
+     * or right away if the request cannot be sent.
+     */
+    protected CompletableFuture<Void> downloadToFile(AsyncHttpRequestExecutor executor, WebTarget authTarget,
+                                                     String url, DownloadDestination destination) {
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+        try {
+            addAuthHeaders(authTarget, get(url))
+                    .thenComposeAsync(builder -> openAndSend(executor, builder.build(), destination, future),
+                            blockingExecutor())
+                    .thenAccept(response -> {
+                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
+                            future.completeExceptionally(
+                                    getApiException(Response
+                                            .status(response.getStatusCode())
+                                            .entity(response.getStatusText())
+                                            .build()));
+                        } else {
+                            future.complete(null);
+                        }
+                    })
+                    .exceptionally(throwable -> {
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
+                        return null;
+                    });
+        } catch (Exception e) {
+            future.completeExceptionally(getApiException(e));
+        }
+        return future;
+    }
+
+    private CompletableFuture<org.asynchttpclient.Response> openAndSend(AsyncHttpRequestExecutor executor,
+            Request request, DownloadDestination destination, CompletableFuture<Void> future) {
+        FileChannel os;
+        try {
+            os = destination.open();
+        } catch (IOException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        CompletableFuture<org.asynchttpclient.Response> responseFuture;
+        try {
+            responseFuture = executor.executeRequest(request, () -> new AsyncCompletionHandlerBase() {
+
+                @Override
+                public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
+                    os.write(bodyPart.getBodyByteBuffer());
+                    return State.CONTINUE;
+                }
+            });
+        } catch (Exception e) {
+            // the response future, which closes the file, does not exist: close it here
+            try {
+                os.close();
+            } catch (IOException closeException) {
+                e.addSuppressed(closeException);
+            }
+            return CompletableFuture.failedFuture(e);
+        }
+        return responseFuture.whenComplete((response, throwable) -> {
+            try {
+                os.close();
+            } catch (IOException e) {
+                future.completeExceptionally(getApiException(e));
+            }
+        });
     }
 
     protected ObjectWriter objectWriter() {

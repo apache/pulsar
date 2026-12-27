@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
-import static org.asynchttpclient.Dsl.get;
 import com.google.gson.Gson;
 import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.client.WebTarget;
@@ -26,8 +25,6 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.IOException;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -41,10 +38,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.packages.management.core.common.PackageMetadata;
 import org.apache.pulsar.packages.management.core.common.PackageName;
-import org.asynchttpclient.AsyncCompletionHandlerBase;
 import org.asynchttpclient.Dsl;
-import org.asynchttpclient.HttpResponseBodyPart;
-import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.request.body.multipart.FilePart;
 import org.asynchttpclient.request.body.multipart.StringPart;
@@ -129,71 +123,17 @@ public class PackagesImpl extends ComponentResource implements Packages {
     @Override
     public CompletableFuture<Void> downloadAsync(String packageName, String path) {
         WebTarget webTarget = packages.path(PackageName.get(packageName).toRestPath());
-        final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            // add the auth headers before opening the file: adding them can fail
-            addAuthHeaders(webTarget, get(webTarget.getUri().toASCIIString()))
-                    .thenCompose(builder -> {
-                        Request request = builder.build();
-                        FileChannel os;
-                        try {
-                            Path destinyPath = Paths.get(path);
-                            if (destinyPath.getParent() != null) {
-                                Files.createDirectories(destinyPath.getParent());
-                            }
-                            os = new FileOutputStream(destinyPath.toFile()).getChannel();
-                        } catch (IOException e) {
-                            return CompletableFuture.failedFuture(e);
-                        }
-
-                        CompletableFuture<org.asynchttpclient.Response> responseFuture;
-                        try {
-                            responseFuture = asyncHttpRequestExecutor.executeRequest(request,
-                                    () -> new AsyncCompletionHandlerBase() {
-
-                                        @Override
-                                        public State onBodyPartReceived(HttpResponseBodyPart bodyPart)
-                                                throws Exception {
-                                            os.write(bodyPart.getBodyByteBuffer());
-                                            return State.CONTINUE;
-                                        }
-                                    });
-                        } catch (Exception e) {
-                            // the response future, which closes the file, does not exist: close it here
-                            try {
-                                os.close();
-                            } catch (IOException closeException) {
-                                e.addSuppressed(closeException);
-                            }
-                            return CompletableFuture.failedFuture(e);
-                        }
-                        return responseFuture.whenComplete((response, throwable) -> {
-                            try {
-                                os.close();
-                            } catch (IOException e) {
-                                future.completeExceptionally(getApiException(throwable));
-                            }
-                        });
-                    })
-                    .thenAccept(response -> {
-                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
-                            future.completeExceptionally(
-                                    getApiException(Response
-                                            .status(response.getStatusCode())
-                                            .entity(response.getStatusText())
-                                            .build()));
-                        } else {
-                            future.complete(null);
-                        }
-                    })
-                    .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
-                        return null;
-                    });
+            return downloadToFile(asyncHttpRequestExecutor, webTarget, webTarget.getUri().toASCIIString(), () -> {
+                Path destinyPath = Paths.get(path);
+                if (destinyPath.getParent() != null) {
+                    Files.createDirectories(destinyPath.getParent());
+                }
+                return new FileOutputStream(destinyPath.toFile()).getChannel();
+            });
         } catch (Exception e) {
-            future.completeExceptionally(getApiException(e));
+            return FutureUtil.failedFuture(getApiException(e));
         }
-        return future;
     }
 
     @Override

@@ -117,6 +117,18 @@ public abstract class BaseResource {
     }
 
     /**
+     * The executor for blocking work that follows authentication, such as opening a download's destination
+     * file: the owning admin's bounded blocking executor, or the framework's shared one for a resource built
+     * outside a PulsarAdmin. Authentication can complete on the connector's IO thread, so such work must not
+     * run in a plain continuation of it.
+     *
+     * @return the executor for blocking work
+     */
+    protected final Executor blockingExecutor() {
+        return V5AuthContexts.blockingExecutorOrShared(blockingAuthExecutor);
+    }
+
+    /**
      * Lend this resource the owning admin's HTTP challenge transport, so the SASL-style warmup rounds go
      * over an HTTP client that admin built rather than one the plugin builds for itself. Called once by
      * {@link PulsarAdminImpl}, before the resource is published.

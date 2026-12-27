@@ -36,6 +36,8 @@ import jakarta.ws.rs.core.Response;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -655,6 +657,59 @@ public class AdminAuthOffloadTest {
             rawAuth.release.countDown();
             client.close();
             server.stop();
+        }
+    }
+
+    /**
+     * A download opens its destination file once the auth headers are known. After a SASL warmup over the
+     * connector, they arrive on the connector's IO thread, so opening the file in a plain continuation would
+     * create directories and open the file on that loop. It must happen on the admin's blocking executor.
+     */
+    @Test
+    public void aDownloadOpensItsFileOffTheThreadTheWarmupCompletedOn() throws Exception {
+        ExecutorService ioLoop = Executors.newSingleThreadExecutor(r -> new Thread(r, "ahc-io-1"));
+        ExecutorService blockingPool = Executors.newSingleThreadExecutor(r -> new Thread(r, "admin-blocking-1"));
+        Client client = ClientBuilder.newClient();
+        try {
+            AtomicReference<String> sendingThread = new AtomicReference<>();
+            AsyncHttpRequestExecutor executor = new AsyncHttpRequestExecutor() {
+                @Override
+                public CompletableFuture<org.asynchttpclient.Response> executeRequest(Request request) {
+                    return executeRequest(request, null);
+                }
+
+                @Override
+                public CompletableFuture<org.asynchttpclient.Response> executeRequest(Request request,
+                        Supplier<AsyncHandler<org.asynchttpclient.Response>> handlerSupplier) {
+                    // the file is opened just before the request is sent, on the same thread
+                    sendingThread.set(Thread.currentThread().getName());
+                    return CompletableFuture.failedFuture(new IllegalStateException("not sent in this test"));
+                }
+            };
+            FunctionsImpl functions = new FunctionsImpl(client.target("http://broker.example:8080"),
+                    new ChallengeAuthentication(), executor, 30_000L);
+            functions.setBlockingAuthExecutor(blockingPool);
+            // A transport answered from the loop, the way the connector's AsyncHttpClient callback does.
+            AtomicInteger rounds = new AtomicInteger();
+            functions.setChallengeTransport((uri, requestHeaders, timeout) -> CompletableFuture.supplyAsync(
+                    () -> rounds.incrementAndGet() == 1
+                            ? new HttpChallengeTransport.Result(401, HttpAuthHeaders.of("server-state", "negotiate"))
+                            : new HttpChallengeTransport.Result(200, HttpAuthHeaders.of("role-token", "RT")),
+                    ioLoop));
+            Path destination = Files.createTempDirectory("function-download").resolve("nested").resolve("fn.jar");
+
+            assertThatThrownBy(() -> functions.downloadFunctionAsync(destination.toString(), "public/default/fn")
+                    .get(30, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(IllegalStateException.class);
+            assertThat(rounds.get()).as("the warmup must have run over the loop").isEqualTo(2);
+            assertThat(destination).exists();
+            assertThat(sendingThread.get())
+                    .as("the destination file must be opened on the blocking executor, not the IO thread")
+                    .isEqualTo("admin-blocking-1");
+        } finally {
+            client.close();
+            ioLoop.shutdownNow();
+            blockingPool.shutdownNow();
         }
     }
 }
