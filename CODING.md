@@ -114,6 +114,15 @@ Pulsar relies heavily on `CompletableFuture`; prefer it over `ListenableFuture` 
   async wrappers while keeping the business exception and its cause. Do not assume `getCause()`
   returns the business exception.
 
+- **Handle async failures in synchronous methods.** `CompletableFuture.get()` can throw
+  `ExecutionException`, while `CompletableFuture.join()` can throw `CompletionException`.
+  If you need to rethrow the underlying exception or use it as the cause of a new
+  exception, use `FutureUtil.unwrapCompletionException(error)`. Otherwise, rethrow
+  the exception you caught to preserve its stack trace and cause chain.
+  Unwrapping can discard stack traces and suppressed exceptions attached to async
+  wrappers. If these details are useful for troubleshooting, consider logging the
+  original exception before propagating the unwrapped cause.
+
 - **Log the original error.** When logging an async failure, pass the original `error` to the logger
   to preserve the stack trace of any async wrapper along with the underlying failure. With slog,
   use `.exception(error)`.
@@ -144,6 +153,23 @@ return store.delete(path, Optional.empty()).exceptionally(error -> {
     }
     throw FutureUtil.wrapToCompletionException(error);
 });
+```
+
+If the calling thread is allowed to block, the same operation can be written synchronously.
+
+```java
+void deleteIfExists(MetadataStore store, String path, long timeoutSeconds)
+        throws ExecutionException, InterruptedException, TimeoutException {
+    try {
+        store.delete(path, Optional.empty()).get(timeoutSeconds, TimeUnit.SECONDS);
+    } catch (ExecutionException e) {
+        Throwable cause = FutureUtil.unwrapCompletionException(e);
+        if (cause instanceof MetadataStoreException.NotFoundException) {
+            return;
+        }
+        throw e;
+    }
+}
 ```
 
 ## Testing conventions
