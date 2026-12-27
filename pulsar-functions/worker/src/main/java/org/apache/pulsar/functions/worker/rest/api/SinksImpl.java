@@ -393,7 +393,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             if (isNotBlank(sinkConfig.getArchive())) {
                 details.getSink().clearBuiltin();
             }
-            if (sinkConfig.getTransformFunction() != null) {
+            if (isNotBlank(sinkConfig.getTransformFunction())) {
                 details.clearBuiltin();
             }
             if (sinkConfig.getTransformFunctionConfig() != null) {

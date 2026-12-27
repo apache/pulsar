@@ -983,6 +983,29 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
     }
 
     @Test
+    public void testUpdateSinkParallelismWithBlankTransformFunctionPreservesBuiltinTransform() throws Exception {
+        mockWorkerUtils();
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+        registerBuiltinFunction("transform", RecordFunction.class.getName());
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        var details = mockedFunctionMetaData.getFunctionDetails();
+        details.setBuiltin("transform");
+        details.getSink().setBuiltin("data-generator");
+        mockedFunctionMetaData.setPackageLocation().setPackagePath("builtin://data-generator");
+        mockedFunctionMetaData.setTransformFunctionPackageLocation().setPackagePath("builtin://transform");
+        SinkConfig update = new SinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+        update.setTransformFunction("");
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        assertEquals(metadata.getValue().getFunctionDetails().getBuiltin(), "transform");
+        assertEquals(metadata.getValue().getTransformFunctionPackageLocation().getPackagePath(),
+                "builtin://transform");
+    }
+
+    @Test
     public void testUpdateSinkResetsDefaults() throws Exception {
         mockWorkerUtils();
         mockFunctionCommon(TENANT, NAMESPACE, sink);
