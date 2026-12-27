@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.rest;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import com.fasterxml.jackson.databind.ObjectReader;
 import io.netty.buffer.ByteBuf;
+import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.Status;
@@ -154,8 +155,7 @@ public class TopicsBase extends PersistentTopicsBase {
                         });
             }
         } catch (Exception e) {
-            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
-                    + e.getMessage()));
+            resumePublishFailure(asyncResponse, e);
         }
     }
 
@@ -202,9 +202,24 @@ public class TopicsBase extends PersistentTopicsBase {
                 });
             }
         } catch (Exception e) {
-            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
-                    + e.getMessage()));
+            resumePublishFailure(asyncResponse, e);
         }
+    }
+
+    private static void resumePublishFailure(AsyncResponse asyncResponse, Exception error) {
+        WebApplicationException httpFailure = getHttpFailure(error);
+        asyncResponse.resume(httpFailure != null ? httpFailure
+                : new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: " + error.getMessage()));
+    }
+
+    private static WebApplicationException getHttpFailure(Throwable error) {
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        // Keep the existing 500 response body, since a wrapped internal failure can contain a stack trace.
+        if (cause instanceof WebApplicationException httpFailure
+                && httpFailure.getResponse().getStatus() != Status.INTERNAL_SERVER_ERROR.getStatusCode()) {
+            return httpFailure;
+        }
+        return null;
     }
 
     // Answer a schema error caused by the request with a client error, as the admin schema endpoint does.
@@ -513,12 +528,21 @@ public class TopicsBase extends PersistentTopicsBase {
 
         // Register the topic eagerly when this broker is the owner so that subsequent steps see it
         // in RestProducerContext without racing the asynchronous TopicEvent.LOAD listener notification.
-        return lookupFuture.thenApply(optResult -> {
+        return lookupFuture.thenCompose(optResult -> {
             if (optResult.isPresent()
                     && pulsar().getBrokerId().equals(optResult.get().getLookupData().getBrokerId())) {
-                restProducerContext().addTopic(partitionedTopicName.toString());
+                String name = partitionedTopicName.toString();
+                restProducerContext().addTopic(name);
+                // An unload may have already run while the lookup was in flight. Check after insertion
+                // so that a subsequent unload can always evict the entry.
+                return pulsar().getNamespaceService().isServiceUnitOwnedAsync(partitionedTopicName)
+                        .whenComplete((owned, error) -> {
+                            if (error != null || !owned) {
+                                restProducerContext().removeTopic(name);
+                            }
+                        }).thenApply(owned -> owned ? optResult : Optional.empty());
             }
-            return optResult;
+            return CompletableFuture.completedFuture(optResult);
         });
     }
 
@@ -865,6 +889,10 @@ public class TopicsBase extends PersistentTopicsBase {
                         .log("Timeout while checking authorization");
                 throw new RestException(Status.INTERNAL_SERVER_ERROR, "Time-out while checking authorization");
             } catch (Exception e) {
+                WebApplicationException httpFailure = getHttpFailure(e);
+                if (httpFailure != null) {
+                    throw httpFailure;
+                }
                 log.warn()
                         .attr("role", authParams.getClientRole())
                         .attr("originalPrincipal", authParams.getOriginalPrincipal())
