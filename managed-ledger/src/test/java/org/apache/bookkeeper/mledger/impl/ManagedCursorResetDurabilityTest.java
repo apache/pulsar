@@ -23,8 +23,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +42,7 @@ import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
@@ -383,6 +387,76 @@ public class ManagedCursorResetDurabilityTest extends MockedBookKeeperTestCase {
         assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(0));
         ManagedCursorImpl recovered = (ManagedCursorImpl) factory.open(ledgerName).openCursor("sub");
         assertThat(recovered.getReadPosition()).as("read position after recovery").isEqualTo(positions.get(1));
+    }
+
+    @Test
+    public void testResetFailsWhenStoredBatchAcknowledgmentsDiffer() throws Exception {
+        String ledgerName = "reset-fallback-other-batch-acks";
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl resettingFactory =
+                new ManagedLedgerFactoryImpl(storeWithInjectedReplies(ledgerName), bkc);
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0);
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) resettingFactory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 10);
+        cursor.markDelete(positions.get(0));
+
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        CompletableFuture<Stat> delayedReply = new CompletableFuture<>();
+        bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+        nextReply.set(write -> write.get().thenCompose(stat -> {
+            committed.complete(null);
+            return delayedReply;
+        }));
+        CompletableFuture<Void> reset = asyncReset(cursor, withAckSet(positions.get(6), 6L));
+        assertThat(committed).succeedsWithin(5, TimeUnit.SECONDS);
+        // Another writer stores the same position with other acknowledgments of the batch.
+        ManagedCursorInfo other = storedCursorInfo(ledger);
+        assertBatchAck(other.getBatchedEntryDeletionIndexInfoAt(0), positions.get(6), 6L);
+        other.clearBatchedEntryDeletionIndexInfo();
+        BatchedEntryDeletionIndexInfo otherBatch = other.addBatchedEntryDeletionIndexInfo();
+        otherBatch.setPosition()
+                .setLedgerId(positions.get(6).getLedgerId())
+                .setEntryId(positions.get(6).getEntryId());
+        otherBatch.addDeleteSet(4L);
+        other.setPublication("another-writer");
+        metadataStore.put("/managed-ledgers/" + ledgerName + "/sub", other.toByteArray(), Optional.empty())
+                .get(5, TimeUnit.SECONDS);
+        delayedReply.completeExceptionally(new MetadataStoreException("reply lost"));
+
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(positions.get(0));
+        assertThat(cursor.getBatchPositionAckSet(positions.get(6))).isNull();
+    }
+
+    @Test
+    public void testRejectedMetadataStoreWriteFailsWithoutReadBack() throws Exception {
+        String ledgerName = "rejected-position-write";
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl ledgerFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ledgerFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        // Deletion takes over the cursor before its closing write is submitted.
+        cursor.changeStateToDeletingIfNotDeleted();
+        clearInvocations(store);
+
+        CompletableFuture<Void> closed = new CompletableFuture<>();
+        cursor.persistPositionWhenClosing(cursor.getMarkDeletedPosition(), Map.of(), new CloseCallback() {
+            @Override
+            public void closeComplete(Object ctx) {
+                closed.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException exception, Object ctx) {
+                closed.completeExceptionally(exception);
+            }
+        }, null);
+
+        assertThat(closed).failsWithin(5, TimeUnit.SECONDS);
+        verify(store, never()).get("/managed-ledgers/" + ledgerName + "/sub");
     }
 
     @Test(dataProvider = "batchIndexPersistenceSettings")

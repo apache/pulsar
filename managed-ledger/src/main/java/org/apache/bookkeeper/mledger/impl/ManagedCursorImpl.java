@@ -4470,6 +4470,11 @@ public class ManagedCursorImpl implements ManagedCursor {
 
                     @Override
                     public void operationFailed(MetaStoreException e) {
+                        // updateCursorInfo rejected the write without submitting it: there is nothing to read back.
+                        if (e.getCause() instanceof CursorAlreadyClosedException) {
+                            callback.operationFailed(e);
+                            return;
+                        }
                         // A failed response does not prove that the store did not commit the write.
                         reconcilePositionWrite(cursorInfo, lastCursorLedgerStat, lastActiveToPersist, e, callback);
                     }
