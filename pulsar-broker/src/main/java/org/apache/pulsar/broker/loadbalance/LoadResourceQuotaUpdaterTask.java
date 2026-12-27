@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.loadbalance;
 
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.CustomLog;
+import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerWrapper;
 
 /**
  * LoadManager namespace bundle quota update task.
@@ -35,7 +36,17 @@ public class LoadResourceQuotaUpdaterTask implements Runnable {
     @Override
     public void run() {
         try {
-            this.loadManager.get().writeResourceQuotasToZooKeeper();
+            LoadManager manager = loadManager.get();
+            // Don't block this shared scheduler while the modular load manager paces its writes.
+            if (manager instanceof ModularLoadManagerWrapper wrapper) {
+                wrapper.writeBundleDataOnZooKeeperAsync().whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        log.warn().exception(error).log("Failed to persist load data");
+                    }
+                });
+            } else {
+                manager.writeResourceQuotasToZooKeeper();
+            }
         } catch (Exception e) {
             log.warn().exception(e).log("Error write resource quota");
         }

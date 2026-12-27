@@ -35,7 +35,8 @@ public class MultiplierRedeliveryBackoff implements RedeliveryBackoff {
         this.minDelayMs = minDelayMs;
         this.maxDelayMs = maxDelayMs;
         this.multiplier = multiplier;
-        maxMultiplierPow = (int) (Math.log((double) maxDelayMs / minDelayMs) / Math.log(multiplier)) + 1;
+        // Add before narrowing so large exponents saturate at Integer.MAX_VALUE.
+        maxMultiplierPow = (int) (Math.log((double) maxDelayMs / minDelayMs) / Math.log(multiplier) + 1);
     }
 
     public static MultiplierRedeliveryBackoff.MultiplierRedeliveryBackoffBuilder builder() {

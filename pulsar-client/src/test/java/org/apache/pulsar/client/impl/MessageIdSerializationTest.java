@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
 import io.netty.buffer.ByteBuf;
@@ -25,7 +26,10 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import java.io.IOException;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.common.api.proto.MessageIdData;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class MessageIdSerializationTest {
@@ -44,6 +48,41 @@ public class MessageIdSerializationTest {
         byte[] serializedId = id.toByteArray();
         assertEquals(MessageId.fromByteArray(serializedId), id);
         assertEquals(MessageId.fromByteArrayWithTopic(serializedId, "my-topic"), id);
+    }
+
+    @DataProvider
+    public Object[][] chunkPartitions() {
+        return new Object[][] {{0}, {2}};
+    }
+
+    @Test(dataProvider = "chunkPartitions")
+    public void testChunkMessageIdWithTopic(int partition) throws IOException {
+        MessageIdImpl first = new MessageIdImpl(10, 1, partition);
+        MessageIdImpl last = new MessageIdImpl(11, 5, partition);
+        byte[] serialized = new ChunkMessageIdImpl(first, last).toByteArray();
+        String topic = "persistent://public/default/my-topic";
+
+        MessageIdAdv plain = (MessageIdAdv) MessageId.fromByteArray(serialized);
+        assertThat(plain.getFirstChunkMessageId()).isEqualTo(first);
+        assertThat(plain).isEqualTo(last);
+
+        MessageIdAdv decoded = (MessageIdAdv) MessageId.fromByteArrayWithTopic(serialized, topic);
+        assertThat(((TopicMessageId) decoded).getOwnerTopic()).isEqualTo(topic + "-partition-" + partition);
+        assertThat(decoded).isEqualTo(last);
+        assertThat(decoded.getFirstChunkMessageId()).isEqualTo(first);
+        assertThat(decoded.toByteArray()).isEqualTo(serialized);
+    }
+
+    @Test
+    public void testNonPartitionedChunkMessageIdWithTopic() throws IOException {
+        MessageIdImpl first = new MessageIdImpl(10, 1, -1);
+        MessageIdImpl last = new MessageIdImpl(10, 5, -1);
+        byte[] serialized = new ChunkMessageIdImpl(first, last).toByteArray();
+
+        MessageIdAdv decoded = (MessageIdAdv) MessageId.fromByteArrayWithTopic(serialized, "my-topic");
+        assertThat(decoded).isNotInstanceOf(TopicMessageId.class);
+        assertThat(decoded).isEqualTo(last);
+        assertThat(decoded.getFirstChunkMessageId()).isEqualTo(first);
     }
 
     @Test

@@ -125,7 +125,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> sendTimeout(Duration timeout) {
-        conf.setSendTimeoutMs(timeout.toMillis());
+        conf.setSendTimeoutMs(V5Utils.toMillisKeepingPositive(timeout));
         return this;
     }
 
@@ -194,5 +194,10 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
     public ProducerBuilderV5<T> properties(Map<String, String> properties) {
         conf.getProperties().putAll(properties);
         return this;
+    }
+
+    /** @return the underlying v4 configuration data; for tests in this package only. */
+    ProducerConfigurationData getConfForTesting() {
+        return conf;
     }
 }

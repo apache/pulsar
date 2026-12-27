@@ -22,9 +22,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -44,6 +47,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.qos.AsyncTokenBucket;
@@ -79,8 +83,8 @@ public class AbstractTopicTest {
     @Test
     public void testReplicatorPreventsExclusiveAccessByDefault() throws Exception {
         Producer replicationProducer = mockReplicationProducer();
-        Producer exclusiveProducer = mockProducer("local-exclusive", ProducerAccessMode.Exclusive);
-        Producer waitingExclusiveProducer = mockProducer("waiting-exclusive", ProducerAccessMode.WaitForExclusive);
+        Producer exclusiveProducer = mockExclusiveProducer("local-exclusive");
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
 
         addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
         assertAddProducerFails(addProducer(exclusiveProducer), ProducerFencedException.class,
@@ -98,9 +102,9 @@ public class AbstractTopicTest {
     @Test
     public void testWaitingProducerIsPromotedWhenOnlyReplicatorRemains() throws Exception {
         topic = createTopicAllowingReplicatorsWithExclusiveProducers();
-        Producer sharedProducer = mockProducer("local-shared", ProducerAccessMode.Shared);
-        Producer anotherSharedProducer = mockProducer("another-local-shared", ProducerAccessMode.Shared);
-        Producer waitingExclusiveProducer = mockProducer("waiting-exclusive", ProducerAccessMode.WaitForExclusive);
+        Producer sharedProducer = mockSharedProducer("local-shared");
+        Producer anotherSharedProducer = mockSharedProducer("another-local-shared");
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
         Producer replicationProducer = mockReplicationProducer();
 
         addProducer(sharedProducer).get(5, TimeUnit.SECONDS);
@@ -124,8 +128,8 @@ public class AbstractTopicTest {
     public void testFailedAddWithReplicatorPromotesWaitingProducer() throws Exception {
         topic = createTopicAllowingReplicatorsWithExclusiveProducers();
         Producer replicationProducer = mockReplicationProducer();
-        Producer firstExclusiveProducer = mockProducer("first-exclusive", ProducerAccessMode.Exclusive);
-        Producer waitingExclusiveProducer = mockProducer("waiting-exclusive", ProducerAccessMode.WaitForExclusive);
+        Producer firstExclusiveProducer = mockExclusiveProducer("first-exclusive");
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
         CompletableFuture<Void> pendingExclusiveRegistration = new CompletableFuture<>();
         doReturn(pendingExclusiveRegistration).when(topic).internalAddProducer(firstExclusiveProducer);
 
@@ -161,9 +165,10 @@ public class AbstractTopicTest {
         brokerConfig.setAllowReplicatorsWithExclusiveProducers(allowReplicatorsWithExclusiveProducers);
         topic = createMockTopic(brokerConfig);
 
-        Producer sharedProducer = mockProducer("local-shared", ProducerAccessMode.Shared);
+        Producer sharedProducer = mockSharedProducer("local-shared");
         Producer replicationProducer = mockReplicationProducer();
-        Producer fencingProducer = mockProducer("fencing-exclusive", ProducerAccessMode.ExclusiveWithFencing);
+        Producer fencingProducer = mockProducer(mock(TransportCnx.class), "fencing-exclusive",
+                ProducerAccessMode.ExclusiveWithFencing);
 
         addProducer(sharedProducer).get(5, TimeUnit.SECONDS);
         addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
@@ -248,6 +253,143 @@ public class AbstractTopicTest {
     }
 
     @Test
+    public void testLastSharedProducerLeavesWhileExclusiveProducerIsBeingQueued() {
+        Producer shared = mockSharedProducer("shared");
+        assertThat(addProducer(shared)).isCompleted();
+        Producer waiting = mockWaitingExclusiveProducer("waiting");
+        var queued = new CompletableFuture<Void>();
+
+        // Remove the last producer after the non-empty check but before the queue entry is added.
+        try (var pair = mockStatic(Pair.class, CALLS_REAL_METHODS)) {
+            pair.when(() -> Pair.of(same(waiting), any())).thenAnswer(invocation -> {
+                CompletableFuture.runAsync(() -> topic.removeProducer(shared)).get(5, TimeUnit.SECONDS);
+                return invocation.callRealMethod();
+            });
+            var registration = topic.addProducer(waiting, queued);
+            assertThat(queued).isCompleted();
+            assertThat(registration).isCompletedWithValue(Optional.of(0L));
+            assertThat(topic.getProducers().values()).containsExactly(waiting);
+        }
+    }
+
+    @Test
+    public void testSharedProducerRetryWhileExclusiveProducerIsBeingPromoted() {
+        // 1. A replacement Shared producer waits for the old connection's liveness check.
+        // 2. The old producer disconnects, and a waiting exclusive producer starts promotion.
+        // 3. The Shared producer retries while the epoch write is still pending.
+        // The retry must fail because exclusive access is already reserved, even though the producer map is empty.
+
+        Producer oldSharedProducer = mockSharedProducer("producer");
+        var oldRegistrationFuture = addProducer(oldSharedProducer);
+        assertThat(oldRegistrationFuture).isCompleted();
+
+        var connectionLivenessFuture = pauseConnectionLivenessCheck(oldSharedProducer);
+        Producer replacementSharedProducer = mockSharedProducer("producer");
+        var replacementRegistrationFuture = addProducer(replacementSharedProducer);
+        assertThat(replacementRegistrationFuture).as("waiting for the old connection's liveness check").isNotDone();
+
+        var topicEpochIncrementFuture = pauseTopicEpochIncrement();
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting");
+        var producerQueuedFuture = new CompletableFuture<Void>();
+        var promotionFuture = topic.addProducer(waitingExclusiveProducer, producerQueuedFuture);
+        assertThat(producerQueuedFuture).as("exclusive producer queued").isCompleted();
+        assertThat(promotionFuture).as("waiting for the last shared producer to leave").isNotDone();
+
+        // Disconnect removes the old producer before it completes the liveness check.
+        topic.removeProducer(oldSharedProducer);
+        assertThat(promotionFuture).as("promotion waiting for the epoch write").isNotDone();
+        assertThat(topic.getProducers()).isEmpty();
+
+        connectionLivenessFuture.complete(Optional.of(false));
+        assertSharedProducerRejectedAsBusy(replacementRegistrationFuture,
+                "Topic has an existing exclusive producer: waiting");
+        assertThat(topic.currentUsageCount()).as("usage after the shared retry is rejected during promotion").isZero();
+
+        topicEpochIncrementFuture.complete(0L);
+        assertThat(promotionFuture).isCompletedWithValue(Optional.of(0L));
+        assertThat(topic.getProducers().values()).containsExactly(waitingExclusiveProducer);
+        assertThat(topic.currentUsageCount()).as("usage after the exclusive producer is promoted").isOne();
+
+        topic.removeProducer(waitingExclusiveProducer);
+        var retryAfterCloseFuture = addProducer(replacementSharedProducer);
+        assertThat(retryAfterCloseFuture).isCompleted();
+        topic.removeProducer(replacementSharedProducer);
+        assertThat(topic.currentUsageCount()).as("usage after the replacement shared producer leaves").isZero();
+    }
+
+    @Test
+    public void testSharedProducerRejectedWhenExclusiveProducerRegistersFirst() {
+        // 1. A Shared producer passes the initial check but pauses before registration.
+        // 2. An Exclusive producer registers first.
+        // 3. The Shared producer resumes and must be rejected.
+
+        Producer sharedProducer = mockSharedProducer("producer");
+        var resumeRegistration = pauseSharedProducerAfterInitialCheck(sharedProducer);
+        var sharedRegistrationFuture = addProducer(sharedProducer);
+        assertThat(sharedRegistrationFuture).as("shared producer between the initial check and registration")
+                .isNotDone();
+
+        Producer exclusiveProducer = mockExclusiveProducer("exclusive");
+        var exclusiveRegistrationFuture = addProducer(exclusiveProducer);
+        assertThat(exclusiveRegistrationFuture).isCompletedWithValue(Optional.of(0L));
+
+        String expectedMessage = "Topic has an existing exclusive producer: exclusive";
+        resumeRegistration.complete(null);
+        assertSharedProducerRejectedAsBusy(sharedRegistrationFuture, expectedMessage);
+        assertThat(topic.getProducers().values()).containsExactly(exclusiveProducer);
+        assertThat(topic.currentUsageCount()).as("usage while only the exclusive producer is registered").isOne();
+
+        Producer nextSharedProducer = mockSharedProducer("producer");
+        var nextRegistrationFuture = addProducer(nextSharedProducer);
+        assertSharedProducerRejectedAsBusy(nextRegistrationFuture, expectedMessage);
+
+        topic.removeProducer(exclusiveProducer);
+        var retryAfterCloseFuture = addProducer(nextSharedProducer);
+        assertThat(retryAfterCloseFuture).isCompleted();
+        topic.removeProducer(nextSharedProducer);
+        assertThat(topic.currentUsageCount()).as("usage after the next shared producer leaves").isZero();
+    }
+
+    @Test
+    public void testSharedProducerCannotBypassWaitingExclusiveProducer() {
+        // 1. One Shared producer is active, and a second pauses after passing the initial check.
+        // 2. A WaitForExclusive producer joins the waiting queue.
+        // 3. The second Shared producer resumes and must not bypass the waiting producer.
+
+        Producer activeSharedProducer = mockSharedProducer("producer");
+        var activeRegistrationFuture = addProducer(activeSharedProducer);
+        assertThat(activeRegistrationFuture).isCompleted();
+
+        Producer sharedProducer = mockSharedProducer("shared");
+        var resumeRegistration = pauseSharedProducerAfterInitialCheck(sharedProducer);
+        var sharedRegistrationFuture = addProducer(sharedProducer);
+        assertThat(sharedRegistrationFuture).as("shared producer between the initial check and registration")
+                .isNotDone();
+
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting");
+        var producerQueuedFuture = new CompletableFuture<Void>();
+        var promotionFuture = topic.addProducer(waitingExclusiveProducer, producerQueuedFuture);
+        assertThat(producerQueuedFuture).as("exclusive producer queued").isCompleted();
+        assertThat(promotionFuture).as("waiting for the last shared producer to leave").isNotDone();
+
+        String expectedMessage = "Topic has a producer waiting for exclusive access";
+        resumeRegistration.complete(null);
+        assertSharedProducerRejectedAsBusy(sharedRegistrationFuture, expectedMessage);
+
+        Producer nextSharedProducer = mockSharedProducer("next");
+        var nextRegistrationFuture = addProducer(nextSharedProducer);
+        assertSharedProducerRejectedAsBusy(nextRegistrationFuture, expectedMessage);
+        assertThat(topic.getProducers().values()).containsExactly(activeSharedProducer);
+        assertThat(topic.currentUsageCount()).as("usage while the exclusive producer is still queued").isOne();
+
+        topic.removeProducer(activeSharedProducer);
+        assertThat(promotionFuture).isCompletedWithValue(Optional.of(0L));
+        assertThat(topic.getProducers().values()).containsExactly(waitingExclusiveProducer);
+        topic.removeProducer(waitingExclusiveProducer);
+        assertThat(topic.currentUsageCount()).as("usage after the promoted exclusive producer leaves").isZero();
+    }
+
+    @Test
     public void testGetMigratedClusterUrlAsyncCompletesWhenExecutorIsShutDown() throws Exception {
         CompletableFuture<Optional<ClusterPoliciesImpl>> clusterFuture = new CompletableFuture<>();
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
@@ -314,7 +456,7 @@ public class AbstractTopicTest {
         AbstractTopic mockTopic = mock(AbstractTopic.class, withSettings()
                 .useConstructor("topic", brokerService)
                 .defaultAnswer(CALLS_REAL_METHODS));
-        doReturn(CompletableFuture.completedFuture(1L)).when(mockTopic).incrementTopicEpoch(any());
+        doReturn(CompletableFuture.completedFuture(0L)).when(mockTopic).incrementTopicEpoch(any());
         return mockTopic;
     }
 
@@ -325,7 +467,7 @@ public class AbstractTopicTest {
     }
 
     private Producer mockReplicationProducer() {
-        Producer replicationProducer = mockProducer("incoming-replicator", ProducerAccessMode.Shared);
+        Producer replicationProducer = mockSharedProducer("incoming-replicator");
         when(replicationProducer.isRemote()).thenReturn(true);
         return replicationProducer;
     }
@@ -342,17 +484,57 @@ public class AbstractTopicTest {
                 .as(description).isInstanceOf(expectedExceptionType);
     }
 
-    private Producer mockProducer(TransportCnx cnx) {
-        Producer producer = mockProducer("producer", ProducerAccessMode.Shared);
-        when(producer.getCnx()).thenReturn(cnx);
-        return producer;
+    private CompletableFuture<Optional<Boolean>> pauseConnectionLivenessCheck(Producer producer) {
+        var connectionLivenessFuture = new CompletableFuture<Optional<Boolean>>();
+        when(producer.getCnx().checkConnectionLiveness()).thenReturn(connectionLivenessFuture);
+        return connectionLivenessFuture;
     }
 
-    private Producer mockProducer(String producerName, ProducerAccessMode accessMode) {
+    private CompletableFuture<Long> pauseTopicEpochIncrement() {
+        var topicEpochIncrementFuture = new CompletableFuture<Long>();
+        doReturn(topicEpochIncrementFuture).when(topic).incrementTopicEpoch(any());
+        return topicEpochIncrementFuture;
+    }
+
+    private CompletableFuture<Void> pauseSharedProducerAfterInitialCheck(Producer sharedProducer) {
+        var resumeRegistration = new CompletableFuture<Void>();
+        // Let the real check finish and release the write lock before delaying registration.
+        doAnswer(invocation -> {
+            var initialCheckFuture = (CompletableFuture<?>) invocation.callRealMethod();
+            return initialCheckFuture.thenCompose(topicEpoch -> resumeRegistration.thenApply(__ -> topicEpoch));
+        }).when(topic).incrementTopicEpochIfNeeded(same(sharedProducer), any());
+        return resumeRegistration;
+    }
+
+    private static void assertSharedProducerRejectedAsBusy(
+            CompletableFuture<?> registrationFuture, String expectedMessage) {
+        assertThat(registrationFuture).as("shared producer registration").failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).withCauseInstanceOf(ProducerBusyException.class)
+                .havingCause().withMessage(expectedMessage);
+    }
+
+    private Producer mockSharedProducer(String producerName) {
+        return mockProducer(mock(TransportCnx.class), producerName, ProducerAccessMode.Shared);
+    }
+
+    private Producer mockExclusiveProducer(String producerName) {
+        return mockProducer(mock(TransportCnx.class), producerName, ProducerAccessMode.Exclusive);
+    }
+
+    private Producer mockWaitingExclusiveProducer(String producerName) {
+        return mockProducer(mock(TransportCnx.class), producerName, ProducerAccessMode.WaitForExclusive);
+    }
+
+    private Producer mockProducer(TransportCnx producerConnection) {
+        return mockProducer(producerConnection, "producer", ProducerAccessMode.Shared);
+    }
+
+    private Producer mockProducer(TransportCnx producerConnection, String producerName, ProducerAccessMode accessMode) {
         Producer producer = mock(Producer.class);
         when(producer.getTopic()).thenReturn(topic);
         when(producer.getProducerName()).thenReturn(producerName);
         when(producer.getAccessMode()).thenReturn(accessMode);
+        when(producer.getCnx()).thenReturn(producerConnection);
         when(producer.getTopicEpoch()).thenReturn(Optional.empty());
         return producer;
     }
