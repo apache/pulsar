@@ -119,6 +119,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     private final AtomicBoolean interceptorsClosed = new AtomicBoolean();
     protected final BatchReceivePolicy batchReceivePolicy;
     protected final ConcurrentLinkedQueue<OpBatchReceive<T>> pendingBatchReceives;
+    // Batch drains are serialized on the pinned executor. Permit credits can arrive on other threads.
+    protected volatile boolean drainingBatch;
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerBase> INCOMING_MESSAGES_SIZE_UPDATER = AtomicLongFieldUpdater
             .newUpdater(ConsumerBase.class, "incomingMessagesSize");
@@ -201,12 +203,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (conf.getBatchReceivePolicy() != null) {
             BatchReceivePolicy userBatchReceivePolicy = conf.getBatchReceivePolicy();
             if (userBatchReceivePolicy.getMaxNumMessages() > this.maxReceiverQueueSize) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(this.maxReceiverQueueSize)
-                        .maxNumBytes(userBatchReceivePolicy.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        this.maxReceiverQueueSize, userBatchReceivePolicy.getMaxNumBytes());
                 log.warn().attr("maxnummessages", userBatchReceivePolicy.getMaxNumMessages())
                         .attr("maxreceiverqueuesize", this.maxReceiverQueueSize)
                         .attr("batchreceivepolicy", this.batchReceivePolicy.toString())
@@ -214,12 +212,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                                 + " maxReceiverQueueSize, reset to maxReceiverQueueSize");
             } else if (userBatchReceivePolicy.getMaxNumMessages() <= 0
                     && userBatchReceivePolicy.getMaxNumBytes() <= 0) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages())
-                        .maxNumBytes(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages(),
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes());
                 log.warn().attr("maxnummessages", userBatchReceivePolicy.getMaxNumMessages())
                         .attr("maxnumbytes", userBatchReceivePolicy.getMaxNumBytes())
                         .attr("batchreceivepolicy", this.batchReceivePolicy.toString())
@@ -1168,10 +1163,15 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
         // message than the one that was checked.
         Message<T> msg;
-        while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
-            messageProcessed(msg);
-            Message<T> interceptMsg = beforeConsume(msg);
-            messages.add(interceptMsg);
+        drainingBatch = true;
+        try {
+            while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
+                messageProcessed(msg);
+                Message<T> interceptMsg = beforeConsume(msg);
+                messages.add(interceptMsg);
+            }
+        } finally {
+            drainingBatch = false;
         }
         completePendingBatchReceive(batchReceiveFuture, messages);
     }
