@@ -543,6 +543,13 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private synchronized void updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat) {
+        // The reply of a write or read can arrive after a newer version has been cached. Don't go back from it.
+        // Versions are comparable only while the creation timestamp is the same.
+        Stat localStat = cursorLedgerStat;
+        if (localStat != null && localStat.getCreationTimestamp() == stat.getCreationTimestamp()
+                && localStat.getVersion() > stat.getVersion()) {
+            return;
+        }
         // Refresh properties with the stat so a subsequent switch preserves changes made by the owner.
         Map<String, String> properties = Collections.emptyMap();
         if (cursorInfo.getCursorPropertiesCount() > 0) {
@@ -4219,11 +4226,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                         boolean installed = false;
                         synchronized (ManagedCursorImpl.this) {
                             if (canResumeSwitch(pending) && info.hasCursorsLedgerId()) {
-                                // A local metadata write can finish after the verification read.
-                                if (cursorLedgerStat.getCreationTimestamp() != stat.getCreationTimestamp()
-                                        || cursorLedgerStat.getVersion() <= stat.getVersion()) {
-                                    updateCursorLedgerStat(info, stat);
-                                }
+                                // A local metadata write can finish after the verification read, which is then ignored.
+                                updateCursorLedgerStat(info, stat);
                                 if (pendingLedgerSwitch == pending
                                         && managedCursorInfo.getCursorsLedgerId() == pending.candidate().getId()) {
                                     old = installCursorLedger(pending.candidate());
