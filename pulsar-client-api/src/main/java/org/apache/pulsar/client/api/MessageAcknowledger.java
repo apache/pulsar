@@ -82,7 +82,9 @@ public interface MessageAcknowledger {
      * <p>This method will block until the acknowledge has been sent to the broker. After that, the messages will not be
      * re-delivered to this consumer.
      *
-     * <p>Cumulative acknowledge cannot be used when the consumer type is set to ConsumerShared.
+     * <p>Cumulative acknowledgments require an Exclusive or Failover subscription. Retry letter topics use Shared
+     * even when the original topic uses Exclusive or Failover. Use {@link #acknowledge(MessageId)} for
+     * individual messages from the retry letter topic.
      *
      * <p>It's equivalent to calling asyncAcknowledgeCumulative(MessageId) and waiting for the callback to be triggered.
      *
@@ -181,7 +183,7 @@ public interface MessageAcknowledger {
      *
      * @apiNote It's not allowed to cumulative ack with a transaction different from the previous one when the previous
      * transaction is not committed or aborted.
-     * @apiNote It cannot be used for {@link SubscriptionType#Shared} subscription.
+     * @apiNote The subscription restrictions of {@link #acknowledgeCumulative(MessageId)} apply.
      *
      * @param messageId
      *            The {@code MessageId} to be cumulatively acknowledged
