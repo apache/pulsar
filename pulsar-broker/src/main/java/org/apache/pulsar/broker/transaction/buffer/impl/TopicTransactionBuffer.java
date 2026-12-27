@@ -1140,26 +1140,26 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             FillEntryQueueCallback fillEntryQueueCallback = new FillEntryQueueCallback(entryQueue,
                     managedCursor, TopicTransactionBufferRecover.this);
             try {
-                if (lastConfirmedEntry.getEntryId() != -1) {
-                    while (!shouldStopRecovery()
-                            && lastConfirmedEntry.compareTo(currentLoadPosition) > 0
-                            && fillEntryQueueCallback.fillQueue()) {
-                        Entry entry = entryQueue.poll();
-                        if (entry != null) {
-                            try {
-                                currentLoadPosition = PositionFactory.create(entry.getLedgerId(),
-                                        entry.getEntryId());
-                                callBack.handleTxnEntry(entry);
-                            } finally {
-                                entry.release();
-                            }
-                        } else {
-                            try {
-                                Thread.sleep(1);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new CompletionException(e);
-                            }
+                // The last confirmed entry of a terminated topic can point to an empty ledger (entry id -1) while the
+                // earlier ledgers hold entries to replay. fillQueue() ends the loop when there is nothing to read.
+                while (!shouldStopRecovery()
+                        && lastConfirmedEntry.compareTo(currentLoadPosition) > 0
+                        && fillEntryQueueCallback.fillQueue()) {
+                    Entry entry = entryQueue.poll();
+                    if (entry != null) {
+                        try {
+                            currentLoadPosition = PositionFactory.create(entry.getLedgerId(),
+                                    entry.getEntryId());
+                            callBack.handleTxnEntry(entry);
+                        } finally {
+                            entry.release();
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(1);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new CompletionException(e);
                         }
                     }
                 }
@@ -1170,12 +1170,20 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             if (shouldStopRecovery()) {
                 return;
             }
-            if (fillEntryQueueCallback.terminalReadError instanceof ManagedLedgerFencedException fenced
-                    && currentLoadPosition.compareTo(lastConfirmedEntry) < 0) {
-                callBack.recoverExceptionally(fenced);
-            } else {
-                callBack.recoverComplete();
+            boolean rebuilding = topicTransactionBuffer.snapshotType == AbortedTxnProcessor.SnapshotType.Single
+                    && PositionFactory.EARLIEST.equals(recoveredPosition);
+            ManagedLedgerException error = fillEntryQueueCallback.terminalReadError;
+            if (currentLoadPosition.compareTo(lastConfirmedEntry) < 0
+                    && (error instanceof ManagedLedgerFencedException
+                    || (rebuilding && error instanceof ManagedLedgerException.CursorAlreadyClosedException))) {
+                callBack.recoverExceptionally(error);
+                return;
             }
+            if (rebuilding) {
+                // A failed checkpoint leaves the segmented index available for the next load.
+                topicTransactionBuffer.takeSnapshot();
+            }
+            callBack.recoverComplete();
         }
 
         private void closeCursor(String subscriptionName) {
