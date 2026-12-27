@@ -1427,15 +1427,16 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             producer.newMessage().key("B").send();
         }
         try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
-                .maxPendingMessages(2)
+                .maxPendingMessages(3)
                 .blockIfQueueFull(true)
                 .enableBatching(true)
-                .batchingMaxMessages(2)
+                .batchingMaxMessages(3)
                 .batchingMaxPublishDelay(1, TimeUnit.HOURS)
                 .create()) {
-            // The tombstone for F shares a readable batch with a value.
+            // The tombstone for F shares a readable batch with a value and a null-key record that compaction drops.
             producer.newMessage().key("F").sendAsync();
             producer.newMessage().key("H").value(("H0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().value(("null-key" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
             producer.flush();
         }
 
@@ -1471,6 +1472,78 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 }
                 assertThat(tombstone).isGreaterThan(lastValue);
             }
+        }
+    }
+
+    @Test
+    public void testEventTimeCompactionRebatchesReadableBatchesAfterEncryptedBatch() throws Exception {
+        EventTimeOrderCompactor eventTimeCompactor =
+                new EventTimeOrderCompactor(conf, pulsarClient, bk, compactionScheduler);
+
+        // Case 1: an older value in a readable batch after an opaque encrypted batch must not return.
+        String olderValueTopic = "persistent://my-tenant/my-ns/event-time-older-value";
+        pulsarClient.newConsumer().topic(olderValueTopic).subscriptionName("sub1")
+                .readCompacted(true).subscribe().close();
+        try (Producer<byte[]> encrypted = pulsarClient.newProducer().topic(olderValueTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader()).create()) {
+            encrypted.newMessage().key("O1").value("opaque-1".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.newMessage().key("O2").value("opaque-2".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.flush();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(olderValueTopic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("K").value("new".getBytes(StandardCharsets.UTF_8)).eventTime(200L).send();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(olderValueTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
+            producer.newMessage().key("A").eventTime(300L).sendAsync();
+            producer.newMessage().key("K").value("old".getBytes(StandardCharsets.UTF_8)).eventTime(100L).sendAsync();
+            producer.flush();
+        }
+        eventTimeCompactor.compact(olderValueTopic).get(30, TimeUnit.SECONDS);
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(olderValueTopic)
+                .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
+                .readCompacted(true).subscribe()) {
+            List<String> kValues = receiveUntilMarker(consumer).stream()
+                    .filter(message -> "K".equals(message.getKey()))
+                    .map(message -> message.getValue() == null ? "null"
+                            : new String(message.getValue(), StandardCharsets.UTF_8))
+                    .toList();
+            assertThat(kValues).containsExactly("new");
+        }
+
+        // Case 2: a rejected older tombstone must not be returned after the latest value.
+        String rejectedTombstoneTopic = "persistent://my-tenant/my-ns/event-time-rejected-tombstone";
+        pulsarClient.newConsumer().topic(rejectedTombstoneTopic).subscriptionName("sub1")
+                .readCompacted(true).subscribe().close();
+        try (Producer<byte[]> encrypted = pulsarClient.newProducer().topic(rejectedTombstoneTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader()).create()) {
+            encrypted.newMessage().key("O1").value("opaque-1".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.newMessage().key("O2").value("opaque-2".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.flush();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(rejectedTombstoneTopic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("K").value("value".getBytes(StandardCharsets.UTF_8)).eventTime(200L).send();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(rejectedTombstoneTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
+            producer.newMessage().key("A").eventTime(300L).sendAsync();
+            producer.newMessage().key("K").eventTime(100L).sendAsync();
+            producer.flush();
+        }
+        eventTimeCompactor.compact(rejectedTombstoneTopic).get(30, TimeUnit.SECONDS);
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(rejectedTombstoneTopic)
+                .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
+                .readCompacted(true).subscribe()) {
+            List<String> kValues = receiveUntilMarker(consumer).stream()
+                    .filter(message -> "K".equals(message.getKey()))
+                    .map(message -> message.getValue() == null ? "null"
+                            : new String(message.getValue(), StandardCharsets.UTF_8))
+                    .toList();
+            assertThat(kValues).containsExactly("value");
         }
     }
 
