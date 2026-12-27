@@ -1346,13 +1346,14 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     private void readWithRetry(ImmutableBucket bucket, DelayedIndex position, CompletableFuture<Void> result,
                                long delayMillis) {
         Position key = PositionFactory.create(position.getLedgerId(), position.getEntryId());
+        Range<Long> range = Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId());
         synchronized (this) {
             if (result.isDone()) {
                 return;
             }
             rebuildCancellations.remove(bucket);
             Long firstLiveLedger = firstActiveLedgerId();
-            if (closed || clearInProgress > 0 || findImmutableBucket(key.getLedgerId()) != bucket
+            if (closed || clearInProgress > 0 || !isCurrentBucket(range, bucket)
                     || (firstLiveLedger != null && key.getLedgerId() < firstLiveLedger)
                     || !index.contains(key.getLedgerId(), key.getEntryId())
                     || context.getCursor().isMessageDeleted(key)) {
@@ -1366,7 +1367,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 return;
             }
             synchronized (BucketDelayedDeliveryTracker.this) {
-                if (closed || clearInProgress > 0 || findImmutableBucket(key.getLedgerId()) != bucket
+                if (closed || clearInProgress > 0 || !isCurrentBucket(range, bucket)
                         || context.getCursor().isMessageDeleted(key)) {
                     result.complete(null);
                     return;
