@@ -20,18 +20,35 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import io.netty.channel.ChannelHandlerContext;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 import lombok.AllArgsConstructor;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -45,7 +62,10 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
+import org.mockito.invocation.InvocationOnMock;
+import org.mockito.stubbing.Answer;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -272,6 +292,214 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
 
         assertThat(receipt).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
                 .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
+    @DataProvider
+    public Object[][] ackTypeAndReceipts() {
+        return new Object[][]{{false, false}, {true, false}, {false, true}, {true, true}};
+    }
+
+    @DataProvider
+    public Object[][] ackTypeAndReceiptsAndCloseOnEventLoop() {
+        return Arrays.stream(ackTypeAndReceipts())
+                .flatMap(row -> Stream.of(false, true).map(onEventLoop -> new Object[]{row[0], row[1], onEventLoop}))
+                .toArray(Object[][]::new);
+    }
+
+    /**
+     * A flush of the grouped acks has taken them, but not written them yet when the consumer closes. The periodic flush
+     * runs on an event loop that doesn't have to be that of the connection, so it can be anywhere at that moment.
+     */
+    @Test(timeOut = 60000, dataProvider = "ackTypeAndReceiptsAndCloseOnEventLoop")
+    public void testCloseDuringFlushKeepsAcks(boolean cumulative, boolean receipts, boolean closeOnEventLoop)
+            throws Exception {
+        final String topic = newTopicName();
+        ConsumerImpl<Integer> consumer = subscribeWithoutPeriodicFlush(topic, receipts);
+        List<MessageId> ids = sendAndReceive(topic, consumer);
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
+        CountDownLatch resumeFlush = new CountDownLatch(1);
+        List<CompletableFuture<Void>> acks = new ArrayList<>();
+        CompletableFuture<Void> flush = ackAndHoldFlush(consumer, ids, cumulative, executor, acks, resumeFlush);
+
+        Executor closeExecutor = closeOnEventLoop ? consumer.getClientCnx().ctx().executor() : executor;
+        CountDownLatch closing = new CountDownLatch(1);
+        CompletableFuture<Void> close = CompletableFuture.completedFuture(null).thenComposeAsync(__ -> {
+            closing.countDown();
+            return consumer.closeAsync();
+        }, closeExecutor);
+        assertTrue(closing.await(10, TimeUnit.SECONDS));
+        awaitUnlessItWaitsForTheFlush(close);
+        resumeFlush.countDown();
+        flush.get(10, TimeUnit.SECONDS);
+        close.get(10, TimeUnit.SECONDS);
+
+        // Fails if one of the receipts does
+        FutureUtil.waitForAll(acks).get(10, TimeUnit.SECONDS);
+        assertEquals(receiveAll(topic), List.of(), "acknowledged messages came again");
+    }
+
+    /**
+     * A flush of the grouped acks has taken them, but not written them yet when the consumer seeks back. The consumer
+     * subscribes again on the same connection, so the broker can't tell that the acks are older than the seek.
+     */
+    @Test(timeOut = 60000, dataProvider = "ackTypeAndReceipts")
+    public void testSeekDuringFlushDropsOlderAcks(boolean cumulative, boolean receipts) throws Exception {
+        final String topic = newTopicName();
+        ConsumerImpl<Integer> consumer = subscribeWithoutPeriodicFlush(topic, receipts);
+        seekToStartDuringFlush(topic, consumer, cumulative);
+        List<Integer> received = receive(consumer, 3).stream().map(Message::getValue).toList();
+        consumer.close();
+
+        // The consumer that did the seek, and the subscription
+        assertEquals(List.of(received, receiveAll(topic)), List.of(List.of(0, 1, 2), List.of(0, 1, 2)));
+    }
+
+    @Test(timeOut = 60000, dataProvider = "cumulative")
+    public void testSeekDuringFlushKeepsLaterAcks(boolean cumulative) throws Exception {
+        final String topic = newTopicName();
+        ConsumerImpl<Integer> consumer = subscribeWithoutPeriodicFlush(topic, false);
+        seekToStartDuringFlush(topic, consumer, cumulative);
+        List<Message<Integer>> messages = receive(consumer, 2);
+        if (cumulative) {
+            consumer.acknowledgeCumulativeAsync(messages.get(1));
+        } else {
+            messages.forEach(consumer::acknowledgeAsync);
+        }
+        consumer.close();
+
+        assertEquals(receiveAll(topic), List.of(2));
+    }
+
+    // Receives and acknowledges 3 messages, and seeks back while the flush of their acks is held
+    private void seekToStartDuringFlush(String topic, ConsumerImpl<Integer> consumer, boolean cumulative)
+            throws Exception {
+        List<MessageId> ids = sendAndReceive(topic, consumer);
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
+        CountDownLatch resumeFlush = new CountDownLatch(1);
+        CompletableFuture<Void> flush =
+                ackAndHoldFlush(consumer, ids, cumulative, executor, new ArrayList<>(), resumeFlush);
+
+        CompletableFuture<Void> seek = consumer.seekAsync(MessageId.earliest);
+        awaitUnlessItWaitsForTheFlush(seek);
+        if (seek.isDone()) {
+            // The seek completes before the consumer has subscribed again, and until then the broker drops the acks
+            Awaitility.await().until(consumer::isConnected);
+        }
+        resumeFlush.countDown();
+        flush.get(10, TimeUnit.SECONDS);
+        seek.get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(consumer::isConnected);
+        // The broker has handled the acks before it answers
+        consumer.getLastMessageIds();
+    }
+
+    private static List<Message<Integer>> receive(Consumer<Integer> consumer, int count) throws Exception {
+        List<Message<Integer>> messages = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            Message<Integer> message = consumer.receive(5, TimeUnit.SECONDS);
+            if (message == null) {
+                break;
+            }
+            messages.add(message);
+        }
+        return messages;
+    }
+
+    private static void awaitUnlessItWaitsForTheFlush(CompletableFuture<Void> future) throws Exception {
+        try {
+            future.get(2, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            // It waits for the flush
+        }
+    }
+
+    // Returns when the flush has taken the acks and is about to use the connection for the first time after that. It
+    // goes on after the latch is counted down, or fails after a while
+    private CompletableFuture<Void> ackAndHoldFlush(ConsumerImpl<Integer> consumer, List<MessageId> ids,
+                                                    boolean cumulative, Executor executor,
+                                                    List<CompletableFuture<Void>> acks,
+                                                    CountDownLatch resumeFlush) throws Exception {
+        CountDownLatch held = new CountDownLatch(1);
+        AtomicReference<Thread> flushThread = new AtomicReference<>();
+        ClientCnx cnx = consumer.getClientCnx();
+        ClientCnx holdingCnx = spy(cnx);
+        ChannelHandlerContext holdingCtx = mock(ChannelHandlerContext.class, delegatesTo(cnx.ctx()));
+        doReturn(holdingCtx).when(holdingCnx).ctx();
+        UnaryOperator<Answer<Object>> hold = answer -> invocation -> {
+            if (Thread.currentThread() == flushThread.get()) {
+                held.countDown();
+                assertTrue(resumeFlush.await(20, TimeUnit.SECONDS), "the test didn't resume the flush");
+            }
+            return answer.answer(invocation);
+        };
+        doAnswer(hold.apply(__ -> cnx.ctx().executor())).when(holdingCtx).executor();
+        doAnswer(hold.apply(call -> cnx.ctx().write(call.getArgument(0)))).when(holdingCtx).write(any());
+        doAnswer(hold.apply(call -> cnx.ctx().write(call.getArgument(0)))).when(holdingCtx).write(any(), any());
+        doAnswer(hold.apply(call -> cnx.ctx().writeAndFlush(call.getArgument(0))))
+                .when(holdingCtx).writeAndFlush(any());
+        doAnswer(hold.apply(InvocationOnMock::callRealMethod))
+                .when(holdingCnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+        switchCnx(consumer, holdingCnx);
+        if (cumulative) {
+            acks.add(consumer.acknowledgeCumulativeAsync(ids.get(ids.size() - 1)));
+        } else {
+            ids.forEach(id -> acks.add(consumer.acknowledgeAsync(id)));
+        }
+        CompletableFuture<Void> flush = CompletableFuture.runAsync(() -> {
+            flushThread.set(Thread.currentThread());
+            consumer.getAcknowledgmentsGroupingTracker().flush();
+        }, executor);
+        assertTrue(held.await(10, TimeUnit.SECONDS));
+        switchCnx(consumer, cnx);
+        return flush;
+    }
+
+    private static void switchCnx(ConsumerImpl<?> consumer, ClientCnx cnx) {
+        consumer.setClientCnx(cnx);
+        // A spy shares the map of the consumers with its connection, from which the switch removed the consumer
+        cnx.registerConsumer(consumer.consumerId, consumer);
+    }
+
+    private List<MessageId> sendAndReceive(String topic, Consumer<Integer> consumer) throws Exception {
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < 3; i++) {
+            producer.send(i);
+        }
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            ids.add(message.getMessageId());
+        }
+        return ids;
+    }
+
+    // What the subscription has left
+    private List<Integer> receiveAll(String topic) throws Exception {
+        @Cleanup
+        Consumer<Integer> consumer = subscribeWithoutPeriodicFlush(topic, false);
+        List<Integer> values = new ArrayList<>();
+        Message<Integer> message;
+        while ((message = consumer.receive(2, TimeUnit.SECONDS)) != null) {
+            values.add(message.getValue());
+        }
+        return values;
+    }
+
+    private ConsumerImpl<Integer> subscribeWithoutPeriodicFlush(String topic, boolean receipts)
+            throws PulsarClientException {
+        return (ConsumerImpl<Integer>) pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName("sub")
+                .acknowledgmentGroupTime(1, TimeUnit.HOURS)
+                .isAckReceiptEnabled(receipts)
+                .subscribe();
     }
 
     // Send 1 non-batched message, then send N-1 messages that are in the same batch
