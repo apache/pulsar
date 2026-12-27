@@ -193,6 +193,21 @@ public class ServiceUnitStateChannelCloseRaceTest {
     }
 
     @Test
+    public void testUnloadFailsWhenChannelClosesBetweenVersionReadAndPublish() throws Exception {
+        ServiceUnitStateChannelImpl channel = newEnabledChannelWithoutBackingComponents();
+        ServiceUnitStateTableView tableView = mock(ServiceUnitStateTableView.class);
+        when(tableView.get(BUNDLE)).thenAnswer(invocation -> {
+            channel.close();
+            return new ServiceUnitStateData(Owned, BROKER_ID, 1);
+        });
+        channel.setTableView(tableView);
+
+        Unload unload = new Unload(BROKER_ID, BUNDLE, Optional.empty());
+        assertFailedWith(channel.publishUnloadEventAsync(unload), IllegalStateException.class);
+        verify(tableView).get(BUNDLE);
+    }
+
+    @Test
     public void testGetAssignedReturnsEmptyWhenChannelClosesDuringTableViewLookup() throws Exception {
         ServiceUnitStateChannelImpl channel = newEnabledChannelWithoutBackingComponents();
         ServiceUnitStateTableView tableView = mock(ServiceUnitStateTableView.class);
