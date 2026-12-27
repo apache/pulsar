@@ -120,7 +120,7 @@ Pulsar relies heavily on `CompletableFuture`; prefer it over `ListenableFuture` 
   the direct cause of a new exception (`throw new RuntimeException(message, cause)`),
   obtain `cause` with `FutureUtil.unwrapCompletionException(e)`.
   Otherwise, rethrow the caught exception (`throw e`) or wrap it to add context
-  (`throw new IllegalStateException(message, e)`). Both preserve the original
+  (`throw new RuntimeException(message, e)`). Both preserve the original
   stack trace and cause chain.
   Unwrapping can discard stack traces and suppressed exceptions attached to async
   wrappers. If these details are useful for troubleshooting, consider logging the
