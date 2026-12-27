@@ -255,7 +255,7 @@ public class GatewaySendersTest {
         IotScenario scenario = new IotScenario("pulsar://localhost:6650", new IotScenario.Warmup(0, 0, 1, 0),
                 new IotScenario.Measurement(1, 1_000), rate, new IotScenario.Payload(64), new IotScenario.Devices(100),
                 new IotScenario.Gateways(GATEWAYS, new IotScenario.Producer(1, 1, maxOutstanding, true, false, null,
-                        null, null, null, null, threads), null),
+                        null, null, null, null, threads, null), null),
                 new IotScenario.Topics(TOPICS, "persistent://public/default/iot-"),
                 new IotScenario.Applications(1, 2, "app-", new IotScenario.Client(2, 2), null), null, 300);
         return new GatewaySenders(scenario, new GatewayProducer[GATEWAYS * TOPICS],
