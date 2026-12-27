@@ -183,6 +183,9 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
 
     @Override
     public <T> Message<T> asSingleMessage(MessagePayload payload, Schema<T> schema) {
+        if (consumer.isEntryBeforeStart(messageId)) {
+            return null;
+        }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {
             return consumer.newMessage(messageId, brokerEntryMetadata,
