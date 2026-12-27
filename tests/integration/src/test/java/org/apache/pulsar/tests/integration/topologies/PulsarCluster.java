@@ -146,7 +146,8 @@ public class PulsarCluster {
 
         if (spec.enableOxia) {
             this.zkContainer = null;
-            this.oxiaContainer = new OxiaContainer(clusterName);
+            this.oxiaContainer = spec.oxiaImage != null ? new OxiaContainer(clusterName, spec.oxiaImage)
+                    : new OxiaContainer(clusterName);
             this.oxiaContainer
                     .withNetwork(network)
                     .withNetworkAliases(appendClusterName(OxiaContainer.NAME));
@@ -779,8 +780,14 @@ public class PulsarCluster {
         return bookieContainers.values();
     }
 
+    /** The cluster's ZooKeeper, or null when its spec enables Oxia. */
     public ZKContainer getZooKeeper() {
         return zkContainer;
+    }
+
+    /** The cluster's Oxia, or null unless its spec enables it. */
+    public OxiaContainer getOxia() {
+        return oxiaContainer;
     }
 
     public ContainerExecResult runAdminCommandOnAnyBroker(String... commands) throws Exception {

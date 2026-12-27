@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -574,6 +575,32 @@ public class PulsarClientImplTest {
 
         assertThat(subscription).isCompletedExceptionally();
         verify(interceptor, times(1)).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSubscribeRejectsAckTimeoutPartitionOverflow() throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarClientException.NotFoundException("No topic")));
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(newClientConfigurationData(), eventLoopGroup,
+                mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        var subscription = client.newConsumer()
+                .topics(List.of("persistent://public/default/first", "persistent://public/default/second"))
+                .subscriptionName("sub")
+                .ackTimeout(Integer.MAX_VALUE, TimeUnit.SECONDS)
+                .intercept(interceptor)
+                .subscribeAsync();
+
+        assertThat(subscription).isCompletedExceptionally();
+        assertThatThrownBy(subscription::join)
+                .hasCauseInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .hasRootCauseMessage("ackTimeoutMillis (2147483647000) and tickDurationMillis (1000) "
+                        + "require too many time partitions");
+        verify(interceptor).close();
     }
 
     @Test

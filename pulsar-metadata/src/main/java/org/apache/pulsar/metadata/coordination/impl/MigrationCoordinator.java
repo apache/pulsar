@@ -218,7 +218,7 @@ public class MigrationCoordinator implements AutoCloseable {
         log.info("Starting persistent data copy...");
 
         AtomicLong copiedCount = new AtomicLong(0);
-        Semaphore semaphore = new Semaphore(MAX_PENDING_OPS);
+        Semaphore semaphore = createPendingOpsSemaphore(MAX_PENDING_OPS);
         AtomicReference<Throwable> exception = new AtomicReference<>();
 
         // Bootstrap first level
@@ -227,8 +227,10 @@ public class MigrationCoordinator implements AutoCloseable {
         while (true) {
             String path = workQueue.poll(1, TimeUnit.SECONDS);
             if (path == null) {
-                // Wait until all pending ops are done
-                if (semaphore.availablePermits() != MAX_PENDING_OPS) {
+                // Wait until all pending ops are done. An op adds the children it found and records its failure before
+                // it releases its permit, so check the queue after the permits: the last op can have added to it since
+                // the poll.
+                if (semaphore.availablePermits() != MAX_PENDING_OPS || !workQueue.isEmpty()) {
                     continue;
                 } else {
                     break;
@@ -244,12 +246,13 @@ public class MigrationCoordinator implements AutoCloseable {
 
             semaphore.acquire();
             copy(path).whenComplete((res, e) -> {
-                semaphore.release();
                 if (e != null) {
                     exception.compareAndSet(null, e);
+                } else {
+                    copiedCount.incrementAndGet();
                 }
 
-                copiedCount.incrementAndGet();
+                semaphore.release();
             });
 
             semaphore.acquire();
@@ -275,8 +278,14 @@ public class MigrationCoordinator implements AutoCloseable {
         log.info().attr("totalRecords", copiedCount.get()).log("All data copied");
     }
 
+    @VisibleForTesting
+    Semaphore createPendingOpsSemaphore(int permits) {
+        return new Semaphore(permits);
+    }
+
     private CompletableFuture<List<String>> getChildren(String parent) {
-        return sourceStore.getChildren(parent)
+        // The copy has to be complete, so don't use the cached children, which can miss a node
+        return sourceStore.getChildrenFromStore(parent)
                 .thenApply(list -> list.stream().map(x -> {
                     if ("/".equals(parent)) {
                         return "/" + x;
