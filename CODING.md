@@ -116,9 +116,12 @@ Pulsar relies heavily on `CompletableFuture`; prefer it over `ListenableFuture` 
 
 - **Handle async failures in synchronous methods.** `CompletableFuture.get()` can throw
   `ExecutionException`, while `CompletableFuture.join()` can throw `CompletionException`.
-  If you need to rethrow the underlying exception or use it as the cause of a new
-  exception, use `FutureUtil.unwrapCompletionException(error)`. Otherwise, rethrow
-  the exception you caught to preserve its stack trace and cause chain.
+  If you need to rethrow the underlying exception (`throw cause`) or use it as
+  the direct cause of a new exception (`throw new RuntimeException(message, cause)`),
+  obtain `cause` with `FutureUtil.unwrapCompletionException(e)`.
+  Otherwise, rethrow the caught exception (`throw e`) or wrap it to add context
+  (`throw new IllegalStateException(message, e)`). Both preserve the original
+  stack trace and cause chain.
   Unwrapping can discard stack traces and suppressed exceptions attached to async
   wrappers. If these details are useful for troubleshooting, consider logging the
   original exception before propagating the unwrapped cause.
