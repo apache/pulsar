@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
 import org.apache.pulsar.common.io.ConnectorDefinition;
@@ -129,7 +130,29 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
         } catch (Exception e) {
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
+        boolean hasProducerSpec = functionDetails.getSink().hasProducerSpec();
         FunctionConfig functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
+        // V2 updates historically did not overwrite stored values with these protobuf defaults.
+        if (functionConfig.getUserConfig().isEmpty()) {
+            functionConfig.setUserConfig(null);
+        }
+        if (Boolean.FALSE.equals(functionConfig.getCleanupSubscription())) {
+            functionConfig.setCleanupSubscription(null);
+        }
+        if (!hasProducerSpec) {
+            functionConfig.setProducerConfig(null);
+        } else {
+            var producerConfig = functionConfig.getProducerConfig();
+            if (producerConfig.getCompressionType() == CompressionType.LZ4) {
+                producerConfig.setCompressionType(null);
+            }
+            if (Boolean.FALSE.equals(producerConfig.getUseThreadLocalProducers())) {
+                producerConfig.setUseThreadLocalProducers(null);
+            }
+            if ("".equals(producerConfig.getBatchBuilder())) {
+                producerConfig.setBatchBuilder(null);
+            }
+        }
 
         delegate.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail,
                 functionPkgUrl, functionConfig, authParams, null);

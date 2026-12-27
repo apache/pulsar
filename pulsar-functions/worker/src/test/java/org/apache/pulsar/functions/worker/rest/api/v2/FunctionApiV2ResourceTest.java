@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.worker.rest.api.v2;
 
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import com.google.gson.Gson;
@@ -36,6 +37,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.functions.proto.CompressionType;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
@@ -44,6 +46,8 @@ import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.rest.api.FunctionsImplV2;
 import org.apache.pulsar.functions.worker.rest.api.v3.AbstractFunctionApiResourceTest;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
@@ -78,6 +82,46 @@ public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
                                   UpdateOptionsImpl updateOptions) throws IOException {
         resource.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail, functionPkgUrl,
                 FunctionConfigUtils.convert(functionConfig).toJson(), authParams);
+    }
+
+    @DataProvider
+    public Object[][] legacyProducerUpdates() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "legacyProducerUpdates")
+    public void testUpdatePreservesOmittedLegacyConfig(boolean updatePendingMessages) {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        String userConfig = "{\"mode\":\"strict\"}";
+        existing.setUserConfig(userConfig);
+        existing.getSource().setCleanupSubscription(true);
+        existing.getSink().setProducerSpec().setCompressionType(CompressionType.ZSTD)
+                .setUseThreadLocalProducers(true).setBatchBuilder("KEY_BASED").setMaxPendingMessages(25);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+
+        FunctionDetails request = new FunctionDetails();
+        request.copyFrom(existing);
+        request.setParallelism(PARALLELISM + 1);
+        request.clearUserConfig();
+        request.getSource().clearCleanupSubscription();
+        request.getSink().clearProducerSpec();
+        if (updatePendingMessages) {
+            request.getSink().setProducerSpec().setMaxPendingMessages(50);
+        }
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, request.toJson(), null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionDetails updated = metadata.getValue().getFunctionDetails();
+        assertEquals(updated.getParallelism(), PARALLELISM + 1);
+        assertEquals(updated.getUserConfig(), userConfig);
+        assertEquals(updated.getSource().isCleanupSubscription(), true);
+        var producer = updated.getSink().getProducerSpec();
+        assertEquals(producer.getCompressionType(), CompressionType.ZSTD);
+        assertEquals(producer.isUseThreadLocalProducers(), true);
+        assertEquals(producer.getBatchBuilder(), "KEY_BASED");
+        assertEquals(producer.getMaxPendingMessages(), updatePendingMessages ? 50 : 25);
     }
 
     protected File downloadFunction(final String path, final AuthenticationParameters authParams)
