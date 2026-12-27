@@ -1233,7 +1233,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             try {
                                 pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                                 if (dispatcher != null) {
-                                    dispatcher.cursorIsReset();
+                                    dispatcher.cursorIsReset(finalPosition);
                                     dispatcher.afterAckMessages(null, finalPosition);
                                 }
                             } catch (RuntimeException e) {
