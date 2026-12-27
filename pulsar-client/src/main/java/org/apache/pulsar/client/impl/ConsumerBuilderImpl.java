@@ -493,7 +493,7 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
     @Override
     public ConsumerBuilder<T> patternAutoDiscoveryPeriod(int interval, TimeUnit unit) {
         checkArgument(interval >= 0, "interval needs to be >= 0");
-        int intervalSeconds = (int) unit.toSeconds(interval);
+        int intervalSeconds = (int) Math.min(unit.toSeconds(interval), Integer.MAX_VALUE);
         conf.setPatternAutoDiscoveryPeriod(intervalSeconds);
         return this;
     }
