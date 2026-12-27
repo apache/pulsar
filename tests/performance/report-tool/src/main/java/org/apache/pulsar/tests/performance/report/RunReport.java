@@ -77,9 +77,15 @@ public final class RunReport {
             "epochMillis,topic,subscription,msgBacklog,msgInCounter,msgOutCounter,msgInReplay";
     /** With scalable topics, each topic's epoch and segments before and after the workloads. */
     public static final String SCALABLE_TOPICS_FILE = "scalable-topics.json";
+    /** With Oxia as the cluster's metadata store, its version, settings and disk use. */
+    public static final String METADATA_STORE_FILE = "metadata-store.json";
     /** The messages published to each partition of the partitioned topics, or segment of the scalable ones. */
     public static final String MESSAGES_PER_PARTITION_FILE = "messages-per-partition.csv";
     public static final String MESSAGES_PER_PARTITION_HEADER = "topic,partition,messages";
+    /** With {@code topicStats.source: metrics}, the operations of all the brokers on the metadata store so far. */
+    public static final String METADATA_OPERATIONS_FILE = "metadata-operations.csv";
+    public static final String METADATA_OPERATIONS_HEADER = "startEpochMillis,endEpochMillis,gets,puts,deletes,"
+            + "failedPuts,failedDeletes";
     /** With the topic stats sampled from the brokers' metrics, how often and what the requests took. */
     public static final String TOPIC_STATS_SAMPLING_FILE = "topic-stats-sampling.json";
     /**
@@ -436,11 +442,15 @@ public final class RunReport {
         HostSummary host = hostSamples != null ? summarize(hostSamples, measurementStart, measurementEnd) : null;
         StringBuilder report = new StringBuilder();
         report.append("# ").append(title(run.scenario(), run.info())).append("\n\n");
-        appendRun(report, runDirectory, run, producer, host);
+        appendRun(report, runDirectory, run, producer, host, mapper);
         // The profiles come first so that a profiled run leads to its flame graphs
         appendProfiles(report, runDirectory, mapper);
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
+        appendCommits(report, run.workload(), consumers, measurementStart);
+        if (lastMeasuredCommit(consumers) > 0) {
+            appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
+        }
         appendDeviceStates(report, run.workload(), consumers);
         appendProcessingFailures(report, run.workload(), consumers);
         appendScheduledDelivery(report, run.workload(), consumers);
@@ -466,7 +476,8 @@ public final class RunReport {
                     chartFooter(run.info(), run.finished()));
         }
         ContainerStatsReport.append(report, runDirectory, measurementStart, measurementEnd,
-                lastMeasuredReceipt(consumers), producer.path("measurementMessages").asLong());
+                lastMeasuredReceipt(consumers), lastMeasuredCommit(consumers),
+                producer.path("measurementMessages").asLong());
         appendMetrics(report, runDirectory, mapper);
         appendHeapDumps(report, runDirectory);
         appendFiles(report, runDirectory, run.workload());
@@ -478,14 +489,18 @@ public final class RunReport {
     }
 
     private static void appendRun(StringBuilder report, Path runDirectory, Run run, JsonNode producer,
-                                  HostSummary host) {
+                                  HostSummary host, ObjectMapper mapper) throws IOException {
         JsonNode workload = run.workload();
         JsonNode cluster = run.cluster();
         // The launcher copies the scenario file and writes its resolved form into the run directory
         String scenarioName = run.scenario().replaceFirst("\\.ya?ml$", "");
         boolean resolved = Files.isRegularFile(runDirectory.resolve(RESOLVED_CONFIG));
         boolean release = run.info() != null && run.info().cluster() != null;
-        report.append(clusterNote(run.info()));
+        Path metadataStore = runDirectory.resolve(METADATA_STORE_FILE);
+        JsonNode oxia = Files.isRegularFile(metadataStore) ? mapper.readTree(metadataStore.toFile()) : null;
+        // A released cluster's image runs ZooKeeper, but not Oxia
+        report.append(oxia == null ? clusterNote(run.info())
+                : clusterNote(run.info()).replaceFirst("^ZooKeeper, the", "The"));
         report.append("Run `").append(run.runId()).append("`, image `").append(run.image())
                 .append(release ? "` for the gateways and the applications" : "`").append(". The [Pulsar")
                 .append(" performance testing README](").append(README_URL).append(") describes the tests and how")
@@ -496,6 +511,9 @@ public final class RunReport {
                 .append(row("Cluster", cluster.path("brokers").path("replicas").asInt() + " broker(s), "
                         + cluster.path("bookies").path("replicas").asInt() + " bookies"
                         + (resolved ? ", [configuration](" + RESOLVED_CONFIG + ")" : "")));
+        if (oxia != null) {
+            report.append(row("Metadata store", metadataStore(oxia)));
+        }
         JsonNode brokerEnvs = cluster.path("brokers").path("env");
         if (brokerEnvs.has("managedLedgerDefaultEnsembleSize")) {
             report.append(row("Ledger replication", "E=" + brokerEnvs.path("managedLedgerDefaultEnsembleSize")
@@ -508,6 +526,10 @@ public final class RunReport {
                 .append(row("Applications", workload.path("applications").path("count").asInt() + " × "
                         + workload.path("applications").path("podsPerApplication").asInt()
                         + " pods, " + consumerType(workload)));
+        JsonNode batch = workload.path("applications").path("acknowledgmentBatch");
+        if (batch.isObject()) {
+            report.append(row("Transaction support", transactionSupport(brokerEnvs, batch)));
+        }
         String clients = sharedClients(workload);
         if (!clients.isEmpty()) {
             report.append(row("Pulsar clients", clients));
@@ -527,6 +549,37 @@ public final class RunReport {
         appendRunInfo(report, run.info());
     }
 
+    /** The Oxia that was the metadata store: its version, the settings that matter for its speed, and its disk use. */
+    static String metadataStore(JsonNode oxia) {
+        int shards = oxia.path("shards").asInt();
+        String version = oxia.path("version").asText();
+        String revision = oxia.path("revision").asText();
+        return "Oxia" + (version.isEmpty() ? "" : " " + version) + " (" + code(oxia.path("image").asText())
+                + (revision.isEmpty() ? "" : ", revision " + code(revision.substring(0, Math.min(12,
+                revision.length())))) + "), " + shards + (shards == 1 ? " shard" : " shards")
+                + ", write-ahead log " + (oxia.path("walSyncData").asBoolean() ? "synced" : "not synced")
+                + " to the disk; database in `/oxia/data/db` " + diskUse(oxia, "databaseKilobytes")
+                + ", write-ahead log in `/oxia/data/wal` "
+                + diskUse(oxia, "walKilobytes") + " from the start to the end of the workloads";
+    }
+
+    private static String diskUse(JsonNode oxia, String name) {
+        return megabytes(oxia.path("start").path(name)) + " to " + megabytes(oxia.path("end").path(name));
+    }
+
+    private static String megabytes(JsonNode kilobytes) {
+        return kilobytes.isNumber() ? String.format(Locale.ROOT, "%,.1f MB", kilobytes.asLong() / 1024.0) : "unknown";
+    }
+
+    /** Whether the brokers run the transaction coordinator, and whether the applications' clients connect to it. */
+    static String transactionSupport(JsonNode brokerEnvs, JsonNode batch) {
+        return "`transactionCoordinatorEnabled` "
+                + (brokerEnvs.has("transactionCoordinatorEnabled")
+                ? code(brokerEnvs.path("transactionCoordinatorEnabled").asText()) : "not set")
+                + " on the brokers, `transactionClient` " + code(batch.path("transactionClient").asText("true"))
+                + " for the applications";
+    }
+
     /** How the topics are divided: into partitions, or a scalable topic's segments; empty for undivided topics. */
     static String topicDivision(JsonNode topics) {
         if (topics.path("scalable").isObject()) {
@@ -543,7 +596,11 @@ public final class RunReport {
         JsonNode applications = workload.path("applications");
         if (workload.path("topics").path("scalable").isObject()) {
             String type = applications.path("scalableConsumer").asText();
-            return type + " consumers, " + ("stream".equals(type) ? "cumulative" : "individual") + " acknowledgment";
+            JsonNode batch = applications.path("acknowledgmentBatch");
+            return type + " consumers, " + ("stream".equals(type) ? "cumulative" : "individual") + " acknowledgment"
+                    + (batch.isObject() ? String.format(Locale.ROOT, " after %s%s",
+                    batchSize(batch), "transaction".equals(batch.path("mode").asText())
+                            ? ", in a transaction" : "") : "");
         }
         String mode = applications.path("mode").asText();
         return "compactedReaders".equals(mode) ? "compacted readers"
@@ -613,8 +670,9 @@ public final class RunReport {
         } catch (IOException e) {
             return;
         }
-        report.append("\n## Metrics\n\nVictoriaMetrics scraped the metrics of the brokers, the bookies and ZooKeeper "
-                        + "every ")
+        report.append("\n## Metrics\n\nVictoriaMetrics scraped the metrics of the brokers, the bookies and ")
+                .append(Files.isRegularFile(runDirectory.resolve(METADATA_STORE_FILE)) ? "Oxia" : "ZooKeeper")
+                .append(" every ")
                 .append(metrics.path("intervalSeconds").asInt()).append(" s, with the cluster label `")
                 .append(metrics.path("cluster").asText()).append("`: [the run on the Pulsar / Messaging dashboard](")
                 .append(metrics.path("grafanaDashboard").asText())
@@ -694,6 +752,7 @@ public final class RunReport {
         List<String> links = new ArrayList<>();
         // The scenario and its resolved configuration are linked from the settings table
         for (String name : List.of(CONSOLE_LOG, RunInfo.FILE_NAME, METRICS_FILE, SCALABLE_TOPICS_FILE,
+                METADATA_STORE_FILE,
                 NETWORK_SUMMARY_FILE, NETWORK_EVENTS_FILE, "gateways/gateways-summary.json",
                 "gateways/" + CONTAINER_LOG, "gateways/" + CLIENT_LOG, APPLICATIONS_DIRECTORY + "/" + CONTAINER_LOG,
                 APPLICATIONS_DIRECTORY + "/" + CLIENT_LOG)) {
@@ -951,6 +1010,93 @@ public final class RunReport {
     private static long lastMeasuredReceipt(List<JsonNode> consumers) {
         return consumers.stream().mapToLong(consumer -> consumer.path("lastMeasurementMessageReceivedEpochMs")
                 .asLong()).max().orElse(0);
+    }
+
+    /** With acknowledgmentBatch, when the slowest application committed its last measured batch, or 0 without it. */
+    private static long lastMeasuredCommit(List<JsonNode> consumers) {
+        return consumers.stream().mapToLong(consumer -> consumer.path("acknowledgmentBatch")
+                .path("lastMeasuredCommitEpochMs").asLong()).max().orElse(0);
+    }
+
+    /**
+     * With {@code applications.acknowledgmentBatch}: each application's batches, their sizes, their rate until the last
+     * commit, and the latencies of the transactions. Nothing without it.
+     */
+    static void appendCommits(StringBuilder report, JsonNode workload, List<JsonNode> consumers,
+                              long measurementStart) {
+        JsonNode settings = workload.path("applications").path("acknowledgmentBatch");
+        if (!settings.isObject()) {
+            return;
+        }
+        boolean transactions = "transaction".equals(settings.path("mode").asText());
+        report.append(String.format(Locale.ROOT, "%n## Committed batches%n%nEach pod acknowledged once after %s, or"
+                        + " after those that it had %,d ms after the first, %s. The run fails"
+                        + " unless the backlog of every subscription on every segment reaches 0 before the pods close."
+                        + " An acknowledgment that was lost isn't visible when a later one covers its messages. The"
+                        + " numbers are the measured messages', and the rates are until the last commit.%n%n"
+                        + "| Application | Batches | Partial | Failed | Messages per batch, min / p10 / p50 / max |"
+                        + " Batches/s | Messages/s | Create p50 / p99 | Commit p50 / p99 |"
+                        + " Publish to commit p50 / p99 |%n"
+                        + "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|%n",
+                batchSize(settings), settings.path("maxMillis").asInt(1000), transactions
+                        ? "in a transaction, and waited for its commit" : "without a transaction, which counts as"
+                        + " committed when the client has taken the acknowledgment"));
+        for (JsonNode consumer : consumers) {
+            JsonNode batches = consumer.path("acknowledgmentBatch");
+            JsonNode sizes = batches.path("batchMessages");
+            double seconds = (batches.path("lastMeasuredCommitEpochMs").asLong() - measurementStart) / 1000.0;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d | %,d | %,d / %,d / %,d / %,d | %s | %s | %s"
+                            + " | %s | %s |%n", applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    batches.path("measuredBatches").asLong(), batches.path("measuredPartialBatches").asLong(),
+                    batches.path("failedCommits").asLong(), sizes.path("min").asLong(), sizes.path("p10").asLong(),
+                    sizes.path("p50").asLong(), sizes.path("max").asLong(),
+                    rate(batches.path("measuredBatches").asLong(), seconds),
+                    rate(batches.path("measuredMessages").asLong(), seconds), latencies(batches.path("createMillis")),
+                    latencies(batches.path("commitMillis")), latencies(batches.path("publishToCommitMillis"))));
+        }
+    }
+
+    /**
+     * The brokers' metadata operations per second between the first and the last sample that were collected within the
+     * time, so that neither has operations from outside it. A sample counts at the middle of its requests, since the
+     * brokers answer at different times within them. Nothing without two samples.
+     */
+    static void appendMetadataOperations(StringBuilder report, Path runDirectory, long from, long to)
+            throws IOException {
+        Path file = runDirectory.resolve(METADATA_OPERATIONS_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        List<long[]> samples = Files.readAllLines(file).stream().skip(1)
+                .map(line -> Stream.of(line.split(",")).mapToLong(Long::parseLong).toArray())
+                .filter(sample -> sample.length == 7 && sample[0] >= from && sample[1] <= to).toList();
+        if (samples.size() < 2) {
+            return;
+        }
+        long[] first = samples.get(0);
+        long[] last = samples.get(samples.size() - 1);
+        double seconds = (last[0] + last[1] - first[0] - first[1]) / 2000.0;
+        report.append(String.format(Locale.ROOT, "%nThe brokers made %s gets, %s puts and %s deletes per second in the"
+                        + " metadata store, and %s puts and %s deletes per second failed, over %.0f s of the measured"
+                        + " time until the last commit. The brokers' metric doesn't count other operations, such as the"
+                        + " range scan of each commit. [The samples](%s)%n", rate(last[2] - first[2], seconds),
+                rate(last[3] - first[3], seconds), rate(last[4] - first[4], seconds),
+                rate(last[5] - first[5], seconds), rate(last[6] - first[6], seconds), seconds,
+                METADATA_OPERATIONS_FILE));
+    }
+
+    private static String batchSize(JsonNode settings) {
+        int messages = settings.path("messages").asInt();
+        return messages == 1 ? "every message" : String.format(Locale.ROOT, "up to %,d messages", messages);
+    }
+
+    private static String rate(long count, double seconds) {
+        return seconds > 0 ? String.format(Locale.ROOT, "%,.1f", count / seconds) : "–";
+    }
+
+    private static String latencies(JsonNode millis) {
+        return millis.isObject() ? String.format(Locale.ROOT, "%,.1f / %,.1f ms", millis.path("p50").asDouble(),
+                millis.path("p99").asDouble()) : "–";
     }
 
     private static void appendThroughput(StringBuilder report, JsonNode producer, List<JsonNode> consumers) {

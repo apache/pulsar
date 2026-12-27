@@ -44,6 +44,8 @@ import org.apache.pulsar.tests.performance.report.RunReport;
  * they're as fresh as the admin API's stats, which lack a segment's message counters. The sampler records what the
  * requests took, in {@code topic-stats-sampling.json}, for judging their cost.
  *
+ * <p>It also samples the brokers' operations on the metadata store, into {@code metadata-operations.csv}.
+ *
  * <p>What a round couldn't read stays empty in its row: a topic that no broker has loaded, or whose broker didn't
  * answer, has an unknown backlog, not an empty one. When the brokers may split and merge the segments, each round also
  * reads the layouts. A round in which a topic's layout changed since the last one, or couldn't be read, has nothing of
@@ -77,6 +79,7 @@ final class MetricsStatsSampler implements AutoCloseable {
     // A round writes its rows and counts itself while it holds this object's lock. Closing takes the lock too, so it
     // interrupts no write, and no round writes after it
     private final BufferedWriter writer;
+    private final BufferedWriter metadataWriter;
     private final ScheduledExecutorService executor;
     private int samples;
     private int failures;
@@ -108,6 +111,9 @@ final class MetricsStatsSampler implements AutoCloseable {
         writer = Files.newBufferedWriter(runDirectory.resolve(TopicStatsSampler.FILE_NAME));
         writer.write(TopicStatsSampler.HEADER);
         writer.newLine();
+        metadataWriter = Files.newBufferedWriter(runDirectory.resolve(RunReport.METADATA_OPERATIONS_FILE));
+        metadataWriter.write(RunReport.METADATA_OPERATIONS_HEADER);
+        metadataWriter.newLine();
         executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "metrics-stats-sampler");
             thread.setDaemon(true);
@@ -123,15 +129,19 @@ final class MetricsStatsSampler implements AutoCloseable {
     private void sample() {
         try {
             BrokerMetrics metrics = new BrokerMetrics();
+            long startedEpochMs = System.currentTimeMillis();
             long started = System.nanoTime();
+            boolean everyBroker = true;
             for (String url : brokerHttpUrls) {
                 try {
                     metrics.read(http, url);
                 } catch (IOException | RuntimeException e) {
+                    everyBroker = false;
                     failed("metrics of " + url, e);
                 }
             }
             long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            long endedEpochMs = System.currentTimeMillis();
             // After the metrics, so that a change before or while they were read shows
             Set<String> changed = currentNames != null ? readNames() : Set.of();
             // Closing the sampler interrupts a request, whose missing stats say nothing about the topics
@@ -142,6 +152,10 @@ final class MetricsStatsSampler implements AutoCloseable {
                     maxMillis = Math.max(maxMillis, millis);
                     totalBytes += metrics.bytes();
                     write(metrics, changed);
+                    // Without a broker, the sum of the counters would fall
+                    if (everyBroker) {
+                        writeMetadataOperations(metrics, startedEpochMs, endedEpochMs);
+                    }
                 }
             }
         } catch (InterruptedException e) {
@@ -204,6 +218,16 @@ final class MetricsStatsSampler implements AutoCloseable {
         }
     }
 
+    /** Writes a sample with the times when its first request started and its last one ended. */
+    void writeMetadataOperations(BrokerMetrics metrics, long startedEpochMs, long endedEpochMs) throws IOException {
+        String operations = metrics.metadataOperations();
+        if (operations != null) {
+            metadataWriter.write(startedEpochMs + "," + endedEpochMs + "," + operations);
+            metadataWriter.newLine();
+            metadataWriter.flush();
+        }
+    }
+
     // Failures are worth a line each at first, and then one in sixty
     private synchronized void failed(String what, Exception failure) {
         if (!executor.isShutdown() && (++failures <= 3 || failures % 60 == 0)) {
@@ -261,8 +285,9 @@ final class MetricsStatsSampler implements AutoCloseable {
     }
 
     private synchronized void writeSummary() throws IOException {
-        try {
-            writer.close();
+        // Closes both, also when one fails
+        try (writer; metadataWriter) {
+            writer.flush();
         } finally {
             new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(
                     runDirectory.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE).toFile(),

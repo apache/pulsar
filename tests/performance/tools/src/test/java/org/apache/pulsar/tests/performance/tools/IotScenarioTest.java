@@ -783,4 +783,39 @@ public class IotScenarioTest {
         assertThatThrownBy(() -> partitioned("applications.client.acknowledgmentGroupMillis", -1))
                 .hasMessageContaining("acknowledgmentGroupMillis must not be negative");
     }
+
+    @Test
+    public void acknowledgesBatchesWithStreamConsumers() {
+        String batch = "applications.acknowledgmentBatch";
+        assertThat(scalable().applications().acknowledgmentBatch()).isNull();
+        IotScenario.AcknowledgmentBatch defaults = scalable("applications.scalableConsumer", "stream", batch,
+                Map.of("mode", "transaction", "messages", 10)).applications().acknowledgmentBatch();
+        assertThat(defaults).isEqualTo(new IotScenario.AcknowledgmentBatch("transaction", 10, 1000, 60, true));
+        assertThat(defaults.transactional()).isTrue();
+        assertThat(scalable("applications.scalableConsumer", "stream", batch, Map.of("mode", "plain", "messages", 1,
+                "maxMillis", 50, "timeoutSeconds", 5)).applications().acknowledgmentBatch())
+                .isEqualTo(new IotScenario.AcknowledgmentBatch("plain", 1, 50, 5, true));
+
+        for (Map<String, Object> invalid : List.<Map<String, Object>>of(Map.of("messages", 10),
+                Map.of("mode", "transactions", "messages", 10), Map.of("mode", "plain"),
+                Map.of("mode", "plain", "messages", 10, "maxMillis", 0),
+                Map.of("mode", "plain", "messages", 10, "timeoutSeconds", 0))) {
+            assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", batch, invalid))
+                    .as("%s", invalid)
+                    .hasMessageContaining("acknowledgmentBatch needs a mode, one of [transaction, plain]");
+        }
+        assertThat(scalable("applications.scalableConsumer", "stream", batch, Map.of("mode", "plain", "messages", 1,
+                "transactionClient", false)).applications().acknowledgmentBatch().transactionClient()).isFalse();
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", batch,
+                Map.of("mode", "transaction", "messages", 10, "transactionClient", false)))
+                .hasMessageContaining("mode transaction needs transactionClient");
+        Map<String, Object> valid = Map.of("mode", "plain", "messages", 10);
+        assertThatThrownBy(() -> scalable(batch, valid))
+                .hasMessageContaining("acknowledgmentBatch needs applications.scalableConsumer stream");
+        assertThatThrownBy(() -> partitioned(batch, valid))
+                .hasMessageContaining("acknowledgmentBatch needs applications.scalableConsumer stream");
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", batch, valid,
+                "behaviors.podRestarts", Map.of("intervalSeconds", 30, "fraction", 0.1)))
+                .hasMessageContaining("doesn't support behaviors.podRestarts");
+    }
 }

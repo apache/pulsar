@@ -59,7 +59,7 @@ public class MetricsStatsSamplerTest {
     public void deleteRun() throws IOException {
         broker.stop(0);
         for (String name : List.of(TopicStatsSampler.FILE_NAME, RunReport.TOPIC_STATS_SAMPLING_FILE,
-                RunReport.MESSAGES_PER_PARTITION_FILE)) {
+                RunReport.MESSAGES_PER_PARTITION_FILE, RunReport.METADATA_OPERATIONS_FILE)) {
             Files.deleteIfExists(run.resolve(name));
         }
         Files.deleteIfExists(run);
@@ -128,8 +128,10 @@ public class MetricsStatsSamplerTest {
             assertThat(round.get().isAlive()).isTrue();
             assertThat(new ObjectMapper().readTree(run.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE).toFile())
                     .path("samples").asInt(-1)).isZero();
-            // The file is closed
+            // The files are closed
             assertThatThrownBy(() -> sampler.write(metrics(0, 1), Set.of())).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> sampler.writeMetadataOperations(metadataOperations(), 6_000, 6_300))
+                    .isInstanceOf(IOException.class);
         } finally {
             Thread.interrupted();
             release.countDown();
@@ -149,6 +151,25 @@ public class MetricsStatsSamplerTest {
                 // like a request that an interrupt doesn't end
             }
         }
+    }
+
+    private static BrokerMetrics metadataOperations() {
+        BrokerMetrics operations = metrics(0);
+        operations.add("pulsar_metadata_store_ops_latency_ms_count{name=\"metadata-store\",type=\"put\","
+                + "status=\"success\"} 5");
+        return operations;
+    }
+
+    @Test
+    public void writesTheMetadataOperations() throws IOException {
+        try (MetricsStatsSampler sampler = new MetricsStatsSampler(List.of(), 5, PARTITIONS, null, List.of("app-0"),
+                run)) {
+            sampler.writeMetadataOperations(metrics(0), 1_000, 1_200);
+            sampler.writeMetadataOperations(metadataOperations(), 6_000, 6_300);
+        }
+        assertThat(Files.readAllLines(run.resolve(RunReport.METADATA_OPERATIONS_FILE)))
+                .containsExactly("startEpochMillis,endEpochMillis,gets,puts,deletes,failedPuts,failedDeletes",
+                        "6000,6300,0,5,0,0,0");
     }
 
     @Test

@@ -54,6 +54,8 @@ final class ContainerStatsReport {
         double involuntary;
         // The CPU seconds from the measurement's start to the last measured receipt; NaN when they aren't known
         double cpuSecondsUntilLastReceipt;
+        // The same to the last measured commit; NaN without acknowledgmentBatch too
+        double cpuSecondsUntilLastCommit;
         boolean perf;
         // Per-second averages of the perf columns; a column with an empty value in any row is missing
         final Map<String, Double> counts = new LinkedHashMap<>();
@@ -63,6 +65,7 @@ final class ContainerStatsReport {
             stats |= other.stats;
             cpus += other.cpus;
             cpuSecondsUntilLastReceipt += other.cpuSecondsUntilLastReceipt;
+            cpuSecondsUntilLastCommit += other.cpuSecondsUntilLastCommit;
             voluntary += other.voluntary;
             involuntary += other.involuntary;
             perf |= other.perf;
@@ -146,14 +149,14 @@ final class ContainerStatsReport {
 
     /**
      * Sets the CPU time that each container used from the measurement's start until the slowest application received
-     * the last measured message, from the container's own samples. It stays unknown when there was no such receipt, or
-     * when the container's samples don't cover the time: only the containers of the gateways and of the applications
-     * exit by themselves. The part of a second between such a container's last sample and the end of its work counts
-     * at the last sample's rate.
+     * the last measured message, and until it committed the last one, or until the measurement's end when that is
+     * later, from the container's own samples. It stays
+     * unknown when there was no such receipt or commit, or when the container's samples don't cover the time: only the
+     * containers of the gateways and of the applications exit by themselves. The part of a second between such a
+     * container's last sample and the end of its work counts at the last sample's rate.
      */
-    private static void addCpuUntilLastReceipt(Map<String, Row> rows, Path runDirectory, long measurementStart,
-                                               long measurementEnd, long lastReceipt) throws IOException {
-        long end = Math.max(measurementEnd, lastReceipt);
+    private static void addCpuUntilLast(Map<String, Row> rows, Path runDirectory, long measurementStart,
+                                        long measurementEnd, long lastReceipt, long lastCommit) throws IOException {
         Map<String, List<String[]>> samples = new LinkedHashMap<>();
         for (String[] row : csvRows(runDirectory.resolve(RunReport.CONTAINER_STATS_FILE))) {
             if (row.length >= 5 && !row[0].isEmpty()) {
@@ -161,11 +164,19 @@ final class ContainerStatsReport {
             }
         }
         rows.forEach((name, row) -> {
-            boolean gateways = name.equals("gateways");
-            row.cpuSecondsUntilLastReceipt = lastReceipt > 0
-                    ? cpuSeconds(samples.getOrDefault(name, List.of()), measurementStart, end,
-                            gateways ? measurementEnd : end, gateways || name.endsWith("applications")) : Double.NaN;
+            List<String[]> own = samples.getOrDefault(name, List.of());
+            row.cpuSecondsUntilLastReceipt = cpuSecondsUntil(name, own, measurementStart, measurementEnd, lastReceipt);
+            row.cpuSecondsUntilLastCommit = cpuSecondsUntil(name, own, measurementStart, measurementEnd, lastCommit);
         });
+    }
+
+    // NaN when last is 0, which is unknown
+    private static double cpuSecondsUntil(String name, List<String[]> samples, long measurementStart,
+                                          long measurementEnd, long last) {
+        long end = Math.max(measurementEnd, last);
+        boolean gateways = name.equals("gateways");
+        return last > 0 ? cpuSeconds(samples, measurementStart, end, gateways ? measurementEnd : end,
+                gateways || name.endsWith("applications")) : Double.NaN;
     }
 
     /**
@@ -208,8 +219,8 @@ final class ContainerStatsReport {
         return messages > 0 ? row.cpus * seconds / (messages / 1e6) : Double.NaN;
     }
 
-    private static double cpuSecondsPerMillionUntilLastReceipt(Row row, long messages) {
-        return messages > 0 ? row.cpuSecondsUntilLastReceipt / (messages / 1e6) : Double.NaN;
+    private static double perMillion(double cpuSeconds, long messages) {
+        return messages > 0 ? cpuSeconds / (messages / 1e6) : Double.NaN;
     }
 
     /**
@@ -217,9 +228,10 @@ final class ContainerStatsReport {
      * files.
      */
     static void append(StringBuilder report, Path runDirectory, long measurementStart, long measurementEnd,
-                       long lastReceipt, long measuredMessages) throws IOException {
+                       long lastReceipt, long lastCommit, long measuredMessages) throws IOException {
         Map<String, Row> rows = rows(runDirectory, measurementStart, measurementEnd);
-        addCpuUntilLastReceipt(rows, runDirectory, measurementStart, measurementEnd, lastReceipt);
+        addCpuUntilLast(rows, runDirectory, measurementStart, measurementEnd, lastReceipt, lastCommit);
+        boolean commits = lastCommit > 0;
         Map<String, Double> host = hostAverages(runDirectory.resolve(RunReport.HOST_IO_FILE), measurementStart,
                 measurementEnd);
         if (rows.isEmpty() && host.isEmpty()) {
@@ -243,21 +255,27 @@ final class ContainerStatsReport {
                 .append(" stats](").append(RunReport.CONTAINER_STATS_FILE).append(") are a CSV file, and")
                 .append(" [the summary](").append(RunReport.CONTAINER_SUMMARY_FILE).append(") holds these tables'")
                 .append(" numbers as JSON. The CPU seconds per million messages are counted twice: in the")
-                .append(" measurement, which ends when the gateways have sent the last message, and until the slowest")
-                .append(" application received it. The first leaves out the work on the backlog that is left at the")
+                .append(" measurement, which ends when the gateways have sent the last message, and from its start")
+                .append(" to the later of its end and the slowest application's last receipt. The first leaves out")
+                .append(" the work on the backlog that is left at the")
                 .append(" gateways' end, so compare the second between runs that end with different backlogs. It is")
                 .append(" empty when the container's samples don't cover the time. The first is the average of the")
                 .append(" whole seconds within the measurement and the second the sum over its exact time, so the")
                 .append(" second can be slightly lower when little is left to receive.")
+                .append(commits ? " A third number is from the start to the later of the measurement's end and"
+                        + " the slowest application's last commit." : "")
                 .append("\n\n| Container | CPUs | CPU s per million messages, measurement |")
-                .append(" CPU s per million messages, until the last receipt | Voluntary switches/s |")
+                .append(" CPU s per million messages, until the gateways' end or the last receipt |")
+                .append(commits ? " CPU s per million messages, until the gateways' end or the last commit |" : "")
+                .append(" Voluntary switches/s |")
                 .append(" Involuntary switches/s |").append(perf ? " CPU migrations/s | Page faults/s |" : "")
-                .append("\n|---|---:|---:|---:|---:|---:|").append(perf ? "---:|---:|" : "").append('\n');
+                .append("\n|---|---:|---:|---:|---:|---:|").append(commits ? "---:|" : "")
+                .append(perf ? "---:|---:|" : "").append('\n');
         for (Map.Entry<String, Row> entry : rows.entrySet()) {
-            appendUseRow(report, entry.getKey(), entry.getValue(), perf, seconds, measuredMessages);
+            appendUseRow(report, entry.getKey(), entry.getValue(), perf, commits, seconds, measuredMessages);
         }
         if (rows.size() > 1) {
-            appendUseRow(report, "**All containers**", all, perf, seconds, measuredMessages);
+            appendUseRow(report, "**All containers**", all, perf, commits, seconds, measuredMessages);
         }
         if (!perf) {
             return;
@@ -278,18 +296,20 @@ final class ContainerStatsReport {
         }
     }
 
-    private static void appendUseRow(StringBuilder report, String label, Row row, boolean perf, double seconds,
-                                     long measuredMessages) {
+    private static void appendUseRow(StringBuilder report, String label, Row row, boolean perf, boolean commits,
+                                     double seconds, long measuredMessages) {
         report.append("| ").append(label).append(" | ");
         if (row.stats) {
             report.append(format("%.2f", row.cpus)).append(" | ")
                     .append(format("%,.1f", cpuSecondsPerMillion(row, seconds, measuredMessages))).append(" | ")
-                    .append(format("%,.1f", cpuSecondsPerMillionUntilLastReceipt(row, measuredMessages)))
+                    .append(format("%,.1f", perMillion(row.cpuSecondsUntilLastReceipt, measuredMessages)))
                     .append(" | ")
+                    .append(commits ? format("%,.1f", perMillion(row.cpuSecondsUntilLastCommit, measuredMessages))
+                            + " | " : "")
                     .append(format("%,.0f", row.voluntary)).append(" | ")
                     .append(format("%,.0f", row.involuntary)).append(" |");
         } else {
-            report.append(" |  |  |  |  |");
+            report.append(" |  |  |  |  |").append(commits ? "  |" : "");
         }
         if (perf) {
             report.append(' ').append(format("%,.0f", row.count("cpuMigrations"))).append(" | ")
@@ -332,7 +352,9 @@ final class ContainerStatsReport {
             put(node, "cpus", row.cpus);
             put(node, "cpuSecondsPerMillionMessages", cpuSecondsPerMillion(row, seconds, measuredMessages));
             put(node, "cpuSecondsPerMillionMessagesUntilLastReceipt",
-                    cpuSecondsPerMillionUntilLastReceipt(row, measuredMessages));
+                    perMillion(row.cpuSecondsUntilLastReceipt, measuredMessages));
+            put(node, "cpuSecondsPerMillionMessagesUntilLastCommit",
+                    perMillion(row.cpuSecondsUntilLastCommit, measuredMessages));
             put(node, "voluntarySwitchesPerSecond", row.voluntary);
             put(node, "involuntarySwitchesPerSecond", row.involuntary);
         }

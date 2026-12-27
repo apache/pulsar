@@ -20,7 +20,8 @@ cross-connection ordering failures.
 
 Each application owns one sequence tracker shared by its simulated pods. The ordered path uses a bounded
 array indexed by device ID. Sparse pending sets are created only when a gap is observed. Duplicate delivery
-is counted and accepted; a first delivery above the expected device sequence is an ordering violation.
+is counted and accepted, except with `applications.acknowledgmentBatch`; a first delivery above the expected
+device sequence is an ordering violation.
 The gateways' and the applications' state arrays are persisted at the end, so the launcher also detects missing tail
 messages that never expose a gap. The tracker remains alive while clients are restarted, which validates
 application-visible order across Key_Shared hash-range reassignment.
@@ -155,9 +156,11 @@ The Gradle task builds the server test image and the workload distribution befor
 resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, writes `resolved-config.yaml`
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
-Without warmup, direct tool invocations need only `--config` and `--output`. `iot-consume` runs every application,
-each writing into a directory named after its subscription in `--output`. With warmup, pass the same fresh `--run-id`
-to the `iot-produce` and the `iot-consume` process. The launcher generates
+Without warmup, late applications and `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
+and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
+`--output`. With any of the three, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
+process. With `applications.acknowledgmentBatch`, `iot-consume` also waits at its end for the launcher's answer to the
+check of the backlog, so run such a scenario with the launcher. The launcher generates
 this correlation ID automatically and saves it in `run-id.txt`. Barrier markers include the ID so markers left
 by an earlier run cannot release a new run's barrier.
 
@@ -461,6 +464,9 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-max-rate.yaml` | `iot-scalable-telemetry-max-rate-control.yaml` | Queue consumers and Shared subscriptions without a rate limit |
 | `iot-scalable-telemetry-stream-max-rate.yaml` | `iot-scalable-telemetry-stream-max-rate-control.yaml` | Stream consumers and Failover subscriptions with cumulative acknowledgment, without a rate limit |
 
+`iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
+[Acknowledging in transactions](#acknowledging-in-transactions).
+
 Each scenario extends its control and changes only the topics and the client. The controls have what makes the two
 comparable, which the scenarios inherit:
 
@@ -503,6 +509,78 @@ match the two:
   applications' threads, not the client or the broker, were the limit.
 - With `stream`, one thread receives from each consumer, since more would lose the order. Its control has one listener
   thread per pod.
+
+### Acknowledging in transactions
+
+`applications.acknowledgmentBatch` makes each pod of a `stream` consumer acknowledge once for a number of messages,
+in a transaction or without one, as a stream processor does that commits its position with its results.
+[`iot-scalable-telemetry-transactions.yaml`](../iot-scalable-telemetry-transactions.yaml) uses it, on Oxia:
+
+```yaml
+applications:
+  scalableConsumer: stream
+  acknowledgmentBatch:
+    mode: transaction          # or plain, the same acknowledgment without a transaction
+    messages: 10               # the most messages of a batch
+    maxMillis: 1000            # after the first message, a batch is acknowledged with fewer; 1000 by default
+    timeoutSeconds: 60         # the longest that creating, committing, closing and the backlog check may each take
+    transactionClient: true    # the clients connect to the transaction coordinators, in both modes; true by default
+```
+
+The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for the
+commit before it receives more. It creates the transaction when the batch is complete, so that none is open while it
+waits for messages. The clients connect to the transaction coordinators in both modes, which needs the broker setting
+`transactionCoordinatorEnabled: "true"`. The scenario also sets `client.acknowledgmentGroupMillis: 0`: the client
+never groups acknowledgments in a transaction, but by default it groups the others for 100 ms, and would send fewer of
+them. So only the transaction differs from the `plain` control:
+
+```bash
+S=tests/performance/scenarios/iot-scalable-telemetry-transactions.yaml
+B=workloads.iotTelemetry.applications.acknowledgmentBatch
+./gradlew :tests:performance:launcher:run --args="--scenario $S --set $B.messages=100"
+./gradlew :tests:performance:launcher:run --args="--scenario $S --set $B.messages=100 --set $B.mode=plain"
+```
+
+**With 10 messages per transaction, the scenario may not keep up with its 5,000 msg/s.** On a host with 8 cores
+that ran all the containers, the backlog grew during the measurement. Such a run still checks every message, but its
+latencies are those of a growing backlog. For latencies at a rate that is kept up, lower the rate, for example with
+`--set workloads.iotTelemetry.rate=2000`, until the report's backlog doesn't grow, or commit more messages per
+transaction. Use the same rate for the control.
+
+Applications without transactions usually leave the grouping on, so the control shows what the transactions add to the
+same acknowledgments, not what acknowledging usually costs such applications.
+
+`mode: plain` with `messages: 1` acknowledges after every message, with the checks below. To measure without a
+transaction coordinator, set `transactionClient: false` with `mode: plain`, and the broker setting to `"false"`.
+Compared with the `plain` control, that turns off all the transaction support, of the brokers and of the applications'
+clients. For the brokers' part alone, compare two `plain` runs with `transactionClient: false`, with the broker setting
+on and off. The launcher checks the setting by the name `transactionCoordinatorEnabled` only: it doesn't see
+`PULSAR_PREFIX_transactionCoordinatorEnabled`, which the broker applies after it.
+
+- A warmup round and the run are complete when every message is committed, not only received. The last messages before
+  a pause are a batch of fewer messages, which `maxMillis` ends.
+- A failed commit fails the run, and so does a duplicate, since its message would be committed twice.
+- A commit completes before the broker has applied its acknowledgments. After the last commit, and before the pods
+  close, the launcher asks for the stats of every segment until every subscription's backlog is 0. The run fails when
+  one isn't within `timeoutSeconds`, or when a segment's stats or a subscription is missing. It also fails when the
+  applications haven't committed every message by the workload's timeout, since the backlog isn't checked then.
+- The backlog is what the brokers report, from what they hold in memory. A backlog of 0 doesn't prove that the
+  acknowledgments are stored.
+- `timeoutSeconds` limits the closing of each application's pods, except for the pods' threads, which have 30 s to end.
+  It doesn't limit closing the clients at the end, or the consumers of a pod that couldn't open. The launcher waits
+  longer for the containers by the check's `timeoutSeconds`, 30 s, and `timeoutSeconds` for each application, during
+  the whole run: a gateway or an application that hangs fails the run only then.
+- An acknowledgment that was lost isn't visible when a later one covers its messages, since they are cumulative.
+- The run report's Committed batches section has the batches' sizes, their rate, and the latencies of creating and
+  committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
+  the client has taken its acknowledgment.
+- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in the metadata
+  store. The brokers' metric counts no other operations, such as the range scan of each commit, so these aren't all of
+  the reads. `metadata-operations.csv` has the samples. Each counts at the middle of its requests to the brokers, so
+  the rates are uncertain by the time that the requests of the first and the last one took. The puts aren't only those
+  of the transactions: with the transaction coordinator on, the broker also stores a segment's watermark after
+  publishes, one write for each published entry or for several at once, in the `plain` control too.
+- `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
 
 ### Running with splits
 
@@ -660,7 +738,7 @@ as SVG and PNG; see [Latency logs](../../docs/run-reports.md#latency-logs) for t
 A successful run sends the configured message count and reports the same number of unique messages for every
 application. It must report zero invalid messages and zero ordering violations. Duplicate deliveries are valid
 for Pulsar's at-least-once delivery model and are counted separately so comparisons can detect changes in their
-frequency. The persisted gateway and application state checks for missing tail messages after all clients stop.
+frequency. With `applications.acknowledgmentBatch`, a duplicate fails the run, also in mode `plain`. The persisted gateway and application state checks for missing tail messages after all clients stop.
 
 Key_Shared scenarios use the key-based producer batcher, which keeps every batch to one key so the broker can route
 all messages for a device through the same Key_Shared hash range; the other subscription types use the default
