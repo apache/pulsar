@@ -32,6 +32,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1214,15 +1215,17 @@ public class PersistentSubscription extends AbstractSubscription {
      * Close the cursor ledger for this subscription. Optionally verifies that there are no active consumers on the
      * dispatcher.
      *
-     * @return CompletableFuture indicating the completion of close operation
+     * @return CompletableFuture indicating the completion of close operation, with whether it closed the fence, which
+     * another operation can hold already
      */
-    private synchronized CompletableFuture<Void> closeCursor(boolean checkActiveConsumers) {
+    private synchronized CompletableFuture<Boolean> closeCursor(boolean checkActiveConsumers) {
         if (checkActiveConsumers && dispatcher != null && dispatcher.isConsumerConnected()) {
             return FutureUtil.failedFuture(new SubscriptionBusyException("Subscription has active consumers"));
         }
-        return this.pendingAckHandle.closeAsync().thenAccept(v -> {
-            IS_FENCED_UPDATER.set(this, TRUE);
-            log.info("[{}][{}] Successfully closed subscription [{}]", topicName, subName, cursor);
+        return this.pendingAckHandle.closeAsync().thenApply(v -> {
+            log.info("[{}][{}] Closed the pending acks, fencing the subscription [{}]", topicName, subName, cursor);
+            // Nothing may fail after this, or the caller wouldn't know that it has to open the fence
+            return IS_FENCED_UPDATER.compareAndSet(this, FALSE, TRUE);
         });
     }
 
@@ -1346,6 +1349,8 @@ public class PersistentSubscription extends AbstractSubscription {
         log.info("[{}][{}] Unsubscribing", topicName, subName);
 
         CompletableFuture<Void> closeSubscriptionFuture = new CompletableFuture<>();
+        // Without force, a failure must not open a fence that a cursor reset or a close holds
+        AtomicBoolean unfenceOnFailure = new AtomicBoolean(closeIfConsumersConnected);
 
         if (closeIfConsumersConnected) {
             this.close(true, Optional.empty()).thenRun(() -> {
@@ -1356,7 +1361,8 @@ public class PersistentSubscription extends AbstractSubscription {
                 return null;
             });
         } else {
-            this.closeCursor(true).thenRun(() -> {
+            this.closeCursor(true).thenAccept(fenced -> {
+                unfenceOnFailure.set(fenced);
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(exception -> {
                 logDeleteFailure("Error closing subscription", exception, true);
@@ -1372,7 +1378,9 @@ public class PersistentSubscription extends AbstractSubscription {
                     log.info("[{}][{}] Successfully deleted subscription", topicName, subName);
                     deleteFuture.complete(null);
                 }).exceptionally(ex -> {
-                    IS_FENCED_UPDATER.set(this, FALSE);
+                    if (unfenceOnFailure.get()) {
+                        IS_FENCED_UPDATER.set(this, FALSE);
+                    }
                     if (dispatcher != null) {
                         dispatcher.reset();
                     }
@@ -1386,7 +1394,9 @@ public class PersistentSubscription extends AbstractSubscription {
                 // The dispatcher was closed too, and it disconnects every new consumer until it is reset
                 resumeAfterFence();
             }
-            IS_FENCED_UPDATER.set(this, FALSE);
+            if (unfenceOnFailure.get()) {
+                IS_FENCED_UPDATER.set(this, FALSE);
+            }
             logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
             return null;
