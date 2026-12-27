@@ -1914,7 +1914,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             }
             for (var waiter : waiters) {
                 PendingSend<T> send = waiter.queued().send.get();
-                if (send != null && failed.isEmpty()) {
+                // One that an earlier failure covers fails alone below: see failIfUpToFailed.
+                if (send != null && failed.isEmpty() && !isUpToFailed(send)) {
                     failed = claimWithWaitingSends(send, failure, null);
                 }
             }

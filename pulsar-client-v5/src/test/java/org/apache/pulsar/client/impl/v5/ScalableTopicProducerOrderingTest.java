@@ -48,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.HashingScheme;
@@ -1266,6 +1267,161 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** 8 is routed, but not in the queue yet, when 7 fails. Then the creation of its own segment producer fails. */
+    @Test
+    public void aProducerCreationThatFailsForACoveredSequenceIdDoesNotFailTheOneSentAgain() {
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        create(L1, 1000);
+        var s7 = send(KEY_B, 7);
+        List<CompletableFuture<?>> retried = new ArrayList<>();
+        s7.whenComplete((__, ___) -> retried.add(send(KEY_B, 7)));
+        doAnswer(__ -> CompletableFuture.failedFuture(new CryptoException("no key")))
+                .when(v4).createSegmentProducerAsync(any(), any());
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            fire(sendTimeouts.get(0));
+        };
+        var s8 = send(KEY_A, 8);
+        assertTimedOut(s7);
+        assertThat(s8).isCompletedExceptionally();
+        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isNotDone());
+
+        creation.complete(segmentProducer(2));
+        dispatchExecutor.runAll();
+        assertThat(values(2)).containsExactly("7");
+        completeAll();
+        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /**
+     * 8 was called before the segment producer's creation failed, but can only be queued afterwards. It must
+     * not start a new queue, and be handed over, before 7 has failed.
+     */
+    @Test
+    public void aSequenceIdCalledBeforeAProducerCreationFailedIsNotHandedOverBeforeTheFailureCoversIt()
+            throws Exception {
+        long limit = ScalableTopicProducer.PER_MESSAGE_OVERHEAD_BYTES - 1;
+        memory = new MemoryLimitController(limit);
+        when(v4.getMemoryLimitController()).thenReturn(memory);
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        create(L1, 0, true);
+        // Takes up the limit.
+        var s7 = send(KEY_B, 7);
+        var s8 = new CompletableFuture<org.apache.pulsar.client.api.v5.MessageId>();
+        Thread caller = new Thread(() -> producer.sendInternalAsync(KEY_B, "8", null, null, 8L,
+                null, null, null, null).whenComplete((id, failure) -> {
+                    if (failure != null) {
+                        s8.completeExceptionally(failure);
+                    } else {
+                        s8.complete(id);
+                    }
+                }));
+        caller.start();
+        Awaitility.await().until(() -> caller.getState() == Thread.State.WAITING);
+        doAnswer(__ -> CompletableFuture.completedFuture(segmentProducer(2)))
+                .when(v4).createSegmentProducerAsync(any(), any());
+
+        // The producer looks at the failure's message while it fails the queue. The first time that the
+        // queue is gone, 8 gets its memory, and all that it can start runs.
+        AtomicBoolean released = new AtomicBoolean();
+        creation.completeExceptionally(new CryptoException("no key") {
+            @Override
+            public String getMessage() {
+                if (producer.queuedDispatchCount() == 0 && released.compareAndSet(false, true)) {
+                    memory.releaseMemory(limit);
+                    joinUninterruptibly(caller);
+                    memory.forceReserveMemory(limit);
+                    dispatchExecutor.runAll();
+                }
+                return super.getMessage();
+            }
+        });
+        assertThat(released).isTrue();
+        assertThat(caller.isAlive()).isFalse();
+        dispatchExecutor.runAll();
+        assertThat(s7).isCompletedExceptionally();
+        assertThat(s8).isCompletedExceptionally();
+        assertThat(sent).isEmpty();
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /**
+     * 7 fails at every point at which the producer asks whether the client is closed, from the moment a layout
+     * interrupts the release of 7, 8 and 9 until it ends. 9, which no segment producer has, must fail with it at
+     * once, although 8 still keeps the dropped segment retiring.
+     */
+    @Test
+    public void aSequenceIdPutBackByALayoutFailsWithAnEarlierOneWheneverThatFails() {
+        int points = 0;
+        boolean failed = true;
+        while (failed) {
+            if (points > 0) {
+                cleanup();
+                setup();
+            }
+            points++;
+            failed = failWhileALayoutInterruptsTheRelease(points);
+        }
+        assertThat(points).isGreaterThan(3);
+    }
+
+    /** @return false if the producer asked less than {@code point} times */
+    private boolean failWhileALayoutInterruptsTheRelease(int point) {
+        create(L1, 1000);
+        var s7 = send(KEY_A, 7);
+        var s8 = send(KEY_A, 8);
+        applyLayout(L2, L1);
+        // One without a key or ID goes to each segment, so that segment 3 has its producer, and each send of the
+        // release below is handed over before the next one is routed.
+        for (int i = 0; i < 3; i++) {
+            send(null, "first");
+        }
+        complete(s -> s.value().equals("first"), null);
+        assertThat(values(3)).containsExactly("first");
+        var s9 = send(KEY_A, 9);
+        AtomicInteger handedOver = new AtomicInteger();
+        AtomicInteger asked = new AtomicInteger(-1);
+        producer.afterV4EnqueueHook = __ -> {
+            if (handedOver.incrementAndGet() == 2) {
+                assertThat(producer.inFlightSendCount()).as("9 isn't routed yet").isEqualTo(2);
+                listener.onLayoutChange(ALL_MERGED, L2);
+                asked.set(0);
+            }
+        };
+        when(v4.isClosed()).thenAnswer(__ -> {
+            if (asked.get() >= 0 && asked.incrementAndGet() == point) {
+                fire(sendTimeouts.get(0));
+            }
+            return false;
+        });
+        complete(1, new TopicTerminatedException("sealed"));
+        boolean failed = asked.get() >= point;
+        assertThat(asked.get()).isPositive();
+        asked.set(-1);
+
+        assertThat(values(3)).containsExactly("first", "7", "8");
+        assertThat(s8).isNotDone();
+        if (failed) {
+            assertTimedOut(s7);
+            assertThat(s9).as("failing 7 at point %s", point).isCompletedExceptionally();
+            assertTimedOut(s9);
+            assertThat(producer.waitingSendCount()).isZero();
+        } else {
+            assertThat(producer.waitingSendCount()).isEqualTo(1);
+        }
+        completeAll();
+        assertThat(s8).isCompleted();
+        assertThat(values(9)).isEqualTo(failed ? List.of() : List.of("9"));
+        completeAll();
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+        return failed;
+    }
+
     @Test
     public void aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain() {
         create(L1, 1000);
@@ -1320,6 +1476,14 @@ public class ScalableTopicProducerOrderingTest {
                 failures.add(value);
             }
         });
+    }
+
+    private static void joinUninterruptibly(Thread thread) {
+        try {
+            thread.join(10_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void assertTimedOut(CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send) {
