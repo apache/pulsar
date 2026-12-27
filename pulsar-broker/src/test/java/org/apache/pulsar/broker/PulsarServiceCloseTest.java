@@ -18,23 +18,35 @@
  */
 package org.apache.pulsar.broker;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertNull;
 import static org.testng.AssertJUnit.assertTrue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.loadbalance.LoadManager;
 import org.apache.pulsar.broker.loadbalance.LoadSheddingTask;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -78,6 +90,73 @@ public class PulsarServiceCloseTest extends MockedPulsarServiceBaseTest {
             assertTrue((boolean) FieldUtils.readField(task, "isCancel", true));
             ScheduledFuture<?> loadSheddingFuture = (ScheduledFuture<?>) FieldUtils.readField(task, "future", true);
             assertTrue(loadSheddingFuture.isCancelled());
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void testClosePreservesWrappedServerException() {
+        var metadataNotFoundException = new PulsarServerException.NotFoundException("Missing metadata during shutdown");
+        PulsarService pulsarService = createServiceWithWrappedCloseFailure(getDefaultConf(), metadataNotFoundException);
+        assertThatThrownBy(pulsarService::close).isSameAs(metadataNotFoundException);
+    }
+
+    @DataProvider
+    public Object[][] shutdownTimeoutOrCancellation() {
+        return new Object[][] {{new TimeoutException()}, {new CancellationException()}};
+    }
+
+    @Test(dataProvider = "shutdownTimeoutOrCancellation", timeOut = 30_000)
+    public void testCloseIgnoresWrappedFailureWithZeroTimeout(Exception timeoutOrCancellation)
+            throws PulsarServerException {
+        var brokerConfiguration = getDefaultConf();
+        brokerConfiguration.setBrokerShutdownTimeoutMs(0);
+        createServiceWithWrappedCloseFailure(brokerConfiguration, timeoutOrCancellation).close();
+    }
+
+    @Test(dataProvider = "shutdownTimeoutOrCancellation", timeOut = 30_000)
+    public void testClosePreservesWrappedFailureWithNonZeroTimeout(Exception timeoutOrCancellation) {
+        PulsarService pulsarService = createServiceWithWrappedCloseFailure(getDefaultConf(), timeoutOrCancellation);
+        assertThatThrownBy(pulsarService::close)
+                .isInstanceOf(PulsarServerException.class)
+                .cause().isSameAs(timeoutOrCancellation);
+    }
+
+    private PulsarService createServiceWithWrappedCloseFailure(
+            ServiceConfiguration brokerConfiguration, Exception metadataStoreCloseFailure) {
+        return new PulsarService(brokerConfiguration) {
+            @Override
+            protected CompletableFuture<Void> closeLocalMetadataStore() {
+                // Simulate a close step forwarding a previous get() failure before close() calls get() again.
+                return CompletableFuture.failedFuture(new ExecutionException(metadataStoreCloseFailure));
+            }
+        };
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCloseAsyncDoesNotSuppressTheSameFailure() throws Exception {
+        var sharedShutdownFailure = new PulsarServerException("Shutdown failed");
+        var namespaceService = mock(NamespaceService.class);
+        var loadManager = mock(LoadManager.class);
+        // Simulate a close step forwarding the same failure that stop() later throws directly.
+        doThrow(PulsarServerException.toUncheckedException(sharedShutdownFailure))
+                .doNothing().when(namespaceService).close();
+        doThrow(sharedShutdownFailure).doNothing().when(loadManager).stop();
+
+        try (PulsarService pulsarService = new PulsarService(getDefaultConf()) {
+            @Override
+            public Supplier<NamespaceService> getNamespaceServiceProvider() {
+                return () -> namespaceService;
+            }
+        }) {
+            pulsarService.startNamespaceService();
+            pulsarService.getLoadManager().set(loadManager);
+
+            var serviceCloseFuture = pulsarService.closeAsync();
+            assertThatThrownBy(() -> serviceCloseFuture.get(15, TimeUnit.SECONDS))
+                    .cause().isSameAs(sharedShutdownFailure);
+            assertThat(sharedShutdownFailure.getSuppressed()).isEmpty();
+            verify(loadManager).stop();
+            assertThat(pulsarService.getIoEventLoopGroup().isShuttingDown()).isTrue();
         }
     }
 

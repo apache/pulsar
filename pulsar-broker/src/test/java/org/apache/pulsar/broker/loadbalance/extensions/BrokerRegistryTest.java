@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.loadbalance.extensions;
 
 import static org.apache.pulsar.broker.loadbalance.LoadManager.LOADBALANCE_BROKERS_ROOT;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -53,6 +54,7 @@ import org.apache.pulsar.common.naming.ServiceUnitId;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataCache;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.policies.data.loadbalancer.LoadManagerReport;
@@ -293,6 +295,23 @@ public class BrokerRegistryTest {
         Awaitility.await().untilAsserted(() -> {
             assertEquals(brokerRegistry2.getAvailableBrokersAsync().get().size(), 2);
         });
+    }
+
+    @Test(timeOut = 30_000)
+    @SuppressWarnings("unchecked")
+    public void testStartPreservesRegistrationFailure() throws Exception {
+        PulsarService pulsarService = createPulsarService();
+        pulsarService.start();
+        var brokerLookupDataCache = mock(MetadataCache.class);
+        var brokerRegistrationFailure = new MetadataStoreException("Broker registration failed");
+        doReturn(CompletableFuture.failedFuture(brokerRegistrationFailure))
+                .when(brokerLookupDataCache).put(any(), any(), any());
+
+        try (var brokerRegistry = new BrokerRegistryImpl(pulsarService, brokerLookupDataCache)) {
+            assertThatThrownBy(brokerRegistry::start)
+                    .isInstanceOf(PulsarServerException.class)
+                    .cause().as("broker registration failure").isSameAs(brokerRegistrationFailure);
+        }
     }
 
     @Test
