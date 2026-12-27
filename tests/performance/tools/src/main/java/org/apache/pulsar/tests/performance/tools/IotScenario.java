@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.common.naming.TopicName;
 
 /**
  * Configuration selected from the {@code workloads.iotTelemetry} scenario subtree.
@@ -97,8 +98,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *
      * @param env the environment variables of the gateways' container, which the launcher sets, such as
      *            {@code PULSAR_MEM}
+     * @param clientCount the Pulsar clients that the gateways share, each with event loop and listener threads of its
+     *                    own, as many as the producer settings say; null for a client per gateway, which all share
+     *                    one set of threads. Scalable topics need it, since their clients can't share threads
      */
-    public record Gateways(int count, Producer producer, Map<String, String> env) {
+    public record Gateways(int count, Producer producer, Map<String, String> env, Integer clientCount) {
+        /** Gateways with a client each, which share their threads. */
+        public Gateways(int count, Producer producer, Map<String, String> env) {
+            this(count, producer, env, null);
+        }
     }
 
     /**
@@ -117,10 +125,17 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param chunkMaxMessageSizeBytes chunk the messages larger than this into chunks of this size, which the
      *                                 consumers put together again; null for no chunking. It needs
      *                                 {@code batchingEnabled: false}
+     * @param memoryLimitMb with {@code gateways.clientCount}, each client's memory limit in MiB; null for the client's
+     *                      default, 64
+     * @param keyRouting with partitioned topics and string keys, {@code segmentRanges} routes each key to the partition
+     *                   with the index of the segment that a scalable topic with as many segments routes it to, by the
+     *                   Murmur3 hash; null for the client's default, the Java string hash modulo the partitions
      */
     public record Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                            boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
-                           Integer chunkMaxMessageSizeBytes) {
+                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb, String keyRouting) {
+        /** Routes the keys as a scalable topic with as many segments as the partitions does. */
+        public static final String SEGMENT_RANGES = "segmentRanges";
         /** The default of {@code precreateConcurrency}, for scenarios written before it existed. */
         public static final int DEFAULT_PRECREATE_CONCURRENCY = 32;
 
@@ -128,6 +143,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             if (precreateConcurrency == null) {
                 precreateConcurrency = DEFAULT_PRECREATE_CONCURRENCY;
             }
+        }
+
+        public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
+                        boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
+                        Integer chunkMaxMessageSizeBytes) {
+            this(ioThreads, listenerThreads, maxOutstanding, batchingEnabled, precreate, precreateConcurrency,
+                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null, null);
         }
 
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
@@ -153,12 +175,24 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                                the index, rather than by their names, so they discover the topics as the
      *                                gateways' producers create them: through the broker's topic list watcher, and
      *                                every this many seconds by a lookup; null to subscribe by the names
+     * @param scalable makes each topic a scalable topic, {@code topic://}, which the launcher creates before the
+     *                 workloads start and the workloads use through the V5 client; null for other topics
      */
-    public record Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds) {
+    public record Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds,
+                         Scalable scalable) {
+        /** The values of the 16-bit hash that segments divide, and so the most segments. */
+        static final int MAX_SEGMENTS = 65_536;
+        /** The prefix of the scalable topics' names. */
+        static final String SCALABLE_DOMAIN = "topic://";
+
         public Topics {
             if (partitions == null) {
                 partitions = 0;
             }
+        }
+
+        public Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds) {
+            this(count, prefix, partitions, patternDiscoverySeconds, null);
         }
 
         public Topics(int count, String prefix, Integer partitions) {
@@ -185,6 +219,21 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         /** Whether the topics are partitioned. */
         public boolean partitioned() {
             return partitions > 0;
+        }
+    }
+
+    /**
+     * The scalable topics' settings.
+     *
+     * @param initialSegments the segments that the launcher creates each topic with, which divide its keys' hash range
+     *                        evenly
+     * @param autoScale let the broker split and merge the segments during the run, as its auto-scale policy decides.
+     *                  Without it, the default, the launcher turns the policy off for each topic, and a run whose
+     *                  segments changed fails, since it measured another topic than the scenario says
+     */
+    public record Scalable(int initialSegments, boolean autoScale) {
+        public Scalable(int initialSegments) {
+            this(initialSegments, false);
         }
     }
 
@@ -226,11 +275,25 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *             consume the application's subscription, which keeps a device's messages in order, and the
      *             application keeps each device's latest sequence as a pod that reads compacted does: the messages
      *             that the broker expires or evicts, by a message TTL or a backlog quota, are gaps, which are allowed
+     * @param clientCount the Pulsar clients that the pods of all the applications share, each with event loop and
+     *                    listener threads of its own, as many as the client settings say; null for a client per pod,
+     *                    which all share one set of threads. Scalable topics need it, since their clients can't share
+     *                    threads
+     * @param acknowledgment how the pods acknowledge: {@code individual}, the default, each message, or
+     *                       {@code cumulative}, each message with all those before it in its topic or partition, which
+     *                       needs {@code Failover}. With scalable topics the consumer type decides it instead
+     * @param scalableConsumer with scalable topics, the pods' type of consumer: {@code queue}, which spreads a
+     *                         segment's messages over the consumers and acknowledges each, as a Shared subscription, or
+     *                         {@code stream}, which has one consumer per segment, keeps each device's order and
+     *                         acknowledges cumulatively, as a Failover subscription of a partitioned topic
+     * @param receiveThreads the threads that receive from each {@code queue} consumer and process its messages, 1 by
+     *                       default. A {@code stream} consumer has one, which keeps the messages in order
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
                                List<Long> skipMessages, boolean unloadBeforeJoin, List<Long> resetToMillis,
-                               String subscriptionType, String mode) {
+                               String subscriptionType, String mode, Integer clientCount, String acknowledgment,
+                               String scalableConsumer, Integer receiveThreads) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -243,6 +306,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         /** The {@code mode} of pods that consume the subscription, with each device's latest state checked. */
         public static final String LATEST_STATE_MODE = "latestState";
         static final List<String> MODES = List.of(SUBSCRIPTION_MODE, COMPACTED_READERS_MODE, LATEST_STATE_MODE);
+        /** The {@code acknowledgment} of each message, the default. */
+        public static final String INDIVIDUAL_ACKNOWLEDGMENT = "individual";
+        /** The {@code acknowledgment} of a message with all those before it. */
+        public static final String CUMULATIVE_ACKNOWLEDGMENT = "cumulative";
+        static final List<String> ACKNOWLEDGMENTS = List.of(INDIVIDUAL_ACKNOWLEDGMENT, CUMULATIVE_ACKNOWLEDGMENT);
+        /** The {@code scalableConsumer} that shares a segment's messages between consumers. */
+        public static final String QUEUE_CONSUMER = "queue";
+        /** The {@code scalableConsumer} that keeps the order of each key's messages. */
+        public static final String STREAM_CONSUMER = "stream";
+        static final List<String> SCALABLE_CONSUMERS = List.of(QUEUE_CONSUMER, STREAM_CONSUMER);
 
         public Applications {
             // kept with any nulls, which the scenario's validation rejects with its message
@@ -254,12 +327,24 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             if (caughtUpLatencyMillis == null) {
                 caughtUpLatencyMillis = DEFAULT_CAUGHT_UP_LATENCY_MILLIS;
             }
-            if (subscriptionType == null) {
+            // A scalable topic's consumers have a type of their own, so a subscription type set with it stays an error
+            if (subscriptionType == null && scalableConsumer == null) {
                 subscriptionType = SubscriptionType.Key_Shared.name();
             }
             if (mode == null) {
                 mode = SUBSCRIPTION_MODE;
             }
+            if (receiveThreads == null) {
+                receiveThreads = 1;
+            }
+        }
+
+        public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
+                            Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
+                            List<Long> skipMessages, boolean unloadBeforeJoin, List<Long> resetToMillis,
+                            String subscriptionType, String mode) {
+            this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
+                    skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, null, null, null, null);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -273,6 +358,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         /** Whether each pod reads the topics compacted with readers rather than consuming the subscription. */
         public boolean readsCompacted() {
             return COMPACTED_READERS_MODE.equals(mode);
+        }
+
+        /** Whether the pods acknowledge a message with all those before it, on a subscription that isn't scalable. */
+        public boolean acknowledgesCumulatively() {
+            return CUMULATIVE_ACKNOWLEDGMENT.equals(acknowledgment);
         }
 
         /**
@@ -313,9 +403,26 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * The applications' client resources: the event loop's and the listener thread pool's threads.
      *
      * @param receiverQueueSize each pod's consumer's receiver queue, in messages; null for the client's default,
-     *                          1,000, which is too many for messages of megabytes
+     *                          1,000, which is too many for messages of megabytes. A {@code queue} consumer of
+     *                          scalable topics takes it too; the API of a {@code stream} consumer doesn't have it
+     * @param memoryLimitMb with {@code applications.clientCount}, each client's memory limit in MiB; null for the
+     *                      client's default, 64
+     * @param acknowledgmentGroupMillis how long a consumer groups its acknowledgments, in milliseconds; null for the
+     *                                  client's default, 100
+     * @param maxTotalReceiverQueueSize the most messages in the receiver queues of a consumer's partitions together;
+     *                                  null for the client's default, 50,000, which leaves less than the receiver
+     *                                  queue's 1,000 to each partition with more than 50. A scalable topic's consumers
+     *                                  have no such limit
      */
-    public record Client(int ioThreads, int listenerThreads, Integer receiverQueueSize) {
+    public record Client(int ioThreads, int listenerThreads, Integer receiverQueueSize, Integer memoryLimitMb,
+                         Integer acknowledgmentGroupMillis, Integer maxTotalReceiverQueueSize) {
+        /** The v4 client's default of {@code maxTotalReceiverQueueSize}. */
+        static final int DEFAULT_MAX_TOTAL_RECEIVER_QUEUE_SIZE = 50_000;
+
+        public Client(int ioThreads, int listenerThreads, Integer receiverQueueSize) {
+            this(ioThreads, listenerThreads, receiverQueueSize, null, null, null);
+        }
+
         public Client(int ioThreads, int listenerThreads) {
             this(ioThreads, listenerThreads, null);
         }
@@ -592,7 +699,32 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(!applications.unloadBeforeJoin() || applications.joinSeconds().stream()
                         .anyMatch(seconds -> seconds != null && seconds > 0),
                 "applications.unloadBeforeJoin needs an application that joins later, with joinSeconds above 0");
-        require(Applications.SUBSCRIPTION_TYPES.stream()
+        requireClients(topics, devices, gateways, applications);
+        if (topics.scalable() != null) {
+            require(gateways.clientCount() != null && applications.clientCount() != null,
+                    "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"
+                            + " can't share threads");
+            requireScalable(topics, devices, producer, applications, behaviors);
+        } else {
+            require(!topics.prefix().startsWith(Topics.SCALABLE_DOMAIN),
+                    "topics.prefix " + topics.prefix() + " names scalable topics, which need topics.scalable");
+            require(applications.scalableConsumer() == null,
+                    "applications.scalableConsumer needs topics.scalable");
+            require(applications.receiveThreads() == 1,
+                    "applications.receiveThreads needs topics.scalable; client.listenerThreads sets the threads that"
+                            + " process the messages of the other topics");
+        }
+        require(applications.acknowledgment() == null
+                        || Applications.ACKNOWLEDGMENTS.contains(applications.acknowledgment()),
+                "applications.acknowledgment must be one of " + Applications.ACKNOWLEDGMENTS + ", not "
+                        + applications.acknowledgment());
+        // Only a subscription with one consumer per topic can acknowledge everything before a message
+        require(!applications.acknowledgesCumulatively()
+                        || SubscriptionType.Failover.name().equals(applications.subscriptionType())
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
+                "applications.acknowledgment cumulative needs applications.subscriptionType Failover and mode"
+                        + " subscription");
+        require(topics.scalable() != null || Applications.SUBSCRIPTION_TYPES.stream()
                         .anyMatch(type -> type.name().equals(applications.subscriptionType())),
                 "applications.subscriptionType must be one of " + Applications.SUBSCRIPTION_TYPES + ", not "
                         + applications.subscriptionType());
@@ -728,6 +860,91 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "behaviors.podPauses.pauseMillis must be shorter than intervalSeconds");
     }
 
+    // The settings of clients that the gateways or the pods share, each with threads and a memory limit of its own
+    private static void requireClients(Topics topics, Devices devices, Gateways gateways,
+                                       Applications applications) {
+        require(gateways.clientCount() == null
+                        || gateways.clientCount() >= 1 && gateways.clientCount() <= gateways.count(),
+                "gateways.clientCount must be from 1 to gateways.count, " + gateways.count());
+        long pods = (long) applications.count() * applications.podsPerApplication();
+        require(applications.clientCount() == null
+                        || applications.clientCount() >= 1 && applications.clientCount() <= pods,
+                "applications.clientCount must be from 1 to the number of pods of all the applications, " + pods);
+        // The clients that share their threads share a memory limit too, which has none
+        Integer gatewayMemory = gateways.producer().memoryLimitMb();
+        require(gatewayMemory == null || gatewayMemory >= 1 && gateways.clientCount() != null,
+                "gateways.producer.memoryLimitMb must be at least 1, and needs gateways.clientCount");
+        Client client = applications.client();
+        require(client.memoryLimitMb() == null || client.memoryLimitMb() >= 1 && applications.clientCount() != null,
+                "applications.client.memoryLimitMb must be at least 1, and needs applications.clientCount");
+        require(client.acknowledgmentGroupMillis() == null || client.acknowledgmentGroupMillis() >= 0,
+                "applications.client.acknowledgmentGroupMillis must not be negative");
+        require(client.maxTotalReceiverQueueSize() == null || client.maxTotalReceiverQueueSize() >= 1,
+                "applications.client.maxTotalReceiverQueueSize must be at least 1");
+        // The client divides it by the partitions, and a partition's consumer without a queue receives nothing
+        int maxTotalReceiverQueueSize = client.maxTotalReceiverQueueSize() != null
+                ? client.maxTotalReceiverQueueSize() : Client.DEFAULT_MAX_TOTAL_RECEIVER_QUEUE_SIZE;
+        require(!topics.partitioned() || maxTotalReceiverQueueSize >= topics.partitions(),
+                "applications.client.maxTotalReceiverQueueSize must be at least topics.partitions, "
+                        + topics.partitions() + ", not " + maxTotalReceiverQueueSize);
+        String keyRouting = gateways.producer().keyRouting();
+        require(keyRouting == null || Producer.SEGMENT_RANGES.equals(keyRouting),
+                "gateways.producer.keyRouting must be " + Producer.SEGMENT_RANGES + " or unset, not " + keyRouting);
+        require(keyRouting == null || topics.partitioned() && topics.partitions() <= Topics.MAX_SEGMENTS
+                        && Devices.STRING_KEYS.equals(devices.keyType()),
+                "gateways.producer.keyRouting needs topics.partitions, at most " + Topics.MAX_SEGMENTS
+                        + ", and devices.keyType string");
+    }
+
+    // What the V5 client and the launcher support with scalable topics; the rest fails here rather than being ignored
+    private static void requireScalable(Topics topics, Devices devices, Producer producer, Applications applications,
+                                        Behaviors behaviors) {
+        require(topics.scalable().initialSegments() >= 1
+                        && topics.scalable().initialSegments() <= Topics.MAX_SEGMENTS,
+                "topics.scalable.initialSegments must be at least 1 and at most " + Topics.MAX_SEGMENTS
+                        + ", the size of the hash space that the segments divide");
+        require(!topics.partitioned(), "Set topics.scalable or topics.partitions, not both");
+        require(topics.prefix().startsWith(Topics.SCALABLE_DOMAIN),
+                "topics.scalable needs a topics.prefix that starts with " + Topics.SCALABLE_DOMAIN + ", not "
+                        + topics.prefix());
+        // The broker takes such a name for a partition's
+        require(!TopicName.get(topics.prefix() + "0").isPartitioned(),
+                "topics.scalable doesn't support a topics.prefix whose topics are named as partitions, "
+                        + topics.prefix() + "0");
+        require(!topics.subscribedByPattern(), "topics.scalable doesn't support topics.patternDiscoverySeconds");
+        require(applications.scalableConsumer() != null
+                        && Applications.SCALABLE_CONSUMERS.contains(applications.scalableConsumer()),
+                "topics.scalable needs applications.scalableConsumer, one of " + Applications.SCALABLE_CONSUMERS
+                        + ", not " + applications.scalableConsumer());
+        require(applications.subscriptionType() == null && applications.acknowledgment() == null,
+                "topics.scalable doesn't support applications.subscriptionType and acknowledgment, which"
+                        + " applications.scalableConsumer decides");
+        require(Devices.STRING_KEYS.equals(devices.keyType()),
+                "topics.scalable needs devices.keyType string, the only keys of the V5 client");
+        require(applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0)
+                        && applications.skipMessages().stream().allMatch(skipped -> skipped == null || skipped == 0)
+                        && applications.resetToMillis().stream().allMatch(resetTo -> resetTo == null || resetTo == -1)
+                        && !applications.unloadBeforeJoin(),
+                "topics.scalable doesn't support applications.joinSeconds, skipMessages, unloadBeforeJoin or"
+                        + " resetToMillis");
+        require(Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
+                "topics.scalable needs applications.mode subscription, not " + applications.mode());
+        require(!behaviors.podPauses().enabled() && !behaviors.processingFailures().enabled()
+                        && !behaviors.scheduledDelivery().enabled(),
+                "topics.scalable doesn't support behaviors.podPauses, processingFailures or scheduledDelivery");
+        require(producer.chunkMaxMessageSizeBytes() == null,
+                "topics.scalable doesn't support gateways.producer.chunkMaxMessageSizeBytes");
+        boolean stream = Applications.STREAM_CONSUMER.equals(applications.scalableConsumer());
+        require(!stream || applications.client().receiverQueueSize() == null,
+                "applications.client.receiverQueueSize isn't a setting of applications.scalableConsumer stream");
+        require(applications.client().maxTotalReceiverQueueSize() == null,
+                "topics.scalable doesn't support applications.client.maxTotalReceiverQueueSize, which limits the"
+                        + " partitions of partitioned topics");
+        require(applications.receiveThreads() >= 1 && (!stream || applications.receiveThreads() == 1),
+                "applications.receiveThreads must be at least 1, and 1 with applications.scalableConsumer stream, whose"
+                        + " messages one thread keeps in order");
+    }
+
     private static void require(boolean condition, String message) {
         if (!condition) {
             throw new IllegalArgumentException("Invalid IoT scenario: " + message);
@@ -779,14 +996,27 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         return applications.podsPerApplication();
     }
 
-    /** The applications' subscription type. */
+    /** Whether the topics are scalable topics, which the workloads use through the V5 client. */
+    public boolean scalable() {
+        return topics.scalable() != null;
+    }
+
+    /** Whether the applications consume scalable topics with stream consumers rather than queue consumers. */
+    public boolean streamConsumers() {
+        return Applications.STREAM_CONSUMER.equals(applications.scalableConsumer());
+    }
+
+    /** The subscription type of the applications' consumers, on topics that aren't scalable. */
     public SubscriptionType subscriptionType() {
         return SubscriptionType.valueOf(applications.subscriptionType());
     }
 
-    /** Whether the subscription type keeps each device's messages in order, which the applications then check. */
+    /**
+     * Whether the subscription type, or the scalable topics' type of consumer, keeps each device's messages in order,
+     * which the applications then check.
+     */
     public boolean keepsDeviceOrder() {
-        return subscriptionType() != SubscriptionType.Shared;
+        return scalable() ? streamConsumers() : subscriptionType() != SubscriptionType.Shared;
     }
 
     /** When the application opens its pods, in seconds after the measurement starts; 0 for at the start. */
@@ -874,9 +1104,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
     /**
      * The topics whose stats the brokers keep: the topics, or each partition of the partitioned topics, named
-     * {@code <topic>-partition-<index>}.
+     * {@code <topic>-partition-<index>}. The segments of scalable topics aren't among them: only the topics' layout,
+     * which the launcher reads from the broker, has their names.
      */
     public List<String> statsTopicNames() {
+        if (scalable()) {
+            throw new IllegalStateException("The segments of scalable topics are named by their layout");
+        }
         if (!topics.partitioned()) {
             return topicNames();
         }

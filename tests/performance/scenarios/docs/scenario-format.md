@@ -56,6 +56,10 @@ into the workload containers.
   the page's "Launch as agent" column names them, `offCpuOptions`, `jfrConfigurations`, `jfrEventConfig` and
   `nettyAllocationsReport`, see
   [Profiling](../../docs/profiling.md#configuring-profiling).
+- `topicStats`: optional sampling of the topics' backlogs and message counters during the run. `source` is `admin`, the
+  default, for the admin API's stats of each topic; `metrics`, the default with scalable topics, for each broker's
+  Prometheus metrics every `intervalSeconds`, 5 by default; or `none`. Compare only runs with the same sampling, which
+  costs the brokers CPU. `cluster.remote` and `applications.mode: latestState` need `admin`.
 - `heapDumps`: optional heap dumps of the broker, the gateways and the applications, when they run out of memory, at
   the highest heap usage and at given times, see [Heap dumps](../../docs/heap-dumps.md).
 - `network`: optional network conditions and faults between the containers, delay, jitter, loss, a rate,

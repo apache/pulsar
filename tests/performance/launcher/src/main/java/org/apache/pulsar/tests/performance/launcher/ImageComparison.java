@@ -505,6 +505,9 @@ public final class ImageComparison {
         if (!charts.isEmpty()) {
             s.append("\n## The median runs\n\n");
             String labels = a.label() + " and " + comparisonLabel(a, b);
+            if (charts.stream().noneMatch(chart -> chart.startsWith("throughput"))) {
+                s.append("The throughput and backlog charts are left out: a run has no sampled topic stats.\n\n");
+            }
             for (String chart : charts) {
                 s.append("![").append(chartTitle(chart)).append(" of ").append(labels).append("](").append(chart)
                         .append(")\n\n");

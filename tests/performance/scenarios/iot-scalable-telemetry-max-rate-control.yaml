@@ -1,0 +1,56 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-max-rate.yaml: iot-telemetry-partitioned-max-rate.yaml with Shared
+# subscriptions, under conditions that the V5 client can have too: string keys, and Pulsar clients with threads of
+# their own, four for the 500 gateways and one for each of the four pods. Each pod's messages are processed by its
+# client's four listener threads. iot-scalable-telemetry-max-rate.yaml extends it and changes only the topic's type and
+# the client. Compare runs with as many partitions here as segments there, with
+# --set workloads.iotTelemetry.topics.partitions=<n>.
+extends: iot-telemetry-partitioned-max-rate.yaml
+cluster:
+  brokers:
+    env:
+      # One entry bucket per segment, whatever the number of segments, so that the producers batch as on a partition and
+      # no two stream consumers share a segment. The broker's default, 4 for a topic, gives a segment several with fewer
+      # than 4 of them. conf/broker.conf doesn't have the setting, which the prefix adds.
+      PULSAR_PREFIX_scalableTopicEntryBucketBudget: "1"
+# Both scenarios' stats come from the brokers' metrics, so that sampling costs their brokers the same work.
+# --set topicStats.source=none turns it off, for measuring that cost.
+topicStats:
+  source: metrics
+  intervalSeconds: 5
+workloads:
+  iotTelemetry:
+    devices:
+      keyType: string
+    gateways:
+      clientCount: 4
+      producer:
+        ioThreads: 4
+        listenerThreads: 4
+        # Each device's messages go to the partition with the index of the segment that they would go to
+        keyRouting: segmentRanges
+    applications:
+      subscriptionType: Shared
+      clientCount: 4
+      client:
+        ioThreads: 4
+        listenerThreads: 4
+        # A V5 consumer has a full receiver queue for each segment, however many it has. The v4 client's default, 50,000
+        # for all of a topic's partitions, leaves less than that to each of more than 50 partitions.
+        maxTotalReceiverQueueSize: 1000000
