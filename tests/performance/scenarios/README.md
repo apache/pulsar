@@ -134,6 +134,21 @@ dumps](../docs/heap-dumps.md) describes the other settings, such as dumps at giv
   --args='--scenario tests/performance/scenarios/iot-telemetry.yaml --extends configs/heap-dumps-broker'
 ```
 
+### The bookies' journal settings
+
+The scenarios set `journalMaxGroupWaitMSec` to 1, the default of `conf/bookkeeper.conf`: a bookie flushes its journal
+buffer when the oldest waiting add has waited for 1 ms, or earlier when enough adds or bytes are waiting. This isn't an
+upper limit of the latency. The cluster that the integration tests share with this framework sets 0, which flushes as
+soon as no further add is queued.
+
+The setting changes how a bookie groups its journal's writes, so compare only runs with the same value.
+
+Set `cluster.bookies.env.journalMaxGroupWaitMSec` to `0` to compare with runs from before the scenarios had the setting.
+
+The other setting stays different from the default: `journalSyncData` is `false`. A bookie then answers after the
+buffered flush and doesn't wait for the fsync, which it still does periodically and when it starts a new journal file.
+So the latencies don't contain the time of an fsync.
+
 ### The bookies' journal on a tmpfs
 
 Every entry that a bookie stores is written to the disk twice: to its journal and to its entry log. All the bookies
