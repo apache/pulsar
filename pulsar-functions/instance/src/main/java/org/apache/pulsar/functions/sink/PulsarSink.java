@@ -371,8 +371,8 @@ public class PulsarSink<T> implements Sink<T> {
             }
             ProducerBuilder<T> builder = producerBuilderFactory.createProducerBuilder(topicName, schemaToUse,
                     producerName);
-            if (disableBatchingForOrderedOutput
-                    && pulsarSinkConfig.getProcessingGuarantees() == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
+            if (disableBatchingForOrderedOutput && pulsarSinkConfig.getProcessingGuarantees()
+                    == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
                 // Ordered function output has only one send per input partition outstanding, so a batch cannot fill.
                 builder.enableBatching(false);
             }
