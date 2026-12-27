@@ -204,6 +204,12 @@ public class BrokerServiceException extends Exception {
         }
     }
 
+    public static class PartitionMetadataNotFoundException extends NotAllowedException {
+        public PartitionMetadataNotFoundException(String msg) {
+            super(msg);
+        }
+    }
+
     public static class NotAuthorizedException extends BrokerServiceException {
         public NotAuthorizedException(String msg) {
             super(msg);

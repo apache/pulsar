@@ -1377,6 +1377,8 @@ public abstract class PulsarWebResource {
         Throwable realCause = FutureUtil.unwrapCompletionException(exception);
         if (realCause instanceof WebApplicationException) {
             asyncResponse.resume(realCause);
+        } else if (realCause instanceof BrokerServiceException.PartitionMetadataNotFoundException) {
+            asyncResponse.resume(new RestException(Status.NOT_FOUND, realCause));
         } else if (realCause instanceof BrokerServiceException.NotAllowedException) {
             asyncResponse.resume(new RestException(Status.CONFLICT, realCause));
         } else if (realCause instanceof MetadataStoreException.NotFoundException) {

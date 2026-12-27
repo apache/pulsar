@@ -55,6 +55,7 @@ import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
@@ -73,7 +74,6 @@ import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.apache.pulsar.metadata.api.MetadataStoreException;
 
 /**
  */
@@ -721,7 +721,7 @@ public class NonPersistentTopics extends PersistentTopics {
                     .orElseThrow(() -> new RestException(Status.NOT_FOUND, "Topic not found"));
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
-            if (cause instanceof MetadataStoreException.NotFoundException) {
+            if (cause instanceof BrokerServiceException.PartitionMetadataNotFoundException) {
                 throw new RestException(Status.NOT_FOUND, cause);
             }
             throw new RestException(cause);
