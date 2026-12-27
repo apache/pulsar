@@ -780,7 +780,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             List<MessageIdAdv> entriesToAck,
             List<Map.Entry<MessageIdAdv, ConcurrentBitSet>> batchIndexAcksToFlush,
             Runnable writeFailureCallback) {
-        if (consumer.isAckReceiptEnabled()) {
+        // Decide by the connection that the command is written to: the consumer may have lost it in the meantime
+        if (ackReceiptEnabled && Commands.peerSupportsAckReceipt(cnx.getRemoteEndpointProtocolVersion())) {
             final long requestId = consumer.getClient().newRequestId();
             final ByteBuf cmd;
             if (entriesToAck == null) {

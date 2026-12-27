@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
@@ -44,6 +45,7 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
+import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -806,6 +808,7 @@ public class AcknowledgementsGroupingTrackerTest {
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(true);
         doReturn(true).when(consumer).isAckReceiptEnabled();
+        doReturn(ProtocolVersion.v17_VALUE).when(cnx).getRemoteEndpointProtocolVersion();
         PersistentAcknowledgmentsGroupingTracker tracker =
                 new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
 
@@ -823,6 +826,38 @@ public class AcknowledgementsGroupingTrackerTest {
 
         failAckCommandSend.set(false);
         tracker.close();
+    }
+
+    @Test
+    public void testImmediateAckRequestsReceiptWhenConnectionIsLostBeforeWrite() {
+        ConsumerImpl<?> disconnectingConsumer = mock(ConsumerImpl.class);
+        disconnectingConsumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
+        doReturn(new ConsumerStatsRecorderImpl()).when(disconnectingConsumer).getStats();
+        doReturn(UnAckedMessageTracker.UNACKED_MESSAGE_TRACKER_DISABLED)
+                .when(disconnectingConsumer).getUnAckedMessageTracker();
+        doReturn(mock(PulsarClientImpl.class)).when(disconnectingConsumer).getClient();
+        ClientCnx closedCnx = mock(ClientCnx.class);
+        doReturn(ProtocolVersion.v17_VALUE).when(closedCnx).getRemoteEndpointProtocolVersion();
+        doReturn(successCtx).when(closedCnx).ctx();
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            return CompletableFuture.failedFuture(new ClosedChannelException());
+        }).when(closedCnx).newAckForReceipt(any(), anyLong());
+        // The consumer loses the connection right after the tracker has taken it to write the ack
+        AtomicReference<ClientCnx> consumerCnx = new AtomicReference<>(closedCnx);
+        doAnswer(invocation -> consumerCnx.getAndSet(null)).when(disconnectingConsumer).getClientCnx();
+        doAnswer(invocation -> consumerCnx.get() != null).when(disconnectingConsumer).isAckReceiptEnabled();
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setAckReceiptEnabled(true);
+
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(disconnectingConsumer, conf, eventLoopGroup)) {
+            // An ack with properties is written immediately
+            CompletableFuture<Void> ack = tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Cumulative,
+                    Map.of("property", 1L));
+
+            assertThat(ack).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(ClosedChannelException.class);
+        }
     }
 
     @Test(dataProvider = "isNeedReceipt")
