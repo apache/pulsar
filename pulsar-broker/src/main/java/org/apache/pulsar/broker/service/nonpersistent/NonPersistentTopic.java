@@ -709,7 +709,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         replicator.terminate().thenRun(() -> {
             log.info("[{}] Successfully removed replicator {}", name, remoteCluster);
             replicators.remove(remoteCluster, replicator);
-
+            future.complete(null);
         }).exceptionally(e -> {
             log.error("[{}] Failed to close replication producer {} {}", topic, name, e.getMessage(), e);
             future.completeExceptionally(e);
