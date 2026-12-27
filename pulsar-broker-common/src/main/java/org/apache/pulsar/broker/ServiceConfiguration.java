@@ -74,6 +74,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
     public static final String DEFAULT_INTERNAL_LISTENER_NAME = "internal";
     public static final int DEFAULT_NUMBER_OF_NAMESPACE_BUNDLES = 32;
     public static final int DEFAULT_NUMBER_OF_SYSTEM_NAMESPACE_BUNDLES = 64;
+    public static final int DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS = 60;
 
     public static final int DEFAULT_DRAIN_POLL_INITIAL_SECONDS = 2;
     public static final int DEFAULT_DRAIN_POLL_MAX_SECONDS = 900;
@@ -447,9 +448,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean delayedDeliveryEnabled = true;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
-            Class name of the factory that implements the delayed deliver tracker.
-            If value is "org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory", \
-            will create bucket based delayed message index tracker.
+            Class name of the delayed delivery tracker factory.
+            The org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory uses buckets
+            only for durable subscriptions. Non-durable subscriptions keep the entire delayed message
+            index in memory, so a large backlog can increase broker heap usage.
             """)
     private String delayedDeliveryTrackerFactoryClassName = "org.apache.pulsar.broker.delayed"
             + ".InMemoryDelayedDeliveryTrackerFactory";
@@ -1425,6 +1427,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             dynamic = true,
+            minValue = 1,
             category = CATEGORY_POLICIES,
             doc = "Interval (in seconds) for ResourceGroupService periodic tasks while resource groups are actively "
                     + "attached to tenants or namespaces. Periodic tasks start automatically when the first attachment "
@@ -1433,7 +1436,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "this interval also controls how frequently, usage reports are published for cross-broker "
                     + "coordination. Dynamic changes take effect at runtime and reschedule any running tasks."
     )
-    private int resourceUsageTransportPublishIntervalInSecs = 60;
+    private int resourceUsageTransportPublishIntervalInSecs = DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     @FieldContext(
             dynamic = true,
@@ -3108,7 +3111,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_ML,
-        doc = "Skip managed ledger failure to forcefully recover managed ledger."
+        doc = "Skip managed ledger failure to forcefully recover managed ledger.\n\n"
+            + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
+            + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
+            + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
+            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
