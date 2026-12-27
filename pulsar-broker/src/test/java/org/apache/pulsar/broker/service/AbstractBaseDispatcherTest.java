@@ -956,12 +956,12 @@ public class AbstractBaseDispatcherTest {
         assertThat(dispatcher.isClosed()).isTrue();
 
         Thread retryThread = new Thread(() -> liveness.complete(Optional.of(false)), "add-consumer-retry");
-        retryThread.start();
         ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
         Future<Boolean> probe;
         boolean dispatcherMonitorHeldByRetry = false;
         try {
             synchronized (subscriptionMock) {
+                retryThread.start();
                 awaitBlocked(retryThread);
                 probe = probeExecutor.submit(() -> dispatcher.canUnsubscribe(activeConsumer));
                 try {
