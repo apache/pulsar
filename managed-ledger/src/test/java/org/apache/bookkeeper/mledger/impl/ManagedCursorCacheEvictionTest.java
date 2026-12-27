@@ -21,18 +21,23 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.List;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -98,6 +103,46 @@ public class ManagedCursorCacheEvictionTest extends MockedBookKeeperTestCase {
         if (expectedReadCount) {
             assertThat(ledger.getNumberOfCursorsAtSamePositionOrBefore(old)).isZero();
             assertThat(ledger.getNumberOfCursorsAtSamePositionOrBefore(reopened)).isOne();
+        }
+    }
+
+    @Test(dataProvider = "cacheEvictionModes", timeOut = 30000)
+    public void testDeleteNonDurableCursorDuringActivation(boolean expectedReadCount) throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setCacheEvictionByExpectedReadCount(expectedReadCount);
+        config.setCacheEvictionByMarkDeletedPosition(false);
+        ManagedLedgerImpl original = (ManagedLedgerImpl) factory.open("delete-during-activation", config);
+        original.addEntry(new byte[]{1});
+        @Cleanup ManagedLedgerImpl ledger = spy(original);
+        String name = "cursor";
+        ManagedCursor old = ledger.newNonDurableCursor(PositionFactory.EARLIEST, name);
+        old.setInactive();
+
+        FutureTask<Void> deletion = new FutureTask<>(() -> {
+            ledger.deleteCursor(name);
+            return null;
+        });
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            // Delete after registration but before setActive publishes the flag. Deletion either
+            // finishes too early or waits for this activation to release the cursor's activity lock.
+            Thread deleter = new DefaultThreadFactory("delete-during-activation", true).newThread(deletion);
+            deleter.start();
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> deletion.isDone()
+                    || (old.isClosed() && deleter.getState() == Thread.State.BLOCKED));
+            return null;
+        }).when(ledger).activateCursor(old);
+        old.setActive();
+        deletion.get(5, TimeUnit.SECONDS);
+
+        ManagedCursor replacement = ledger.newNonDurableCursor(PositionFactory.LATEST, name);
+        assertThat(ledger.getActiveCursors().get(name)).as("immediately after reopening").isSameAs(replacement);
+        replacement.setInactive();
+        replacement.setActive();
+        assertThat(ledger.getActiveCursors().get(name)).isSameAs(replacement);
+        assertThat(ledger.getActiveCursors().getSlowestCursorPosition()).isEqualTo(replacement.getReadPosition());
+        if (expectedReadCount) {
+            assertThat(ledger.getNumberOfCursorsAtSamePositionOrBefore(replacement)).isOne();
         }
     }
 

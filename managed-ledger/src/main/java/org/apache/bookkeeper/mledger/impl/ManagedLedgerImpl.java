@@ -1541,6 +1541,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } catch (Exception e) {
                 log.warn().attr("cursorName", consumerName).exception(e).log("Failed to close non-durable cursor");
             }
+            // close() can miss an activation that registered the cursor but has not published its active flag yet.
+            cursor.setAlwaysInactive();
             cursors.removeCursor(consumerName);
             callback.deleteCursorComplete(ctx);
             return;
