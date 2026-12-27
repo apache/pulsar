@@ -45,19 +45,23 @@ public class LegacyBrokerLookupTest extends MultiBrokerBaseTest {
 
     private final Class<?> loadManagerClass;
     private final boolean explicitBinding;
+    private final boolean httpBindAddress;
 
     @DataProvider
     public static Object[][] configurations() {
         return new Object[][]{
-                {ModularLoadManagerImpl.class, false}, {ModularLoadManagerImpl.class, true},
-                {ExtensibleLoadManagerImpl.class, false}, {ExtensibleLoadManagerImpl.class, true}
+                {ModularLoadManagerImpl.class, false, false}, {ModularLoadManagerImpl.class, true, false},
+                {ModularLoadManagerImpl.class, false, true},
+                {ExtensibleLoadManagerImpl.class, false, false}, {ExtensibleLoadManagerImpl.class, true, false},
+                {ExtensibleLoadManagerImpl.class, false, true}
         };
     }
 
     @Factory(dataProvider = "configurations")
-    public LegacyBrokerLookupTest(Class<?> loadManagerClass, boolean explicitBinding) {
+    public LegacyBrokerLookupTest(Class<?> loadManagerClass, boolean explicitBinding, boolean httpBindAddress) {
         this.loadManagerClass = loadManagerClass;
         this.explicitBinding = explicitBinding;
+        this.httpBindAddress = httpBindAddress;
         this.isTcpLookup = true;
     }
 
@@ -72,6 +76,9 @@ public class LegacyBrokerLookupTest extends MultiBrokerBaseTest {
         if (explicitBinding) {
             conf.setBrokerServicePort(Optional.empty());
             conf.setBindAddresses("internal:pulsar://127.0.0.1:0");
+        } else if (httpBindAddress) {
+            // An unrelated internal-named HTTP binding must not disable default lookups on the primary port.
+            conf.setBindAddresses("internal:http://127.0.0.1:0");
         }
     }
 
@@ -95,7 +102,7 @@ public class LegacyBrokerLookupTest extends MultiBrokerBaseTest {
 
     @Test
     public void testLookupLegacyOwnerWithAdvertisedListeners() throws Exception {
-        if (explicitBinding) {
+        if (explicitBinding || httpBindAddress) {
             return;
         }
         String originalAdvertisedListeners = pulsar.getConfiguration().getAdvertisedListeners();

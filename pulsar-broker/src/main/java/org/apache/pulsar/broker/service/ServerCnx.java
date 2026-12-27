@@ -53,7 +53,6 @@ import jakarta.ws.rs.core.Response;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -246,6 +245,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final ServiceConfiguration conf;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
+    private boolean defaultBinding;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
     /** Producers under creation (including WaitForExclusive while not yet completed on this connection). */
@@ -838,6 +838,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 : service.getTopic(topicName.toString(), false);
     }
 
+    void setDefaultBinding(boolean defaultBinding) {
+        this.defaultBinding = defaultBinding;
+    }
+
     @Override
     protected void handleLookup(CommandLookupTopic lookup) {
         checkArgument(state == State.Connected);
@@ -848,10 +852,9 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final String advertisedListenerName;
         if (lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())) {
             advertisedListenerName = lookup.getAdvertisedListenerName();
-        } else if (StringUtils.equals(listenerName, conf.getInternalListenerName())
-                && Arrays.stream(StringUtils.split(StringUtils.defaultString(conf.getBindAddresses()), ","))
-                        .noneMatch(entry -> StringUtils.substringBefore(entry, ":").trim().equals(listenerName))) {
-            // Default bindings must be able to look up older brokers that publish only their default URLs.
+        } else if (defaultBinding) {
+            // Connections accepted on the legacy port bindings must look up older brokers that publish only
+            // their default URLs; explicit bindAddresses sockets stay strict.
             advertisedListenerName = null;
         } else {
             advertisedListenerName = listenerName;
