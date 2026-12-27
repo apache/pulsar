@@ -545,6 +545,21 @@ public interface ScalableTopics {
                                                            Map<String, String> subscriptionProperties);
 
     /**
+     * As {@link #createSegmentSubscriptionAsync(String, String, Map)}, optionally skipping the
+     * {@code maxSubscriptionsPerTopic} check. Layout transitions copy existing subscriptions to successor
+     * segments and skip the check so copied subscriptions do not count as new ones.
+     *
+     * @param segmentTopic Full segment topic name ({@code segment://tenant/namespace/topic/descriptor})
+     * @param subscription Subscription name
+     * @param subscriptionProperties Properties of the subscription
+     * @param skipMaxSubscriptionsPerTopicCheck Whether to skip the {@code maxSubscriptionsPerTopic} check
+     */
+    default CompletableFuture<Void> createSegmentSubscriptionAsync(String segmentTopic, String subscription,
+                    Map<String, String> subscriptionProperties, boolean skipMaxSubscriptionsPerTopicCheck) {
+        return createSegmentSubscriptionAsync(segmentTopic, subscription, subscriptionProperties);
+    }
+
+    /**
      * Delete a subscription cursor on the given segment topic. The call routes to the broker
      * that owns the segment.
      *

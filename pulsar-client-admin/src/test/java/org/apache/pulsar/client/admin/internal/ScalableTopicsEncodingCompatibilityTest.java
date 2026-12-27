@@ -133,6 +133,8 @@ public class ScalableTopicsEncodingCompatibilityTest {
         expectedPaths.add(segmentPath + "/subscription/sub");
         calls.add(a -> a.createSegmentSubscriptionAsync(segment, "sub", Map.of("k", "v")));
         expectedPaths.add(segmentPath + "/subscription/sub");
+        calls.add(a -> a.createSegmentSubscriptionAsync(segment, "sub", Map.of("k", "v"), true));
+        expectedPaths.add(segmentPath + "/subscription/sub");
         calls.add(a -> a.deleteSegmentSubscriptionAsync(segment, "sub"));
         expectedPaths.add(segmentPath + "/subscription/sub");
         calls.add(a -> a.getSegmentSubscriptionBacklogAsync(segment, "sub"));
@@ -175,14 +177,15 @@ public class ScalableTopicsEncodingCompatibilityTest {
                 a -> a.clearBacklogAsync(topic, subscription),
                 a -> a.createSegmentSubscriptionAsync(segment, subscription),
                 a -> a.createSegmentSubscriptionAsync(segment, subscription, Map.of("k", "v")),
+                a -> a.createSegmentSubscriptionAsync(segment, subscription, Map.of("k", "v"), true),
                 a -> a.deleteSegmentSubscriptionAsync(segment, subscription),
                 a -> a.getSegmentSubscriptionBacklogAsync(segment, subscription),
                 a -> a.seekSegmentSubscriptionAsync(segment, subscription, 1L),
                 a -> a.clearSegmentSubscriptionBacklogAsync(segment, subscription));
         List<String> expectedPaths = List.of(subscriptionPath, subscriptionPath, subscriptionPath + "/seek",
                 subscriptionPath + "/skip-all", segmentSubscriptionPath, segmentSubscriptionPath,
-                segmentSubscriptionPath, segmentSubscriptionPath + "/backlog", segmentSubscriptionPath + "/seek",
-                segmentSubscriptionPath + "/skip-all");
+                segmentSubscriptionPath, segmentSubscriptionPath, segmentSubscriptionPath + "/backlog",
+                segmentSubscriptionPath + "/seek", segmentSubscriptionPath + "/skip-all");
 
         WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
         server.start();

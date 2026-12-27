@@ -45,6 +45,7 @@ import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
@@ -118,13 +119,16 @@ public class Segments extends AdminResource {
                     if (subscriptions == null || subscriptions.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    // Create subscriptions at earliest position
+                    // Create subscriptions at earliest position. They are part of the new segment (layout
+                    // transition copies), not new subscriptions on an existing topic, so they don't count
+                    // against maxSubscriptionsPerTopic.
                     List<CompletableFuture<Void>> futures = new java.util.ArrayList<>();
                     for (String sub : subscriptions) {
-                        futures.add(topic.createSubscription(sub,
-                                CommandSubscribe.InitialPosition.Earliest,
-                                false, null)
-                                .thenAccept(__ -> {}));
+                        CompletableFuture<Subscription> created = topic instanceof PersistentTopic persistentTopic
+                                ? persistentTopic.createSubscription(sub,
+                                        CommandSubscribe.InitialPosition.Earliest, false, null, true)
+                                : topic.createSubscription(sub, CommandSubscribe.InitialPosition.Earliest, false, null);
+                        futures.add(created.thenAccept(__ -> {}));
                     }
                     return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
                 })
@@ -215,6 +219,8 @@ public class Segments extends AdminResource {
             @PathParam("subscription") String subscription,
             @Parameter(description = "Whether leader broker redirected this call to this broker.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative,
+            @QueryParam("skipMaxSubscriptionsPerTopicCheck") @DefaultValue("false")
+            boolean skipMaxSubscriptionsPerTopicCheck,
             @RequestBody(description = "Properties of a subscription that doesn't exist yet; an existing"
                     + " subscription keeps its own")
             Map<String, String> subscriptionProperties) {
@@ -224,8 +230,11 @@ public class Segments extends AdminResource {
         validateSuperUserAccessAsync()
                 .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
                 .thenCompose(__ -> pulsar().getBrokerService().getOrCreateTopic(segmentTopic.toString()))
-                .thenCompose(topic -> topic.createSubscription(subscription,
-                        CommandSubscribe.InitialPosition.Earliest, false, subscriptionProperties))
+                .thenCompose(topic -> topic instanceof PersistentTopic persistentTopic
+                        ? persistentTopic.createSubscription(subscription, CommandSubscribe.InitialPosition.Earliest,
+                                false, subscriptionProperties, skipMaxSubscriptionsPerTopicCheck)
+                        : topic.createSubscription(subscription, CommandSubscribe.InitialPosition.Earliest,
+                                false, subscriptionProperties))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                             .attr("subscription", subscription)
