@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -1134,7 +1135,7 @@ public class PersistentSubscriptionTest {
         TransactionPendingAckStoreProvider provider = mockPendingAckStoreProvider();
         doReturn(CompletableFuture.completedFuture(false)).when(provider).checkInitializedBefore(any());
         PersistentTopic topicSpy = spy(topic);
-        doReturn(firstUnsubscribe, secondUnsubscribe).when(topicSpy).unsubscribe(subName);
+        doReturn(firstUnsubscribe, secondUnsubscribe).when(topicSpy).unsubscribe(eq(subName), any());
         persistentSubscription = new PersistentSubscription(topicSpy, subName, cursorMock, false);
         PendingAckHandle closedHandle = persistentSubscription.getPendingAckHandle();
         CompletableFuture<Void> firstDeletion = deleteSubscription(force);

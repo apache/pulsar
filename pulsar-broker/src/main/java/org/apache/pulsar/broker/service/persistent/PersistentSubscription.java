@@ -1530,8 +1530,8 @@ public class PersistentSubscription extends AbstractSubscription {
         if (!needsNewPendingAckHandle() || topic.isClosingOrDeleting() || startedDeletions > 0) {
             return;
         }
-        // A cursor reset waits for the handle to recover, so that a replayed commit can't undo it. A new handle would
-        // replay while the cursor is being reset, so replace the handle after the reset.
+        // Replace the handle only after a cursor reset in progress, so that the new handle doesn't replay the log while
+        // the cursor is being reset. A commit in that replay can still undo the reset later, as after a topic load.
         CompletableFuture<Void> reset = lastCursorResetFuture;
         if (reset != null && !reset.isDone()) {
             reset.whenComplete((__, ___) -> replaceClosedPendingAckHandle());
