@@ -19,6 +19,9 @@
 package org.apache.pulsar.functions.worker.rest.api;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import jakarta.ws.rs.core.Response;
 import java.io.InputStream;
 import java.net.URI;
@@ -124,12 +127,19 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
                                    AuthenticationParameters authParams) {
 
         FunctionDetails functionDetails = new FunctionDetails();
+        FunctionConfig functionConfig;
         try {
             functionDetails.parseFromJson(functionDetailsJson);
+            functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
+            JsonElement source = JsonParser.parseString(functionDetailsJson).getAsJsonObject().get("source");
+            JsonElement position = source instanceof JsonObject sourceSpec ? sourceSpec.get("subscriptionPosition")
+                    : null;
+            if (position == null || position.isJsonNull()) {
+                functionConfig.setSubscriptionPosition(null);
+            }
         } catch (Exception e) {
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
-        FunctionConfig functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
 
         delegate.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail,
                 functionPkgUrl, functionConfig, authParams, null);

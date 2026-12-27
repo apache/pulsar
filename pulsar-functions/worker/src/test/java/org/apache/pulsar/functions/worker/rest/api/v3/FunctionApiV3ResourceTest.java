@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -523,6 +524,26 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(updated.getSource().getSubscriptionPosition()).isEqualTo(SubscriptionPosition.LATEST);
         assertThat(updated.getSink().isForwardSourceMessageProperty()).isFalse();
         assertThat(updated.getParallelism()).isEqualTo(PARALLELISM + 1);
+    }
+
+    @DataProvider
+    public Object[][] unchangedForwarding() {
+        return new Object[][] {{true, false}, {false, true}};
+    }
+
+    @Test(dataProvider = "unchangedForwarding")
+    public void testUpdateWithUnchangedEffectiveForwarding(boolean workerEnabled, boolean requested) {
+        mockedWorkerService.getWorkerConfig().setForwardSourceMessageProperty(workerEnabled);
+        mockedFunctionMetadata.getFunctionDetails().getSink().setForwardSourceMessageProperty(false);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setForwardSourceMessageProperty(requested);
+
+        assertThatThrownBy(() -> updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null))
+                .isInstanceOf(RestException.class)
+                .hasMessage("Update contains no change");
+        verify(mockedManager, never()).updateFunctionOnLeader(any(), eq(false));
     }
 
     @DataProvider
