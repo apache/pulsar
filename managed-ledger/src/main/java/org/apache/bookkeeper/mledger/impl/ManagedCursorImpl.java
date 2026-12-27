@@ -1681,17 +1681,21 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
 
-            if (!hasMoreEntries()) {
+            // Without a registration, the read has to start even if these entries are acknowledged meanwhile, for
+            // example because the backlog is cleared: nothing else would wake it up. It then ends without entries.
+            boolean moreEntries = hasMoreEntries();
+            if (moreEntries) {
+                log.debug("Skipping notification registering, entries available");
+            } else {
                 log.debug("Still no entries available, registering for notification");
                 // Let the managed ledger know we want to be notified whenever a new entry is published
                 ledger.addWaitingCursor(this);
-            } else {
-                log.debug("Skipping notification registering, entries available");
+                // Check again the entries count, since an entry could have been written between the time we
+                // checked and the time we've asked to be notified by managed ledger
+                moreEntries = hasMoreEntries();
             }
 
-            // Check again the entries count, since an entry could have been written between the time we
-            // checked and the time we've asked to be notified by managed ledger
-            if (hasMoreEntries()) {
+            if (moreEntries) {
                 log.debug("Found more entries");
                 // Try to cancel the notification request. Only this registration can be claimed: a cancelled and
                 // replaced read installs a new WaitingRead, even when it reuses the same OpReadEntry instance.
