@@ -27,8 +27,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
@@ -51,6 +53,7 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     private static final String DEFAULT_STORAGE_PATH = "packages-storage";
 
     private final File storagePath;
+    private final Object fileOperationLock = new Object();
 
     FileSystemPackagesStorage(PackagesStorageConfiguration configuration) {
         String storagePath = configuration.getProperty(STORAGE_PATH);
@@ -95,23 +98,26 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     public CompletableFuture<Void> writeAsync(String path, InputStream inputStream) {
         try {
             File f = getPath(path);
-            File parent = f.getParentFile();
-            if (parent != null && !parent.isDirectory()) {
-                Files.createDirectories(parent.toPath());
+            try (OutputStream os = openForWrite(f);
+                 BufferedOutputStream bos = new BufferedOutputStream(os)) {
+                ByteStreams.copy(inputStream, bos);
             }
-
-            @Cleanup
-            OutputStream os = new FileOutputStream(f);
-
-            @Cleanup
-            BufferedOutputStream bos = new BufferedOutputStream(os);
-            ByteStreams.copy(inputStream, bos);
 
             return CompletableFuture.completedFuture(null);
         } catch (IOException e) {
             CompletableFuture<Void> f = new CompletableFuture<>();
             f.completeExceptionally(e);
             return f;
+        }
+    }
+
+    private OutputStream openForWrite(File file) throws IOException {
+        synchronized (fileOperationLock) {
+            File parent = file.getParentFile();
+            if (parent != null && !parent.isDirectory()) {
+                Files.createDirectories(parent.toPath());
+            }
+            return new FileOutputStream(file);
         }
     }
 
@@ -136,7 +142,15 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Void> deleteAsync(String path) {
         try {
-            if (getPath(path).delete()) {
+            File file = getPath(path);
+            boolean deleted;
+            synchronized (fileOperationLock) {
+                deleted = file.delete();
+                if (deleted) {
+                    deleteEmptyParentDirectories(file);
+                }
+            }
+            if (deleted) {
                 return CompletableFuture.completedFuture(null);
             } else {
                 CompletableFuture<Void> f = new CompletableFuture<>();
@@ -145,6 +159,25 @@ public class FileSystemPackagesStorage implements PackagesStorage {
             }
         } catch (IOException e) {
             return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    private void deleteEmptyParentDirectories(File file) {
+        Path rootPath = storagePath.toPath().toAbsolutePath().normalize();
+        Path parent = file.toPath().toAbsolutePath().normalize().getParent();
+        while (parent != null && parent.startsWith(rootPath) && !parent.equals(rootPath)) {
+            try {
+                Files.delete(parent);
+            } catch (DirectoryNotEmptyException e) {
+                return;
+            } catch (NoSuchFileException e) {
+                // The directory was already removed by another delete; keep pruning its parents.
+            } catch (IOException e) {
+                log.debug().attr("path", parent).exception(e)
+                        .log("Failed to delete empty parent directory");
+                return;
+            }
+            parent = parent.getParent();
         }
     }
 
