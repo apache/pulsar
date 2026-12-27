@@ -20,4 +20,5 @@
 
 source /pulsar/bin/func-lib.sh
 
-run_pulsar_component functions_worker functions_worker 150M
+# Uploading a Go function package (over 30 MB) needs more than 150M of heap.
+run_pulsar_component functions_worker functions_worker 256M
