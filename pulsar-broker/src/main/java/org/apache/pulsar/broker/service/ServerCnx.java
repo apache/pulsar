@@ -1632,7 +1632,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // has nothing to unregister and the idempotent unregister below tolerates that.
         ref.registration().handle((__, ___) -> (Void) null)
                 .thenCompose(__ -> scalableTopicService.unregisterConsumer(
-                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId))
+                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId, this))
                 .whenCompleteAsync((__, ex) -> {
                     if (ex != null) {
                         // Keep the ref: the channelInactive sweep can still report the

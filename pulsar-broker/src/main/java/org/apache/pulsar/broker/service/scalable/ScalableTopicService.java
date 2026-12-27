@@ -564,12 +564,13 @@ public class ScalableTopicService {
      * instead, which preserves the caller's registration ref and grace fallback.)
      */
     public CompletableFuture<Void> unregisterConsumer(TopicName topic, String subscription,
-                                                      String consumerName, long consumerId) {
+                                                      String consumerName, long consumerId,
+                                                      TransportCnx cnx) {
         CompletableFuture<ScalableTopicController> future = controllers.get(topic.toString());
         if (future == null) {
             return CompletableFuture.completedFuture(null);
         }
-        return future.thenCompose(c -> c.unregisterConsumer(subscription, consumerName, consumerId));
+        return future.thenCompose(c -> c.unregisterConsumer(subscription, consumerName, consumerId, cnx));
     }
 
     // --- Internal helpers ---
