@@ -821,23 +821,33 @@ public class LookupProxyHandlerTest {
     }
 
     @DataProvider
-    public Object[][] brokerAuthenticationFailures() {
-        var failure = new PulsarClientException.AuthenticationException("Lookup failed");
+    public Object[][] brokerLookupFailures() {
         return new Object[][] {
-                {failure, ServerError.AuthenticationError, "Lookup failed"},
-                {new CompletionException(failure), ServerError.ServiceNotReady, failure.toString()}
+                {new PulsarClientException.AuthenticationException("Lookup failed"), ServerError.AuthenticationError},
+                {new CompletionException(new PulsarClientException.AuthenticationException("Lookup failed")),
+                        ServerError.AuthenticationError},
+                {new PulsarClientException.AuthorizationException("Lookup failed"), ServerError.AuthorizationError},
+                {new PulsarClientException.BrokerMetadataException("Lookup failed"), ServerError.MetadataError},
+                {new ExecutionException(new PulsarClientException.BrokerMetadataException("Lookup failed")),
+                        ServerError.MetadataError},
+                {new PulsarClientException.TooManyRequestsException("Lookup failed"), ServerError.TooManyRequests},
+                {new PulsarClientException.TopicDoesNotExistException("Lookup failed"), ServerError.TopicNotFound},
+                {new PulsarClientException.InvalidTopicNameException("Lookup failed"), ServerError.InvalidTopicName},
+                {new PulsarClientException.ServiceNotReadyException("Lookup failed"), ServerError.ServiceNotReady},
+                {new PulsarClientException.TimeoutException("Lookup failed"), ServerError.ServiceNotReady},
+                {new PulsarClientException("Lookup failed"), ServerError.ServiceNotReady},
+                {new IllegalStateException("Lookup failed"), ServerError.ServiceNotReady}
         };
     }
 
-    @Test(dataProvider = "brokerAuthenticationFailures")
-    public void testLookupBrokerAuthenticationFailure(Throwable failure, ServerError expectedError,
-                                                      String expectedMessage) {
+    @Test(dataProvider = "brokerLookupFailures")
+    public void testLookupBrokerFailure(Throwable failure, ServerError expectedError) {
         handler.handleLookup(newLookupRequest());
         connectionFuture.complete(clientCnx);
         assertThat(lookupRequestSemaphore.availablePermits()).as("Permits while awaiting the lookup").isZero();
         metadataFuture.completeExceptionally(failure);
 
-        assertThat(readLookupErrorResponse(expectedError).getMessage()).isEqualTo(expectedMessage);
+        assertThat(readLookupErrorResponse(expectedError).getMessage()).isEqualTo("Lookup failed");
         verify(connectionPool).releaseConnection(clientCnx);
         assertThat(lookupRequestSemaphore.availablePermits()).as("Permits after lookup failure").isOne();
     }
