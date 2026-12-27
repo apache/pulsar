@@ -145,6 +145,13 @@ public class ManagedLedgerException extends Exception {
         }
     }
 
+    /** The cursor rejected the ACK before changing any state because a reset is being persisted. */
+    public static class CursorResetInProgressException extends ManagedLedgerException {
+        public CursorResetInProgressException() {
+            super("Cursor reset is being persisted");
+        }
+    }
+
     public static class TooManyRequestsException extends ManagedLedgerException {
         public TooManyRequestsException(String msg) {
             super(msg);
