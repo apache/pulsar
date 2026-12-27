@@ -912,7 +912,7 @@ public class TopicsImpl extends BaseResource implements Topics {
                                                        MessageId messageId, boolean isExcluded) {
         TopicName tn = validateTopic(topic);
         String encodedSubName = Codec.encode(subscriptionName);
-        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        ResetCursorData resetCursorData = isExcluded ? startingAt(messageId) : new ResetCursorData(messageId);
         resetCursorData.setExcluded(isExcluded);
         WebTarget path = topicPath(tn, "subscription", encodedSubName, "expireMessages");
         return asyncPostRequest(path, Entity.entity(resetCursorData, MediaType.APPLICATION_JSON));
@@ -1580,12 +1580,13 @@ public class TopicsImpl extends BaseResource implements Topics {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private List<Message<byte[]>> getIndividualMsgsFromBatch(String topic, String msgId, byte[] data,
                                  Map<String, String> properties, MessageMetadata msgMetadataBuilder,
                                                              BrokerEntryMetadata brokerEntryMetadata) {
         List<Message<byte[]>> ret = new ArrayList<>();
         int batchSize = Integer.parseInt(properties.get(BATCH_HEADER));
+        // The batch carries the first message's keys for routing. Other messages may have no keys.
+        msgMetadataBuilder.clearPartitionKey().clearPartitionKeyB64Encoded().clearOrderingKey();
         ByteBuf buf = Unpooled.wrappedBuffer(data);
         for (int i = 0; i < batchSize; i++) {
             String batchMsgId = msgId + ":" + i;
@@ -1593,13 +1594,32 @@ public class TopicsImpl extends BaseResource implements Topics {
             try {
                 ByteBuf singleMessagePayload =
                         Commands.deSerializeSingleMessageInBatch(buf, singleMessageMetadata, i, batchSize);
-                if (singleMessageMetadata.getPropertiesCount() > 0) {
-                    for (KeyValue entry : singleMessageMetadata.getPropertiesList()) {
-                        properties.put(entry.getKey(), entry.getValue());
-                    }
+                Map<String, String> messageProperties = new TreeMap<>(properties);
+                for (KeyValue entry : singleMessageMetadata.getPropertiesList()) {
+                    messageProperties.put(entry.getKey(), entry.getValue());
                 }
-                MessageImpl message = new MessageImpl<>(topic, batchMsgId, properties, singleMessagePayload,
-                        Schema.BYTES, msgMetadataBuilder);
+                MessageImpl<byte[]> message = new MessageImpl<>(topic, batchMsgId, messageProperties,
+                        singleMessagePayload, Schema.BYTES, msgMetadataBuilder);
+                MessageMetadata metadata = message.getMessageBuilder();
+                if (singleMessageMetadata.hasPartitionKey()) {
+                    metadata.setPartitionKey(singleMessageMetadata.getPartitionKey())
+                            .setPartitionKeyB64Encoded(singleMessageMetadata.isPartitionKeyB64Encoded());
+                }
+                if (singleMessageMetadata.hasOrderingKey()) {
+                    metadata.setOrderingKey(singleMessageMetadata.getOrderingKey());
+                }
+                if (singleMessageMetadata.hasEventTime()) {
+                    metadata.setEventTime(singleMessageMetadata.getEventTime());
+                }
+                if (singleMessageMetadata.hasSequenceId()) {
+                    metadata.setSequenceId(singleMessageMetadata.getSequenceId());
+                }
+                if (singleMessageMetadata.hasNullValue()) {
+                    metadata.setNullValue(singleMessageMetadata.isNullValue());
+                }
+                if (singleMessageMetadata.hasNullPartitionKey()) {
+                    metadata.setNullPartitionKey(singleMessageMetadata.isNullPartitionKey());
+                }
                 if (brokerEntryMetadata != null) {
                     message.setBrokerEntryMetadata(brokerEntryMetadata);
                 }

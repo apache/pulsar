@@ -34,6 +34,9 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -45,9 +48,12 @@ import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.auth.MockAuthenticationProvider;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationDataHttps;
 import org.apache.pulsar.broker.lookup.LookupResult;
+import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.rest.Topics;
@@ -62,12 +68,14 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.schema.StringSchema;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.ProducerAcks;
 import org.apache.pulsar.websocket.data.ProducerMessage;
 import org.apache.pulsar.websocket.data.ProducerMessages;
+import org.assertj.core.api.SoftAssertions;
 import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -113,6 +121,53 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
     @AfterMethod
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test
+    public void testProduceWithMissingNamespaceOrTopic() throws Exception {
+        String namespace = testTenant + "/" + testNamespace;
+        admin.namespaces().setAutoTopicCreation(namespace,
+                AutoTopicCreationOverride.builder().allowAutoTopicCreation(false).build());
+
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            SoftAssertions softly = new SoftAssertions();
+            assertProduceNotFound(softly, client, pulsar, namespace + "-missing/" + testTopicName,
+                    "Namespace not found");
+            assertProduceNotFound(softly, client, pulsar, namespace + "/" + testTopicName, "not found");
+            softly.assertAll();
+        }
+    }
+
+    @Test
+    public void testProduceWithMissingTenantDuringAuthorization() throws Exception {
+        ServiceConfiguration authConf = getDefaultConf();
+        authConf.setAuthenticationEnabled(true);
+        authConf.setAuthorizationEnabled(true);
+        authConf.setAuthenticationProviders(Set.of(MockAuthenticationProvider.class.getName()));
+        try (PulsarTestContext context = createAdditionalPulsarTestContext(authConf);
+                HttpClient client = HttpClient.newHttpClient()) {
+            SoftAssertions softly = new SoftAssertions();
+            assertProduceNotFound(softly, client, context.getPulsarService(),
+                    testTenant + "-missing/" + testNamespace + "/" + testTopicName, "Tenant does not exist");
+            softly.assertAll();
+        }
+    }
+
+    private static void assertProduceNotFound(SoftAssertions softly, HttpClient client, PulsarService broker,
+                                              String topicPath, String reason) throws Exception {
+        for (TopicDomain domain : List.of(TopicDomain.persistent, TopicDomain.non_persistent)) {
+            for (String suffix : List.of("", "/partitions/0")) {
+                URI uri = URI.create(broker.getWebServiceAddress() + "/topics/" + domain + "/" + topicPath + suffix);
+                HttpRequest request = HttpRequest.newBuilder(uri)
+                        .header("Content-Type", "application/json")
+                        .header("mockuser", "pass.pass")
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"messages\":[{\"payload\":\"aGVsbG8=\"}]}"))
+                        .build();
+                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                softly.assertThat(response.statusCode()).as("POST %s: %s", uri, response.body()).isEqualTo(404);
+                softly.assertThat(response.body()).as("POST %s response", uri).contains(reason);
+            }
+        }
     }
 
     @Test
@@ -190,6 +245,63 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
                 Assert.fail(e.getMessage());
             }
         }).get();
+    }
+
+    @Test
+    public void testRedirectAfterBundleMove() throws Exception {
+        String namespace = testTenant + "/" + testNamespace;
+        TopicName topic = TopicName.get("persistent://" + namespace + "/" + testTopicName);
+        admin.topics().createPartitionedTopic(topic.toString(), 3);
+        ProducerMessages messages = new ProducerMessages();
+        messages.setMessages(TopicsTest.createMessages("[{\"payload\":\"one\",\"sequenceId\":1}]"));
+        AsyncResponse initial = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(initial, testTenant, testNamespace, testTopicName, false, messages);
+        ArgumentCaptor<Response> response = ArgumentCaptor.forClass(Response.class);
+        verify(initial, timeout(5000)).resume(response.capture());
+        Assert.assertEquals(response.getValue().getStatus(), 200);
+        Assert.assertTrue(pulsar.getBrokerService().getTopicReference(topic.getPartition(0).toString()).isPresent());
+        Assert.assertTrue(pulsar.getBrokerService().getTopicReference(topic.getPartition(1).toString()).isEmpty());
+
+        conf.setBrokerServicePort(Optional.of(0));
+        conf.setWebServicePort(Optional.of(0));
+        @Cleanup
+        PulsarTestContext second = createAdditionalPulsarTestContext(conf);
+        PulsarService owner = second.getPulsarService();
+        var previousOwner = pulsar.getNamespaceService().getBrokerServiceUrlAsync(topic.getPartition(1),
+                LookupOptions.builder().build()).get();
+        Assert.assertEquals(previousOwner.orElseThrow().getLookupData().getBrokerId(), pulsar.getBrokerId());
+        admin.namespaces().unload(namespace);
+        var lookup = owner.getNamespaceService().getBrokerServiceUrlAsync(topic.getPartition(1),
+                LookupOptions.builder().authoritative(true).build()).get().orElseThrow();
+        Assert.assertEquals(lookup.getLookupData().getBrokerId(), owner.getBrokerId());
+
+        UriInfo uriInfo = mock(UriInfo.class);
+        FieldUtils.writeField(topics, "uri", uriInfo, true);
+        for (int partition : new int[]{-1, 1}) {
+            String path = "/topics/persistent/" + namespace + "/" + testTopicName
+                    + (partition == -1 ? "" : "/partitions/" + partition);
+            doReturn(URI.create(pulsar.getWebServiceAddress() + path)).when(uriInfo).getRequestUri();
+            AsyncResponse retry = mock(AsyncResponse.class);
+            if (partition == -1) {
+                topics.produceOnPersistentTopic(retry, testTenant, testNamespace, testTopicName, false, messages);
+            } else {
+                topics.produceOnPersistentTopicPartition(retry, testTenant, testNamespace, testTopicName,
+                        partition, false, messages);
+            }
+            verify(retry, timeout(5000)).resume(response.capture());
+            Assert.assertEquals(response.getValue().getStatus(), 307);
+            Assert.assertEquals(response.getValue().getLocation(), URI.create(owner.getWebServiceAddress() + path));
+        }
+
+        // Replay a local lookup result that arrives after the unload. Other partitions point to the new owner.
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        doReturn(CompletableFuture.completedFuture(previousOwner)).when(namespaceService)
+                .getBrokerServiceUrlAsync(eq(topic.getPartition(1)), any());
+        AsyncResponse delayed = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(delayed, testTenant, testNamespace, testTopicName, false, messages);
+        verify(delayed, timeout(5000)).resume(response.capture());
+        Assert.assertEquals(response.getValue().getStatus(), 307);
+        Assert.assertFalse(pulsar.getRestProducerContext().isTopicOwned(topic.toString()));
     }
 
     @Test

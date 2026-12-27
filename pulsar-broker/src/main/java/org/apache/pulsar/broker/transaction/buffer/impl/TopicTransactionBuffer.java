@@ -1170,12 +1170,20 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             if (shouldStopRecovery()) {
                 return;
             }
-            if (fillEntryQueueCallback.terminalReadError instanceof ManagedLedgerFencedException fenced
-                    && currentLoadPosition.compareTo(lastConfirmedEntry) < 0) {
-                callBack.recoverExceptionally(fenced);
-            } else {
-                callBack.recoverComplete();
+            boolean rebuilding = topicTransactionBuffer.snapshotType == AbortedTxnProcessor.SnapshotType.Single
+                    && PositionFactory.EARLIEST.equals(recoveredPosition);
+            ManagedLedgerException error = fillEntryQueueCallback.terminalReadError;
+            if (currentLoadPosition.compareTo(lastConfirmedEntry) < 0
+                    && (error instanceof ManagedLedgerFencedException
+                    || (rebuilding && error instanceof ManagedLedgerException.CursorAlreadyClosedException))) {
+                callBack.recoverExceptionally(error);
+                return;
             }
+            if (rebuilding) {
+                // A failed checkpoint leaves the segmented index available for the next load.
+                topicTransactionBuffer.takeSnapshot();
+            }
+            callBack.recoverComplete();
         }
 
         private void closeCursor(String subscriptionName) {
