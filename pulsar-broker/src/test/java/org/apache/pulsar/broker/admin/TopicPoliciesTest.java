@@ -2350,6 +2350,76 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testGetMaxConsumersPerSubscriptionAppliedAcrossTopicLayers() throws Exception {
+        conf.setMaxConsumersPerSubscription(11);
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/tp");
+        admin.topics().createNonPartitionedTopic(topic);
+        ConsumerBuilder<byte[]> builder = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("sub").subscriptionType(SubscriptionType.Shared);
+        try (JerseyClient client = JerseyClientBuilder.createClient();
+             Consumer<byte[]> first = builder.subscribe();
+             Consumer<byte[]> second = builder.subscribe();
+             Consumer<byte[]> third = builder.subscribe()) {
+            WebTarget target = client.target(pulsar.getWebServiceAddress())
+                    .path("/admin/v2/" + TopicName.get(topic).getRestPath() + "/maxConsumersPerSubscription");
+            WebTarget applied = target.queryParam("applied", true);
+            WebTarget globalApplied = applied.queryParam("isGlobal", true);
+
+            admin.topicPolicies(true).setMaxConsumersPerSubscription(topic, 3);
+            waitTopicPoliciesApplied(topic, 0, policies ->
+                    Assertions.assertThat(policies.getMaxConsumersPerSubscription().get())
+                            .as("enforced limit with only a global topic policy").isEqualTo(3));
+            Assertions.assertThatExceptionOfType(PulsarClientException.ConsumerBusyException.class)
+                    .as("fourth Shared consumer with a global limit of 3")
+                    .isThrownBy(() -> builder.subscribe().close());
+            Assertions.assertThat(applied.request().get(Integer.class))
+                    .as("applied=true, isGlobal=false with only a global limit").isEqualTo(3);
+            Assertions.assertThat(globalApplied.request().get(Integer.class))
+                    .as("applied=true, isGlobal=true with only a global limit").isEqualTo(3);
+            try (Response response = target.request().get()) {
+                Assertions.assertThat(response.getStatus())
+                        .as("raw local read with only a global limit")
+                        .isEqualTo(Response.Status.NO_CONTENT.getStatusCode());
+            }
+
+            // An explicit local zero disables the limit, even for an applied read with isGlobal=true.
+            admin.topicPolicies().setMaxConsumersPerSubscription(topic, 0);
+            waitTopicPoliciesApplied(topic, 0, policies ->
+                    Assertions.assertThat(policies.getMaxConsumersPerSubscription().get())
+                            .as("enforced limit when local zero overrides the global limit").isZero());
+            Assertions.assertThatCode(() -> builder.subscribe().close())
+                    .as("fourth Shared consumer when the local policy disables the limit")
+                    .doesNotThrowAnyException();
+            Assertions.assertThat(applied.request().get(Integer.class))
+                    .as("applied=true, isGlobal=false with local zero and global 3").isZero();
+            Assertions.assertThat(globalApplied.request().get(Integer.class))
+                    .as("applied=true, isGlobal=true with local zero and global 3").isZero();
+            Assertions.assertThat(admin.topicPolicies().getMaxConsumersPerSubscription(topic))
+                    .as("raw local limit with both topic policies set").isZero();
+            Assertions.assertThat(admin.topicPolicies(true).getMaxConsumersPerSubscription(topic))
+                    .as("raw global limit with both topic policies set").isEqualTo(3);
+
+            admin.topicPolicies().removeMaxConsumersPerSubscription(topic);
+            Awaitility.await().untilAsserted(() -> {
+                Assertions.assertThat(applied.request().get(Integer.class))
+                        .as("applied=true, isGlobal=false after removing the local limit").isEqualTo(3);
+                Assertions.assertThat(globalApplied.request().get(Integer.class))
+                        .as("applied=true, isGlobal=true after removing the local limit").isEqualTo(3);
+            });
+
+            admin.namespaces().setMaxConsumersPerSubscription(myNamespace, 7);
+            admin.topicPolicies(true).removeMaxConsumersPerSubscription(topic);
+            Awaitility.await().untilAsserted(() ->
+                    Assertions.assertThat(applied.request().get(Integer.class))
+                            .as("applied=true, isGlobal=false falling back to the namespace").isEqualTo(7));
+            admin.namespaces().removeMaxConsumersPerSubscription(myNamespace);
+            Awaitility.await().untilAsserted(() ->
+                    Assertions.assertThat(applied.request().get(Integer.class))
+                            .as("applied=true, isGlobal=false falling back to the broker").isEqualTo(11));
+        }
+    }
+
+    @Test
     public void testRemoveMaxConsumersPerSubscription() throws Exception {
         Integer maxConsumersPerSubscription = 10;
         log.info()

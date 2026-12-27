@@ -5525,9 +5525,9 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<Optional<Integer>> internalGetMaxConsumersPerSubscription(
             boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-                .thenCompose(op -> {
-                    Optional<Integer> limit = op.map(TopicPolicies::getMaxConsumersPerSubscription);
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getMaxConsumersPerSubscription)
+                .thenCompose(limit -> {
                     if (!applied || limit.isPresent()) {
                         return CompletableFuture.completedFuture(limit);
                     }
