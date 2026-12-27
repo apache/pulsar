@@ -39,8 +39,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 import org.HdrHistogram.Histogram;
 import org.HdrHistogram.HistogramLogWriter;
 import org.HdrHistogram.Recorder;
@@ -102,8 +104,12 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private final CountDownLatch runEnded = new CountDownLatch(1);
     /** Transactions (with {@code --txn-disable}, tasks) the test threads have claimed against {@code -ntxn}. */
     private final AtomicLong transactionsStarted = new AtomicLong();
+    /** Test threads that finished building their producers, consumers and first transaction. */
+    private final AtomicInteger workersReady = new AtomicInteger();
     /** Ends of the transactions ended so far that may still be in flight, awaited before the run reports done. */
     private final Queue<CompletableFuture<Void>> pendingTxnEnds = new ConcurrentLinkedQueue<>();
+    /** Serializes permit polling so waiting test threads do not each spin on the rate limiter. */
+    private final ReentrantLock permitLock = new ReentrantLock();
 
     /** The parsed {@code transaction} command line. */
     protected final PerformanceTransaction arguments;
@@ -271,7 +277,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
 
             while (!Thread.currentThread().isInterrupted()) {
                 try {
-                    if (runEnded.await(10, TimeUnit.SECONDS)) {
+                    if (runEnded.await(waitNanos(10, testEndTime), NANOSECONDS)) {
                         break;
                     }
                 } catch (InterruptedException e) {
@@ -279,6 +285,11 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                     break;
                 }
                 long now = System.nanoTime();
+                // All workers may be blocked in receive() and unable to check the deadline.
+                if (arguments.testTime > 0 && now >= testEndTime) {
+                    runEnded.countDown();
+                    break;
+                }
                 double elapsed = (now - oldTime) / 1e9;
                 long total = totalNumEndTxnOpFailed.sum() + totalNumTxnOpenTxnSuccess.sum();
                 double rate = numTxnOpSuccess.sumThenReset() / elapsed;
@@ -320,8 +331,13 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             if (runEnded.getCount() == 0) {
                 // The exit ends the process, and where it does not (in tests), closing the client
                 // would cut off the transaction ends still in flight.
-                stopWorkers(executorService);
+                stopWorkers(executorService, testEndTime);
                 PerfClientUtils.awaitTransactionEnds(log, pendingTxnEnds, arguments.transactionTimeout);
+                if (workersReady.get() == 0) {
+                    log.error("No test thread finished setup before the test run ended");
+                    PerfClientUtils.exit(1);
+                    return;
+                }
                 log.info("------------------- DONE -----------------------");
                 PerfClientUtils.exit(0);
             }
@@ -331,17 +347,23 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         }
     }
 
+    private long waitNanos(long timeoutSeconds, long testEndTime) {
+        long timeoutNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        return arguments.testTime > 0 ? Math.min(timeoutNanos, testEndTime - System.nanoTime()) : timeoutNanos;
+    }
+
     /**
      * Stop the test threads once the run has reached its end. Each finishes the transaction it is in
      * and stops before opening another. A thread blocked receiving, such as the standby consumer of a
-     * Failover subscription, never gets there, so after {@code --txn-timeout}, by when its transaction
-     * would time out on the broker anyway, the threads are interrupted, and each ends the transaction
-     * it is in on its way out.
+     * Failover subscription, never gets there. Interrupt it at the test deadline or after
+     * {@code --txn-timeout}, whichever comes first, so it ends its transaction on its way out.
      */
-    private void stopWorkers(ExecutorService executorService) {
+    private void stopWorkers(ExecutorService executorService, long testEndTime) {
         executorService.shutdown();
         try {
-            if (!executorService.awaitTermination(arguments.transactionTimeout, TimeUnit.SECONDS)) {
+            long graceNanos = Math.max(waitNanos(arguments.transactionTimeout, testEndTime),
+                    TimeUnit.SECONDS.toNanos(1));
+            if (!executorService.awaitTermination(graceNanos, NANOSECONDS)) {
                 executorService.shutdownNow();
                 if (!executorService.awaitTermination(arguments.transactionTimeout, TimeUnit.SECONDS)) {
                     log.warn("Test threads did not stop within the transaction timeout");
@@ -368,6 +390,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         try {
             producers = buildProducers(client);
             consumers = buildConsumers(client);
+            if (!claimTransaction(rateLimiter, testEndTime)) {
+                return;
+            }
             if (!arguments.isDisableTransaction) {
                 // Opened along with the producers and consumers, so that failing to open it is
                 // fatal as failing to build them is; the later opens are retried.
@@ -377,6 +402,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         } catch (Exception e) {
             if (PerfClientUtils.hasInterruptedException(e)) {
                 Thread.currentThread().interrupt();
+                if (runEnded.getCount() == 0) {
+                    return;
+                }
             } else {
                 log.error().exception(e).log("Failed to build Producer/Consumer with exception");
             }
@@ -384,19 +412,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             PerfClientUtils.exit(1);
             return;
         }
+        workersReady.incrementAndGet();
 
-        while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
-            if (arguments.testTime > 0 && System.nanoTime() > testEndTime) {
-                runEnded.countDown();
-                break;
-            }
-            // Claimed before each transaction runs, so that the test threads together run exactly
-            // -ntxn transactions.
-            if (arguments.numTransactions > 0
-                    && transactionsStarted.incrementAndGet() > arguments.numTransactions) {
-                runEnded.countDown();
-                break;
-            }
+        do {
             if (!arguments.isDisableTransaction && transaction == null) {
                 transaction = openTransaction(client);
                 if (transaction == null) {
@@ -453,9 +471,6 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 }
             }
 
-            if (rateLimiter != null) {
-                rateLimiter.tryAcquire();
-            }
             if (!arguments.isDisableTransaction) {
                 pendingTxnEnds.removeIf(CompletableFuture::isDone);
                 pendingTxnEnds.add(endTransaction(transaction));
@@ -465,12 +480,51 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 totalNumEndTxnOpSuccess.increment();
                 numTxnOpSuccess.increment();
             }
+        } while (claimTransaction(rateLimiter, testEndTime));
+    }
+
+    /** Wait for a permit before claiming a transaction so shutdown cannot drop a queued claim. */
+    private boolean claimTransaction(RateLimiter rateLimiter, long testEndTime) {
+        if (rateLimiter == null) {
+            return pollForTransaction(null, testEndTime);
         }
-        if (transaction != null) {
-            // The run ended before this thread used its first transaction, as when there are more
-            // test threads than -ntxn.
-            pendingTxnEnds.add(endTransaction(transaction));
+        try {
+            permitLock.lockInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
+        try {
+            return pollForTransaction(rateLimiter, testEndTime);
+        } finally {
+            permitLock.unlock();
+        }
+    }
+
+    private boolean pollForTransaction(RateLimiter rateLimiter, long testEndTime) {
+        while (!Thread.currentThread().isInterrupted() && runEnded.getCount() > 0) {
+            if ((arguments.numTransactions > 0 && transactionsStarted.get() >= arguments.numTransactions)
+                    || (arguments.testTime > 0 && System.nanoTime() >= testEndTime)) {
+                runEnded.countDown();
+                return false;
+            }
+            if (rateLimiter == null || rateLimiter.tryAcquire()) {
+                if (arguments.numTransactions <= 0
+                        || transactionsStarted.incrementAndGet() <= arguments.numTransactions) {
+                    return true;
+                }
+                runEnded.countDown();
+                return false;
+            }
+            // RateLimiter.acquire() ignores interrupts and may outlive the test deadline.
+            try {
+                runEnded.await(1, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
     }
 
     private void acknowledgeAndRecord(ConsumerT consumer, MessageT message, TxnT transaction) {
@@ -536,7 +590,15 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private CompletableFuture<Void> endTransaction(TxnT transaction) {
         final boolean abort = arguments.isAbortTransaction;
         final Thread workerThread = Thread.currentThread();
-        CompletableFuture<Void> endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
+        boolean interrupted = Thread.interrupted();
+        CompletableFuture<Void> endFuture;
+        try {
+            endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
+        } finally {
+            if (interrupted) {
+                workerThread.interrupt();
+            }
+        }
         return endFuture.thenRun(() -> {
             numTxnOpSuccess.increment();
             totalNumEndTxnOpSuccess.increment();
