@@ -6177,6 +6177,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         e = c1.getNthEntry(3, IndividualDeletedEntries.Include);
         assertEquals(e.getDataAndRelease(), "msg3".getBytes());
+
+        // Include counts all five physical entries, even though only three remain unacknowledged.
+        assertNull(c1.getNthEntry(4, IndividualDeletedEntries.Exclude));
+        e = c1.getNthEntry(5, IndividualDeletedEntries.Include);
+        assertNotNull(e);
+        assertEquals(e.getDataAndRelease(), "msg5".getBytes());
+        assertNull(c1.getNthEntry(6, IndividualDeletedEntries.Include));
     }
 
     @Test(timeOut = 20000)

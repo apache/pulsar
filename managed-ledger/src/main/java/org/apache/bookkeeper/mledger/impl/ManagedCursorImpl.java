@@ -1538,9 +1538,14 @@ public class ManagedCursorImpl implements ManagedCursor {
             Position currentMarkDeletePosition = markDeletePosition;
             Position startPosition = ledger.getNextValidPosition(currentMarkDeletePosition);
             Position endPosition = ledger.getLastPosition();
-            if (startPosition.compareTo(endPosition) <= 0
-                    && getNumberOfEntries(Range.closed(startPosition, endPosition)) >= n) {
-                positionAfterN = getPositionAfterMarkDelete(currentMarkDeletePosition, n, deletedEntries);
+            if (startPosition.compareTo(endPosition) <= 0) {
+                // Use the same counting rule for the bounds check and for locating the entry.
+                Range<Position> range = Range.closed(startPosition, endPosition);
+                long available = deletedEntries == IndividualDeletedEntries.Include
+                        ? ledger.getNumberOfEntries(range) : getNumberOfEntries(range);
+                if (available >= n) {
+                    positionAfterN = getPositionAfterMarkDelete(currentMarkDeletePosition, n, deletedEntries);
+                }
             }
         } finally {
             lock.readLock().unlock();
