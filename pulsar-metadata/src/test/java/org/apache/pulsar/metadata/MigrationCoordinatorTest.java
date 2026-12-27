@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.Optional;
+import java.util.UUID;
 import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.common.migration.MigrationPhase;
@@ -38,6 +40,7 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Slf4j
@@ -303,5 +306,31 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         assertTrue(state.getPhase() == MigrationPhase.PREPARATION
                 || state.getPhase() == MigrationPhase.COPYING
                 || state.getPhase() == MigrationPhase.COMPLETED);
+    }
+
+    @DataProvider
+    public Object[][] sourceStores() {
+        return new Object[][]{{"ZooKeeper"}, {"Memory"}};
+    }
+
+    @Test(dataProvider = "sourceStores")
+    public void testCopyOfNodeCreatedAfterChildrenOfRootWereCached(String source) throws Exception {
+        String sourceUrl = source.equals("ZooKeeper") ? zks.getConnectionString() : "memory:" + UUID.randomUUID();
+        @Cleanup
+        MetadataStore sourceStore = MetadataStoreFactory.create(sourceUrl, MetadataStoreConfig.builder().build());
+        String targetUrl = getOxiaServerConnectString();
+        @Cleanup
+        MetadataStore targetStore = MetadataStoreFactory.create(targetUrl, MetadataStoreConfig.builder().build());
+        String key = newKey() + "/key";
+
+        // An earlier migration that failed during the copy leaves the children of the root in the cache
+        sourceStore.getChildren("/").join();
+        sourceStore.put(key, "value".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        @Cleanup
+        MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
+        coordinator.startMigration();
+
+        assertThat(targetStore.get(key).join()).hasValueSatisfying(result ->
+                assertThat(result.getValue()).asString(StandardCharsets.UTF_8).isEqualTo("value"));
     }
 }
