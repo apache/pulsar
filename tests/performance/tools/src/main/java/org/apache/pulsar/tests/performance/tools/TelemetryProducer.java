@@ -30,19 +30,14 @@ import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntFunction;
-import org.apache.pulsar.client.api.BatcherBuilder;
-import org.apache.pulsar.client.api.Producer;
-import org.apache.pulsar.client.api.ProducerBuilder;
-import org.apache.pulsar.client.api.PulsarClient;
-import org.apache.pulsar.client.api.PulsarClientSharedResources;
-import org.apache.pulsar.client.api.SubscriptionType;
-import org.apache.pulsar.client.api.TypedMessageBuilder;
+import java.util.function.LongSupplier;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
@@ -68,14 +63,12 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
     @Override
     public Integer call() throws Exception {
         IotScenario scenario = scenario();
-        boolean stringKeys = scenario.stringKeys();
         IotScenario.ScheduledDelivery scheduledDelivery = scenario.behaviors().scheduledDelivery();
         Files.createDirectories(output);
         long[] deviceSequences = new long[scenario.deviceCount()];
         long[] producerSequences = new long[Math.multiplyExact(scenario.gatewayCount(), scenario.topicCount())];
-        @SuppressWarnings("unchecked")
-        Producer<byte[]>[] producers = new Producer[producerSequences.length];
-        List<PulsarClient> clients = new ArrayList<>(scenario.gatewayCount());
+        GatewayProducer[] producers = new GatewayProducer[producerSequences.length];
+        GatewayClients clients = null;
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicLong completed = new AtomicLong();
         AtomicLong warmupCompleted = new AtomicLong();
@@ -104,6 +97,7 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             line.put("measurementStartEpochMs", measurementStartEpochMs);
         });
         MeasurementControl control = null;
+        Throwable workFailure = null;
         if (controlPort != null) {
             control = MeasurementControl.start(controlPort);
             control.serveProgress(progress);
@@ -115,17 +109,19 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                 phase = "connecting";
             }
         }
-        PulsarClientSharedResources sharedResources = SharedClientResources.create(
-                scenario.gateways().producer().ioThreads(), scenario.gateways().producer().listenerThreads());
         try {
-            for (int gateway = 0; gateway < scenario.gatewayCount(); gateway++) {
-                clients.add(SharedClientResources.clientBuilder(scenario, sharedResources).build());
-            }
+            clients = GatewayClients.open(scenario);
             if (scenario.gateways().producer().precreate()) {
                 precreateProducers(scenario, clients, producers);
             }
             phase = scenario.warmupMessageCount() > 0 ? "warmup" : "measurement";
             SplittableRandom random = new SplittableRandom(0x51c0ffeeL);
+            // The time that the client sends to the broker, which the applications compare the receipt with
+            LongSupplier scheduledDeliverAt = !scheduledDelivery.enabled() ? null : () -> {
+                long delayMillis = scheduledDelivery.minDelayMillis() + random.nextInt(
+                        scheduledDelivery.maxDelayMillis() - scheduledDelivery.minDelayMillis() + 1);
+                return System.currentTimeMillis() + delayMillis;
+            };
             long intervalNanos = scenario.rate() == 0 ? 0 : TimeUnit.SECONDS.toNanos(1) / scenario.rate();
             long nextSend = System.nanoTime();
             long startedNanos = nextSend;
@@ -148,9 +144,9 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                 int gateway = random.nextInt(scenario.gatewayCount());
                 int topic = device % scenario.topicCount();
                 int producerIndex = gateway * scenario.topicCount() + topic;
-                Producer<byte[]> producer = producers[producerIndex];
+                GatewayProducer producer = producers[producerIndex];
                 if (producer == null) {
-                    producer = createProducer(scenario, clients, gateway, topic);
+                    producer = createProducer(clients, gateway, topic);
                     producers[producerIndex] = producer;
                 }
 
@@ -181,19 +177,7 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                         scenario.payloadBytes());
                 int completedDevice = device;
                 long sendStartedNanos = System.nanoTime();
-                TypedMessageBuilder<byte[]> message = TelemetryMessage.key(producer.newMessage(), device, stringKeys)
-                        .sequenceId(producerSequence)
-                        .value(payload);
-                if (scheduledDelivery.enabled() && measurementMessage) {
-                    long delayMillis = scheduledDelivery.minDelayMillis() + random.nextInt(
-                            scheduledDelivery.maxDelayMillis() - scheduledDelivery.minDelayMillis() + 1);
-                    // the time that the client sends to the broker, which the applications compare the receipt with
-                    long deliverAtEpochMs = System.currentTimeMillis() + delayMillis;
-                    message.deliverAt(deliverAtEpochMs)
-                            .property(IotScenario.ScheduledDelivery.DELIVER_AT_PROPERTY,
-                                    Long.toString(deliverAtEpochMs));
-                }
-                message.sendAsync()
+                producer.send(device, producerSequence, payload, measurementMessage ? scheduledDeliverAt : null)
                         .whenComplete((messageId, error) -> {
                             if (error != null) {
                                 failure.compareAndSet(null, error);
@@ -269,23 +253,19 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                             + measurementCompleted.get() * 1_000_000_000.0 / measurementElapsedNanos
                             + ",\n  \"measurementStartEpochMs\": " + measurementStartEpochMs
                             + ",\n  \"measurementEndEpochMs\": " + measurementEndEpochMs + "\n}\n");
+        } catch (Throwable e) {
+            workFailure = e;
+            throw e;
         } finally {
-            for (Producer<byte[]> producer : producers) {
-                if (producer != null) {
-                    producer.close();
-                }
+            Cleanup cleanup = new Cleanup(workFailure);
+            for (GatewayProducer producer : producers) {
+                cleanup.close(producer != null ? producer::close : null);
             }
-            for (PulsarClient client : clients) {
-                client.close();
-            }
-            sharedResources.close();
+            cleanup.close(clients);
             if (!"finished".equals(phase)) {
                 phase = "failed";
             }
-            progress.finish();
-            if (control != null) {
-                control.close();
-            }
+            cleanup.close(progress::finish).close(control).finish();
         }
         return 0;
     }
@@ -295,9 +275,12 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
         outstanding.release(permits);
     }
 
-    private Producer<byte[]> createProducer(IotScenario scenario, List<PulsarClient> clients,
-                                            int gateway, int topic) throws Exception {
-        return producerBuilder(scenario, clients, gateway, topic).create();
+    private static GatewayProducer createProducer(GatewayClients clients, int gateway, int topic) throws Exception {
+        try {
+            return clients.createProducer(gateway, topic).get();
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof Exception cause ? cause : e;
+        }
     }
 
     /**
@@ -309,13 +292,12 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
      * every other I/O thread. After a creation fails, no more are started, and the failure is thrown once the started
      * ones have completed.
      */
-    private void precreateProducers(IotScenario scenario, List<PulsarClient> clients, Producer<byte[]>[] producers)
+    private void precreateProducers(IotScenario scenario, GatewayClients clients, GatewayProducer[] producers)
             throws Exception {
         int topicCount = scenario.topicCount();
         int concurrency = scenario.gateways().producer().precreateConcurrency();
         precreate(precreateOrder(producers.length, concurrency), concurrency, producers,
-                producerIndex -> producerBuilder(scenario, clients, producerIndex / topicCount,
-                        producerIndex % topicCount).createAsync());
+                producerIndex -> clients.createProducer(producerIndex / topicCount, producerIndex % topicCount));
     }
 
     /**
@@ -377,29 +359,6 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             Collections.shuffle(order, new Random(0x9a7e3aL));
         }
         return order.stream().mapToInt(Integer::intValue).toArray();
-    }
-
-    private ProducerBuilder<byte[]> producerBuilder(IotScenario scenario, List<PulsarClient> clients,
-                                                    int gateway, int topic) {
-        ProducerBuilder<byte[]> builder = clients.get(gateway).newProducer()
-                .topic(scenario.topicName(topic))
-                .producerName("iot-gateway-" + gateway + "-topic-" + topic)
-                // Key_Shared delivers a batch to one consumer, so a batch keeps to one key, its device. With the
-                // other subscription types, a batch may mix devices.
-                .batcherBuilder(scenario.subscriptionType() == SubscriptionType.Key_Shared
-                        ? BatcherBuilder.KEY_BASED : BatcherBuilder.DEFAULT)
-                .enableBatching(scenario.gateways().producer().batchingEnabled())
-                .blockIfQueueFull(true)
-                .sendTimeout(0, TimeUnit.SECONDS);
-        Integer batchingMaxPublishDelayMillis = scenario.gateways().producer().batchingMaxPublishDelayMillis();
-        if (batchingMaxPublishDelayMillis != null) {
-            builder.batchingMaxPublishDelay(batchingMaxPublishDelayMillis, TimeUnit.MILLISECONDS);
-        }
-        Integer chunkMaxMessageSizeBytes = scenario.gateways().producer().chunkMaxMessageSizeBytes();
-        if (chunkMaxMessageSizeBytes != null) {
-            builder.enableChunking(true).chunkMaxMessageSize(chunkMaxMessageSizeBytes);
-        }
-        return builder;
     }
 
     private void writeState(long[] sequences) throws Exception {
