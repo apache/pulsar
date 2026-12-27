@@ -303,15 +303,24 @@ public class NegativeAcksTest extends SharedPulsarBaseTest {
         NegativeAcksTracker negativeAcksTracker = consumer.getNegativeAcksTracker();
         assertEquals(negativeAcksTracker.getNackedMessagesCount(), 1L);
         assertEquals(unAckedMessageTracker.size(), 0);
-        negativeAcksTracker.close();
+
         // negative batch message id
-        unAckedMessageTracker.add(messageId);
-        consumer.negativeAcknowledge(batchMessageId);
-        consumer.negativeAcknowledge(batchMessageId2);
-        consumer.negativeAcknowledge(batchMessageId3);
-        assertEquals(negativeAcksTracker.getNackedMessagesCount(), 1L);
-        assertEquals(unAckedMessageTracker.size(), 0);
-        negativeAcksTracker.close();
+        @Cleanup
+        ConsumerImpl<String> batchConsumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub1")
+                .acknowledgmentGroupTime(0, TimeUnit.SECONDS)
+                .subscriptionType(SubscriptionType.Shared)
+                .ackTimeout(100, TimeUnit.SECONDS)
+                .negativeAckRedeliveryDelay(100, TimeUnit.SECONDS)
+                .subscribe();
+        UnAckedMessageTracker batchUnAckedMessageTracker = batchConsumer.getUnAckedMessageTracker();
+        batchUnAckedMessageTracker.add(messageId);
+        batchConsumer.negativeAcknowledge(batchMessageId);
+        batchConsumer.negativeAcknowledge(batchMessageId2);
+        batchConsumer.negativeAcknowledge(batchMessageId3);
+        assertEquals(batchConsumer.getNegativeAcksTracker().getNackedMessagesCount(), 1L);
+        assertEquals(batchUnAckedMessageTracker.size(), 0);
     }
 
     /**

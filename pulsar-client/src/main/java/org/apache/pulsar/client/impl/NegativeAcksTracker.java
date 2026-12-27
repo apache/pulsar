@@ -58,6 +58,7 @@ class NegativeAcksTracker implements Closeable {
     private Timeout timeout;
     // Time at which the pending timeout fires. Only meaningful while timeout is not null.
     private long timeoutDeadlineMs;
+    private boolean closed;
 
     // Set a min delay to allow for grouping nacks within a single batch
     private static final long MIN_NACK_DELAY_MS = 100;
@@ -74,7 +75,7 @@ class NegativeAcksTracker implements Closeable {
     private void triggerRedelivery(Timeout t) {
         Set<MessageId> messagesToRedeliver = new UnAckedMessageTracker.RedeliverySet();
         synchronized (this) {
-            if (t != this.timeout) {
+            if (closed || t != this.timeout) {
                 // The timeout was replaced by an earlier one or the tracker was closed
                 return;
             }
@@ -161,6 +162,9 @@ class NegativeAcksTracker implements Closeable {
     }
 
     private synchronized void add(MessageId messageId, int redeliveryCount) {
+        if (closed) {
+            return;
+        }
         if (messageId instanceof TraceableMessageId) {
             Span span = ((TraceableMessageId) messageId).getTracingSpan();
             if (span != null || ((MessageIdAdv) messageId).getFirstChunkMessageId() != null) {
@@ -230,6 +234,7 @@ class NegativeAcksTracker implements Closeable {
 
     @Override
     public synchronized void close() {
+        closed = true;
         if (timeout != null && !timeout.isCancelled()) {
             timeout.cancel();
             timeout = null;
