@@ -238,9 +238,6 @@ public class ManagedCursorImpl implements ManagedCursor {
     // the z-node moves past the version that its publication expected without referencing it.
     private final Map<Long, RetainedCursorLedger> retainedCursorLedgers = new ConcurrentHashMap<>();
 
-    // Set once the cursor z-node has been removed, after which no version change can release a retained ledger.
-    private volatile boolean cursorNodeRemoved;
-
     private record RetainedCursorLedger(LedgerHandle handle, long expectedVersion) {
     }
 
@@ -679,12 +676,15 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private void retainCursorLedger(LedgerHandle lh, long expectedVersion) {
-        retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
-        // Check after adding the ledger: if the z-node is removed concurrently, either this check sees the removal or
-        // asyncDeleteCursorLedger sees the ledger.
-        if (cursorNodeRemoved) {
-            deleteRetainedCursorLedgers();
+        synchronized (this) {
+            if (!cursorMetadataDeleted) {
+                // Added under the monitor, so that asyncDeleteCursorLedger deletes it.
+                retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+                return;
+            }
         }
+        // The cursor z-node has been removed, so it cannot reference this ledger anymore.
+        asyncDeleteLedger(lh);
     }
 
     private void deleteUnreferencedRetainedCursorLedgers(ManagedCursorInfo cursorInfo, Stat stat) {
@@ -5724,9 +5724,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             cursorMetadataDeleted = true;
         }
         closeReadOnlyCursorLedger();
-        // The cursor z-node has been removed, so it cannot reference a retained ledger anymore. A ledger switch that is
-        // still in flight may retain its ledger later, so record the removal before deleting the retained ledgers.
-        cursorNodeRemoved = true;
+        // The cursor z-node has been removed, so it cannot reference a retained ledger anymore.
         deleteRetainedCursorLedgers();
         asyncDeleteCursorLedger(DEFAULT_LEDGER_DELETE_RETRIES);
     }

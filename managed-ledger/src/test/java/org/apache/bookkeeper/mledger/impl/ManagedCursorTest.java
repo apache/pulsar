@@ -36,6 +36,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -119,6 +120,7 @@ import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
@@ -7036,7 +7038,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @DataProvider
     public Object[][] cursorDeletedDuringPublication() {
         return new Object[][] {
-                {"before the metadata write is applied", true},
+                {"while the metadata write is pending", true},
                 {"before the reconciliation read of a failed metadata write", false}
         };
     }
@@ -7086,10 +7088,27 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertThat(ledgersCreatedSince(ledgersBefore)).as("the old and the new cursor ledger")
                 .hasSize(2).contains(oldLedger);
 
-        ledger.deleteCursor(cursorName);
+        DeleteCursorCallback delete = mock(DeleteCursorCallback.class);
+        ledger.asyncDeleteCursor(cursorName, delete, null);
+        try {
+            if (holdWrite) {
+                // The deletion waits for the pending write before it removes the cursor node.
+                verify(spyStore, never()).delete(eq(path), any());
+            } else {
+                verify(delete, timeout(5000)).deleteCursorComplete(null);
+            }
+        } finally {
+            release.complete(null);
+        }
+        verify(delete, timeout(5000)).deleteCursorComplete(null);
+        verify(spyStore).delete(eq(path), any());
         assertThat(metadataStore.exists(path).get(5, TimeUnit.SECONDS)).isFalse();
-        release.complete(null);
-        assertThat(publicationFailure(publication)).isInstanceOf(MetaStoreException.class);
+        if (holdWrite) {
+            // The write is applied, but the publication can complete before or after the cursor is deleted.
+            publication.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+        } else {
+            assertThat(publicationFailure(publication)).isInstanceOf(MetaStoreException.class);
+        }
 
         Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
                 .as("no ledger of the deleted cursor is left when it is deleted %s", description).isEmpty());
