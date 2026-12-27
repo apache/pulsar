@@ -76,16 +76,33 @@ import java.util.regex.Pattern;
  *     applications:
  *       count: 4
  * </pre>
+ *
+ * <p>The {@code metadataStore} of the brokers and the bookies is {@code zookeeper}, the default, or {@code oxia}, one
+ * Oxia server of the image {@code oxiaImage}, {@value #DEFAULT_OXIA_IMAGE} by default.
+ *
+ * <pre>
+ * cluster:
+ *   metadataStore: oxia
+ * </pre>
+ *
+ * @param oxiaImage the image of the Oxia that is the metadata store, or null with ZooKeeper
  */
 record ClusterSettings(Component brokers, Component bookies, boolean allBrokersBootstrap, Remote remote,
-                       TlsSettings tls, JwtSettings jwt) {
+                       TlsSettings tls, JwtSettings jwt, String oxiaImage) {
     static final String BROKERS = "brokers";
     static final String BOOKIES = "bookies";
     static final String REMOTE = "remote";
     static final String TLS = "tls";
     static final String JWT = "jwt";
     static final String APPLICATIONS = "applications";
-    private static final List<String> KEYS = List.of(BROKERS, BOOKIES, REMOTE, TLS, JWT);
+    static final String METADATA_STORE = "metadataStore";
+    static final String OXIA_IMAGE = "oxiaImage";
+    private static final String ZOOKEEPER = "zookeeper";
+    private static final String OXIA = "oxia";
+    /** A release, so that runs are comparable, unlike the tag that the integration tests follow. */
+    static final String DEFAULT_OXIA_IMAGE = "oxia/oxia:0.16.13";
+    private static final List<String> KEYS =
+            List.of(BROKERS, BOOKIES, REMOTE, TLS, JWT, METADATA_STORE, OXIA_IMAGE);
     private static final String REPLICAS = "replicas";
     private static final String ENV = "env";
     static final String BOOTSTRAP = "bootstrap";
@@ -190,7 +207,31 @@ record ClusterSettings(Component brokers, Component bookies, boolean allBrokersB
         return new ClusterSettings(component(mapper, cluster.path(BROKERS), "cluster." + BROKERS, BROKER_KEYS),
                 component(mapper, cluster.path(BOOKIES), "cluster." + BOOKIES, BOOKIE_KEYS),
                 allBrokersBootstrap(cluster.path(BROKERS), "cluster." + BROKERS), remote(mapper, cluster),
-                TlsSettings.read(cluster.path(TLS)), JwtSettings.read(cluster.path(JWT)));
+                TlsSettings.read(cluster.path(TLS)), JwtSettings.read(cluster.path(JWT)), oxiaImage(cluster));
+    }
+
+    private static String oxiaImage(JsonNode cluster) {
+        String store = text(cluster, METADATA_STORE, ZOOKEEPER);
+        if (!List.of(ZOOKEEPER, OXIA).contains(store)) {
+            throw new IllegalArgumentException("cluster." + METADATA_STORE + " must be " + ZOOKEEPER + " or " + OXIA
+                    + ", not " + store);
+        }
+        if (OXIA.equals(store)) {
+            if (cluster.hasNonNull(REMOTE)) {
+                throw new IllegalArgumentException("cluster." + REMOTE + " needs cluster." + METADATA_STORE + " "
+                        + ZOOKEEPER + ", since the clusters share a configuration store");
+            }
+            return text(cluster, OXIA_IMAGE, DEFAULT_OXIA_IMAGE);
+        }
+        if (cluster.hasNonNull(OXIA_IMAGE)) {
+            throw new IllegalArgumentException("cluster." + OXIA_IMAGE + " needs cluster." + METADATA_STORE + " "
+                    + OXIA);
+        }
+        return null;
+    }
+
+    private static String text(JsonNode section, String field, String defaultValue) {
+        return section.hasNonNull(field) ? section.get(field).asText() : defaultValue;
     }
 
     /** The {@code remote} section, null when it is missing or null. */
