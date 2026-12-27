@@ -490,6 +490,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                     // Apply the reset after any earlier read has finished. An explicit position at the start of
                     // the first retained ledger can have the same mark-delete position as an earliest reset.
                     isFirstRead = PositionFactory.EARLIEST.equals(cursorResetPosition);
+                    // After a reset to the earliest position, this is the first read that later rewinds repeat. After
+                    // a reset to another position they repeat none, as no mark-delete position equals EARLIEST.
+                    firstReadMarkDeletePosition = isFirstRead ? null : PositionFactory.EARLIEST;
                     originalLedgerReadPosition = null;
                     cursorResetPosition = null;
                 }

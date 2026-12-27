@@ -3692,6 +3692,37 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
     }
 
+    @DataProvider
+    public Object[][] resetToEarliest() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "resetToEarliest")
+    public void testRedeliverAfterResetWithStandbyConsumer(boolean resetToEarliest) throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/redeliver-after-reset-trimmed-ledger");
+        publishAndTrimFirstLedger(topic);
+
+        @Cleanup
+        Consumer<String> consumer = compactedConsumer(topic, SubscriptionType.Failover)
+                .consumerName("consumer-1").subscribe();
+        assertEquals(receiveKeys(consumer, 2), List.of("key-0", "key-1"));
+        Message<String> retained = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(retained);
+
+        // With a standby consumer connected, the dispatcher keeps its state across the reset
+        @Cleanup
+        Consumer<String> standby = compactedConsumer(topic, SubscriptionType.Failover)
+                .consumerName("consumer-2").priorityLevel(1).subscribe();
+        admin.topics().resetCursor(topic, "sub", resetToEarliest ? MessageId.earliest : retained.getMessageId());
+
+        // The redelivery doesn't go back further than the reset did
+        List<String> expected = resetToEarliest ? List.of("key-0", "key-1", "key-2") : List.of("key-2");
+        assertEquals(receiveKeys(consumer, expected.size()), expected);
+        consumer.redeliverUnacknowledgedMessages();
+        assertEquals(receiveKeys(consumer, expected.size()), expected);
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
     private ManagedCursor getCursor(String topic) throws Exception {
         return ((PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().orElseThrow())
                 .getSubscription("sub").getCursor();
