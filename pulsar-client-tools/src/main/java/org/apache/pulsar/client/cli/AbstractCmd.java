@@ -22,9 +22,12 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.function.BiConsumer;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.pulsar.cli.ClientApi;
 import org.apache.pulsar.cli.ClientApiOptionGroups;
+import org.eclipse.jetty.client.HttpClient;
+import org.eclipse.jetty.websocket.client.WebSocketClient;
 import picocli.CommandLine.Model.CommandSpec;
 import picocli.CommandLine.ParameterException;
 
@@ -70,6 +73,37 @@ public abstract class AbstractCmd implements Callable<Integer> {
     static boolean isInterruption(Throwable e) {
         return Thread.currentThread().isInterrupted()
                 || ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0;
+    }
+
+    /**
+     * Stop the WebSocket client and then the HTTP client it runs on, logging a failure through
+     * {@code errorLogger} unless it comes from an interruption. A command calls this on every exit,
+     * including an exit caused by interrupting its thread: the interrupt flag is cleared while stopping
+     * so that stopping is not cut short and leaves no client threads behind, and it is restored afterwards.
+     */
+    static void stopWebSocketClients(WebSocketClient webSocketClient, HttpClient httpClient,
+                                     BiConsumer<String, Exception> errorLogger) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            try {
+                webSocketClient.stop();
+            } catch (Exception e) {
+                if (!interrupted && !isInterruption(e)) {
+                    errorLogger.accept("Failed to stop websocket-client", e);
+                }
+            }
+            try {
+                httpClient.stop();
+            } catch (Exception e) {
+                if (!interrupted && !isInterruption(e)) {
+                    errorLogger.accept("Failed to stop http-client", e);
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     static boolean isWebSocketUrl(String serviceURL) {

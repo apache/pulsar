@@ -972,4 +972,47 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(version2, 0);
 
     }
+
+    @DataProvider
+    public static Object[][] invalidKeyValueSubSchemaProperties() {
+        return new Object[][] {
+                { "key.schema.type", "FOO" },
+                { "value.schema.type", "FOO" },
+                { "key.schema.properties", "not-json{" },
+                { "value.schema.properties", "[\"not\", \"an\", \"object\"]" },
+        };
+    }
+
+    @Test(dataProvider = "invalidKeyValueSubSchemaProperties")
+    public void testCheckConsumerCompatibilityWithInvalidKeyValueSubSchemaProperties(String property, String value)
+            throws Exception {
+        String schemaId = BrokerTestUtil.newUniqueName("tenant/ns/topic");
+        putSchema(schemaId, keyValueSchemaData("stored", Map.of()), version(0));
+
+        // different schema bytes, so the compatibility check has to decode the sub-schemas
+        schemaRegistryService.checkConsumerCompatibility(schemaId, keyValueSchemaData("consumer", Map.of()), BACKWARD)
+                .get();
+        SchemaData invalid = keyValueSchemaData("consumer", Map.of(property, value));
+        assertThatThrownBy(() -> schemaRegistryService.checkConsumerCompatibility(schemaId, invalid, BACKWARD).get())
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IncompatibleSchemaException.class);
+    }
+
+    private static SchemaData keyValueSchemaData(String name, Map<String, String> overriddenProperties) {
+        SchemaInfo keyValueSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("keyValue",
+                SchemaInfo.builder().name(name + "-key").type(SchemaType.STRING)
+                        .schema(name.getBytes(StandardCharsets.UTF_8)).build(),
+                SchemaInfo.builder().name(name + "-value").type(SchemaType.STRING)
+                        .schema(name.getBytes(StandardCharsets.UTF_8)).build(),
+                KeyValueEncodingType.SEPARATED);
+        Map<String, String> properties = new HashMap<>(keyValueSchemaInfo.getProperties());
+        properties.putAll(overriddenProperties);
+        return SchemaData.builder()
+                .type(SchemaType.KEY_VALUE)
+                .data(keyValueSchemaInfo.getSchema())
+                .props(properties)
+                .user(userId)
+                .timestamp(MockClock.millis())
+                .build();
+    }
 }

@@ -34,7 +34,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -63,6 +65,18 @@ import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 @CustomLog
 public class TransactionMetaStoreHandler extends HandlerState
         implements ConnectionHandler.Connection, Closeable, TimerTask {
+
+    // Completes the futures of requests failed on close. A blocked callback must not hold back the other
+    // futures, so use the common pool only when it has more than one worker; otherwise use a thread per task, as
+    // CompletableFuture's default async executor does on Java 21. On Java 25 that executor is always the common
+    // pool, which has a single worker on a host with 2 CPUs.
+    private static final Executor CLOSE_FAILURE_EXECUTOR = ForkJoinPool.getCommonPoolParallelism() > 1
+            ? ForkJoinPool.commonPool()
+            : task -> {
+                Thread thread = new Thread(task, "pulsar-txn-close-failure");
+                thread.setDaemon(true);
+                thread.start();
+            };
 
     private final long transactionCoordinatorId;
     private final ConnectionHandler connectionHandler;
@@ -231,8 +245,10 @@ public class TransactionMetaStoreHandler extends HandlerState
                                 .log("Transaction coordinator client connect fail! tcId");
                         if (getState() == State.Closing || getState() == State.Closed
                                 || e.getCause() instanceof PulsarClientException.NotAllowedException) {
+                            // Don't close a pooled connection shared with producers and consumers; this only
+                            // closes it when pooling is disabled and the connection belongs to this handler.
+                            client.getCnxPool().releaseConnection(cnx);
                             setState(State.Closed);
-                            cnx.channel().close();
                             connectFuture.completeExceptionally(e.getCause());
                             future.complete(null);
                         } else {
@@ -261,7 +277,7 @@ public class TransactionMetaStoreHandler extends HandlerState
             return true;
         } else {
             State state = getState();
-            cnx.channel().close();
+            client.getCnxPool().releaseConnection(cnx);
             connectFuture.completeExceptionally(
                     new IllegalStateException("Failed to change the state from " + state + " to Ready"));
             return false;
@@ -733,9 +749,9 @@ public class TransactionMetaStoreHandler extends HandlerState
         onResponse(op);
         // Completing a future can invoke user callbacks inline, including one waiting for client shutdown.
         // Release the op on its owner thread first, and keep those callbacks off the shutdown thread.
-        // The client's own executors may already have stopped, so use the default async executor.
+        // The client's own executors may already have stopped, so use an executor that the client doesn't own.
         if (!callback.isDone()) {
-            CompletableFuture.runAsync(() -> callback.completeExceptionally(cause));
+            CompletableFuture.runAsync(() -> callback.completeExceptionally(cause), CLOSE_FAILURE_EXECUTOR);
         }
     }
 
@@ -887,10 +903,12 @@ public class TransactionMetaStoreHandler extends HandlerState
         this.useProxy = newUseProxy;
         ClientCnx current = cnx();
         if (current != null) {
-            // Drop the current connection; connectionClosed re-grabs against the new leader. That
-            // reconnect uses the connection handler's proxy mode, so update it first.
+            // Drop only this handler's registration on the connection, which is pooled and shared with
+            // producers and consumers, and re-grab against the new leader. That reconnect uses the
+            // connection handler's proxy mode, so update it first.
             connectionHandler.setUseProxy(newUseProxy);
-            current.channel().close();
+            current.removeTransactionMetaStoreHandler(transactionCoordinatorId, this);
+            connectionClosed(current);
         } else {
             connectionHandler.grabCnx(newLeaderUri, newUseProxy);
         }

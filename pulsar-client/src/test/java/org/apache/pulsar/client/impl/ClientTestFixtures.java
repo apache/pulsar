@@ -18,11 +18,13 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -32,6 +34,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
+import io.netty.channel.EventLoopGroup;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.EventExecutor;
@@ -45,8 +48,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.mockito.Mockito;
 
@@ -65,10 +70,13 @@ class ClientTestFixtures {
     public static <T> PulsarClientImpl createPulsarClientMock(ExecutorProvider executorProvider,
                                                        ExecutorService internalExecutorService) {
         PulsarClientImpl clientMock = mock(PulsarClientImpl.class, Mockito.RETURNS_DEEP_STUBS);
+        AtomicLong consumerIdGenerator = new AtomicLong();
+        when(clientMock.newConsumerId()).thenAnswer(invocation -> consumerIdGenerator.getAndIncrement());
 
         ClientConfigurationData clientConf = new ClientConfigurationData();
         when(clientMock.getConfiguration()).thenReturn(clientConf);
         when(clientMock.timer()).thenReturn(mock(Timer.class));
+        when(clientMock.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
 
         when(clientMock.getInternalExecutorService()).thenReturn(internalExecutorService);
         when(clientMock.externalExecutorProvider()).thenReturn(executorProvider);
@@ -113,7 +121,12 @@ class ClientTestFixtures {
     }
 
     public static ClientCnx mockClientCnx() {
-        ClientCnx clientCnxMock = mock(ClientCnx.class, Mockito.RETURNS_DEEP_STUBS);
+        // Initialize the real consumer registry while keeping the transport mocked.
+        ClientCnx clientCnxMock = mock(ClientCnx.class, Mockito.withSettings()
+                .useConstructor(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class))
+                .defaultAnswer(Mockito.RETURNS_DEEP_STUBS));
+        doCallRealMethod().when(clientCnxMock).registerConsumer(anyLong(), any());
+        doCallRealMethod().when(clientCnxMock).removeConsumer(anyLong());
         ChannelHandlerContext ctx = mockChannelHandlerContext();
         doReturn(ctx).when(clientCnxMock).ctx();
         doAnswer(invocation -> {
@@ -123,6 +136,18 @@ class ClientTestFixtures {
         }).when(clientCnxMock).sendRequestWithId(any(), anyLong());
         when(clientCnxMock.channel().remoteAddress()).thenReturn(mock(SocketAddress.class));
         return clientCnxMock;
+    }
+
+    static void assertConsumerRegistered(ClientCnx cnx, ConsumerImpl<?> consumer) {
+        assertThat(cnx.consumers.get(consumer.consumerId))
+                .as("registration for consumer %d on %s", consumer.consumerId, consumer.getTopic())
+                .isSameAs(consumer);
+    }
+
+    static void assertConsumerDeregistered(ClientCnx cnx, ConsumerImpl<?> consumer) {
+        assertThat(cnx.consumers.get(consumer.consumerId))
+                .as("registration for consumer %d on %s", consumer.consumerId, consumer.getTopic())
+                .isNull();
     }
 
     /**

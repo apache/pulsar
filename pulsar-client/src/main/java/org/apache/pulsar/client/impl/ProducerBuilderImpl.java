@@ -78,7 +78,11 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilder<T> clone() {
-        return new ProducerBuilderImpl<>(client, conf.clone(), schema);
+        ProducerBuilderImpl<T> copy = new ProducerBuilderImpl<>(client, conf.clone(), schema);
+        if (interceptorList != null) {
+            copy.interceptorList = new ArrayList<>(interceptorList);
+        }
+        return copy;
     }
 
     @Override

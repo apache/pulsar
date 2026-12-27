@@ -304,7 +304,7 @@ public class ProducerConsumerInternalTest extends SharedPulsarBaseTest {
         private PersistentTopic persistentTopic;
     }
 
-    @Test(groups = "flaky")
+    @Test(groups = "broker-impl")
     public void testExclusiveConsumerWillAlwaysRetryEvenIfReceivedConsumerBusyError() throws Exception {
         final String topicName = newTopicName();
         final String subscriptionName = "subscription1";

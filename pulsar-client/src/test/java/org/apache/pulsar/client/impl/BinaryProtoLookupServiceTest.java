@@ -77,6 +77,7 @@ import org.apache.pulsar.common.topics.TopicList;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class BinaryProtoLookupServiceTest {
@@ -536,20 +537,28 @@ public class BinaryProtoLookupServiceTest {
                 .isInstanceOf(PulsarClientException.ConnectException.class);
     }
 
-    @Test
-    public void testGetTopicsDoesNotRetryNonRetriableError() throws Exception {
+    @DataProvider
+    public Object[][] nonRetriableGetTopicsErrors() {
+        return new Object[][] {
+                {ServerError.AuthorizationError, PulsarClientException.AuthorizationException.class},
+                {ServerError.InvalidTopicName, PulsarClientException.InvalidTopicNameException.class}
+        };
+    }
+
+    @Test(dataProvider = "nonRetriableGetTopicsErrors")
+    public void testGetTopicsDoesNotRetryNonRetriableError(
+            ServerError error, Class<? extends PulsarClientException> expectedException) throws Exception {
         GetTopicsFixture fixture = new GetTopicsFixture(30000);
         CompletableFuture<GetTopicsResult> getTopicsFuture = fixture.getTopics();
         CommandGetTopicsOfNamespace request = fixture.readGetTopicsRequest();
 
-        fixture.channel.writeInbound(
-                Commands.newError(request.getRequestId(), ServerError.AuthorizationError, "not authorized"));
+        fixture.channel.writeInbound(Commands.newError(request.getRequestId(), error, "request rejected"));
 
         assertThat(fixture.scheduledTasks).isEmpty();
         assertThat(getTopicsFuture).failsWithin(Duration.ofSeconds(1))
                 .withThrowableOfType(ExecutionException.class)
                 .havingCause()
-                .isInstanceOf(PulsarClientException.AuthorizationException.class);
+                .isInstanceOf(expectedException);
     }
 
     /**

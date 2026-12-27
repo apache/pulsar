@@ -33,7 +33,10 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.sun.management.UnixOperatingSystemMXBean;
+import java.io.File;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.util.HashSet;
@@ -46,6 +49,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.distributedlog.DistributedLogConfiguration;
+import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Producer;
@@ -54,6 +58,7 @@ import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
+import org.testng.SkipException;
 import org.testng.annotations.Test;
 
 public class WorkerUtilsTest {
@@ -202,5 +207,32 @@ public class WorkerUtilsTest {
         proxyRoles.add("proxyA");
         proxyRoles.add("proxyB");
         assertEquals(conf.getProxyRoles(), proxyRoles);
+    }
+
+    @Test
+    public void testDownloadFromBookkeeperToFileClosesFileOutputStream() throws Exception {
+        if (!(ManagementFactory.getOperatingSystemMXBean() instanceof UnixOperatingSystemMXBean)) {
+            throw new SkipException("The open file descriptor count is only available on Unix");
+        }
+        UnixOperatingSystemMXBean os = (UnixOperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
+        Namespace namespace = mock(Namespace.class);
+        when(namespace.openLog(anyString())).thenThrow(new IOException("simulated openLog failure"));
+        File outputFile = File.createTempFile("worker-utils-download", ".tmp");
+        outputFile.deleteOnExit();
+
+        int iterations = 300;
+        long before = os.getOpenFileDescriptorCount();
+        for (int i = 0; i < iterations; i++) {
+            try {
+                WorkerUtils.downloadFromBookkeeper(namespace, outputFile, "package-path");
+                fail("expected IOException");
+            } catch (IOException expected) {
+                // expected
+            }
+        }
+        long after = os.getOpenFileDescriptorCount();
+        assertTrue(after - before < iterations / 2,
+                "FileOutputStream leaked: open fds grew from " + before + " to " + after
+                        + " after " + iterations + " downloads");
     }
 }

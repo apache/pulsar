@@ -183,7 +183,8 @@ public class MessageListenerExecutorTest extends SharedPulsarBaseTest {
             } catch (PulsarClientException e) {
                 throw new RuntimeException(e);
             }
-        });
+            // The closes block, so they don't run on the common pool
+        }, executorService);
 
         return maxDelayFuture;
     }

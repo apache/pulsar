@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -34,7 +35,16 @@ import java.util.UUID;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.v5.Producer;
+import org.apache.pulsar.client.api.v5.PulsarClient;
+import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
+import org.apache.pulsar.common.scalable.HashRange;
+import org.apache.pulsar.common.scalable.SegmentTopicName;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -52,6 +62,119 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
 
     private String topicName(String suffix) {
         return "topic://" + namespace() + "/" + suffix + "-" + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    @DataProvider
+    public Object[][] encodedTopicNames() {
+        return new Object[][] {{"a b"}, {"a+b"}, {"café"}, {"x%20y"}, {"nested/topic"}, {"orders;eu"}, {"{id}"}};
+    }
+
+    @Test(dataProvider = "encodedTopicNames")
+    public void testEncodedTopicNameRoundTrip(String localName) throws Exception {
+        String topic = topicName(localName);
+        admin.scalableTopics().createScalableTopic(topic, 1, Map.of("owner", "encoded-name"));
+
+        assertThat(admin.scalableTopics().getMetadata(topic).getProperties())
+                .containsEntry("owner", "encoded-name");
+        assertThat(admin.scalableTopics().listScalableTopicsByProperties(namespace(),
+                Map.of("owner", "encoded-name"))).containsExactly(topic);
+        String segment = SegmentTopicName.fromParent(TopicName.get(topic), HashRange.full(), 0).toString();
+        assertThat(getTopicIfExists(segment).get()).as("canonical initial segment").isPresent();
+        assertThat(admin.scalableTopics().getStats(topic)).isNotNull();
+        assertThat(admin.scalableTopics().getSegmentStats(topic, 0)).isNotNull();
+
+        AutoScalePolicyOverride override = AutoScalePolicyOverride.builder().enabled(false).build();
+        admin.scalableTopics().setAutoScalePolicy(topic, override);
+        assertThat(admin.scalableTopics().getAutoScalePolicy(topic)).isEqualTo(override);
+        admin.scalableTopics().removeAutoScalePolicy(topic);
+        assertThat(admin.scalableTopics().getAutoScalePolicy(topic)).isNull();
+
+        admin.scalableTopics().createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, "sub").get()).isZero();
+        admin.scalableTopics().seekSubscription(topic, "sub", System.currentTimeMillis());
+        admin.scalableTopics().clearBacklog(topic, "sub");
+        var backingTopic = getTopicIfExists(segment).get().orElseThrow();
+        assertThat(backingTopic.getSubscription("sub")).isNotNull();
+        admin.scalableTopics().deleteSubscription(topic, "sub");
+        assertThat(getPulsar().getPulsarResources().getScalableTopicResources()
+                .getSubscriptionAsync(TopicName.get(topic), "sub").get()).isEmpty();
+        assertThat(backingTopic.getSubscription("sub")).isNull();
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+        assertThat(getPulsar().getPulsarResources().getScalableTopicResources()
+                .getScalableTopicMetadataAsync(TopicName.get(topic)).get()).isEmpty();
+        assertThat(getTopicIfExists(segment).get()).as("deleted canonical segment").isEmpty();
+    }
+
+    @DataProvider
+    public Object[][] encodedSubscriptionNames() {
+        return new Object[][] {{"a b"}, {"a+b"}, {"café"}, {"x%20y"}, {"nested/sub"}, {"s;t"}, {"{id}"}};
+    }
+
+    @Test(dataProvider = "encodedSubscriptionNames")
+    public void testEncodedSubscriptionNameRoundTrip(String subscription) throws Exception {
+        String topic = topicName("sub-names");
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        String segment = SegmentTopicName.fromParent(TopicName.get(topic), HashRange.full(), 0).toString();
+        var subscriptions = getPulsar().getPulsarResources().getScalableTopicResources();
+
+        admin.scalableTopics().createSubscription(topic, subscription, ScalableSubscriptionType.QUEUE);
+        assertThat(subscriptions.getSubscriptionAsync(TopicName.get(topic), subscription).get()).isPresent();
+        assertThat(subscriptions.listSubscriptionsAsync(TopicName.get(topic)).get()).containsExactly(subscription);
+        var backingTopic = getTopicIfExists(segment).get().orElseThrow();
+        assertThat(backingTopic.getSubscription(subscription)).as("segment cursor").isNotNull();
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .isZero();
+
+        // Clear-backlog and seek must move the cursor of this subscription, and not miss it on the segment
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build();
+             Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            producer.newMessage().value("one").send();
+        }
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .as("backlog after publishing").isEqualTo(1);
+        admin.scalableTopics().clearBacklog(topic, subscription);
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .as("backlog after clearing it").isZero();
+        admin.scalableTopics().seekSubscription(topic, subscription, 0);
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .as("backlog after seeking to the start").isEqualTo(1);
+
+        // The segments created by a split inherit the subscription under its own name, and no other cursor
+        admin.scalableTopics().setAutoScalePolicy(topic, AutoScalePolicyOverride.builder().enabled(false).build());
+        admin.scalableTopics().splitSegment(topic, 0);
+        var metadata = admin.scalableTopics().getMetadata(topic);
+        for (long child : List.of(1L, 2L)) {
+            var range = metadata.getSegments().get(child).getHashRange();
+            String childSegment = SegmentTopicName.fromParent(TopicName.get(topic),
+                    HashRange.of(range.getStart(), range.getEnd()), child).toString();
+            assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(childSegment, subscription).get())
+                    .as("backlog of " + childSegment).isZero();
+            assertThat(getTopicIfExists(childSegment).get().orElseThrow().getSubscriptions().keySet())
+                    .as("cursors of " + childSegment).containsExactly(subscription);
+        }
+
+        admin.scalableTopics().deleteSubscription(topic, subscription);
+        assertThat(subscriptions.getSubscriptionAsync(TopicName.get(topic), subscription).get()).isEmpty();
+        assertThat(backingTopic.getSubscription(subscription)).as("segment cursor").isNull();
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+    }
+
+    @Test
+    public void testLayoutChangesPreserveEncodedTopicName() throws Exception {
+        String topic = topicName("layout + café%20/nested");
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        admin.scalableTopics().setAutoScalePolicy(topic,
+                AutoScalePolicyOverride.builder().enabled(false).build());
+        admin.scalableTopics().splitSegment(topic, 0);
+        admin.scalableTopics().mergeSegments(topic, 1, 2);
+        admin.scalableTopics().rebucketSegment(topic, 3, 8);
+
+        var metadata = admin.scalableTopics().getMetadata(topic);
+        assertThat(metadata.getSegments().get(4L).isActive()).isTrue();
+        String segment = SegmentTopicName.fromParent(TopicName.get(topic), HashRange.full(), 4).toString();
+        assertThat(getTopicIfExists(segment).get()).as("canonical rebucketed segment").isPresent();
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+        assertThat(getTopicIfExists(segment).get()).isEmpty();
     }
 
     @Test

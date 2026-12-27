@@ -30,9 +30,9 @@ import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataSerde;
-import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.LockBusyException;
+import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
 import org.apache.pulsar.metadata.api.coordination.ResourceLock;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
@@ -123,8 +123,20 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
 
     private CompletableFuture<Void> deleteLock() {
         CompletableFuture<Void> result = new CompletableFuture<>();
+        long expectedVersion = version;
 
-        store.delete(path, Optional.of(version))
+        // Only delete the node if it is still ours. If our session expired, the node we created is already gone, and
+        // the node at the path, if any, belongs to another session. The version can't tell them apart, because
+        // ZooKeeper restarts the versions when a node is created again. That also means that the delete is not safe
+        // against a node that is replaced after this read.
+        store.get(path)
+                .thenCompose(optGetResult -> {
+                    if (optGetResult.isEmpty() || !optGetResult.get().getStat().isCreatedBySelf()) {
+                        log.debug().attr("path", path).log("The lock to release is not held by this session anymore");
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return store.delete(path, Optional.of(expectedVersion));
+                })
                 .thenRun(() -> {
                     synchronized (ResourceLockImpl.this) {
                         state = State.Released;
@@ -132,7 +144,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                     expiredFuture.complete(null);
                     result.complete(null);
                 }).exceptionally(ex -> {
-                    if (ex.getCause() instanceof MetadataStoreException.NotFoundException) {
+                    if (FutureUtil.unwrapCompletionException(ex) instanceof NotFoundException) {
                         // The lock is not there on release. We can anyway proceed
                         synchronized (ResourceLockImpl.this) {
                             state = State.Released;
@@ -168,7 +180,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
         acquireWithNoRevalidation(newValue)
                 .thenRun(() -> result.complete(null))
                 .exceptionally(ex -> {
-                    if (ex.getCause() instanceof LockBusyException) {
+                    if (FutureUtil.unwrapCompletionException(ex) instanceof LockBusyException) {
                         revalidate(newValue)
                                 .thenAccept(__ -> result.complete(null))
                                 .exceptionally(ex1 -> {
@@ -176,7 +188,7 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                                    return null;
                                 });
                     } else {
-                        result.completeExceptionally(ex.getCause());
+                        result.completeExceptionally(ex);
                     }
                     return null;
                 });
@@ -205,11 +217,11 @@ public class ResourceLockImpl<T> implements ResourceLock<T> {
                     log.info().attr("path", path).log("Acquired resource lock");
                     result.complete(null);
                 }).exceptionally(ex -> {
-            if (ex.getCause() instanceof BadVersionException) {
+            if (FutureUtil.unwrapCompletionException(ex) instanceof BadVersionException) {
                 result.completeExceptionally(
                         new LockBusyException("Resource at " + path + " is already locked"));
             } else {
-                result.completeExceptionally(ex.getCause());
+                result.completeExceptionally(ex);
             }
             return null;
         });

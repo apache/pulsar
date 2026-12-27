@@ -22,11 +22,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.expectThrows;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.Codec;
 import org.testng.annotations.Test;
 
 /**
@@ -40,6 +46,40 @@ public class ScalableTopicCreateNameValidationTest extends SharedPulsarBaseTest 
     private String scalableTopic(String localNamePrefix, String suffix) {
         return "topic://" + getNamespace() + "/" + localNamePrefix + "-"
                 + UUID.randomUUID().toString().substring(0, 8) + suffix;
+    }
+
+    @Test
+    public void testCreateRejectsMissingNamespace() throws Exception {
+        assertCreateNotFound(getNamespace() + "-missing");
+    }
+
+    @Test
+    public void testCreateRejectsMissingTenant() throws Exception {
+        assertCreateNotFound("missing-" + getNamespace());
+    }
+
+    @Test
+    public void testCreateRejectsNamespaceMarkedDeleted() throws Exception {
+        String namespace = createNewNamespace();
+        var resources = getPulsar().getPulsarResources().getNamespaceResources();
+        resources.setPolicies(NamespaceName.get(namespace), policies -> {
+            policies.deleted = true;
+            return policies;
+        });
+        assertCreateNotFound(namespace);
+    }
+
+    private void assertCreateNotFound(String namespace) throws Exception {
+        String path = namespace + "/topic";
+        URI uri = URI.create(getWebServiceUrl() + "/admin/v2/scalable/" + path + "?numInitialSegments=2");
+        HttpResponse<String> response = send(HttpRequest.newBuilder(uri)
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{}")));
+
+        assertThat(response.statusCode()).isEqualTo(404);
+        assertThat(response.body()).contains("Namespace does not exist");
+        assertThat(getPulsar().getPulsarResources().getScalableTopicResources()
+                .getScalableTopicMetadataAsync(TopicName.get("topic://" + path)).get()).isEmpty();
     }
 
     @Test
@@ -76,5 +116,45 @@ public class ScalableTopicCreateNameValidationTest extends SharedPulsarBaseTest 
         admin.scalableTopics().createScalableTopic(topic, 1);
 
         assertEquals(admin.scalableTopics().getMetadata(topic).getSegments().size(), 1);
+    }
+
+    @Test
+    public void testCreateRejectsNameWithDotPart() throws Exception {
+        // The admin client validates the name before sending it, so send the request directly.
+        String localName = "a/../b-" + UUID.randomUUID().toString().substring(0, 8);
+        HttpResponse<String> response = send(HttpRequest.newBuilder(scalableTopicUri(Codec.encode(localName)))
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{}")));
+
+        assertThat(response.statusCode()).isEqualTo(412);
+        assertThat(response.body()).contains("must not be empty, '.' or '..'");
+    }
+
+    @Test
+    public void testGetMetadataRejectsInvalidName() throws Exception {
+        HttpResponse<String> response = send(HttpRequest.newBuilder(scalableTopicUri("..-partition-0")).GET());
+
+        assertThat(response.statusCode()).isEqualTo(412);
+        assertThat(response.body()).contains("must not be empty, '.' or '..'");
+    }
+
+    @Test
+    public void testGetPermissionsRejectsInvalidName() throws Exception {
+        String localName = "a/../b-" + UUID.randomUUID().toString().substring(0, 8);
+        HttpResponse<String> response = send(HttpRequest.newBuilder(
+                URI.create(scalableTopicUri(Codec.encode(localName)) + "/permissions")).GET());
+
+        assertThat(response.statusCode()).isEqualTo(412);
+        assertThat(response.body()).contains("must not be empty, '.' or '..'");
+    }
+
+    private URI scalableTopicUri(String encodedLocalName) {
+        return URI.create(getWebServiceUrl() + "/admin/v2/scalable/" + getNamespace() + "/" + encodedLocalName);
+    }
+
+    private static HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        }
     }
 }

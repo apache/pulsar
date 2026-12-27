@@ -1314,6 +1314,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         assertEquals(topicMetadata2.partitions, 2);
         // cleanup.
         admin1.topics().setReplicationClusters(topicName, Arrays.asList(cluster1));
+        admin2.lookups().lookupPartitionedTopic(topicName);
         waitReplicatorStopped(partition0, false);
         waitReplicatorStopped(partition1, false);
         admin1.topics().deletePartitionedTopic(topicName);
@@ -2811,6 +2812,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
             admin1.topics().createNonPartitionedTopic(tp);
         }
         admin1.namespaces().setNamespaceReplicationClusters(ns, new HashSet<>(Arrays.asList(cluster1, cluster2)), true);
+        admin1.lookups().lookupTopic(isPartitioned ? TopicName.get(tp).getPartition(0).toString() : tp);
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =
@@ -2856,6 +2858,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
         admin2.namespaces().setNamespaceReplicationClusters(ns,
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
+        admin1.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =
@@ -2928,6 +2931,8 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
         admin2.namespaces().setNamespaceReplicationClusters(ns,
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
+        admin1.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
+        admin2.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =

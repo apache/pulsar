@@ -66,6 +66,8 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
     private PulsarClientImpl client;
     private long maxPublishRatePerTopicInBytes;
     private int maxPublishRatePerTopicInMessages;
+    private int subscriptionPatternMaxLength;
+    private boolean enableBrokerSideSubscriptionPatternEvaluation;
 
     @Override
     protected boolean checkClientHandlesClosed() {
@@ -76,7 +78,12 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
     public void setupClient() throws Exception {
         maxPublishRatePerTopicInBytes = getConfig().getMaxPublishRatePerTopicInBytes();
         maxPublishRatePerTopicInMessages = getConfig().getMaxPublishRatePerTopicInMessages();
-        client = connect(PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build(), true);
+        subscriptionPatternMaxLength = getConfig().getSubscriptionPatternMaxLength();
+        enableBrokerSideSubscriptionPatternEvaluation =
+                getConfig().isEnableBrokerSideSubscriptionPatternEvaluation();
+        getConfig().setSubscriptionPatternMaxLength(10000);
+        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        client = (PulsarClientImpl) PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build();
     }
 
     @AfterMethod(alwaysRun = true)
@@ -88,38 +95,12 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
         // testPubRateOnNonPersistent changes them; the broker reads them when a topic loads
         getConfig().setMaxPublishRatePerTopicInBytes(maxPublishRatePerTopicInBytes);
         getConfig().setMaxPublishRatePerTopicInMessages(maxPublishRatePerTopicInMessages);
+        getConfig().setSubscriptionPatternMaxLength(subscriptionPatternMaxLength);
+        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(enableBrokerSideSubscriptionPatternEvaluation);
     }
 
-    /**
-     * Opens the connection of the given client while the broker has the pattern settings of this class, which the
-     * broker reads when a connection opens: a pattern length limit above the length of this class's patterns (the
-     * shared broker's namespace names make them longer than the default limit of 50 characters), and the given
-     * broker-side pattern evaluation. The settings are restored right away, before any other connection opens.
-     */
-    private PulsarClientImpl connect(PulsarClient newClient, boolean brokerSidePatternEvaluation)
-            throws Exception {
-        int previousMaxLength = getConfig().getSubscriptionPatternMaxLength();
-        boolean previousEvaluation = getConfig().isEnableBrokerSideSubscriptionPatternEvaluation();
-        getConfig().setSubscriptionPatternMaxLength(10000);
-        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(brokerSidePatternEvaluation);
-        try {
-            ((PulsarClientImpl) newClient).getConnectionToServiceUrl().get();
-        } catch (Exception e) {
-            newClient.close();
-            throw e;
-        } finally {
-            getConfig().setSubscriptionPatternMaxLength(previousMaxLength);
-            getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(previousEvaluation);
-        }
-        return (PulsarClientImpl) newClient;
-    }
-
-    /**
-     * Replaces {@link #client} with one whose connection has the broker-side pattern evaluation disabled.
-     */
-    private void reconnectWithoutBrokerSidePatternEvaluation() throws Exception {
-        client.close();
-        client = connect(PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build(), false);
+    private void disableBrokerSidePatternEvaluation() {
+        getConfig().setEnableBrokerSideSubscriptionPatternEvaluation(false);
     }
 
     @Test(timeOut = testTimeout)
@@ -732,7 +713,7 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
     @Test(timeOut = testTimeout, dataProvider = "topicDomain")
     public void testSubscribePatterBrokerDisable(String topicDomain) throws Exception {
         if (topicDomain.equals("persistent")) {
-            reconnectWithoutBrokerSidePatternEvaluation();
+            disableBrokerSidePatternEvaluation();
         }
         final String key = "testSubscribePatterWithOutTopicDomain";
         final String subscriptionName = "my-ex-subscription-" + key;
@@ -808,7 +789,7 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
         final String subscriptionName = "s1";
         final Pattern pattern = Pattern.compile(String.format("%s$", topicName));
 
-        reconnectWithoutBrokerSidePatternEvaluation();
+        disableBrokerSidePatternEvaluation();
 
         Consumer<byte[]> consumer = client.newConsumer()
                 .topicsPattern(pattern)

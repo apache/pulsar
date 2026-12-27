@@ -32,8 +32,8 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.NavigableMap;
@@ -56,6 +56,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.AbstractTopic;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService;
@@ -89,7 +90,6 @@ import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
-import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
@@ -754,6 +754,7 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
         TopicName snapshotSegmentTopicName = TopicName.getPartitionedTopicName(snapshotTopic);
 
         //send message to create manager ledger
+        @Cleanup
         Producer<TransactionBufferSnapshotSegment> producer =
                 pulsarClient.newProducer(Schema.AVRO(
                                 TransactionBufferSnapshotSegment.class))
@@ -765,14 +766,12 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
         BrokerService brokerService = pulsarService.getBrokerService();
 
         // create snapshot segment writer
-        final var pulsar = pulsarServiceList.get(0);
-        SystemTopicTxnBufferSnapshotService<TransactionBufferSnapshotSegment>
-                transactionBufferSnapshotSegmentService =
-                new TransactionBufferSnapshotServiceFactory(pulsar).getTxnBufferSnapshotSegmentService();
-
-        SystemTopicClient.Writer<TransactionBufferSnapshotSegment>
-                segmentWriter = transactionBufferSnapshotSegmentService
-                .getReferenceWriter(snapshotSegmentTopicName.getNamespaceObject()).getFuture().get();
+        @Cleanup
+        var snapshotServiceFactory = new TransactionBufferSnapshotServiceFactory(pulsarService);
+        @Cleanup("release")
+        var segmentWriterRef = snapshotServiceFactory.getTxnBufferSnapshotSegmentService()
+                .getReferenceWriter(snapshotSegmentTopicName.getNamespaceObject());
+        var segmentWriter = segmentWriterRef.getFuture().get(10, TimeUnit.SECONDS);
 
         // write two snapshot to snapshot segment topic
         TransactionBufferSnapshotSegment snapshot =
@@ -792,51 +791,67 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
 
         MessageIdImpl messageId = (MessageIdImpl) segmentWriter.write(buildKey(snapshot), snapshot);
 
-        //Create read-only managed ledger
-        //And read the entry and decode entry to snapshot
-        CompletableFuture<Entry> entryCompletableFuture = new CompletableFuture<>();
+        CompletableFuture<ReadOnlyManagedLedger> opened = new CompletableFuture<>();
         AsyncCallbacks.OpenReadOnlyManagedLedgerCallback callback = new AsyncCallbacks
                 .OpenReadOnlyManagedLedgerCallback() {
             @Override
             public void openReadOnlyManagedLedgerComplete(ReadOnlyManagedLedger readOnlyManagedLedger, Object ctx) {
-                readOnlyManagedLedger.asyncReadEntry(
-                        PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId()),
-                        new AsyncCallbacks.ReadEntryCallback() {
-                            @Override
-                            public void readEntryComplete(Entry entry, Object ctx) {
-                                entryCompletableFuture.complete(entry);
-                            }
-
-                            @Override
-                            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                                entryCompletableFuture.completeExceptionally(exception);
-                            }
-                        }, null);
+                opened.complete(readOnlyManagedLedger);
             }
 
             @Override
             public void openReadOnlyManagedLedgerFailed(ManagedLedgerException exception, Object ctx) {
-                //
+                opened.completeExceptionally(exception);
             }
         };
         pulsarService.getDefaultManagedLedgerFactory()
                 .asyncOpenReadOnlyManagedLedger(snapshotSegmentTopicName.getPersistenceNamingEncoding(), callback,
-                        brokerService.getManagedLedgerConfig(snapshotSegmentTopicName).get(), null);
+                        brokerService.getManagedLedgerConfig(snapshotSegmentTopicName).get(10, TimeUnit.SECONDS), null);
+        ReadOnlyManagedLedger reader;
+        try {
+            reader = opened.get(10, TimeUnit.SECONDS);
+        } catch (Exception error) {
+            opened.thenAccept(ReadOnlyManagedLedger::asyncClose);
+            throw error;
+        }
 
-        Entry entry = entryCompletableFuture.get();
-        //decode snapshot from entry
-        ByteBuf headersAndPayload = entry.getDataBuffer();
-        //skip metadata
-        MessageMetadata msgMetadata = Commands.parseMessageMetadata(headersAndPayload);
-        snapshot = Schema.AVRO(TransactionBufferSnapshotSegment.class)
-                .decode(Unpooled.wrappedBuffer(headersAndPayload).nioBuffer());
+        try {
+            CompletableFuture<Entry> read = new CompletableFuture<>();
+            reader.asyncReadEntry(PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId()),
+                    new AsyncCallbacks.ReadEntryCallback() {
+                        @Override
+                        public void readEntryComplete(Entry entry, Object ctx) {
+                            read.complete(entry);
+                        }
 
-        //verify snapshot
-        assertEquals(snapshot.getTopicName(), snapshotTopic);
-        assertEquals(snapshot.getSequenceId(), 2L);
-        assertEquals(snapshot.getPersistentPositionLedgerId(), 2L);
-        assertEquals(snapshot.getPersistentPositionEntryId(), 3L);
-        assertEquals(snapshot.getAborts().toArray()[0], new TxnIDData(1, 1));
+                        @Override
+                        public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                            read.completeExceptionally(exception);
+                        }
+                    }, null);
+            Entry entry;
+            try {
+                entry = read.get(10, TimeUnit.SECONDS);
+            } catch (Exception error) {
+                read.thenAccept(Entry::release);
+                throw error;
+            }
+            try {
+                ByteBuf headersAndPayload = entry.getDataBuffer();
+                Commands.parseMessageMetadata(headersAndPayload);
+                snapshot = Schema.AVRO(TransactionBufferSnapshotSegment.class).decode(headersAndPayload.nioBuffer());
+
+                assertEquals(snapshot.getTopicName(), snapshotTopic);
+                assertEquals(snapshot.getSequenceId(), 2L);
+                assertEquals(snapshot.getPersistentPositionLedgerId(), 2L);
+                assertEquals(snapshot.getPersistentPositionEntryId(), 3L);
+                assertEquals(snapshot.getAborts().toArray()[0], new TxnIDData(1, 1));
+            } finally {
+                entry.release();
+            }
+        } finally {
+            reader.asyncClose().get(10, TimeUnit.SECONDS);
+        }
     }
 
     //Verify the snapshotSegmentProcessor end to end
@@ -934,6 +949,57 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
             assertFalse(abortedTxns.contains(message.getMessageId()));
         }
         assertNoMoreMessages(consumer);
+    }
+
+    @Test(dataProvider = "enableSnapshotSegment", timeOut = 60_000)
+    public void testRecoverAbortedTxnAfterTerminateWithEmptyCurrentLedger(boolean enableSnapshotSegment)
+            throws Exception {
+        String topic = "persistent://" + NAMESPACE1 + "/terminate-with-empty-ledger";
+        BrokerService brokerService = getPulsarServiceList().get(0).getBrokerService();
+        ServiceConfiguration config = getPulsarServiceList().get(0).getConfig();
+        config.setTransactionBufferSegmentedSnapshotEnabled(enableSnapshotSegment);
+        // No snapshot covers the abort, so the recovery has to replay the abort marker.
+        config.setTransactionBufferSnapshotMaxTransactionCount(1000);
+        config.setTransactionBufferSnapshotMinTimeInMillis(600_000);
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, SUBSCRIPTION_NAME, MessageId.earliest);
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        producer.send("normal");
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(30, TimeUnit.SECONDS)
+                .build().get();
+        producer.newMessage(txn).value("aborted").send();
+        txn.abort().get();
+        producer.close();
+
+        // Loading the topic creates an empty ledger, which is the last one when the topic is terminated.
+        admin.topics().unload(topic);
+        brokerService.getTopic(topic, false).get().orElseThrow();
+        admin.topics().terminateTopic(topic);
+        admin.topics().unload(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) brokerService.getTopic(topic, false).get().orElseThrow();
+        assertEquals(persistentTopic.getManagedLedger().getLastConfirmedEntry().getEntryId(), -1);
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(SUBSCRIPTION_NAME)
+                .subscribe();
+        // The consumer reaches the end of the topic once every message was delivered and acknowledged.
+        List<String> received = new ArrayList<>();
+        while (!consumer.hasReachedEndOfTopic()) {
+            Message<String> message = consumer.receive(100, TimeUnit.MILLISECONDS);
+            if (message != null) {
+                received.add(message.getValue());
+                consumer.acknowledge(message);
+            }
+        }
+        assertEquals(received, List.of("normal"));
     }
 
 }

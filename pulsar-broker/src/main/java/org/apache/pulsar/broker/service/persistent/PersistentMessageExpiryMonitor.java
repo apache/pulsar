@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.persistent;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.SortedMap;
@@ -44,7 +45,6 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.MessageExpirer;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
-import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.stats.Rate;
 import org.jspecify.annotations.Nullable;
 /**
@@ -62,6 +62,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
     private final LongAdder totalMsgExpired;
     private final PersistentSubscription subscription;
     private final PersistentMessageFinder finder;
+    private final Clock clock;
 
     private static final int FALSE = 0;
     private static final int TRUE = 1;
@@ -84,7 +85,9 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                 .attr("topic", topicName)
                 .attr("subscription", subscriptionName)
                 .build();
-        PulsarService pulsar = topic.getBrokerService().pulsar();
+        var brokerService = topic.getBrokerService();
+        this.clock = brokerService.getClock();
+        PulsarService pulsar = brokerService.pulsar();
         int managedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis =
                 pulsar.getConfig().getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis();
         this.finder = new PersistentMessageFinder(topicName, cursor,
@@ -122,18 +125,17 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
         log.info()
                 .attr("messageTTLInSeconds", messageTTLInSeconds)
                 .log("Starting message expiry check");
-        // First filter the entire Ledger reached TTL based on the Ledger closing time to avoid client clock skew
-        checkExpiryByLedgerClosureTime(cursor, messageTTLInSeconds);
-        // Some part of entries in active Ledger may have reached TTL, so we need to continue searching.
-        long expiredMessageTimestamp = System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(messageTTLInSeconds);
-        finder.findMessages(expiredMessageTimestamp, this);
+        long expiredMessageTimestamp = clock.millis() - TimeUnit.SECONDS.toMillis(messageTTLInSeconds);
+        // A closed ledger can expire as a whole even if a client's publish clock was ahead.
+        if (messageTTLInSeconds > 0) {
+            checkExpiryByLedgerClosureTime(cursor, expiredMessageTimestamp);
+        }
+        // The expiry only moves the mark-delete position forward, so the find does not read the entries up to it.
+        finder.findMessages(expiredMessageTimestamp, cursor.getMarkDeletedPosition(), this);
         return true;
     }
 
-    private void checkExpiryByLedgerClosureTime(ManagedCursor cursor, int messageTTLInSeconds) {
-        if (messageTTLInSeconds <= 0) {
-            return;
-        }
+    private void checkExpiryByLedgerClosureTime(ManagedCursor cursor, long expiredMessageTimestamp) {
         ManagedLedger managedLedger = cursor.getManagedLedger();
         Position deletedPosition = cursor.getMarkDeletedPosition();
         SortedMap<Long, ManagedLedgerInfo.LedgerInfo> ledgerInfoSortedMap =
@@ -142,7 +144,7 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
         ManagedLedgerInfo.LedgerInfo info = null;
         for (ManagedLedgerInfo.LedgerInfo ledgerInfo : ledgerInfoSortedMap.values()) {
             if (!ledgerInfo.hasTimestamp() || ledgerInfo.getTimestamp() == 0L
-                    || !MessageImpl.isEntryExpired(messageTTLInSeconds, ledgerInfo.getTimestamp())) {
+                    || ledgerInfo.getTimestamp() >= expiredMessageTimestamp) {
                 break;
             }
             info = ledgerInfo;

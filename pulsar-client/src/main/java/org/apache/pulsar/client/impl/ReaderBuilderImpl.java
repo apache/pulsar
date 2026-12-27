@@ -145,7 +145,9 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> startMessageFromRollbackDuration(long rollbackDuration, TimeUnit timeunit) {
-        conf.setStartMessageFromRollbackDurationInSec(timeunit.toSeconds(rollbackDuration));
+        // The rollback is sent to the broker in seconds, where 0 means that no rollback is specified.
+        long seconds = timeunit.toSeconds(rollbackDuration);
+        conf.setStartMessageFromRollbackDurationInSec(rollbackDuration > 0 ? Math.max(1L, seconds) : seconds);
         return this;
     }
 
@@ -234,7 +236,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                 "Cannot specify a null ofr an empty key hash ranges for a reader");
         for (int i = 0; i < ranges.length; i++) {
             Range range1 = ranges[i];
-            if (range1.getStart() < 0 || range1.getEnd() > DEFAULT_HASH_RANGE_SIZE) {
+            if (range1.getStart() < 0 || range1.getEnd() >= DEFAULT_HASH_RANGE_SIZE) {
                 throw new IllegalArgumentException("Ranges must be [0, 65535] but provided range is " + range1);
             }
             for (int j = 0; j < ranges.length; j++) {
@@ -292,7 +294,8 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> expireTimeOfIncompleteChunkedMessage(long duration, TimeUnit unit) {
-        conf.setExpireTimeOfIncompleteChunkedMessageMillis(unit.toMillis(duration));
+        long millis = unit.toMillis(duration);
+        conf.setExpireTimeOfIncompleteChunkedMessageMillis(duration > 0 ? Math.max(1L, millis) : millis);
         return this;
     }
 

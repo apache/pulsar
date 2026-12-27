@@ -41,6 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -144,6 +145,53 @@ public class PulsarRegistrationClientTest extends BaseMetadataStoreTest {
         Versioned<Set<BookieId>> result = result(rc.getReadOnlyBookies());
 
         assertEquals(result.getValue().size(), addresses.size());
+    }
+
+    /**
+     * The BookKeeper Auditor holds its lock while it waits for the bookies, and its watcher waits for the same lock
+     * on the thread that notifies the watchers. Getting the bookies must not need that thread.
+     */
+    @Test(dataProvider = "impl")
+    public void testGetBookiesWhileAWatcherIsBlocked(String provider, Supplier<String> urlSupplier) throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().fsyncEnable(false).build());
+
+        String ledgersRoot = "/test/ledgers-" + UUID.randomUUID();
+
+        @Cleanup
+        RegistrationManager rm = new PulsarRegistrationManager(store, ledgersRoot, mock(AbstractConfiguration.class));
+
+        @Cleanup
+        RegistrationClient rc = new PulsarRegistrationClient(store, ledgersRoot);
+
+        Set<BookieId> addresses = prepareNBookies(3);
+        for (BookieId address : addresses) {
+            rm.registerBookie(address, false, new BookieServiceInfo());
+        }
+
+        CountDownLatch watcherBlocked = new CountDownLatch(1);
+        CountDownLatch releaseWatcher = new CountDownLatch(1);
+        try {
+            rc.watchWritableBookies(bookies -> {
+                watcherBlocked.countDown();
+                try {
+                    releaseWatcher.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(watcherBlocked.await(10, TimeUnit.SECONDS));
+
+            // All the bookies are the ones that have a cookie, which registering a bookie doesn't write
+            assertThat(rc.getAllBookies()).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(rc.getWritableBookies()).succeedsWithin(10, TimeUnit.SECONDS)
+                    .extracting(Versioned::getValue).isEqualTo(addresses);
+            assertThat(rc.getReadOnlyBookies()).succeedsWithin(10, TimeUnit.SECONDS)
+                    .extracting(Versioned::getValue).isEqualTo(Set.of());
+        } finally {
+            releaseWatcher.countDown();
+        }
     }
 
     @Test(dataProvider = "impl")
