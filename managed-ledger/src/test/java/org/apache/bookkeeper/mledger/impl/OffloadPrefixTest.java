@@ -28,8 +28,10 @@ import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
 import java.lang.reflect.Field;
 import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -499,6 +501,53 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
                             .map(e -> e.getLedgerId()).collect(Collectors.toSet()),
                             offloader.offloadedLedgers());
 
+    }
+
+    /**
+     * A manual offload lists the ledgers to offload before it takes the offload mutex. An automatic offload that is
+     * just finishing can complete some of them in between, so the manual offload then runs with an outdated list.
+     */
+    @Test
+    public void testOffloadWithOutdatedListKeepsCompletedOffload() throws Exception {
+        MockLedgerOffloader offloader = new MockLedgerOffloader();
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        for (int i = 0; i < 25; i++) {
+            ledger.addEntry(buildEntry(10, "entry-" + i));
+        }
+        List<LedgerInfo> outdatedList = ledger.getLedgersInfoAsList();
+        assertEquals(outdatedList.size(), 3);
+        long firstLedgerId = outdatedList.get(0).getLedgerId();
+        long secondLedgerId = outdatedList.get(1).getLedgerId();
+        Position startOfThirdLedger = PositionFactory.create(outdatedList.get(2).getLedgerId(), 0);
+
+        // The first ledger is completed after the list was built.
+        ledger.offloadPrefix(PositionFactory.create(secondLedgerId, 0));
+        assertEquals(offloader.offloadedLedgers(), Set.of(firstLedgerId));
+        UUID completedOffload = offloader.offloads.get(firstLedgerId);
+
+        CompletableFuture<Position> promise = new CompletableFuture<>();
+        ledger.offloadLoop(promise, new LinkedList<>(outdatedList.subList(0, 2)), startOfThirdLedger,
+                Optional.empty());
+        // Check the completed offload before the result of the request.
+        promise.handle((position, error) -> null).get(30, TimeUnit.SECONDS);
+
+        OffloadContext context = ledger.getLedgersInfo().get(firstLedgerId).getOffloadContext();
+        assertTrue(context.isComplete());
+        assertEquals(new UUID(context.getUidMsb(), context.getUidLsb()), completedOffload,
+                "the metadata must still refer to the completed offload");
+        assertEquals(offloader.offloads.get(firstLedgerId), completedOffload,
+                "the data of the completed offload must be kept");
+        assertEquals(offloader.deletedOffloads(), Set.of());
+        // The request succeeds and offloads the rest of the list.
+        assertEquals(promise.join(), startOfThirdLedger);
+        assertEquals(offloader.offloadedLedgers(), Set.of(firstLedgerId, secondLedgerId));
+        assertTrue(ledger.getLedgersInfo().get(secondLedgerId).getOffloadContext().isComplete());
     }
 
     public void offloadThreeOneFails(int failIndex) throws Exception {
