@@ -356,9 +356,16 @@ public class ScalableStreamConsumerReconcileTest {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("test");
         return ScalableStreamConsumer.createAsyncImpl(client, Schema.bytes(), conf, session, TOPIC.toString(),
-                initialAssignment, msg -> {
-                    delivered.add(msg);
-                    return CompletableFuture.completedFuture(null);
+                initialAssignment, new StreamMessageSink<byte[]>() {
+                    @Override
+                    public boolean enqueueToBuffer(org.apache.pulsar.client.api.v5.Message<byte[]> msg) {
+                        return delivered.add((MessageV5<byte[]>) msg);
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> afterEnqueue() {
+                        return CompletableFuture.completedFuture(null);
+                    }
                 }).join();
     }
 
