@@ -68,6 +68,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataExc
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionInvalidCursorPosition;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
@@ -1667,6 +1668,11 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     @Override
     public CompletableFuture<Void> doUnsubscribe(Consumer consumer, boolean force) {
+        if (topic.isManagedLedgerClosed()) {
+            // The topic would refuse the delete. Keep the consumer until the topic disconnects it, in the second step
+            // of a transfer, so that its client connects to the topic again.
+            return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             if (force || dispatcher.canUnsubscribe(consumer)) {
