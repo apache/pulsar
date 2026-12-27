@@ -293,7 +293,9 @@ public class TopicPoliciesReaderIoThreadDeadlockTest extends MockedPulsarService
                 forcedReader.completeExceptionally(e);
                 return CompletableFuture.failedFuture(e);
             }
-            return clientReader.thenComposeAsync(created -> {
+            // Complete the final stage on the self-connection's event loop, as when it handles the last
+            // partition's subscribe response.
+            return clientReader.thenApplyAsync(created -> {
                 assertThat(created)
                         .describedAs("precondition: %s is partitioned", eventsTopic)
                         .isInstanceOf(MultiTopicsReaderImpl.class);
@@ -303,15 +305,12 @@ public class TopicPoliciesReaderIoThreadDeadlockTest extends MockedPulsarService
                 Awaitility.await().atMost(SETUP_STEP_TIMEOUT).until(() -> consumer.numMessagesInQueue() > 0);
                 final ForcedInterleavingReader reader = new ForcedInterleavingReader(created, consumer, systemTopic);
                 forcedReader.complete(reader);
-                // The reader completes on the self-connection's event loop, as it does when that connection carries
-                // the subscribe response of the last partition, and the service's dependents run inline there.
-                return CompletableFuture.<SystemTopicClient.Reader<PulsarEvent>>supplyAsync(() -> reader,
-                        selfConnectionLoop);
+                return reader;
             }, waiter).whenComplete((reader, e) -> {
                 if (e != null) {
                     forcedReader.completeExceptionally(e);
                 }
-            });
+            }).thenApplyAsync(reader -> reader, selfConnectionLoop);
         }
 
         void shutdownWaiter() {
