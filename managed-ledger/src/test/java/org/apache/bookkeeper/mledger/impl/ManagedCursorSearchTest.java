@@ -85,17 +85,31 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
         @Cleanup ManagedLedger ledger = factory.open("search-before-mark-" + fromLedger, searchConfig(3));
         @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
         List<Position> entries = append(ledger, 5);
-        Position start = entries.getFirst();
-        Position mark = entries.get(2);
-        cursor.markDelete(mark);
         var probes = new ConcurrentLinkedQueue<Position>();
         var active = FindPositionConstraint.SearchActiveEntries;
 
+        // At a ledger boundary the mark can be represented as the next ledger's entry -1.
+        // Use an interior entry to exercise exact equality with the stored mark.
+        Position inside = entries.get(1);
+        cursor.markDelete(inside);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(inside);
+        assertThat(find(cursor, active, inside, inside, inside, fromLedger, probes).get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(probes).isEmpty();
+
+        Position start = entries.getFirst();
+        Position mark = entries.get(2);
+        cursor.markDelete(mark);
         // The requested range ends at the last acknowledged entry, so no entry is eligible.
         assertThat(find(cursor, active, start, mark, mark, fromLedger, probes).get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(find(cursor, active, mark, mark, mark, fromLedger, probes).get(5, TimeUnit.SECONDS)).isNull();
         assertThat(probes).isEmpty();
 
         Position next = entries.get(3);
+        assertThat(find(cursor, active, mark, next, next, fromLedger, probes).get(5, TimeUnit.SECONDS))
+                .isEqualTo(next);
+        assertThat(probes).containsExactly(next);
+
+        probes.clear();
         assertThat(find(cursor, active, start, null, next, fromLedger, probes).get(5, TimeUnit.SECONDS))
                 .isEqualTo(next);
         assertThat(probes).allMatch(position -> position.compareTo(mark) > 0);
