@@ -61,7 +61,8 @@ final class TelemetryMessage {
         return key != null && key.length == Long.BYTES && ByteBuffer.wrap(key).getLong() == deviceId;
     }
 
-    private static String stringKey(long deviceId) {
+    /** The device's string key, {@code device-<ID>}. */
+    static String stringKey(long deviceId) {
         return "device-" + deviceId;
     }
 
