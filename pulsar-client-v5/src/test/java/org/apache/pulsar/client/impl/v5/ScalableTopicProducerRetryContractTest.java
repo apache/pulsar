@@ -674,7 +674,7 @@ public class ScalableTopicProducerRetryContractTest {
                     return publicKey;
                 }
                 return CompletableFuture.completedFuture(EncryptionKey.of(new byte[0]));
-            }, metadata -> dispatched.add(metadata.getSequenceId()));
+            }, metadata -> dispatched.add(Long.valueOf(metadata.getPropertyAt(0).getValue())));
             doReturn(CompletableFuture.completedFuture(physical)).when(harness.v4)
                     .createSegmentProducerAsync(any(), any());
         }
@@ -689,9 +689,10 @@ public class ScalableTopicProducerRetryContractTest {
             return blocked;
         }
 
+        /** Without a sequence ID, with which a failed encryption fails the waiting sends too. */
         CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(long sequence) {
-            return harness.producer.sendInternalAsync("key", "value", null, null, sequence,
-                    null, null, null, null);
+            return harness.producer.sendInternalAsync("key", "value", Map.of("sequence", String.valueOf(sequence)),
+                    null, null, null, null, null, null);
         }
 
         void release() {
