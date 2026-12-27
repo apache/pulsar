@@ -1418,7 +1418,8 @@ public class PerformanceLauncher implements Callable<Integer> {
         return names;
     }
 
-    // Diagnostics: the run, whose deliveries are checked, doesn't fail with them
+    // Diagnostics: the run, whose deliveries are checked, doesn't fail when they can't be read. An interrupt ends it,
+    // since it cancels the run
     private static void writeMessagesPerPartition(PulsarCluster cluster, Map<String, List<String>> names,
                                                   Path runOutput) throws InterruptedException {
         try {
@@ -1428,6 +1429,7 @@ public class PerformanceLauncher implements Callable<Integer> {
         }
     }
 
+    // Diagnostics too. An interrupt during an admin request arrives as a failed request, with the thread interrupted
     private static void recordConsumers(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts,
                                         IotScenario scenario) throws InterruptedException {
         try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {

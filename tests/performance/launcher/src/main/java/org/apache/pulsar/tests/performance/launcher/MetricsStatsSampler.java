@@ -60,6 +60,8 @@ final class MetricsStatsSampler implements AutoCloseable {
     record Sampling(int intervalSeconds, int samples, int failures, long meanMillis, long maxMillis, long meanBytes) {
     }
 
+    private static final long CLOSE_TIMEOUT_MILLIS = 10_000;
+
     private final HttpClient http = BrokerMetrics.httpClient();
     private final List<String> brokerHttpUrls;
     private final int intervalSeconds;
@@ -71,6 +73,9 @@ final class MetricsStatsSampler implements AutoCloseable {
     private final Set<String> unknown = new LinkedHashSet<>();
     private final List<String> subscriptions;
     private final Path runDirectory;
+    private final long closeTimeoutMillis;
+    // A round writes its rows and counts itself while it holds this object's lock. Closing takes the lock too, so it
+    // interrupts no write, and no round writes after it
     private final BufferedWriter writer;
     private final ScheduledExecutorService executor;
     private int samples;
@@ -86,12 +91,20 @@ final class MetricsStatsSampler implements AutoCloseable {
      */
     MetricsStatsSampler(List<String> brokerHttpUrls, int intervalSeconds, Map<String, List<String>> names,
                         Names currentNames, List<String> subscriptions, Path runDirectory) throws IOException {
+        this(brokerHttpUrls, intervalSeconds, names, currentNames, subscriptions, runDirectory,
+                CLOSE_TIMEOUT_MILLIS);
+    }
+
+    MetricsStatsSampler(List<String> brokerHttpUrls, int intervalSeconds, Map<String, List<String>> names,
+                        Names currentNames, List<String> subscriptions, Path runDirectory, long closeTimeoutMillis)
+            throws IOException {
         this.brokerHttpUrls = brokerHttpUrls;
         this.intervalSeconds = intervalSeconds;
         this.names = new LinkedHashMap<>(names);
         this.currentNames = currentNames;
         this.subscriptions = subscriptions;
         this.runDirectory = runDirectory;
+        this.closeTimeoutMillis = closeTimeoutMillis;
         writer = Files.newBufferedWriter(runDirectory.resolve(TopicStatsSampler.FILE_NAME));
         writer.write(TopicStatsSampler.HEADER);
         writer.newLine();
@@ -122,12 +135,14 @@ final class MetricsStatsSampler implements AutoCloseable {
             // After the metrics, so that a change before or while they were read shows
             Set<String> changed = currentNames != null ? readNames() : Set.of();
             // Closing the sampler interrupts a request, whose missing stats say nothing about the topics
-            if (!executor.isShutdown()) {
-                samples++;
-                totalMillis += millis;
-                maxMillis = Math.max(maxMillis, millis);
-                totalBytes += metrics.bytes();
-                write(metrics, changed);
+            synchronized (this) {
+                if (!executor.isShutdown()) {
+                    samples++;
+                    totalMillis += millis;
+                    maxMillis = Math.max(maxMillis, millis);
+                    totalBytes += metrics.bytes();
+                    write(metrics, changed);
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -190,7 +205,7 @@ final class MetricsStatsSampler implements AutoCloseable {
     }
 
     // Failures are worth a line each at first, and then one in sixty
-    private void failed(String what, Exception failure) {
+    private synchronized void failed(String what, Exception failure) {
         if (!executor.isShutdown() && (++failures <= 3 || failures % 60 == 0)) {
             System.out.println("Sampling the " + what + " failed (" + failures + " failures so far): " + failure);
         }
@@ -220,22 +235,39 @@ final class MetricsStatsSampler implements AutoCloseable {
         Files.write(runDirectory.resolve(RunReport.MESSAGES_PER_PARTITION_FILE), lines);
     }
 
-    /** Stops sampling, before the report is written, which shows what the sampling took. */
+    /**
+     * Stops sampling, before the report is written, which shows what the sampling took. A round that doesn't end in
+     * time, or an interrupt, doesn't keep the files from being completed.
+     */
     @Override
     public void close() throws IOException {
-        executor.shutdownNow();
-        try {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
-                return;
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return;
+        synchronized (this) {
+            executor.shutdownNow();
         }
-        writer.close();
-        new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(
-                runDirectory.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE).toFile(),
-                new Sampling(intervalSeconds, samples, failures, totalMillis / Math.max(1, samples), maxMillis,
-                        totalBytes / Math.max(1, samples)));
+        boolean interrupted = false;
+        try {
+            executor.awaitTermination(closeTimeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        }
+        try {
+            writeSummary();
+        } finally {
+            // Only now, so that it can't disturb the writes
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private synchronized void writeSummary() throws IOException {
+        try {
+            writer.close();
+        } finally {
+            new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(
+                    runDirectory.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE).toFile(),
+                    new Sampling(intervalSeconds, samples, failures, totalMillis / Math.max(1, samples), maxMillis,
+                            totalBytes / Math.max(1, samples)));
+        }
     }
 }

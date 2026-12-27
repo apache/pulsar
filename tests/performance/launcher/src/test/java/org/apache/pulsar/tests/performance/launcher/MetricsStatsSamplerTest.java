@@ -19,6 +19,8 @@
 package org.apache.pulsar.tests.performance.launcher;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -29,9 +31,13 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.tests.performance.report.RunReport;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class MetricsStatsSamplerTest {
@@ -87,6 +93,62 @@ public class MetricsStatsSamplerTest {
                 .containsExactly("p0,app-0,7,100,90,1", "p1,app-0,,,,", "p0,app-0,7,100,90,1", "p1,app-0,7,100,90,1",
                         "p0,app-0,,,,", "p1,app-0,,,,");
         assertThat(run.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE)).exists();
+    }
+
+    @DataProvider
+    public Object[][] interrupted() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "interrupted")
+    public void completesItsFilesWhenARoundDoesNotEnd(boolean interrupted) throws Exception {
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<Thread> round = new AtomicReference<>();
+        MetricsStatsSampler.Names stuck = topic -> {
+            round.set(Thread.currentThread());
+            reading.countDown();
+            awaitIgnoringInterrupts(release);
+            return PARTITIONS.get(topic);
+        };
+        // The wait that an interrupt ends is long, so that the test fails if it doesn't
+        MetricsStatsSampler sampler = new MetricsStatsSampler(List.of(), 5, PARTITIONS, stuck, List.of("app-0"), run,
+                interrupted ? TimeUnit.MINUTES.toMillis(10) : 10);
+        try {
+            sampler.write(metrics(0, 1), Set.of());
+            sampler.start();
+            assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            sampler.close();
+            assertThat(Thread.interrupted()).isEqualTo(interrupted);
+
+            assertThat(round.get().isAlive()).isTrue();
+            assertThat(new ObjectMapper().readTree(run.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE).toFile())
+                    .path("samples").asInt(-1)).isZero();
+            // The file is closed
+            assertThatThrownBy(() -> sampler.write(metrics(0, 1), Set.of())).isInstanceOf(IOException.class);
+        } finally {
+            Thread.interrupted();
+            release.countDown();
+        }
+        // The round that ends later leaves the closed file alone
+        round.get().join(TimeUnit.SECONDS.toMillis(10));
+        assertThat(round.get().isAlive()).isFalse();
+        assertThat(Files.readAllLines(run.resolve(TopicStatsSampler.FILE_NAME))).hasSize(3);
+    }
+
+    private static void awaitIgnoringInterrupts(CountDownLatch latch) {
+        while (true) {
+            try {
+                latch.await();
+                return;
+            } catch (InterruptedException e) {
+                // like a request that an interrupt doesn't end
+            }
+        }
     }
 
     @Test
