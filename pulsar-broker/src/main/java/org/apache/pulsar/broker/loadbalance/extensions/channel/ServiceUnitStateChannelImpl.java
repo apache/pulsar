@@ -547,13 +547,17 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             if (!isOwnedInLocalView(serviceUnit)) {
                 return CompletableFuture.completedFuture(false);
             }
+            var view = this.tableview;
+            if (view == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("The channel is closed"));
+            }
             // Half of the read timeout of the broker's own admin client.
             var timeout = Duration.ofSeconds(pulsar.getConfiguration().getMetadataStoreOperationTimeoutSeconds())
                     .dividedBy(2);
             // The view can complete it on the thread that receives the channel's events, which must not wait for the
             // rest. The local view is checked again for the channel's state and the registration, which can change
             // meanwhile.
-            return tableview.getLatestAsync(serviceUnit, timeout)
+            return view.getLatestAsync(serviceUnit, timeout)
                     .thenApplyAsync(data -> isOwnedByThisBroker(data) && isOwnedInLocalView(serviceUnit),
                             pulsar.getExecutor())
                     // Also bounds the wait for the executor.
