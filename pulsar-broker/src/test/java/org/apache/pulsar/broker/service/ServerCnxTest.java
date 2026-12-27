@@ -2003,7 +2003,7 @@ public class ServerCnxTest {
                 org.apache.pulsar.broker.service.scalable.ConsumerAssignment>();
         when(scalableTopicService.registerConsumer(any(), anyString(), anyString(), anyLong(),
                 any(), any())).thenReturn(registration);
-        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong()))
+        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong(), any()))
                 .thenReturn(CompletableFuture.completedFuture(null));
 
         resetChannel();
@@ -2018,7 +2018,7 @@ public class ServerCnxTest {
         assertTrue(channel.outboundMessages().isEmpty(),
                 "no response may be sent while the registration is still in flight");
         verify(scalableTopicService, times(0))
-                .unregisterConsumer(any(), anyString(), anyString(), anyLong());
+                .unregisterConsumer(any(), anyString(), anyString(), anyLong(), any());
 
         // The registration completes: the subscribe answers, and only then does the queued
         // unsubscribe run its unregister and answer success.
@@ -2036,7 +2036,7 @@ public class ServerCnxTest {
                 (first instanceof CommandSuccess ? first : second);
         assertEquals(success.getRequestId(), 401L);
         verify(scalableTopicService, times(1))
-                .unregisterConsumer(any(), anyString(), anyString(), eq(7L));
+                .unregisterConsumer(any(), anyString(), anyString(), eq(7L), any());
 
         channel.finish();
     }
@@ -2093,7 +2093,7 @@ public class ServerCnxTest {
         assertTrue(getResponse() instanceof CommandScalableTopicSubscribeResponse);
 
         // Failing unregister: error response, ref retained.
-        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong()))
+        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong(), any()))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("store down")));
         channel.writeInbound(Commands.newScalableTopicUnsubscribe(302L, 5L));
         response = getResponse();
@@ -2101,19 +2101,19 @@ public class ServerCnxTest {
         assertEquals(((CommandError) response).getRequestId(), 302L);
 
         // Retry after the failure actually retries the unregister (the ref survived).
-        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong()))
+        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong(), any()))
                 .thenReturn(CompletableFuture.completedFuture(null));
         channel.writeInbound(Commands.newScalableTopicUnsubscribe(303L, 5L));
         response = getResponse();
         assertTrue(response instanceof CommandSuccess, String.valueOf(response));
         assertEquals(((CommandSuccess) response).getRequestId(), 303L);
-        verify(scalableTopicService, times(2)).unregisterConsumer(any(), anyString(), anyString(), anyLong());
+        verify(scalableTopicService, times(2)).unregisterConsumer(any(), anyString(), anyString(), anyLong(), any());
 
         // The ref is gone now: one more unsubscribe is an idempotent success with no new call.
         channel.writeInbound(Commands.newScalableTopicUnsubscribe(304L, 5L));
         response = getResponse();
         assertTrue(response instanceof CommandSuccess, String.valueOf(response));
-        verify(scalableTopicService, times(2)).unregisterConsumer(any(), anyString(), anyString(), anyLong());
+        verify(scalableTopicService, times(2)).unregisterConsumer(any(), anyString(), anyString(), anyLong(), any());
 
         channel.finish();
     }
@@ -2183,7 +2183,7 @@ public class ServerCnxTest {
                             .sendAssignmentUpdate(scalableAssignment(0L));
                     return CompletableFuture.failedFuture(new RuntimeException("failed after registering"));
                 });
-        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong()))
+        when(scalableTopicService.unregisterConsumer(any(), anyString(), anyString(), anyLong(), any()))
                 .thenReturn(CompletableFuture.completedFuture(null));
 
         resetChannel();
@@ -2203,7 +2203,7 @@ public class ServerCnxTest {
         channel.writeInbound(Commands.newScalableTopicUnsubscribe(601L, 7L));
         Object unsubscribed = getResponse();
         assertTrue(unsubscribed instanceof CommandSuccess, String.valueOf(unsubscribed));
-        verify(scalableTopicService).unregisterConsumer(any(), anyString(), anyString(), eq(7L));
+        verify(scalableTopicService).unregisterConsumer(any(), anyString(), anyString(), eq(7L), any());
 
         channel.finish();
     }
