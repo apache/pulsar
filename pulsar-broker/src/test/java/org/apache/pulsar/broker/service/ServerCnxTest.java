@@ -3921,6 +3921,8 @@ public class ServerCnxTest {
 
     private void connectChannelForAck() throws Exception {
         resetChannel();
+        // Its ping would be an unexpected response when a test takes longer than the keep-alive interval
+        serverCnx.cancelKeepAliveTask();
         channel.writeInbound(Commands.newConnect("none", "", null));
         channel.runPendingTasks();
         assertThat(clientChannelHelper.getCommand(channel.readOutbound())).isInstanceOf(CommandConnected.class);
