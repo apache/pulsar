@@ -477,8 +477,8 @@ public class DualMetadataCacheTest extends BaseMetadataStoreTest {
         });
         MetadataCache<TestObject> cache = dualStore.getMetadataCache(TestObject.class);
 
-        // The write checks its options on the caller's thread, after reading the phase and before it's counted as a
-        // pending source write. Pause it there, and not on a store thread that would check them later.
+        // The write checks its options on the caller's thread, after it's counted as a pending source write and before
+        // it reaches the source store. Pause it there, and not on a store thread that would check them later.
         CountDownLatch writePaused = new CountDownLatch(1);
         CompletableFuture<Void> resumeWrite = new CompletableFuture<>();
         AtomicReference<Thread> writer = new AtomicReference<>();

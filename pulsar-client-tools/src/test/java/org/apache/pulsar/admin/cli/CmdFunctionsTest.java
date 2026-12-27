@@ -18,7 +18,9 @@
  */
 package org.apache.pulsar.admin.cli;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,6 +35,7 @@ import java.util.stream.Stream;
 import org.apache.pulsar.client.admin.Functions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.Resources;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -131,5 +134,15 @@ public class CmdFunctionsTest {
         FunctionConfig submitted = configCaptor.getValue();
         assertEquals(submitted.getForwardSourceMessageProperty(), Boolean.TRUE);
         assertEquals(submitted.getOutputSchemaType(), "json");
+    }
+
+    @Test
+    public void testUpdateSendsOnlyTheGivenResources() throws Exception {
+        boolean result = cmdFunctions.run(new String[] {"update", "--name", "test-function", "--cpu", "2"});
+        assertTrue(result, "pulsar-admin functions update should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).updateFunction(configCaptor.capture(), isNull(), any());
+        assertEquals(configCaptor.getValue().getResources(), new Resources(2.0, null, null));
     }
 }
