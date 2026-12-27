@@ -931,9 +931,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, creater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, creater.getOutput());
         assertEquals(creater.getFunctionConfig().getResources().getCpu(), 5.0, 0);
-        // Disk/Ram should be default
-        assertEquals(creater.getFunctionConfig().getResources().getRam(), Long.valueOf(1073741824L));
-        assertEquals(creater.getFunctionConfig().getResources().getDisk(), Long.valueOf(10737418240L));
+        // the omitted ram and disk stay null: the worker applies the defaults
+        assertNull(creater.getFunctionConfig().getResources().getRam());
+        assertNull(creater.getFunctionConfig().getResources().getDisk());
         verify(functions, times(1)).createFunctionWithUrl(any(FunctionConfig.class), anyString());
     }
 
@@ -957,9 +957,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, creater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, creater.getOutput());
         assertEquals(creater.getFunctionConfig().getResources().getRam(), Long.valueOf(5656565656L));
-        // cpu/disk should be default
-        assertEquals(creater.getFunctionConfig().getResources().getCpu(), 1.0, 0);
-        assertEquals(creater.getFunctionConfig().getResources().getDisk(), Long.valueOf(10737418240L));
+        // the omitted cpu and disk stay null: the worker applies the defaults
+        assertNull(creater.getFunctionConfig().getResources().getCpu());
+        assertNull(creater.getFunctionConfig().getResources().getDisk());
         verify(functions, times(1)).createFunctionWithUrl(any(FunctionConfig.class), anyString());
     }
 
@@ -983,9 +983,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, creater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, creater.getOutput());
         assertEquals(creater.getFunctionConfig().getResources().getDisk(), Long.valueOf(8080808080808080L));
-        // cpu/Ram should be default
-        assertEquals(creater.getFunctionConfig().getResources().getRam(), Long.valueOf(1073741824L));
-        assertEquals(creater.getFunctionConfig().getResources().getCpu(), 1.0, 0);
+        // the omitted ram and cpu stay null: the worker applies the defaults
+        assertNull(creater.getFunctionConfig().getResources().getRam());
+        assertNull(creater.getFunctionConfig().getResources().getCpu());
         verify(functions, times(1)).createFunctionWithUrl(any(FunctionConfig.class), anyString());
     }
 
@@ -1010,9 +1010,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, updater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, updater.getOutput());
         assertEquals(updater.getFunctionConfig().getResources().getCpu(), 5.0, 0);
-        // Disk/Ram should be default
-        assertEquals(updater.getFunctionConfig().getResources().getRam(), Long.valueOf(1073741824L));
-        assertEquals(updater.getFunctionConfig().getResources().getDisk(), Long.valueOf(10737418240L));
+        // the omitted ram and disk stay null: the worker keeps the existing values
+        assertNull(updater.getFunctionConfig().getResources().getRam());
+        assertNull(updater.getFunctionConfig().getResources().getDisk());
         verify(functions, times(1)).updateFunctionWithUrl(
                 any(FunctionConfig.class), anyString(), eq(new UpdateOptionsImpl()));
     }
@@ -1037,9 +1037,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, updater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, updater.getOutput());
         assertEquals(updater.getFunctionConfig().getResources().getRam(), Long.valueOf(5656565656L));
-        // cpu/disk should be default
-        assertEquals(updater.getFunctionConfig().getResources().getCpu(), 1.0, 0);
-        assertEquals(updater.getFunctionConfig().getResources().getDisk(), Long.valueOf(10737418240L));
+        // the omitted cpu and disk stay null: the worker keeps the existing values
+        assertNull(updater.getFunctionConfig().getResources().getCpu());
+        assertNull(updater.getFunctionConfig().getResources().getDisk());
         verify(functions, times(1)).updateFunctionWithUrl(
                 any(FunctionConfig.class), anyString(), eq(new UpdateOptionsImpl()));
     }
@@ -1064,9 +1064,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, updater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, updater.getOutput());
         assertEquals(updater.getFunctionConfig().getResources().getDisk(), Long.valueOf(8080808080808080L));
-        // cpu/Ram should be default
-        assertEquals(updater.getFunctionConfig().getResources().getRam(), Long.valueOf(1073741824L));
-        assertEquals(updater.getFunctionConfig().getResources().getCpu(), 1.0, 0);
+        // the omitted ram and cpu stay null: the worker keeps the existing values
+        assertNull(updater.getFunctionConfig().getResources().getRam());
+        assertNull(updater.getFunctionConfig().getResources().getCpu());
         verify(functions, times(1)).updateFunctionWithUrl(
                 any(FunctionConfig.class), anyString(), eq(new UpdateOptionsImpl()));
     }
@@ -1092,9 +1092,9 @@ public class CmdFunctionsTest {
         assertEquals(INPUT_TOPIC_NAME, updater.getInputs());
         assertEquals(OUTPUT_TOPIC_NAME, updater.getOutput());
         assertEquals(updater.getFunctionConfig().getResources().getDisk(), Long.valueOf(8080808080808080L));
-        // cpu/Ram should be default
-        assertEquals(updater.getFunctionConfig().getResources().getRam(), Long.valueOf(1073741824L));
-        assertEquals(updater.getFunctionConfig().getResources().getCpu(), 1.0, 0);
+        // the omitted ram and cpu stay null: the worker keeps the existing values
+        assertNull(updater.getFunctionConfig().getResources().getRam());
+        assertNull(updater.getFunctionConfig().getResources().getCpu());
         UpdateOptionsImpl updateOptions = new UpdateOptionsImpl();
         updateOptions.setUpdateAuthData(true);
         verify(functions, times(1)).updateFunctionWithUrl(any(FunctionConfig.class), anyString(), eq(updateOptions));
