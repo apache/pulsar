@@ -93,6 +93,7 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
         CompletableFuture<Position> recoveryFuture = new CompletableFuture<>();
         AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
         when(processor.recoverFromSnapshot()).thenReturn(recoveryFuture);
+        when(processor.takeAbortedTxnsSnapshot(any())).thenReturn(CompletableFuture.completedFuture(null));
         when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         TransactionBufferProvider originalProvider = pulsar.getTransactionBufferProvider();
         pulsar.setTransactionBufferProvider(topic -> new TopicTransactionBuffer(
@@ -130,6 +131,7 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
         doReturn(schemaDeleteFuture).when(schemaRegistryService).deleteSchemaStorage(parsedTopicName.getSchemaName());
         AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
         when(processor.recoverFromSnapshot()).thenReturn(recoveryFuture);
+        when(processor.takeAbortedTxnsSnapshot(any())).thenReturn(CompletableFuture.completedFuture(null));
         when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         TransactionBufferProvider originalProvider = pulsar.getTransactionBufferProvider();
         pulsar.setTransactionBufferProvider(topic -> new TopicTransactionBuffer(
@@ -178,6 +180,7 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
         pulsar.setTransactionBufferProvider(originTopic -> {
             AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
             when(processor.recoverFromSnapshot()).thenReturn(recoverFuture);
+            when(processor.takeAbortedTxnsSnapshot(any())).thenReturn(CompletableFuture.completedFuture(null));
             when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
             return new TopicTransactionBuffer(
                     (PersistentTopic) originTopic, processor, AbortedTxnProcessor.SnapshotType.Single);
