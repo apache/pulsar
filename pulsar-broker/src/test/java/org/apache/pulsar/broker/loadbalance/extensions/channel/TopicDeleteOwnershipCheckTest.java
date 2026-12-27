@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.extensions.channel;
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState.Owned;
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState.Releasing;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import java.time.Duration;
@@ -29,10 +30,13 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.MultiBrokerBaseTest;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.loadbalance.LoadManager;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
+import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerWrapper;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -138,6 +142,27 @@ public class TopicDeleteOwnershipCheckTest extends MultiBrokerBaseTest {
         assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
                 .get(10, TimeUnit.SECONDS))
                 .as("whether the topic's managed ledger exists after the delete on the owner").isFalse();
+    }
+
+    /** Only an ownership that can't be confirmed gets an error of its own. */
+    @Test(timeOut = 60_000)
+    public void testDeleteFailsWithTheErrorOfTheLoadManager() throws Exception {
+        String topic = "persistent://public/default/delete-with-failing-load-manager-" + UUID.randomUUID();
+        AtomicReference<LoadManager> loadManager = pulsar.getLoadManager();
+        LoadManager original = loadManager.get();
+        IllegalStateException failure = new IllegalStateException("injected");
+        // Stubbed before the broker gets it: other threads call the load manager.
+        ExtensibleLoadManagerImpl failing = spy(ExtensibleLoadManagerImpl.get(pulsar));
+        doReturn(CompletableFuture.failedFuture(failure)).when(failing).checkOwnershipForDeletionAsync(any(), any());
+        loadManager.set(new ExtensibleLoadManagerWrapper(failing));
+        try {
+            CompletableFuture<Throwable> deletionError =
+                    pulsar.getBrokerService().deleteTopic(topic, false).handle((ignored, error) -> error);
+            assertThat(FutureUtil.unwrapCompletionException(deletionError.get(10, TimeUnit.SECONDS)))
+                    .as("the error of the delete").isSameAs(failure);
+        } finally {
+            loadManager.set(original);
+        }
     }
 
     @DataProvider
