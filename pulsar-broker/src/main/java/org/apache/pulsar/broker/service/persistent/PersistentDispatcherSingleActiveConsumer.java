@@ -556,7 +556,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     }
 
     private boolean isReadFromEarliest(Consumer consumer) {
-        return isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
+        // A reset of the cursor is only applied by the next read
+        boolean firstRead = cursorResetPosition == null ? isFirstRead
+                : PositionFactory.EARLIEST.equals(cursorResetPosition);
+        return firstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                 && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
                 || hasValidMarkDeletePosition(cursor));
     }

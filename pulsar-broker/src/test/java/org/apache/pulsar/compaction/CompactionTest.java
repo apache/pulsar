@@ -3544,6 +3544,45 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
     }
 
+    // A reset to the earliest position sends the compacted data again, but only with the next read
+    @Test(timeOut = 60000)
+    public void testNoEndOfTopicBeforeCompactedDataIsReplayedAfterResetToEarliest() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/early-end-of-topic-after-reset");
+        createTopicWithTrimmedMessages(topic, SINGLE_MESSAGES);
+        // The reloaded topic writes to a new ledger, so the reset moves the cursor past the last compacted position
+        admin.topics().unload(topic);
+        ConsumerBuilder<String> consumerBuilder = newNonDurableCompactedConsumerBuilder(topic)
+                .subscriptionType(SubscriptionType.Failover).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS);
+        @Cleanup
+        Consumer<String> consumer = consumerBuilder.clone().priorityLevel(0).subscribe();
+        // The seek would close the subscription if there was no other consumer
+        @Cleanup
+        Consumer<String> standbyConsumer = consumerBuilder.clone().priorityLevel(1).subscribe();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getValue(), "value-" + i);
+            consumer.acknowledge(message);
+        }
+        int failoverDelay = conf.getActiveConsumerFailoverDelayTimeMillis();
+        conf.setActiveConsumerFailoverDelayTimeMillis(3000);
+        try {
+            consumer.seek(MessageId.earliest);
+            admin.topics().terminateTopic(topic);
+            Awaitility.await("no end of topic before the compacted data is sent again")
+                    .during(500, TimeUnit.MILLISECONDS).atMost(10, TimeUnit.SECONDS)
+                    .until(() -> !consumer.hasReachedEndOfTopic() && !standbyConsumer.hasReachedEndOfTopic());
+            for (int i = 0; i < 4; i++) {
+                Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertEquals(message.getValue(), "value-" + i);
+                assertFalse(consumer.hasReachedEndOfTopic());
+                consumer.acknowledge(message);
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
+        } finally {
+            conf.setActiveConsumerFailoverDelayTimeMillis(failoverDelay);
+        }
+    }
+
     // All the chunks of a message have the same key, so compaction only keeps the last one. The client can't assemble
     // the message and doesn't acknowledge the chunk.
     @Test(timeOut = 60000)
