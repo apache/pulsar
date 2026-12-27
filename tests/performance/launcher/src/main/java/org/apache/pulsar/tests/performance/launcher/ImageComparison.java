@@ -467,7 +467,8 @@ public final class ImageComparison {
         s.append("# Comparison: ").append(a.label()).append(" (A) and ").append(b.label()).append(" (B)\n\n");
         s.append("- **A:** ").append(a.description()).append("\n");
         s.append("- **B:** ").append(b.description()).append("\n");
-        s.append("- **Clusters:** ZooKeeper, the bookies and the brokers run each side's Pulsar. The gateways and the"
+        s.append("- **Clusters:** the bookies and the brokers run each side's Pulsar, and so does ZooKeeper, unless the"
+                + " scenario's metadata store is Oxia, which has an image of its own. The gateways and the"
                 + " applications run this checkout's test image, and with it its Pulsar client.\n");
         s.append("- **Runs:** ").append(repetitions).append(" per side, alternating the order (A B, B A, ...): `")
                 .append(String.join(" ", launcherArgs)).append("`\n");

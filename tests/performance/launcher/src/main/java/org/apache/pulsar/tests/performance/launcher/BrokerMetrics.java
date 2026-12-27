@@ -34,7 +34,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** The stats of the topics that the brokers have loaded: the published messages, and each subscription's stats. */
+/**
+ * The stats of the topics that the brokers have loaded: the published messages, and each subscription's stats. Also the
+ * brokers' operations on their metadata stores.
+ */
 final class BrokerMetrics {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(10);
@@ -42,9 +45,10 @@ final class BrokerMetrics {
     private static final String MESSAGES_IN = "pulsar_in_messages_total";
     private static final String MESSAGES_OUT = "pulsar_out_messages_total";
     private static final String IN_REPLAY = "pulsar_subscription_in_replay";
+    private static final String METADATA_OPERATIONS = "pulsar_metadata_store_ops_latency_ms_count";
     // A sample of one of the metrics with its labels and its value, which a timestamp may follow
     private static final Pattern SAMPLE = Pattern.compile("^(" + BACKLOG + "|" + MESSAGES_IN + "|" + MESSAGES_OUT + "|"
-            + IN_REPLAY + ")\\{(.*)} (\\S+)(?: \\d+)?$");
+            + IN_REPLAY + "|" + METADATA_OPERATIONS + ")\\{(.*)} (\\S+)(?: \\d+)?$");
     private static final Pattern LABEL = Pattern.compile("(\\w+)=\"([^\"]*)\"");
 
     private long bytes;
@@ -52,12 +56,15 @@ final class BrokerMetrics {
     // By topic and subscription, then by metric
     private final Map<List<String>, Map<String, Long>> subscriptions = new HashMap<>();
 
+    // By type and status, of all the brokers and their stores
+    private final Map<String, Long> metadataOperations = new HashMap<>();
+
     /** Reads a line of the metrics, unless it is another metric or that of a single consumer. */
     void add(String line) {
         bytes += line.length() + 1;
         // Most lines are other metrics, which needn't be matched
         if (!line.startsWith("pulsar_in_m") && !line.startsWith("pulsar_out_m")
-                && !line.startsWith("pulsar_subscription_")) {
+                && !line.startsWith("pulsar_subscription_") && !line.startsWith(METADATA_OPERATIONS)) {
             return;
         }
         Matcher sample = SAMPLE.matcher(line);
@@ -68,6 +75,12 @@ final class BrokerMetrics {
         Matcher label = LABEL.matcher(sample.group(2));
         while (label.find()) {
             labels.put(label.group(1), label.group(2));
+        }
+        if (sample.group(1).equals(METADATA_OPERATIONS)) {
+            // Of the metadata store and the configuration store, whose operations are different ones
+            metadataOperations.merge(labels.get("type") + " " + labels.get("status"),
+                    (long) Double.parseDouble(sample.group(3)), Long::sum);
+            return;
         }
         String topic = labels.get("topic");
         if (topic == null || labels.containsKey("consumer_name") || labels.containsKey("producer_name")) {
@@ -104,6 +117,22 @@ final class BrokerMetrics {
     /** The messages published to a topic since its broker loaded it, or null when no broker has it. */
     Long messagesIn(String topic) {
         return messagesIn.get(topic);
+    }
+
+    /**
+     * The columns of the brokers' metadata operations since they started, without the times: the gets, the puts and
+     * the deletes, and the puts and the deletes that failed, such as by a version conflict. The metric has no other
+     * operations, such as range scans, listing children and checking for existence. Null when there are none.
+     */
+    String metadataOperations() {
+        return metadataOperations.isEmpty() ? null
+                : (operations("get success") + operations("get fail")) + ","
+                + operations("put success") + "," + operations("del success") + ","
+                + operations("put fail") + "," + operations("del fail");
+    }
+
+    private long operations(String typeAndStatus) {
+        return metadataOperations.getOrDefault(typeAndStatus, 0L);
     }
 
     /** The bytes of the responses. */

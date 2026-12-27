@@ -32,6 +32,7 @@ import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.v5.V5Interop;
@@ -45,6 +46,10 @@ import org.apache.pulsar.client.impl.v5.V5Interop;
  * single thread keeps the messages in order. They call the blocking {@code receive()}, which takes a message straight
  * from the consumer's queue. {@code receiveAsync()} would hand every message over through one executor thread per
  * consumer first, which the workload would then measure.
+ *
+ * <p>With {@code applications.acknowledgmentBatch}, the thread of a stream consumer acknowledges once for a number of
+ * messages, plainly or in a transaction, and records the commits in {@link AcknowledgmentBatches}. It creates the
+ * transaction when it has the batch, so that no transaction is open while it waits for messages.
  */
 final class ScalablePod implements Pod {
     private static final long STOP_TIMEOUT_SECONDS = 30;
@@ -61,6 +66,16 @@ final class ScalablePod implements Pod {
 
         void acknowledge(Message<byte[]> message);
 
+        /** Waits for a message up to the timeout, and returns null without one. Only stream consumers have it. */
+        default Message<byte[]> receive(Duration timeout) throws PulsarClientException {
+            throw new UnsupportedOperationException();
+        }
+
+        /** Acknowledges in the transaction. Only stream consumers have it. */
+        default void acknowledge(Message<byte[]> message, Transaction transaction) {
+            throw new UnsupportedOperationException();
+        }
+
         void reject(Message<byte[]> message);
 
         CompletableFuture<Void> closeAsync();
@@ -72,11 +87,13 @@ final class ScalablePod implements Pod {
      * @param process processes a message, and returns whether it was valid, for which the pod acknowledges it. It gets
      *                the v4 message that the V5 message wraps, with the segment's name and message ID
      * @param receipts the application's gate, which each message that the pod processes and acknowledges passes
+     * @param batches the application's commits with {@code applications.acknowledgmentBatch}, and null without it
      * @param failed gets the failure that ends a receiving thread while the pod is open
      */
     static ScalablePod open(PulsarClient client, IotScenario scenario, int applicationIndex, int podIndex,
                             Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                            ReceiptGate receipts, Consumer<Throwable> failed) throws PulsarClientException {
+                            ReceiptGate receipts, AcknowledgmentBatches batches, Consumer<Throwable> failed)
+            throws PulsarClientException {
         ScalablePod pod = new ScalablePod();
         String name = "iot-application-" + applicationIndex + "-pod-" + podIndex;
         try {
@@ -96,7 +113,12 @@ final class ScalablePod implements Pod {
                 CompletableFuture<Void> ended = new CompletableFuture<>();
                 Thread thread = new Thread(() -> {
                     try {
-                        pod.receive(receiver, process, receipts, failed);
+                        if (batches != null) {
+                            pod.receiveBatches(client, receiver, scenario.applications().acknowledgmentBatch(),
+                                    process, receipts, batches, failed);
+                        } else {
+                            pod.receive(receiver, process, receipts, failed);
+                        }
                     } finally {
                         ended.complete(null);
                     }
@@ -173,6 +195,16 @@ final class ScalablePod implements Pod {
             }
 
             @Override
+            public Message<byte[]> receive(Duration timeout) throws PulsarClientException {
+                return consumer.receive(timeout);
+            }
+
+            @Override
+            public void acknowledge(Message<byte[]> message, Transaction transaction) {
+                consumer.acknowledgeCumulative(message.id(), transaction);
+            }
+
+            @Override
             public void reject(Message<byte[]> message) {
                 // A stream consumer has no negative acknowledgment: an invalid message, which fails the run, is
                 // acknowledged with the next valid one
@@ -221,6 +253,82 @@ final class ScalablePod implements Pod {
         } catch (Throwable error) {
             failed.accept(error);
         }
+    }
+
+    private void receiveBatches(PulsarClient client, Receiver receiver, IotScenario.AcknowledgmentBatch settings,
+                                Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
+                                ReceiptGate receipts, AcknowledgmentBatches batches, Consumer<Throwable> failed) {
+        BatchReceiver<Message<byte[]>> batchReceiver = new BatchReceiver<>(
+                new BatchReceiver.Source<Message<byte[]>>() {
+                    @Override
+                    public Message<byte[]> receive() throws PulsarClientException {
+                        return receiver.receive();
+                    }
+
+                    @Override
+                    public Message<byte[]> receive(Duration timeout) throws PulsarClientException {
+                        return receiver.receive(timeout);
+                    }
+                }, message -> {
+                    if (!receipts.enter()) {
+                        return false;
+                    }
+                    try {
+                        return process.test(v4Message(message));
+                    } finally {
+                        receipts.exit();
+                    }
+                }, settings.messages(), Duration.ofMillis(settings.maxMillis()), System::nanoTime);
+        try {
+            while (!closing) {
+                List<Message<byte[]>> batch;
+                try {
+                    batch = batchReceiver.next();
+                } catch (PulsarClientException.AlreadyClosedException e) {
+                    if (closing) {
+                        return;
+                    }
+                    throw e;
+                }
+                commit(client, receiver, settings, batch, batches);
+            }
+        } catch (Throwable error) {
+            failed.accept(error);
+        }
+    }
+
+    private static void commit(PulsarClient client, Receiver receiver, IotScenario.AcknowledgmentBatch settings,
+                               List<Message<byte[]>> batch, AcknowledgmentBatches batches) {
+        Message<byte[]> last = batch.get(batch.size() - 1);
+        long createNanos = 0;
+        long commitNanos = 0;
+        // When the commit or the plain acknowledgment returned, before the batch is walked below
+        long committedEpochMs;
+        if (settings.transactional()) {
+            try {
+                long started = System.nanoTime();
+                Transaction transaction = client.newTransactionAsync().get(settings.timeoutSeconds(),
+                        TimeUnit.SECONDS);
+                long created = System.nanoTime();
+                receiver.acknowledge(last, transaction);
+                // The blocking commit() has no timeout
+                transaction.async().commit().get(settings.timeoutSeconds(), TimeUnit.SECONDS);
+                commitNanos = System.nanoTime() - created;
+                committedEpochMs = System.currentTimeMillis();
+                createNanos = created - started;
+            } catch (Exception e) {
+                batches.failed();
+                throw new IllegalStateException("A transaction that acknowledges " + batch.size()
+                        + " message(s) wasn't committed, with a timeout of " + settings.timeoutSeconds() + " s", e);
+            }
+        } else {
+            receiver.acknowledge(last);
+            committedEpochMs = System.currentTimeMillis();
+        }
+        // The gateways wait for the warmup's commits before they send the measured messages, so no batch has both
+        batches.committed(batch.stream().mapToLong(message -> message.publishTime().toEpochMilli()).toArray(),
+                TelemetryMessage.decode(last.value()).measurement(), createNanos, commitNanos,
+                committedEpochMs);
     }
 
     /**

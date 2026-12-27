@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.tests.performance.tools;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -50,8 +51,10 @@ final class PodClients implements AutoCloseable {
         if (clientCount == null) {
             opened.sharedResources = SharedClientResources.create(settings.ioThreads(), settings.listenerThreads());
         } else if (scenario.scalable()) {
+            IotScenario.AcknowledgmentBatch batch = scenario.applications().acknowledgmentBatch();
             opened.scalableClients = ScalableClients.open(scenario, clientCount, settings.ioThreads(),
-                    settings.listenerThreads(), settings.memoryLimitMb());
+                    settings.listenerThreads(), settings.memoryLimitMb(), batch != null && batch.transactionClient()
+                            ? Duration.ofSeconds(batch.timeoutSeconds()) : null);
         } else {
             try {
                 for (int i = 0; i < clientCount; i++) {
