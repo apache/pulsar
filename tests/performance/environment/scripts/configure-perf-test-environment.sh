@@ -49,7 +49,7 @@ PERF_PROFILE="performance-testing"
 RESTORE_PROFILE="${RESTORE_PROFILE:-balanced}"
 TUNED_SERVICE="tuned.service"
 TUNED_MAIN_CONFIG="/etc/tuned/tuned-main.conf"
-# TuneD 2.24 moved the profiles from /usr/lib/tuned and /etc/tuned into their profiles directories
+# TuneD 2.23 moved the profiles from /usr/lib/tuned and /etc/tuned into their profiles directories
 TUNED_PROFILE_DIRS=(/etc/tuned/profiles /usr/lib/tuned/profiles)
 TUNED_OLD_PROFILE_DIR="/etc/tuned"
 PERF_PROFILE_FILES=(tuned.conf profiling-and-thp.sh)
