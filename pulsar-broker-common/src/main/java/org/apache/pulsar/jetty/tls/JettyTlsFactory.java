@@ -34,6 +34,7 @@ import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
 import org.apache.pulsar.common.tls.impl.TlsContexts;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.tls.JcaProviders;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsHandle;
@@ -469,7 +470,7 @@ public final class JettyTlsFactory {
         try {
             return pending.join();
         } catch (CompletionException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
             if (cause instanceof RuntimeException runtime) {
                 throw runtime;
             }

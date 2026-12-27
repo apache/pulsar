@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.security.KeyManagementException;
 import java.security.KeyStore;
 import java.security.Principal;
 import java.security.PrivateKey;
@@ -43,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -117,6 +119,28 @@ public class JettyTlsFactoryTest {
         scheduler.shutdownNow();
         if (tempDir != null) {
             FileUtils.deleteDirectory(tempDir.toFile());
+        }
+    }
+
+    @Test
+    public void serverStartupPreservesWrappedCertificateFailure() {
+        TlsPolicy policy = TlsPolicy.pem(tempDir.resolve("missing-ca.pem").toString(), BROKER_CERT, BROKER_KEY);
+        try (var factory = new FileBasedTlsFactory(Map.of(TlsPurpose.WEB, policy),
+                FileBasedTlsFactorySettings.defaults()) {
+            @Override
+            public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(
+                    TlsPurpose purpose, Class<T> instanceClass, Consumer<T> onLoadOrReload) {
+                // A plugin may forward Future.get()'s ExecutionException when loading its initial context.
+                return super.createInstance(purpose, instanceClass, onLoadOrReload)
+                        .exceptionallyCompose(error -> CompletableFuture.failedFuture(new ExecutionException(error)));
+            }
+        }) {
+            factory.initialize(initContext()).join();
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(
+                    factory, TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.OPTIONAL, false, null, null))
+                    .as("Jetty startup reports the certificate failure as the direct cause")
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(KeyManagementException.class);
         }
     }
 

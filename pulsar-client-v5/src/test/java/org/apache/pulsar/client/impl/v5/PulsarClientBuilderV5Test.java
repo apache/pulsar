@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import javax.net.ssl.SSLContext;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
+import org.apache.pulsar.client.api.PulsarClientException.InvalidConfigurationException;
 import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.PulsarClientBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -190,19 +191,14 @@ public class PulsarClientBuilderV5Test {
     @Test
     public void testTlsPolicyBadPathFailsClientBuild() {
         String badPath = "/nonexistent/pip478/ca-does-not-exist.pem";
-        PulsarClientException e = null;
-        try {
-            PulsarClient.builder()
-                    .serviceUrl("pulsar+ssl://localhost:6651")
-                    .tlsPolicy(TlsPolicy.pem(badPath, null, null))
-                    .build();
-            fail("expected the client build to fail fast on the bad TLS policy");
-        } catch (PulsarClientException ex) {
-            e = ex;
-        }
-        assertNotNull(e, "a bad TLS policy must fail the client build");
-        assertTrue(allMessages(e).toLowerCase().contains("tls"),
-                "the failure must be actionable and mention TLS: " + allMessages(e));
+        PulsarClientBuilder builder = PulsarClient.builder()
+                .serviceUrl("pulsar+ssl://localhost:6651")
+                .tlsPolicy(TlsPolicy.pem(badPath, null, null));
+
+        Throwable failure = catchThrowable(builder::build);
+        assertThat(failure).as("a missing CA file must fail the client build")
+                .isInstanceOf(PulsarClientException.class);
+        assertThat(allMessages(failure)).as("the failure must identify TLS").containsIgnoringCase("TLS");
     }
 
     /**
@@ -423,16 +419,20 @@ public class PulsarClientBuilderV5Test {
                 .isInstanceOf(PulsarClientException.class);
         assertThat(adopted.initialized).as("so nothing consumed the factory").hasValue(0);
 
-        // Now let the build reach the factory and fail there: it refuses to serve CLIENT_DEFAULT, which is
-        // what the v5-builder path probes for.
-        adopted.failClientDefault = true;
+        var failure = new IllegalStateException("cannot serve CLIENT_DEFAULT");
+        // Model a plugin forwarding a failed context lookup from Future.get() to the TLS probe.
+        adopted.clientDefaultFailure = new ExecutionException(failure);
         builder.serviceUrl("pulsar+ssl://localhost:6651");
-        assertThatThrownBy(builder::build).as("the build must fail at the factory for this to be the case")
-                .isNotNull();
+        assertThatThrownBy(builder::build)
+                .as("the TLS probe must preserve the original factory failure as its direct cause")
+                .isInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .cause().isInstanceOf(InvalidConfigurationException.class)
+                .cause().isInstanceOf(IllegalArgumentException.class)
+                .cause().isSameAs(failure);
         assertThat(adopted.initialized).as("but this time it was initialized").hasValue(1);
         assertThat(adopted.closed).as("and closed on the way out").hasValue(1);
 
-        adopted.failClientDefault = false;
+        adopted.clientDefaultFailure = null;
         assertThatThrownBy(builder::build)
                 .as("so the instance is spent, even though no client exists")
                 .isInstanceOf(IllegalStateException.class)
@@ -523,11 +523,11 @@ public class PulsarClientBuilderV5Test {
     @Test
     public void aFactoryThatFailsInitializeAndCloseWithOneExceptionKeepsTheRealFailure() throws Exception {
         AdoptableTlsFactory adopted = new AdoptableTlsFactory();
-        adopted.failInitialize = true;
         // The same instance out of initialize() and out of close() — one latched failure, as a factory that
         // records why it is unusable and refuses every call with it would have.
-        adopted.latchedFailure = new IllegalStateException("HSM unavailable");
-        adopted.rethrowLatchedFailureOnClose = true;
+        var failure = new IllegalStateException("HSM unavailable");
+        adopted.initializeFailure = failure;
+        adopted.closeFailure = failure;
         PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
         builder.tlsFactory(adopted);
         builder.serviceUrl("pulsar+ssl://localhost:6651");
@@ -546,7 +546,7 @@ public class PulsarClientBuilderV5Test {
                 .as("cleanup must not push a self-suppression error in front of the real failure")
                 .noneMatch(t -> t instanceof IllegalArgumentException
                         && String.valueOf(t.getMessage()).contains("Self-suppression"));
-        assertThat(chain).as("and the real failure must still be reported").contains(adopted.latchedFailure);
+        assertThat(chain).as("and the real failure must still be reported").contains(failure);
         assertThat(adopted.closed).as("with the cleanup itself having run").hasValue(1);
     }
 
@@ -565,21 +565,25 @@ public class PulsarClientBuilderV5Test {
     @Test
     public void anAdoptedFactoryWhoseInitializeFailsIsStillClosed() throws Exception {
         AdoptableTlsFactory adopted = new AdoptableTlsFactory();
-        adopted.failInitialize = true;
+        var failure = new IllegalStateException("HSM unavailable");
+        // A plugin may report the ExecutionException from Future.get() when opening its HSM session.
+        adopted.initializeFailure = new ExecutionException(failure);
         PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
         builder.tlsFactory(adopted);
         builder.serviceUrl("pulsar+ssl://localhost:6651");
 
         assertThatThrownBy(builder::build)
                 .as("a factory that cannot initialize must fail the build")
-                .isNotNull();
+                .isInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .cause().isInstanceOf(InvalidConfigurationException.class)
+                .cause().isSameAs(failure);
         assertThat(adopted.initialized).as("initialization was attempted").hasValue(1);
         assertThat(adopted.closed)
                 .as("so the factory must be released: close() is the only signal it gets that it will never "
                         + "be used, and no client exists to send it later")
                 .hasValue(1);
 
-        adopted.failInitialize = false;
+        adopted.initializeFailure = null;
         assertThatThrownBy(builder::build)
                 .as("and it is spent all the same — initialize() is called exactly once")
                 .isInstanceOf(IllegalStateException.class)
@@ -685,20 +689,16 @@ public class PulsarClientBuilderV5Test {
         private final AtomicInteger initialized = new AtomicInteger();
         private final AtomicInteger closed = new AtomicInteger();
         /** Makes the fail-fast probe fail, so a build gets past initialize() and then throws. */
-        private volatile boolean failClientDefault;
+        private volatile Exception clientDefaultFailure;
         /** Makes initialize() itself fail — an HSM session that cannot be opened, an unreachable KMS. */
-        private volatile boolean failInitialize;
-        /** When set, the ONE exception instance both initialize() and close() fail with. */
-        private volatile RuntimeException latchedFailure;
-        /** Makes close() rethrow {@link #latchedFailure}, the instance initialize() already failed with. */
-        private volatile boolean rethrowLatchedFailureOnClose;
+        private volatile Exception initializeFailure;
+        private volatile RuntimeException closeFailure;
 
         @Override
         public CompletableFuture<Void> initialize(TlsFactoryInitContext context) {
             initialized.incrementAndGet();
-            if (failInitialize) {
-                return CompletableFuture.failedFuture(latchedFailure != null ? latchedFailure
-                        : new IllegalStateException("cannot initialize"));
+            if (initializeFailure != null) {
+                return CompletableFuture.failedFuture(initializeFailure);
             }
             return CompletableFuture.completedFuture(null);
         }
@@ -706,8 +706,8 @@ public class PulsarClientBuilderV5Test {
         @Override
         public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(TlsPurpose purpose,
                 Class<T> instanceClass) {
-            if (failClientDefault && TlsPurpose.CLIENT_DEFAULT.equals(purpose)) {
-                return CompletableFuture.failedFuture(new IllegalStateException("cannot serve CLIENT_DEFAULT"));
+            if (clientDefaultFailure != null && TlsPurpose.CLIENT_DEFAULT.equals(purpose)) {
+                return CompletableFuture.failedFuture(clientDefaultFailure);
             }
             if (instanceClass != SslContext.class) {
                 return CompletableFuture.completedFuture(Optional.empty());
@@ -743,8 +743,8 @@ public class PulsarClientBuilderV5Test {
         @Override
         public void close() {
             closed.incrementAndGet();
-            if (rethrowLatchedFailureOnClose && latchedFailure != null) {
-                throw latchedFailure;
+            if (closeFailure != null) {
+                throw closeFailure;
             }
         }
     }

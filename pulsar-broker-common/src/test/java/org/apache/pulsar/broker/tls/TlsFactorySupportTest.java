@@ -23,13 +23,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.netty.handler.ssl.OpenSsl;
 import io.netty.handler.ssl.SslProvider;
 import io.opentelemetry.api.OpenTelemetry;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderTls;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderToken;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
+import org.apache.pulsar.common.tls.impl.FileBasedTlsFactory;
+import org.apache.pulsar.common.tls.impl.FileBasedTlsFactorySettings;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
@@ -117,10 +123,29 @@ public class TlsFactorySupportTest {
 
     @Test
     public void initContextWiresServicesAndDefaultsOpenTelemetry() {
-        TlsFactoryInitContext ctx = TlsFactorySupport.initContext(java.util.Map.of("k", "v"), null, null, null);
+        TlsFactoryInitContext ctx = TlsFactorySupport.initContext(Map.of("k", "v"), null, null, null);
         assertThat(ctx.params()).containsEntry("k", "v");
         assertThat(ctx.clock()).isNotNull();
         assertThat(ctx.openTelemetry()).isSameAs(OpenTelemetry.noop());
+    }
+
+    @Test
+    public void initializeBlockingPropagatesWrappedSchedulerRejection() {
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        scheduler.shutdown();
+        TlsFactoryInitContext context = TlsFactorySupport.initContext(Map.of(), scheduler, Runnable::run);
+        try (var factory = new FileBasedTlsFactory(Map.of(), FileBasedTlsFactorySettings.defaults()) {
+            @Override
+            public CompletableFuture<Void> initialize(TlsFactoryInitContext context) {
+                // Model a plugin forwarding a failed task's Future.get() exception to the startup thread.
+                return super.initialize(context).exceptionallyCompose(error ->
+                        CompletableFuture.failedFuture(new ExecutionException(error)));
+            }
+        }) {
+            assertThatThrownBy(() -> TlsFactorySupport.initializeBlocking(factory, context))
+                    .as("initialization exposes the scheduler rejection directly")
+                    .isInstanceOf(RejectedExecutionException.class);
+        }
     }
 
     /** A public no-arg {@link PulsarTlsFactory} for reflective-instantiation testing. */

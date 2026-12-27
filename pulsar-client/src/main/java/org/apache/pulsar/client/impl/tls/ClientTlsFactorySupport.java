@@ -50,6 +50,7 @@ import org.apache.pulsar.common.tls.impl.FileBasedTlsFactory;
 import org.apache.pulsar.common.tls.impl.FileBasedTlsFactorySettings;
 import org.apache.pulsar.common.tls.impl.TlsContextAcquisition;
 import org.apache.pulsar.common.tls.impl.TlsSynthesisSpec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsEndpoint;
@@ -629,7 +630,7 @@ public final class ClientTlsFactorySupport {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while probing the client TLS factory", e);
         } catch (ExecutionException | CompletionException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
             throw new IllegalArgumentException("Client TLS configuration is invalid for purpose " + purpose
                     + ": " + cause.getMessage(), cause);
         }
@@ -640,7 +641,7 @@ public final class ClientTlsFactorySupport {
         try {
             factory.initialize(context).get();
         } catch (ExecutionException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
             if (cause instanceof Exception ex) {
                 throw ex;
             }

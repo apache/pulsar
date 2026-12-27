@@ -20,6 +20,7 @@ package org.apache.pulsar.common.tls.impl;
 
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsHandle;
 import org.apache.pulsar.tls.TlsPurpose;
@@ -54,7 +55,7 @@ public final class TlsFactoryProbe {
         try {
             handle = factory.createInstance(purpose, instanceClass).join();
         } catch (CompletionException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
             throw new IllegalStateException(
                     "Failed to build TLS " + instanceClass.getName() + " for purpose " + purpose, cause);
         }
