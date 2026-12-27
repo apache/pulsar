@@ -22,11 +22,13 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.bookkeeper.mledger.ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.bookkeeper.mledger.impl.ShadowManagedLedgerImpl;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -140,7 +142,31 @@ public class BrokerServicePartitionMetadataRefreshTest extends SharedPulsarBaseT
             assertThat(getPulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topic)
                     .get(5, SECONDS).deleted).isFalse();
 
-            assertThat(getTopic(topic.getPartition(0).toString(), true).get(10, SECONDS)).isEmpty();
+            TopicName partition = topic.getPartition(0);
+            List<TopicEventsListener.EventStage> createEvents = new CopyOnWriteArrayList<>();
+            List<TopicEventsListener.EventStage> loadEvents = new CopyOnWriteArrayList<>();
+            TopicEventsListener listener = (name, event, stage, t) -> {
+                if (partition.toString().equals(name)) {
+                    if (event == TopicEventsListener.TopicEvent.CREATE) {
+                        createEvents.add(stage);
+                    } else if (event == TopicEventsListener.TopicEvent.LOAD) {
+                        loadEvents.add(stage);
+                    }
+                }
+            };
+            BrokerService brokerService = getPulsar().getBrokerService();
+            brokerService.addTopicEventListener(listener);
+            try {
+                assertThat(getTopic(partition.toString(), true).get(10, SECONDS)).isEmpty();
+                await().untilAsserted(() -> {
+                    assertThat(createEvents).containsExactly(TopicEventsListener.EventStage.BEFORE,
+                            TopicEventsListener.EventStage.FAILURE);
+                    assertThat(loadEvents).containsExactly(TopicEventsListener.EventStage.BEFORE,
+                            TopicEventsListener.EventStage.FAILURE);
+                });
+            } finally {
+                brokerService.removeTopicEventListener(listener);
+            }
         }
     }
 

@@ -1773,9 +1773,16 @@ public class BrokerService implements Closeable {
                                 .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
 
                         CompletableFuture<Optional<Topic>> res = createNonPersistentTopic(name);
+                        CompletableFuture<Optional<Topic>> eventFuture = res.thenApply(optTopic -> {
+                            if (optTopic.isEmpty()) {
+                                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
+                                        "Non-persistent topic does not exist: " + name));
+                            }
+                            return optTopic;
+                        });
 
-                        CompletableFuture<Optional<Topic>> eventFuture = topicEventsDispatcher
-                                .notifyOnCompletion(res, topicName.toString(), TopicEvent.CREATE);
+                        eventFuture = topicEventsDispatcher
+                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.CREATE);
                         topicEventsDispatcher
                                 .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
                         return res;
