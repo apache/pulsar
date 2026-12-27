@@ -1394,23 +1394,27 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
 
-            if (!hasMoreEntries()) {
+            // Without a registration, the read has to start even if these entries are acknowledged meanwhile, for
+            // example because the backlog is cleared: nothing else would wake it up. It then ends without entries.
+            boolean moreEntries = hasMoreEntries();
+            if (moreEntries) {
+                if (log.isDebugEnabled()) {
+                    log.debug("[{}] [{}] Skip notification registering since we do have entries available",
+                            ledger.getName(), name);
+                }
+            } else {
                 if (log.isDebugEnabled()) {
                     log.debug("[{}] [{}] Still no entries available. Register for notification", ledger.getName(),
                             name);
                 }
                 // Let the managed ledger know we want to be notified whenever a new entry is published
                 ledger.addWaitingCursor(this);
-            } else {
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] [{}] Skip notification registering since we do have entries available",
-                            ledger.getName(), name);
-                }
+                // Check again the entries count, since an entry could have been written between the time we
+                // checked and the time we've asked to be notified by managed ledger
+                moreEntries = hasMoreEntries();
             }
 
-            // Check again the entries count, since an entry could have been written between the time we
-            // checked and the time we've asked to be notified by managed ledger
-            if (hasMoreEntries()) {
+            if (moreEntries) {
                 if (log.isDebugEnabled()) {
                     log.debug("[{}] [{}] Found more entries", ledger.getName(), name);
                 }
