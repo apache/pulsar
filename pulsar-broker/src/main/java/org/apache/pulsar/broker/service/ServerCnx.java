@@ -114,6 +114,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
 import org.apache.pulsar.broker.service.scalable.DagWatchSession;
+import org.apache.pulsar.broker.service.scalable.NotControllerLeaderException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics.RequestType;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
@@ -1529,8 +1530,12 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 // Nothing was registered: drop the ref so unsubscribes and the
                                 // disconnect sweep have nothing to report for it.
                                 scalableConsumerRegistrations.remove(consumerId, ref);
+                                // ServiceNotReady says that another attempt can succeed: the leader moved, or
+                                // isn't serving yet.
                                 getCommandSender().sendScalableTopicSubscribeError(requestId,
-                                        ServerError.UnknownError, cause.getMessage());
+                                        cause instanceof NotControllerLeaderException
+                                                ? ServerError.ServiceNotReady : ServerError.UnknownError,
+                                        cause.getMessage());
                             }
                             // Otherwise the coordinator registered the consumer and answered the
                             // subscribe before the failure: keep the ref, so the consumer's

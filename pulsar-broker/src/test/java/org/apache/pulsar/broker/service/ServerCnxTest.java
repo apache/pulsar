@@ -150,6 +150,7 @@ import org.apache.pulsar.broker.service.ServerCnx.State;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
+import org.apache.pulsar.broker.service.scalable.NotControllerLeaderException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
@@ -2204,6 +2205,26 @@ public class ServerCnxTest {
         Object unsubscribed = getResponse();
         assertTrue(unsubscribed instanceof CommandSuccess, String.valueOf(unsubscribed));
         verify(scalableTopicService).unregisterConsumer(any(), anyString(), anyString(), eq(7L), any());
+
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testScalableTopicSubscribeAtBrokerThatDoesNotLeadAnswersNotReady() throws Exception {
+        ScalableTopicService scalableTopicService = mock(ScalableTopicService.class);
+        when(brokerService.getScalableTopicService()).thenReturn(scalableTopicService);
+        when(scalableTopicService.registerConsumer(any(), anyString(), anyString(), anyLong(), any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new NotControllerLeaderException("not the leader")));
+
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertTrue(getResponse() instanceof CommandConnected);
+
+        channel.writeInbound(Commands.newScalableTopicSubscribe(610L,
+                "topic://public/default/scalable-not-leader", "group", "c1", 7L, ScalableConsumerType.STREAM));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandScalableTopicSubscribeResponse, String.valueOf(response));
+        assertEquals(((CommandScalableTopicSubscribeResponse) response).getError(), ServerError.ServiceNotReady);
 
         channel.finish();
     }
