@@ -96,7 +96,8 @@ public class PendingAcksMapTest {
             List<Ack> closed = new ArrayList<>();
             acks.forEachAndClose((l, e, n, h) -> closed.add(new Ack(new Key(l, e), n, h)));
             assertEquals(closed, new ArrayList<>(model.values()), "close, seed=" + seed);
-            assertEquals(acks.size(), 0L);
+            model.clear();
+            assertContents(acks, model, "after close, seed=" + seed);
             assertFalse(acks.addPendingAckIfAllowed(0, 1, 1, 1));
         }
     }
