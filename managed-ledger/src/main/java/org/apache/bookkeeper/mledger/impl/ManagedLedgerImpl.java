@@ -5981,10 +5981,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
         Stat stat = ledgersStat;
+        AtomicBoolean completed = new AtomicBoolean();
         try {
             store.removeManagedLedger(name, stat, new MetaStoreCallback<Void>() {
                 @Override
                 public void operationComplete(Void result, Stat newStat) {
+                    if (!completed.compareAndSet(false, true)) {
+                        return;
+                    }
                     metadataMutex.unlock();
                     log.info("Successfully deleted managed ledger");
                     factory.close(ManagedLedgerImpl.this);
@@ -5993,6 +5997,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
                 @Override
                 public void operationFailed(MetaStoreException e) {
+                    if (!completed.compareAndSet(false, true)) {
+                        return;
+                    }
                     metadataMutex.unlock();
                     log.warn().exception(e).log("Failed to delete managed ledger");
                     factory.close(ManagedLedgerImpl.this);
@@ -6000,10 +6007,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
             });
         } catch (Throwable t) {
-            metadataMutex.unlock();
-            log.warn().exception(t).log("Failed to delete managed ledger");
-            factory.close(ManagedLedgerImpl.this);
-            callback.deleteLedgerFailed(t instanceof MetaStoreException e ? e : new MetaStoreException(t), ctx);
+            if (completed.compareAndSet(false, true)) {
+                metadataMutex.unlock();
+                log.warn().exception(t).log("Failed to delete managed ledger");
+                factory.close(ManagedLedgerImpl.this);
+                callback.deleteLedgerFailed(t instanceof MetaStoreException e ? e : new MetaStoreException(t), ctx);
+            }
         }
     }
 

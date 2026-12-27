@@ -178,6 +178,21 @@ public interface MetaStore {
     }
 
     /**
+     * Drop the persistent state for the ManagedLedger and all its associated consumers, if the metadata is still at
+     * the given version.
+     *
+     * @param ledgerName
+     *            the name of the ManagedLedger
+     * @param expectedVersion
+     *            the expected metadata version
+     * @param callback
+     *            callback object
+     */
+    default void removeManagedLedger(String ledgerName, long expectedVersion, MetaStoreCallback<Void> callback) {
+        removeManagedLedger(ledgerName, callback);
+    }
+
+    /**
      * Get a list of all the managed ledgers in the system.
      *
      * @return an Iterable of the names of the managed ledgers

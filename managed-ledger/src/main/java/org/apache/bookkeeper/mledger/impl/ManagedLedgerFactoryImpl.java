@@ -1229,7 +1229,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 // so only the metadata of the shadow managed ledger is removed.
                 log.info().attr("managedLedger", managedLedgerName)
                         .log("Keeping ledgers of the source managed ledger while deleting shadow managed ledger");
-                removeManagedLedgerMetadata(managedLedgerName, callback, ctx);
+                removeManagedLedgerMetadata(managedLedgerName, info.version, callback, ctx);
             } else {
                 deleteOwnedManagedLedgerData(bkc, managedLedgerName, info, mlConfigFuture, callback, ctx);
             }
@@ -1334,15 +1334,16 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 .collect(Collectors.toList()))
                 .thenRun(() -> {
                     // Delete the metadata
-                    removeManagedLedgerMetadata(managedLedgerName, callback, ctx);
+                    removeManagedLedgerMetadata(managedLedgerName, info.version, callback, ctx);
                 }).exceptionally(ex -> {
                     callback.deleteLedgerFailed(new ManagedLedgerException(ex), ctx);
                     return null;
                 });
     }
 
-    private void removeManagedLedgerMetadata(String managedLedgerName, DeleteLedgerCallback callback, Object ctx) {
-        store.removeManagedLedger(managedLedgerName, new MetaStoreCallback<Void>() {
+    private void removeManagedLedgerMetadata(String managedLedgerName, long expectedVersion,
+                                             DeleteLedgerCallback callback, Object ctx) {
+        store.removeManagedLedger(managedLedgerName, expectedVersion, new MetaStoreCallback<Void>() {
             @Override
             public void operationComplete(Void result, Stat stat) {
                 callback.deleteLedgerComplete(ctx);
