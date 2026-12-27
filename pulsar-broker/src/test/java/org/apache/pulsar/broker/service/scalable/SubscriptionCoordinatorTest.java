@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCnx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -50,11 +51,14 @@ import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 public class SubscriptionCoordinatorTest {
+
+    private static final Duration GRACE_PERIOD = Duration.ofMillis(200);
 
     private TopicName topicName;
     private SegmentLayout initialLayout;
@@ -75,7 +79,7 @@ public class SubscriptionCoordinatorTest {
                 .thenReturn(CompletableFuture.completedFuture(null));
         scheduler = Executors.newSingleThreadScheduledExecutor();
         coordinator = new SubscriptionCoordinator("test-sub", topicName, initialLayout,
-                resources, scheduler, Duration.ofMillis(200));
+                resources, scheduler, GRACE_PERIOD);
     }
 
     @AfterMethod(alwaysRun = true)
@@ -86,9 +90,67 @@ public class SubscriptionCoordinatorTest {
     }
 
     @Test
+    public void testConnectionClosedWhileTheRegistrationIsStored() throws Exception {
+        CompletableFuture<Void> write = new CompletableFuture<>();
+        when(resources.registerConsumerAsync(any(), anyString(), anyString())).thenReturn(write);
+        TransportCnx cnx = openCnx();
+        CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> registration =
+                coordinator.registerConsumer("consumer-1", 1L, cnx);
+
+        when(cnx.isActive()).thenReturn(false);
+        write.complete(null);
+
+        ConsumerSession session = registration.get().keySet().iterator().next();
+        assertFalse(session.isConnected());
+    }
+
+    /** A consumer that unsubscribes and closes its connection leaves at once, whichever is handled first. */
+    @Test
+    public void testUnsubscribeAfterTheDisconnect() throws Exception {
+        ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
+        SubscriptionCoordinator coordinator = coordinatorWith(timer);
+        TransportCnx cnx = openCnx();
+        coordinator.registerConsumer("consumer-1", 1L, cnx).get();
+        coordinator.onConsumerDisconnect("consumer-1", cnx);
+
+        coordinator.unregisterConsumer("consumer-1", 1L, cnx).get();
+
+        assertTrue(coordinator.getConsumers().isEmpty());
+    }
+
+    /**
+     * A reconnect that isn't attached because its connection has closed leaves the session with the previous one,
+     * so the unsubscribe of the reconnect doesn't remove it: the grace period does.
+     */
+    @Test
+    public void testLeaveAfterASkippedReconnectTakesTheGracePeriod() throws Exception {
+        ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
+        SubscriptionCoordinator coordinator = coordinatorWith(timer);
+        TransportCnx first = openCnx();
+        coordinator.registerConsumer("consumer-1", 1L, first).get();
+        coordinator.onConsumerDisconnect("consumer-1", first);
+        TransportCnx second = openCnx();
+        when(second.isActive()).thenReturn(false);
+        coordinator.registerConsumer("consumer-1", 1L, second).get();
+
+        coordinator.unregisterConsumer("consumer-1", 1L, second).get();
+
+        assertEquals(coordinator.getConsumers().size(), 1);
+        ArgumentCaptor<Runnable> graceExpiry = ArgumentCaptor.forClass(Runnable.class);
+        verify(timer).schedule(graceExpiry.capture(), eq(GRACE_PERIOD.toMillis()), eq(TimeUnit.MILLISECONDS));
+        graceExpiry.getValue().run();
+        assertTrue(coordinator.getConsumers().isEmpty());
+    }
+
+    /** A coordinator whose timers run only when the test runs them. */
+    private SubscriptionCoordinator coordinatorWith(ScheduledExecutorService timer) {
+        return new SubscriptionCoordinator("test-sub", topicName, initialLayout, resources, timer, GRACE_PERIOD);
+    }
+
+    @Test
     public void testSingleConsumerGetsAllSegments() throws Exception {
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
 
         assertEquals(result.size(), 1);
         ConsumerAssignment assignment = findByName(result, "consumer-1");
@@ -99,9 +161,9 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testTwoConsumersBalanced() throws Exception {
-        coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-2", 2L, openCnx()).get();
 
         assertEquals(result.size(), 2);
         assertEquals(findByName(result, "consumer-1").assignedSegments().size(), 2);
@@ -110,10 +172,10 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testThreeConsumersWithFourSegments() throws Exception {
-        coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
-        coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
+        coordinator.registerConsumer("consumer-2", 2L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.registerConsumer("consumer-3", 3L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-3", 3L, openCnx()).get();
 
         assertEquals(result.size(), 3);
         int total = result.values().stream()
@@ -133,8 +195,8 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testUnregisterConsumerRebalances() throws Exception {
-        coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
-        coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
+        coordinator.registerConsumer("consumer-2", 2L, openCnx()).get();
 
         Map<ConsumerSession, ConsumerAssignment> result =
                 coordinator.unregisterConsumer("consumer-2", 2L).get();
@@ -145,7 +207,7 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testLayoutChangeRebalances() throws Exception {
-        coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
 
         SegmentLayout newLayout = initialLayout.splitSegment(0, 0L);
         Map<ConsumerSession, ConsumerAssignment> result =
@@ -176,7 +238,7 @@ public class SubscriptionCoordinatorTest {
                 topicName, initialLayout, resources, scheduler, Duration.ofMillis(200),
                 checker, Duration.ofMillis(50), Duration.ofSeconds(5));
         try {
-            orderedCoordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+            orderedCoordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
 
             SegmentLayout afterSplit = initialLayout.splitSegment(0, 0L);
             Map<ConsumerSession, ConsumerAssignment> result =
@@ -220,7 +282,7 @@ public class SubscriptionCoordinatorTest {
     public void testSealedChildBlockedUntilParentDrained() throws Exception {
         SubscriptionCoordinator orderedCoordinator = coordinatorDrainedOnlyByTest();
         try {
-            orderedCoordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+            orderedCoordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
             orderedCoordinator.onLayoutChange(initialLayout.splitSegment(0, 0L).splitSegment(5, 0L)).get();
             assertEquals(assignedTo(orderedCoordinator, "consumer-1"), Set.of(0L, 1L, 2L, 3L),
                     "only the root of the split lineage may be read");
@@ -245,7 +307,7 @@ public class SubscriptionCoordinatorTest {
     public void testGrandchildrenBlockedUntilRootDrained() throws Exception {
         SubscriptionCoordinator orderedCoordinator = coordinatorDrainedOnlyByTest();
         try {
-            orderedCoordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+            orderedCoordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
             orderedCoordinator.onLayoutChange(initialLayout.splitSegment(0, 0L).splitSegment(5, 0L)).get();
 
             orderedCoordinator.markSegmentsDrained(Set.of(5L));
@@ -323,7 +385,7 @@ public class SubscriptionCoordinatorTest {
     public void testMergedChildBlockedUntilGrandparentDrained() throws Exception {
         SubscriptionCoordinator orderedCoordinator = coordinatorDrainedOnlyByTest();
         try {
-            orderedCoordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+            orderedCoordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
             // 0 splits into 4 and 5, which merge back into 6.
             orderedCoordinator.onLayoutChange(initialLayout.splitSegment(0, 0L).mergeSegments(4, 5, 0L)).get();
 
@@ -357,7 +419,7 @@ public class SubscriptionCoordinatorTest {
                 topicName, initialLayout.splitSegment(0, 0L), resources, scheduler,
                 Duration.ofMillis(200), checker, Duration.ofMillis(50), Duration.ofSeconds(5));
         try {
-            c.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+            c.registerConsumer("consumer-1", 1L, openCnx()).get();
             // Let a few polls happen so the backoff grows past the initial delay.
             Awaitility.await().atMost(5, TimeUnit.SECONDS)
                     .until(() -> checks.get() >= 3);
@@ -365,7 +427,7 @@ public class SubscriptionCoordinatorTest {
             int countBefore = checks.get();
             // Pretend the long-delay task is in flight by registering another consumer —
             // the reset+rearm helper must fire a fresh check at ~initial delay (50ms).
-            c.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+            c.registerConsumer("consumer-2", 2L, openCnx()).get();
             // 250ms is well under any plausible backed-off delay; if the task wasn't
             // cancelled and re-armed, no new check would land in this window.
             Thread.sleep(250);
@@ -394,7 +456,7 @@ public class SubscriptionCoordinatorTest {
         SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub",
                 topicName, initialLayout.splitSegment(0, 0L), resources, scheduler,
                 Duration.ofMillis(200), checker, Duration.ofMillis(20), Duration.ofSeconds(1));
-        c.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
         // Wait until at least one poll has started.
         Awaitility.await().atMost(2, TimeUnit.SECONDS).until(() -> checks.get() >= 1);
 
@@ -444,7 +506,7 @@ public class SubscriptionCoordinatorTest {
      */
     @Test
     public void testInstallDrainCheckerAfterRestoreEnablesOrdering() throws Exception {
-        coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
         SegmentLayout afterSplit = initialLayout.splitSegment(0, 0L);
         coordinator.onLayoutChange(afterSplit).get();
         // No checker yet → all 6 segments assigned.
@@ -469,7 +531,7 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testEmptyAfterAllConsumersRemoved() throws Exception {
-        coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result =
                 coordinator.unregisterConsumer("consumer-1", 1L).get();
 
@@ -479,15 +541,15 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testAssignmentDeterminism() throws Exception {
-        coordinator.registerConsumer("consumer-a", 1L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-a", 1L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result1 =
-                coordinator.registerConsumer("consumer-b", 2L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-b", 2L, openCnx()).get();
 
         SubscriptionCoordinator coordinator2 = new SubscriptionCoordinator("test-sub", topicName,
                 initialLayout, resources, scheduler, Duration.ofMillis(200));
-        coordinator2.registerConsumer("consumer-a", 1L, mock(TransportCnx.class)).get();
+        coordinator2.registerConsumer("consumer-a", 1L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result2 =
-                coordinator2.registerConsumer("consumer-b", 2L, mock(TransportCnx.class)).get();
+                coordinator2.registerConsumer("consumer-b", 2L, openCnx()).get();
 
         assertEquals(segmentIds(findByName(result1, "consumer-a")),
                 segmentIds(findByName(result2, "consumer-a")));
@@ -499,9 +561,9 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testReconnectWithinGracePeriodPreservesAssignment() throws Exception {
-        TransportCnx cnx1 = mock(TransportCnx.class);
+        TransportCnx cnx1 = openCnx();
         coordinator.registerConsumer("consumer-1", 1L, cnx1).get();
-        coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-2", 2L, openCnx()).get();
 
         // consumer-1 drops
         coordinator.onConsumerDisconnect("consumer-1", cnx1);
@@ -510,7 +572,7 @@ public class SubscriptionCoordinatorTest {
 
         // Reconnect within the grace period with a new connection
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.registerConsumer("consumer-1", 99L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-1", 99L, openCnx()).get();
 
         assertEquals(result.size(), 2);
         assertEquals(findByName(result, "consumer-1").assignedSegments().size(), 2);
@@ -526,9 +588,9 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testExpiredSessionIsEvictedAfterGracePeriod() {
-        TransportCnx cnx1 = mock(TransportCnx.class);
+        TransportCnx cnx1 = openCnx();
         coordinator.registerConsumer("consumer-1", 1L, cnx1).join();
-        coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).join();
+        coordinator.registerConsumer("consumer-2", 2L, openCnx()).join();
         assertEquals(coordinator.getConsumers().size(), 2);
 
         coordinator.onConsumerDisconnect("consumer-1", cnx1);
@@ -545,12 +607,12 @@ public class SubscriptionCoordinatorTest {
     public void testQueuedExpiryDoesNotEvictAReconnectedConsumerOnItsNextDisconnect() throws Exception {
         CompletableFuture<Supplier<CompletableFuture<Void>>> queued = new CompletableFuture<>();
         coordinator.setEvictionScheduler(queued::complete);
-        TransportCnx first = mock(TransportCnx.class);
+        TransportCnx first = openCnx();
         coordinator.registerConsumer("a", 1L, first).get();
         coordinator.onConsumerDisconnect("a", first);
         var expiry = queued.get(5, TimeUnit.SECONDS);
 
-        TransportCnx second = mock(TransportCnx.class);
+        TransportCnx second = openCnx();
         coordinator.registerConsumer("a", 2L, second).get();
         coordinator.onConsumerDisconnect("a", second);
         expiry.get().get(5, TimeUnit.SECONDS);
@@ -561,8 +623,8 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testCloseOfPreviousConnectionAfterReconnectIsIgnored() throws Exception {
-        TransportCnx previousCnx = mock(TransportCnx.class);
-        TransportCnx currentCnx = mock(TransportCnx.class);
+        TransportCnx previousCnx = openCnx();
+        TransportCnx currentCnx = openCnx();
         coordinator.registerConsumer("consumer-1", 1L, previousCnx).get();
         // The consumer registers again on a new connection, keeping its consumer id as the Java
         // client does, before the broker notices that the previous connection is gone.
@@ -580,7 +642,7 @@ public class SubscriptionCoordinatorTest {
         assertThat((Object) session.getGraceTimer()).as("no grace period must start").isNull();
 
         // The consumer still gets the rebalance that a new consumer causes.
-        coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("consumer-2", 2L, openCnx()).get();
         verify(currentCnx).sendScalableConsumerAssignment(eq(1L), any());
 
         // The close of the connection the session is attached to still starts the grace period.
@@ -591,11 +653,11 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testClosedCoordinatorNeitherRegistersNorPushes() {
-        TransportCnx cnx1 = mock(TransportCnx.class);
+        TransportCnx cnx1 = openCnx();
         coordinator.registerConsumer("consumer-1", 1L, cnx1).join();
         CompletableFuture<Void> persisted = new CompletableFuture<>();
         when(resources.registerConsumerAsync(any(), anyString(), eq("consumer-2"))).thenReturn(persisted);
-        TransportCnx cnx2 = mock(TransportCnx.class);
+        TransportCnx cnx2 = openCnx();
         CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> inFlight =
                 coordinator.registerConsumer("consumer-2", 2L, cnx2);
 
@@ -606,7 +668,7 @@ public class SubscriptionCoordinatorTest {
         coordinator.onLayoutChange(initialLayout.splitSegment(0, System.currentTimeMillis()));
 
         assertTrue(inFlight.isCompletedExceptionally(), "the registration completing after close must fail");
-        assertTrue(coordinator.registerConsumer("consumer-3", 3L, mock(TransportCnx.class))
+        assertTrue(coordinator.registerConsumer("consumer-3", 3L, openCnx())
                 .isCompletedExceptionally(), "a registration after close must fail");
         verify(cnx1, never()).sendScalableConsumerAssignment(anyLong(), any());
         verify(cnx2, never()).sendScalableConsumerAssignment(anyLong(), any());
@@ -614,7 +676,7 @@ public class SubscriptionCoordinatorTest {
 
     @Test
     public void testClosedCoordinatorDoesNotEvictExpiredSession() {
-        TransportCnx cnx1 = mock(TransportCnx.class);
+        TransportCnx cnx1 = openCnx();
         coordinator.registerConsumer("consumer-1", 1L, cnx1).join();
         coordinator.onConsumerDisconnect("consumer-1", cnx1);
 
@@ -646,7 +708,7 @@ public class SubscriptionCoordinatorTest {
 
         // Reconnect consumer-1 — it should find its existing session and reuse the assignment
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.registerConsumer("consumer-1", 42L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-1", 42L, openCnx()).get();
 
         assertEquals(result.size(), 2);
         assertEquals(findByName(result, "consumer-1").assignedSegments().size(), 2);
@@ -664,7 +726,7 @@ public class SubscriptionCoordinatorTest {
         // The default 4-segment layout is N=1 per segment: each whole segment is assigned to one
         // consumer with empty bucketRanges (single-active / Exclusive).
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
         for (ConsumerAssignment.AssignedSegment seg : findByName(result, "consumer-1").assignedSegments()) {
             assertTrue(seg.bucketRanges().isEmpty());
         }
@@ -676,7 +738,7 @@ public class SubscriptionCoordinatorTest {
         // (empty bucketRanges -> Exclusive single-active dispatch).
         SubscriptionCoordinator c = bucketedCoordinator();
         Map<ConsumerSession, ConsumerAssignment> result =
-                c.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+                c.registerConsumer("consumer-1", 1L, openCnx()).get();
 
         ConsumerAssignment assignment = findByName(result, "consumer-1");
         assertEquals(assignment.assignedSegments().size(), 1);
@@ -690,9 +752,9 @@ public class SubscriptionCoordinatorTest {
         // all) — which buckets each consumer owns is decided broker-side by the segment
         // dispatcher, and handoffs drain broker-side.
         SubscriptionCoordinator c = bucketedCoordinator();
-        c.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result =
-                c.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+                c.registerConsumer("consumer-2", 2L, openCnx()).get();
 
         assertEquals(result.size(), 2);
         for (ConsumerAssignment assignment : result.values()) {
@@ -711,10 +773,10 @@ public class SubscriptionCoordinatorTest {
         // boundary list); the fifth exceeds the segment's bucket capacity and stays idle.
         SubscriptionCoordinator c = bucketedCoordinator();
         for (int i = 1; i <= 4; i++) {
-            c.registerConsumer("consumer-" + i, i, mock(TransportCnx.class)).get();
+            c.registerConsumer("consumer-" + i, i, openCnx()).get();
         }
         Map<ConsumerSession, ConsumerAssignment> result =
-                c.registerConsumer("consumer-5", 5L, mock(TransportCnx.class)).get();
+                c.registerConsumer("consumer-5", 5L, openCnx()).get();
 
         assertEquals(result.size(), 5);
         int idle = 0;
@@ -740,10 +802,10 @@ public class SubscriptionCoordinatorTest {
         // goes whole to one member and the surplus members stay idle.
         SubscriptionCoordinator c = bucketedCoordinator();
         c.markCheckpointGroup();
-        c.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
-        c.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        c.registerConsumer("consumer-2", 2L, openCnx()).get();
         Map<ConsumerSession, ConsumerAssignment> result =
-                c.registerConsumer("consumer-3", 3L, mock(TransportCnx.class)).get();
+                c.registerConsumer("consumer-3", 3L, openCnx()).get();
 
         assertEquals(result.size(), 3);
         ConsumerAssignment owner = findByName(result, "consumer-1");
@@ -762,7 +824,7 @@ public class SubscriptionCoordinatorTest {
         c.restoreConsumers(List.of("consumer-1", "consumer-2", "consumer-3"));
         c.markCheckpointGroup();
         Map<ConsumerSession, ConsumerAssignment> result =
-                c.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
+                c.registerConsumer("consumer-2", 2L, openCnx()).get();
 
         assertEquals(findByName(result, "consumer-1").assignedSegments().size(), 1);
         assertTrue(findByName(result, "consumer-1").assignedSegments().get(0).bucketRanges().isEmpty());
@@ -793,7 +855,7 @@ public class SubscriptionCoordinatorTest {
                 resources, scheduler, Duration.ofMillis(200));
 
         ConsumerAssignment assignment = findByName(
-                c.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get(), "consumer-1");
+                c.registerConsumer("consumer-1", 1L, openCnx()).get(), "consumer-1");
 
         assertEquals(assignment.assignedSegments().stream().collect(Collectors.toMap(
                         ConsumerAssignment.AssignedSegment::segmentId,
@@ -831,7 +893,7 @@ public class SubscriptionCoordinatorTest {
                 checker, Duration.ofMillis(50), Duration.ofSeconds(5));
         try {
             for (int i = 1; i <= 5; i++) {
-                coordinator.registerConsumer("consumer-" + i, i, mock(TransportCnx.class)).get();
+                coordinator.registerConsumer("consumer-" + i, i, openCnx()).get();
             }
             Map<ConsumerSession, ConsumerAssignment> before = coordinator.onLayoutChange(rolled).get();
             assertEquals(countAssignedTo(before, 0L), 4,
@@ -883,9 +945,9 @@ public class SubscriptionCoordinatorTest {
      */
     @Test
     public void testUnregisterWithStaleConsumerIdKeepsRejoinedSession() throws Exception {
-        coordinator.registerConsumer("c1", 1L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("c1", 1L, openCnx()).get();
         // Same-name rejoin: the reconnect branch attaches the new id to the existing session.
-        coordinator.registerConsumer("c1", 2L, mock(TransportCnx.class)).get();
+        coordinator.registerConsumer("c1", 2L, openCnx()).get();
 
         // The departed consumer's leave (id 1) arrives after the rejoin: no-op.
         coordinator.unregisterConsumer("c1", 1L).get();
