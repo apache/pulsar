@@ -594,10 +594,11 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         assertTrue(messageContent.isEmpty());
 
         deadLetterConsumer.close();
-        consumer.close();
+        try (consumer) {
+            // DLQ delivery can precede the send callback that acknowledges the source message.
+            waitForEmptyBacklog(topic, "my-subscription");
+        }
 
-        // Every message was acknowledged once it was in the DLQ
-        waitForEmptyBacklog(topic, "my-subscription");
         Consumer<byte[]> checkConsumer = this.pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
                 .subscriptionName("my-subscription")
