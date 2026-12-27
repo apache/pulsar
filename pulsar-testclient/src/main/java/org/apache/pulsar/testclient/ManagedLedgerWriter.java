@@ -57,9 +57,12 @@ import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.commons.codec.digest.DigestUtils;
+import org.apache.commons.lang3.Strings;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.bookkeeper.AbstractMetadataDriver;
+import org.apache.pulsar.metadata.bookkeeper.PulsarMetadataClientDriver;
 import org.apache.pulsar.testclient.utils.PaddingDecimalFormat;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -170,6 +173,8 @@ public class ManagedLedgerWriter extends CmdBase{
         if (this.metadataStoreUrl == null) {
             this.metadataStoreUrl = this.zookeeperServers;
         }
+        String bkPrefix = AbstractMetadataDriver.METADATA_STORE_SCHEME + ":";
+        String storeUrl = Strings.CS.removeStart(this.metadataStoreUrl, bkPrefix);
 
         ClientConfiguration bkConf = new ClientConfiguration();
         bkConf.setUseV2WireProtocol(true);
@@ -177,14 +182,16 @@ public class ManagedLedgerWriter extends CmdBase{
         bkConf.setReadEntryTimeout(30);
         bkConf.setThrottleValue(0);
         bkConf.setNumChannelsPerBookie(this.maxConnections);
-        bkConf.setMetadataServiceUri(this.metadataStoreUrl);
+        bkConf.setMetadataServiceUri(bkPrefix + storeUrl);
 
         ManagedLedgerFactoryConfig mlFactoryConf = new ManagedLedgerFactoryConfig();
         mlFactoryConf.setMaxCacheSize(0);
 
         @Cleanup
-        MetadataStoreExtended metadataStore = MetadataStoreExtended.create(this.metadataStoreUrl,
+        MetadataStoreExtended metadataStore = MetadataStoreExtended.create(storeUrl,
                 MetadataStoreConfig.builder().metadataStoreName(MetadataStoreConfig.METADATA_STORE).build());
+        PulsarMetadataClientDriver.init();
+        bkConf.setProperty(AbstractMetadataDriver.METADATA_STORE_INSTANCE, metadataStore);
         ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkConf, mlFactoryConf);
 
         ManagedLedgerConfig mlConf = new ManagedLedgerConfig();
@@ -351,6 +358,7 @@ public class ManagedLedgerWriter extends CmdBase{
             executor.shutdownNow();
             try {
                 factory.shutdown();
+                payloadBuffer.release();
             } finally {
                 PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
             }
@@ -394,6 +402,10 @@ public class ManagedLedgerWriter extends CmdBase{
 
             oldTime = now;
         }
+    }
+
+    long getTotalMessagesSent() {
+        return totalMessagesSent.sum();
     }
 
     public static <T> Map<Integer, List<T>> allocateToThreads(List<T> managedLedgers, int numThreads) {

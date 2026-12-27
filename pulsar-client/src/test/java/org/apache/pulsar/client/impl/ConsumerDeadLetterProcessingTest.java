@@ -193,6 +193,19 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testNegativeAckAtRedeliveryLimitSendsToDeadLetterTopic() throws Exception {
+        try (Fixture fixture = new Fixture(false)) {
+            fixture.deliver(MAX_REDELIVERIES);
+            fixture.nack(fixture.receiveAndReleaseApplicationMessages().get(0));
+
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.redeliveries).isZero();
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
     @Test(dataProvider = "messageTypes", timeOut = 30000)
     public void testChunkedNegativeAckDuringDeadLetterSend(boolean deserialize) throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, true)) {
@@ -1549,11 +1562,11 @@ public class ConsumerDeadLetterProcessingTest {
             conf.setBatchIndexAckEnabled(true);
             conf.setPoolMessages(true);
             conf.setAcknowledgementsGroupTimeMicros(groupAcknowledgments ? TimeUnit.HOURS.toMicros(1) : 0);
+            conf.setNegativeAckRedeliveryBackoff(count -> 0);
             if (timeoutMode != null) {
                 conf.setExpireTimeOfIncompleteChunkedMessageMillis(0);
                 conf.setAckTimeoutMillis(1000);
                 conf.setTickDurationMillis(1000);
-                conf.setNegativeAckRedeliveryBackoff(count -> 0);
                 if (timeoutMode == ChunkTimeout.WITH_BACKOFF) {
                     conf.setAckTimeoutRedeliveryBackoff(count -> 0);
                 }

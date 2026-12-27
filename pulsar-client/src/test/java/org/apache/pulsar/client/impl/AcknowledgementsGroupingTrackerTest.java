@@ -52,10 +52,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
@@ -749,6 +751,53 @@ public class AcknowledgementsGroupingTrackerTest {
             doReturn(receiptEnabled).when(consumer).isAckReceiptEnabled();
             doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
         }
+    }
+
+    @Test
+    public void testCloseWhileDisconnectedFailsAckReceipts() {
+        ConsumerImpl<?> closingConsumer = mock(ConsumerImpl.class);
+        doReturn(new ConsumerStatsRecorderImpl()).when(closingConsumer).getStats();
+        doReturn(UnAckedMessageTracker.UNACKED_MESSAGE_TRACKER_DISABLED)
+                .when(closingConsumer).getUnAckedMessageTracker();
+        doReturn(HandlerState.State.Ready).when(closingConsumer).getState();
+        doReturn(cnx).when(closingConsumer).getClientCnx();
+        doReturn(true).when(closingConsumer).isAckReceiptEnabled();
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        conf.setAckReceiptEnabled(true);
+        PersistentAcknowledgmentsGroupingTracker tracker =
+                new PersistentAcknowledgmentsGroupingTracker(closingConsumer, conf, eventLoopGroup);
+
+        CompletableFuture<Void> individual =
+                tracker.addAcknowledgment(new MessageIdImpl(5, 9, 0), AckType.Individual, Collections.emptyMap());
+        tracker.addAcknowledgment(new MessageIdImpl(5, 2, 0), AckType.Cumulative, Collections.emptyMap());
+        CompletableFuture<Void> cumulative =
+                tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Cumulative, Collections.emptyMap());
+        assertThat(individual).isNotDone();
+        assertThat(cumulative).isNotDone();
+        CompletableFuture<Thread> callbackThread = individual.handle((ignore, ex) -> Thread.currentThread());
+
+        // The connection is lost before the acks are flushed, and the consumer closes before it reconnects
+        doReturn(null).when(closingConsumer).getClientCnx();
+        doReturn(false).when(closingConsumer).isAckReceiptEnabled();
+        tracker.close();
+
+        assertFailsWithAlreadyClosed(individual);
+        assertFailsWithAlreadyClosed(cumulative);
+        // The consumer closes the tracker under its lock
+        assertThat(callbackThread.join()).as("callbacks must not run on the closing thread")
+                .isNotSameAs(Thread.currentThread());
+
+        // An ack that passed the consumer's state check before the close
+        doReturn(cnx).when(closingConsumer).getClientCnx();
+        doReturn(true).when(closingConsumer).isAckReceiptEnabled();
+        assertFailsWithAlreadyClosed(
+                tracker.addAcknowledgment(new MessageIdImpl(5, 10, 0), AckType.Individual, Collections.emptyMap()));
+    }
+
+    private static void assertFailsWithAlreadyClosed(CompletableFuture<Void> receipt) {
+        assertThat(receipt).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
     @Test
