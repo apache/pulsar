@@ -61,9 +61,15 @@ public interface ManagedCursor {
 
     String CURSOR_INTERNAL_PROPERTY_PREFIX = "#pulsar.internal.";
 
-    @SuppressWarnings("checkstyle:javadoctype")
+    /**
+     * Bounds for a newest-matching entry search. Individually acknowledged entries within the
+     * selected range still participate in the search, including at the end of the ledger.
+     */
     enum FindPositionConstraint {
-        SearchActiveEntries, SearchAllAvailableEntries
+        /** Search after the cursor's cumulative mark-delete position. */
+        SearchActiveEntries,
+        /** Search all retained entries, including the cumulatively acknowledged prefix. */
+        SearchAllAvailableEntries
     }
 
     @SuppressWarnings("checkstyle:javadoctype")
@@ -763,7 +769,7 @@ public interface ManagedCursor {
      * @param ctx
      *            opaque context
      * @param isFindFromLedger
-     *            find the newest entry from ledger
+     *            legacy lookup hint. Both values use the same entry range.
      */
     void asyncFindNewestMatching(FindPositionConstraint constraint, Predicate<Entry> condition,
             FindEntryCallback callback, Object ctx, boolean isFindFromLedger);
@@ -785,7 +791,7 @@ public interface ManagedCursor {
      * @param ctx
      *            opaque context
      * @param isFindFromLedger
-     *            find the newest entry from ledger
+     *            legacy lookup hint. Both values use the same entry range.
      */
     default void asyncFindNewestMatching(FindPositionConstraint constraint, Predicate<Entry> condition,
                                  Position startPosition, Position endPosition, FindEntryCallback callback,

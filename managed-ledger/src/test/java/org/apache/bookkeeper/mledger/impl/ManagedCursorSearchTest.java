@@ -56,6 +56,25 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000, dataProvider = "searchPaths")
+    public void testIndividualAckDoesNotChangeSearchRange(boolean fromLedger) throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("search-acked-tail-" + fromLedger, searchConfig(4));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        List<Position> entries = append(ledger, 6);
+        cursor.markDelete(entries.getFirst());
+        Position tail = entries.getLast();
+        cursor.delete(tail);
+        var probes = new ConcurrentLinkedQueue<Position>();
+        // Even the first probe can be an individually acknowledged entry in an explicit closed range.
+        Position before = find(cursor, tail, tail, tail, fromLedger, probes).get(5, TimeUnit.SECONDS);
+        ledger.addEntry(new byte[1]);
+        Position after = find(cursor, tail, tail, tail, fromLedger, probes).get(5, TimeUnit.SECONDS);
+        assertThat(before).isEqualTo(tail);
+        assertThat(after).isEqualTo(tail);
+        assertThat(probes).containsExactly(tail, tail);
+        assertThat(cursor.isMessageDeleted(tail)).isTrue();
+    }
+
+    @Test(timeOut = 20000, dataProvider = "searchPaths")
     public void testInclusiveEnd(boolean fromLedger) throws Exception {
         @Cleanup ManagedLedger ledger = factory.open("search-end-" + fromLedger, searchConfig(3));
         @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
