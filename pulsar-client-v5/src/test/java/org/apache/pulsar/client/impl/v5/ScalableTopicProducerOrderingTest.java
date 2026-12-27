@@ -421,14 +421,14 @@ public class ScalableTopicProducerOrderingTest {
         var a2 = send(KEY_A, "a2");
         sendTimeouts.get(0).fire();
         dispatchExecutor.runAll();
-        assertTimedOut(a1);
+        assertFailedWithTimeout(a1);
         assertThat(a2).isNotDone();
 
         complete(0, new org.apache.pulsar.client.api.PulsarClientException.TimeoutException(
                 "The producer AlreadyClosed can not send message to the topic topic within given timeout"));
         applyLayout(L1, L0);
         dispatchExecutor.runAll();
-        assertTimedOut(a2);
+        assertFailedWithTimeout(a2);
         assertThat(values(1)).isEmpty();
         assertThat(memory.currentUsage()).isZero();
     }
@@ -483,6 +483,27 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(values(1)).containsExactly("a1");
         complete(1, null);
         assertThat(segmentOf(a1)).isEqualTo(1);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The segment never had the message: its producer isn't created, since the layout doesn't have it any more. */
+    @Test
+    public void aSendRoutedBeforeALayoutDroppedItsSegmentGoesToTheSuccessor() {
+        create(L0);
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            listener.onLayoutChange(L1, L0);
+        };
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+
+        assertThat(producer.sendsParkedOrHeld.get()).isPositive();
+        assertThat(values(0)).isEmpty();
+        assertThat(values(1)).containsExactly("a1", "a2");
+        complete(1, null);
+        assertThat(segmentOf(a1)).isEqualTo(1);
+        assertThat(segmentOf(a2)).isEqualTo(1);
+        assertThat(producer.waitingSendCount()).isZero();
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -685,7 +706,7 @@ public class ScalableTopicProducerOrderingTest {
                 .havingCause().isInstanceOf(alreadyClosed);
     }
 
-    private static void assertTimedOut(CompletableFuture<?> send) {
+    private static void assertFailedWithTimeout(CompletableFuture<?> send) {
         assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().havingCause()
                 .isInstanceOf(org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException.class);
     }
