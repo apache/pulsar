@@ -330,6 +330,20 @@ public class ScalableTopicServiceTest {
     }
 
     @Test
+    public void testPendingOwnerCheckDoesNotDelayShutdown() throws Exception {
+        scheduler.setRemoveOnCancelPolicy(false);
+        TopicName segment = SegmentTopicName.fromParent(scalableTopic("owner-check"), HashRange.of(0, 0xffff), 0);
+        var loaded = mock(PersistentTopic.class);
+        service.scheduleControllerOwnerCheck(segment, loaded);
+        assertThat(scheduler.getQueue()).hasSize(1);
+
+        service.close();
+        service = null;
+        scheduler.shutdown();
+        assertTrue(scheduler.awaitTermination(2, TimeUnit.SECONDS));
+    }
+
+    @Test
     public void testControllerOwnerCheckToleratesSchedulerShutdown() {
         TopicName segment = SegmentTopicName.fromParent(scalableTopic("owner-check"), HashRange.of(0, 0xffff), 0);
         var loaded = mock(PersistentTopic.class);
