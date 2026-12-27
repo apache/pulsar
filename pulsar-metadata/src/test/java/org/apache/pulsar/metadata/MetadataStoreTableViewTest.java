@@ -53,11 +53,13 @@ import lombok.CustomLog;
 import lombok.SneakyThrows;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
 import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.cache.impl.JSONMetadataSerdeSimpleType;
@@ -144,9 +146,24 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
      */
     private static class DisconnectableMetadataStore extends FaultInjectionMetadataStore {
         private volatile boolean connected = true;
+        private volatile String heldPath;
+        private final CompletableFuture<Void> heldReadStarted = new CompletableFuture<>();
+        private final CompletableFuture<Void> heldReadReleased = new CompletableFuture<>();
 
         DisconnectableMetadataStore(MetadataStore store) {
             super((MetadataStoreExtended) store);
+        }
+
+        /**
+         * Keeps the reads of a path pending until they are released, like reads retried after a connection loss.
+         */
+        @Override
+        public CompletableFuture<Optional<GetResult>> get(String path, Set<Option> opts) {
+            if (!path.equals(heldPath)) {
+                return super.get(path, opts);
+            }
+            heldReadStarted.complete(null);
+            return heldReadReleased.thenCompose(__ -> super.get(path, opts));
         }
 
         @Override
@@ -189,6 +206,22 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         String path = prefix + "/" + key;
         store.put(path, serde.serialize(path, value), Optional.empty()).get(5, TimeUnit.SECONDS);
         assertEquals(tails.poll(5, TimeUnit.SECONDS), Pair.of(key, value));
+    }
+
+    /**
+     * Puts an item while the view is disconnected and returns once the view has missed the notification: the view's
+     * listener is registered before this one, so the store has handed it the notification first.
+     */
+    private void putMissedItem(MetadataStore store, String prefix, String key, int value) throws Exception {
+        String path = prefix + "/" + key;
+        CountDownLatch notified = new CountDownLatch(1);
+        store.registerCancellableListener(n -> {
+            if (n.getPath().equals(path)) {
+                notified.countDown();
+            }
+        });
+        store.put(path, serde.serialize(path, value), Optional.empty()).get(5, TimeUnit.SECONDS);
+        assertThat(notified.await(5, TimeUnit.SECONDS)).isTrue();
     }
 
     @DataProvider
@@ -240,6 +273,28 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
     }
 
     @Test
+    public void testViewWithoutOutdatedItemListenerCatchesUpAfterSessionIsReestablished() throws Exception {
+        String prefix = newKey();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactoryImpl.create("memory:" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        DisconnectableMetadataStore client = new DisconnectableMetadataStore(store);
+        @Cleanup
+        MetadataStoreTableViewImpl<Integer> tv = createTestTableView(client, prefix, false);
+        putToStoreAndWaitForTailItem(store, prefix, "key", 1);
+
+        client.disconnect();
+        client.triggerSessionEvent(SessionEvent.SessionLost);
+        putMissedItem(store, prefix, "key", 2);
+        client.reconnect();
+        client.triggerSessionEvent(SessionEvent.SessionReestablished);
+
+        assertThat(tails.poll(10, TimeUnit.SECONDS)).isEqualTo(Pair.of("key", 2));
+        assertThat(tv.get("key")).isEqualTo(2);
+        assertThat(existings).as("items reported as existing").isEmpty();
+    }
+
+    @Test
     public void testItemsAreReportedOnceAfterSessionIsReestablished() throws Exception {
         String prefix = newKey();
         @Cleanup
@@ -262,6 +317,29 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
                 assertThat(existings).containsExactlyInAnyOrder(Pair.of("key", 1), Pair.of("marker", 0)));
         assertThat(tv.get("key")).isEqualTo(1);
         assertThat(tails).as("items reported as changed").isEmpty();
+    }
+
+    @Test
+    public void testReadStartedBeforeSessionLossIsDiscarded() throws Exception {
+        String prefix = newKey();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactoryImpl.create("memory:" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        DisconnectableMetadataStore client = new DisconnectableMetadataStore(store);
+        @Cleanup
+        MetadataStoreTableViewImpl<Integer> tv = createTestTableView(client, prefix, true);
+
+        client.disconnect();
+        // The view has missed this item, so reading it again after the reconnection needs a read from the store
+        putMissedItem(store, prefix, "key", 1);
+        client.heldPath = prefix + "/key";
+        client.reconnect();
+        client.heldReadStarted.get(5, TimeUnit.SECONDS);
+        client.triggerSessionEvent(SessionEvent.SessionLost);
+        client.heldReadReleased.complete(null);
+
+        assertNextTailItemIsMarker(store, prefix, "marker");
+        assertThat(tv.get("key")).as("item read before the session was lost").isNull();
     }
 
     @Test(dataProvider = "impl")

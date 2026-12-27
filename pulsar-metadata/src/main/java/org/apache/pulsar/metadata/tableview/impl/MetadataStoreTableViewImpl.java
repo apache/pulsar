@@ -37,6 +37,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -80,6 +81,8 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
     private final Runnable cancelSessionListener;
     // True from the loss of the metadata store session until it is reestablished
     private volatile boolean sessionLost;
+    // Counts the losses of the metadata store session
+    private final AtomicLong sessionLosses = new AtomicLong();
 
     @Deprecated
     @Builder
@@ -224,7 +227,7 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
 
     public void handleSessionEvent(SessionEvent sessionEvent) {
         if (sessionEvent == SessionEvent.Reconnected) {
-            // After a lost session, SessionReestablished follows, which refills the view
+            // After a lost session, SessionReestablished follows, on which the view reads the items again
             if (!sessionLost) {
                 catchUpAfterReconnection();
             }
@@ -232,12 +235,18 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
         }
         if (sessionEvent == SessionEvent.SessionLost) {
             sessionLost = true;
+            sessionLosses.incrementAndGet();
         } else if (sessionEvent == SessionEvent.SessionReestablished) {
             sessionLost = false;
         }
         if (CollectionUtils.isEmpty(outdatedItemListeners)) {
-            log.warn().attr("name", name).attr("event", sessionEvent)
-                    .log("Skipped handle metadata store session event because does not set itemOutdatedListeners");
+            if (sessionEvent == SessionEvent.SessionReestablished) {
+                // The items weren't invalidated, so there is nothing to refill and only the changes are reported
+                catchUpAfterReconnection();
+            } else {
+                log.warn().attr("name", name).attr("event", sessionEvent)
+                        .log("Skipped handle metadata store session event because does not set itemOutdatedListeners");
+            }
             return;
         }
         if (sessionEvent == SessionEvent.SessionLost) {
@@ -294,9 +303,13 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
      */
     private void catchUpAfterReconnection() {
         log.info().attr("name", name).log("Reading all items again after the metadata store reconnected");
+        // A read that completes after the session was lost again must not restore an invalidated item
+        long sessionLossesBefore = sessionLosses.get();
+        Function<String, CompletableFuture<Void>> readItem =
+                path -> doHandleNotification(path, () -> sessionLosses.get() == sessionLossesBefore);
         // Only the view still has the deleted items, and only the store has the created ones
-        data.keySet().forEach(key -> doHandleNotification(getPath(key)));
-        handleExistingLeafs(pathPrefix, pathPrefix, this::doHandleNotification, null, false).exceptionally(ex -> {
+        data.keySet().forEach(key -> readItem.apply(getPath(key)));
+        handleExistingLeafs(pathPrefix, pathPrefix, readItem, null, false).exceptionally(ex -> {
             log.error().attr("name", name).exception(ex)
                     .log("Failed to read all items again after the metadata store reconnected");
             return null;
@@ -319,10 +332,17 @@ public class MetadataStoreTableViewImpl<T> implements MetadataStoreTableView<T> 
     }
 
     private CompletableFuture<Void> doHandleNotification(String path) {
+        return doHandleNotification(path, () -> true);
+    }
+
+    private CompletableFuture<Void> doHandleNotification(String path, BooleanSupplier isReadStillValid) {
         if (!isValidPath(path)) {
             return CompletableFuture.completedFuture(null);
         }
         return cache.get(path).thenAccept(valOpt -> {
+            if (!isReadStillValid.getAsBoolean()) {
+                return;
+            }
             String key = getKey(path);
             var val = valOpt.orElse(null);
             handleTailItem(key, val);
