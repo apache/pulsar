@@ -20,6 +20,8 @@ package org.apache.pulsar.tests.performance.tools;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -28,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.tests.performance.common.YamlScenarioLoader;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import picocli.CommandLine;
 
@@ -600,5 +603,184 @@ public class IotScenarioTest {
                 new IotScenario.Gateways(10, new IotScenario.Producer(2, 2, 100, true, true, 32), null),
                 new IotScenario.Topics(2, "persistent://public/default/iot-"),
                 new IotScenario.Applications(1, 2, "app-", new IotScenario.Client(2, 2), null), null, timeoutSeconds);
+    }
+
+    // A valid scenario with scalable topics as a scenario file has it, with the settings in the arguments, by their
+    // paths, set to the values after them; null removes a setting
+    private static IotScenario scalable(Object... settings) {
+        YamlScenarioLoader loader = new YamlScenarioLoader();
+        ObjectNode scenario = loader.mapper().createObjectNode();
+        scenario.put("serviceUrl", "pulsar://localhost:6650").put("rate", 100).put("timeoutSeconds", 300);
+        scenario.putObject("measurement").put("seconds", 120);
+        scenario.putObject("payload").put("size", 64);
+        scenario.putObject("devices").put("count", 1000).put("keyType", "string");
+        scenario.putObject("behaviors");
+        ObjectNode gateways = scenario.putObject("gateways").put("count", 10).put("clientCount", 2);
+        gateways.putObject("producer").put("ioThreads", 1).put("listenerThreads", 1).put("maxOutstanding", 100)
+                .put("batchingEnabled", true);
+        scenario.putObject("topics").put("count", 2).put("prefix", "topic://public/default/iot-")
+                .putObject("scalable").put("initialSegments", 4);
+        scenario.putObject("applications").put("count", 2).put("podsPerApplication", 3)
+                .put("subscriptionPrefix", "app-").put("clientCount", 6).put("scalableConsumer", "queue")
+                .putObject("client").put("ioThreads", 1).put("listenerThreads", 1);
+        for (int i = 0; i < settings.length; i += 2) {
+            String path = (String) settings[i];
+            int leaf = path.lastIndexOf('.');
+            ObjectNode section = leaf < 0 ? scenario : (ObjectNode) scenario.at("/" + path.substring(0, leaf)
+                    .replace('.', '/'));
+            section.set(path.substring(leaf + 1), loader.mapper().valueToTree(settings[i + 1]));
+        }
+        try {
+            return loader.mapper().treeToValue(scenario, IotScenario.class);
+        } catch (JsonProcessingException e) {
+            throw e.getCause() instanceof IllegalArgumentException invalid ? invalid
+                    : new IllegalStateException(e);
+        }
+    }
+
+    @Test
+    public void choosesTheConsumersOfScalableTopics() {
+        IotScenario queue = scalable();
+        assertThat(queue.scalable()).isTrue();
+        assertThat(queue.topics().scalable()).isEqualTo(new IotScenario.Scalable(4, false));
+        assertThat(queue.streamConsumers()).isFalse();
+        // a queue consumer shares a segment's messages with the others
+        assertThat(queue.keepsDeviceOrder()).isFalse();
+        assertThat(queue.applications().receiveThreads()).isEqualTo(1);
+        assertThat(scalable("applications.receiveThreads", 4).applications().receiveThreads()).isEqualTo(4);
+        IotScenario stream = scalable("applications.scalableConsumer", "stream");
+        assertThat(stream.streamConsumers()).isTrue();
+        assertThat(stream.keepsDeviceOrder()).isTrue();
+        assertThat(scalable("topics.scalable.autoScale", true).topics().scalable().autoScale()).isTrue();
+        // the segments' names come from the layout
+        assertThatThrownBy(queue::statsTopicNames).isInstanceOf(IllegalStateException.class);
+    }
+
+    @DataProvider
+    public static Object[][] unsupportedWithScalableTopics() {
+        return new Object[][] {
+                {"topics.partitions", 4, "topics.scalable or topics.partitions, not both"},
+                {"topics.prefix", "persistent://public/default/iot-", "topics.prefix that starts with topic://"},
+                {"topics.scalable.initialSegments", 0, "initialSegments must be at least 1"},
+                {"topics.patternDiscoverySeconds", 5, "patternDiscoverySeconds"},
+                {"devices.keyType", "bytes", "devices.keyType string"},
+                {"gateways.clientCount", null, "needs gateways.clientCount and applications.clientCount"},
+                {"applications.clientCount", null, "needs gateways.clientCount and applications.clientCount"},
+                {"applications.scalableConsumer", null, "needs applications.scalableConsumer, one of [queue, stream]"},
+                {"applications.scalableConsumer", "shared", "one of [queue, stream], not shared"},
+                {"applications.subscriptionType", "Shared", "doesn't support applications.subscriptionType"},
+                {"applications.acknowledgment", "cumulative", "doesn't support applications.subscriptionType and ack"},
+                {"applications.joinSeconds", List.of(0, 20), "doesn't support applications.joinSeconds"},
+                {"applications.mode", "compactedReaders", "needs applications.mode subscription"},
+                {"applications.mode", "latestState", "needs applications.mode subscription"},
+                {"applications.receiveThreads", 0, "receiveThreads must be at least 1"},
+                {"applications.client.maxTotalReceiverQueueSize", 1000, "maxTotalReceiverQueueSize"},
+                {"gateways.producer.chunkMaxMessageSizeBytes", 4096, "chunkMaxMessageSizeBytes"},
+                {"behaviors.podPauses", Map.of("intervalSeconds", 30, "fraction", 0.5, "pauseMillis", 1000),
+                        "doesn't support behaviors.podPauses"},
+                {"behaviors.processingFailures", Map.of("fraction", 0.1), "processingFailures"},
+                {"behaviors.scheduledDelivery", Map.of("maxDelayMillis", 1000), "scheduledDelivery"},
+        };
+    }
+
+    @Test(dataProvider = "unsupportedWithScalableTopics")
+    public void rejectsWhatScalableTopicsDoNotSupport(String setting, Object value, String message) {
+        assertThatThrownBy(() -> scalable(setting, value)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Invalid IoT scenario: ").hasMessageContaining(message);
+    }
+
+    @Test
+    public void rejectsTheQueueConsumersSettingsWithStreamConsumers() {
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", "applications.receiveThreads", 2))
+                .hasMessageContaining("receiveThreads must be at least 1, and 1 with applications.scalableConsumer");
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream",
+                "applications.client.receiverQueueSize", 100))
+                .hasMessageContaining("receiverQueueSize isn't a setting of applications.scalableConsumer stream");
+        assertThat(scalable("applications.client.receiverQueueSize", 100).applications().client().receiverQueueSize())
+                .isEqualTo(100);
+    }
+
+    // The scenario on persistent topics, through the v4 client
+    private static IotScenario partitioned(Object... settings) {
+        List<Object> all = new ArrayList<>(Arrays.asList("topics.scalable", null, "topics.partitions", 4,
+                "topics.prefix", "persistent://public/default/iot-", "applications.scalableConsumer", null));
+        all.addAll(Arrays.asList(settings));
+        return scalable(all.toArray());
+    }
+
+    @Test
+    public void routesTheKeysOfPartitionedTopicsByTheSegmentsRanges() {
+        assertThat(partitioned().gateways().producer().keyRouting()).isNull();
+        assertThat(partitioned("gateways.producer.keyRouting", "segmentRanges").gateways().producer().keyRouting())
+                .isEqualTo(IotScenario.Producer.SEGMENT_RANGES);
+        assertThatThrownBy(() -> partitioned("gateways.producer.keyRouting", "modulo"))
+                .hasMessageContaining("gateways.producer.keyRouting must be segmentRanges or unset, not modulo");
+        assertThatThrownBy(() -> partitioned("gateways.producer.keyRouting", "segmentRanges", "devices.keyType",
+                "bytes")).hasMessageContaining("gateways.producer.keyRouting needs topics.partitions");
+        assertThatThrownBy(() -> scalable("gateways.producer.keyRouting", "segmentRanges"))
+                .hasMessageContaining("gateways.producer.keyRouting needs topics.partitions");
+    }
+
+    @Test
+    public void rejectsPartitionsWithoutAReceiverQueue() {
+        assertThat(partitioned("applications.client.maxTotalReceiverQueueSize", 4).topics().partitions()).isEqualTo(4);
+        assertThatThrownBy(() -> partitioned("applications.client.maxTotalReceiverQueueSize", 3))
+                .hasMessageContaining("maxTotalReceiverQueueSize must be at least topics.partitions, 4, not 3");
+        // the client's default
+        assertThatThrownBy(() -> partitioned("topics.partitions", 50_001))
+                .hasMessageContaining("maxTotalReceiverQueueSize must be at least topics.partitions, 50001, not 50000");
+    }
+
+    @Test
+    public void rejectsLayoutsAndNamesThatTheBrokerCantHave() {
+        assertThat(scalable("topics.scalable.initialSegments", 65_536).scalable()).isTrue();
+        assertThatThrownBy(() -> scalable("topics.scalable.initialSegments", 65_537))
+                .hasMessageContaining("initialSegments must be at least 1 and at most 65536");
+        assertThatThrownBy(() -> scalable("topics.prefix", "topic://public/default/iot-partition-"))
+                .hasMessageContaining("whose topics are named as partitions");
+    }
+
+    @Test
+    public void rejectsTheSettingsOfScalableTopicsWithoutThem() {
+        assertThat(partitioned().subscriptionType()).isEqualTo(SubscriptionType.Key_Shared);
+        assertThatThrownBy(() -> partitioned("topics.prefix", "topic://public/default/iot-"))
+                .hasMessageContaining("names scalable topics, which need topics.scalable");
+        assertThatThrownBy(() -> partitioned("applications.scalableConsumer", "queue"))
+                .hasMessageContaining("applications.scalableConsumer needs topics.scalable");
+        assertThatThrownBy(() -> partitioned("applications.receiveThreads", 2))
+                .hasMessageContaining("applications.receiveThreads needs topics.scalable");
+    }
+
+    @Test
+    public void acknowledgesCumulativelyOnFailoverSubscriptionsOnly() {
+        assertThat(partitioned().applications().acknowledgesCumulatively()).isFalse();
+        assertThat(partitioned("applications.subscriptionType", "Failover", "applications.acknowledgment",
+                "cumulative").applications().acknowledgesCumulatively()).isTrue();
+        assertThatThrownBy(() -> partitioned("applications.subscriptionType", "Shared",
+                "applications.acknowledgment", "cumulative"))
+                .hasMessageContaining("acknowledgment cumulative needs applications.subscriptionType Failover");
+        assertThatThrownBy(() -> partitioned("applications.acknowledgment", "none"))
+                .hasMessageContaining("acknowledgment must be one of [individual, cumulative], not none");
+    }
+
+    @Test
+    public void sharesClientsBetweenTheGatewaysAndBetweenThePods() {
+        // each pod and gateway has its own client by default
+        assertThat(scenario(0, 0, 0, 100).gateways().clientCount()).isNull();
+        assertThat(scenario(0, 0, 0, 100).applications().clientCount()).isNull();
+        assertThatThrownBy(() -> partitioned("gateways.clientCount", 11))
+                .hasMessageContaining("gateways.clientCount must be from 1 to gateways.count, 10");
+        assertThatThrownBy(() -> partitioned("applications.clientCount", 7))
+                .hasMessageContaining("applications.clientCount must be from 1 to the number of pods of all the"
+                        + " applications, 6");
+        assertThat(partitioned("applications.client.memoryLimitMb", 32).applications().client().memoryLimitMb())
+                .isEqualTo(32);
+        // clients that share threads share a memory limit controller, which has no limit
+        assertThatThrownBy(() -> partitioned("applications.clientCount", null, "applications.client.memoryLimitMb", 32))
+                .hasMessageContaining("memoryLimitMb must be at least 1, and needs applications.clientCount");
+        assertThatThrownBy(() -> partitioned("gateways.clientCount", null, "gateways.producer.memoryLimitMb", 32))
+                .hasMessageContaining("memoryLimitMb must be at least 1, and needs gateways.clientCount");
+        assertThatThrownBy(() -> partitioned("applications.client.acknowledgmentGroupMillis", -1))
+                .hasMessageContaining("acknowledgmentGroupMillis must not be negative");
     }
 }

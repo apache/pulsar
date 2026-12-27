@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.pulsar.tests.performance.common.YamlScenarioLoader;
+import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -220,5 +221,71 @@ public class ScenarioFilesTest {
 
     private String brokerMemory(ObjectNode resolved) {
         return resolved.path("cluster").path("brokers").path("env").path(PerformanceLauncher.PULSAR_MEM).asText();
+    }
+
+    // Each scenario of scalable topics with the consumer type that it measures; its control has -control in its name
+    @DataProvider
+    public static Object[][] scalableScenarios() {
+        return new Object[][] {{"iot-scalable-telemetry", "queue"}, {"iot-scalable-telemetry-max-rate", "queue"},
+                {"iot-scalable-telemetry-stream-max-rate", "stream"}};
+    }
+
+    @Test(dataProvider = "scalableScenarios")
+    public void eachScalableScenarioDiffersFromItsControlOnlyInTheTopicsAndTheClient(String scenario,
+                                                                                      String consumer)
+            throws IOException {
+        ObjectNode scalable = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+        ObjectNode control = resolve(SCENARIOS.resolve(scenario + "-control.yaml"), List.of());
+        IotScenario scalableWorkload = workload(scalable);
+        IotScenario controlWorkload = workload(control);
+
+        assertThat(scalableWorkload.applications().scalableConsumer()).isEqualTo(consumer);
+        assertThat(scalableWorkload.keepsDeviceOrder()).isEqualTo(controlWorkload.keepsDeviceOrder());
+        assertThat(controlWorkload.applications().acknowledgesCumulatively())
+                .isEqualTo(scalableWorkload.streamConsumers());
+        assertThat(scalableWorkload.topics().scalable().initialSegments())
+                .isEqualTo(controlWorkload.topics().partitions());
+        assertThat(scalableWorkload.topics().scalable().autoScale()).isFalse();
+        assertThat(scalableWorkload.gateways().producer().keyRouting()).isNull();
+        assertThat(controlWorkload.gateways().producer().keyRouting())
+                .isEqualTo(IotScenario.Producer.SEGMENT_RANGES);
+        assertThat(control.at("/cluster/brokers/env/PULSAR_PREFIX_scalableTopicEntryBucketBudget").asText())
+                .isEqualTo("1");
+        assertThat(control.at("/topicStats/source").asText()).isEqualTo(TopicStatsSettings.METRICS);
+        for (ObjectNode resolved : List.of(scalable, control)) {
+            ObjectNode workload = (ObjectNode) loader.select(resolved, "workloads.iotTelemetry");
+            ((ObjectNode) workload.path("gateways").path("producer")).remove("keyRouting");
+            ((ObjectNode) workload.path("topics")).remove(List.of("prefix", "partitions", "scalable"));
+            ((ObjectNode) workload.path("applications")).remove(List.of("subscriptionType", "acknowledgment",
+                    "scalableConsumer", "receiveThreads"));
+            ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
+        }
+        assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void theScalableScenariosTakeAnotherLayoutConsumerTypeAndPayload() throws IOException {
+        for (int segments : List.of(1, 4, 16, 64)) {
+            ObjectNode scalable = resolve(SCENARIOS.resolve("iot-scalable-telemetry-max-rate.yaml"), List.of());
+            loader.set(scalable, "workloads.iotTelemetry.topics.scalable.initialSegments=" + segments);
+            loader.set(scalable, "workloads.iotTelemetry.applications.scalableConsumer=stream");
+            loader.set(scalable, "workloads.iotTelemetry.applications.receiveThreads=1");
+            loader.set(scalable, "workloads.iotTelemetry.payload.size=1024");
+            IotScenario workload = workload(scalable);
+            assertThat(workload.topics().scalable().initialSegments()).isEqualTo(segments);
+            assertThat(workload.streamConsumers()).isTrue();
+            assertThat(workload.payloadBytes()).isEqualTo(1024);
+
+            ObjectNode control = resolve(SCENARIOS.resolve("iot-scalable-telemetry-max-rate-control.yaml"),
+                    List.of());
+            loader.set(control, "workloads.iotTelemetry.topics.partitions=" + segments);
+            assertThat(workload(control).topics().partitions()).isEqualTo(segments);
+        }
+    }
+
+    private IotScenario workload(ObjectNode resolved) throws IOException {
+        ObjectNode workload = (ObjectNode) loader.select(resolved, "workloads.iotTelemetry").deepCopy();
+        workload.put("serviceUrl", "pulsar://broker:6650");
+        return loader.mapper().treeToValue(workload, IotScenario.class);
     }
 }

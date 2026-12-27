@@ -1,0 +1,110 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.tests.performance.launcher;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.apache.pulsar.tests.performance.report.RunReport;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+public class MetricsStatsSamplerTest {
+    private static final String TOPIC = "persistent://public/default/iot-0";
+    private static final Map<String, List<String>> PARTITIONS =
+            Map.of(TOPIC, List.of(TOPIC + "-partition-0", TOPIC + "-partition-1"));
+
+    private Path run;
+    private HttpServer broker;
+
+    @BeforeMethod
+    public void createRun() throws IOException {
+        run = Files.createTempDirectory("metrics-stats");
+        broker = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        broker.start();
+    }
+
+    @AfterMethod(alwaysRun = true)
+    public void deleteRun() throws IOException {
+        broker.stop(0);
+        for (String name : List.of(TopicStatsSampler.FILE_NAME, RunReport.TOPIC_STATS_SAMPLING_FILE,
+                RunReport.MESSAGES_PER_PARTITION_FILE)) {
+            Files.deleteIfExists(run.resolve(name));
+        }
+        Files.deleteIfExists(run);
+    }
+
+    private static BrokerMetrics metrics(int... loadedPartitions) {
+        BrokerMetrics metrics = new BrokerMetrics();
+        for (int partition : loadedPartitions) {
+            String labels = "{topic=\"" + TOPIC + "-partition-" + partition + "\"";
+            metrics.add("pulsar_in_messages_total" + labels + "} 100");
+            metrics.add("pulsar_subscription_back_log" + labels + ",subscription=\"app-0\"} 7");
+            metrics.add("pulsar_out_messages_total" + labels + ",subscription=\"app-0\"} 90");
+            metrics.add("pulsar_subscription_in_replay" + labels + ",subscription=\"app-0\"} 1");
+        }
+        return metrics;
+    }
+
+    @Test
+    public void leavesWhatARoundDoesNotKnowEmpty() throws IOException {
+        try (MetricsStatsSampler sampler = new MetricsStatsSampler(List.of(), 5, PARTITIONS, null, List.of("app-0"),
+                run)) {
+            sampler.write(metrics(0), Set.of());
+            assertThat(sampler.latestBacklog()).isNull();
+            sampler.write(metrics(0, 1), Set.of());
+            assertThat(sampler.latestBacklog().total()).isEqualTo(14);
+            // the topic's layout changed around this round
+            sampler.write(metrics(0, 1), Set.of(TOPIC));
+        }
+        assertThat(Files.readAllLines(run.resolve(TopicStatsSampler.FILE_NAME)).stream().skip(1)
+                .map(line -> line.substring(line.indexOf(',') + 1).replace(TOPIC + "-partition-", "p")))
+                .containsExactly("p0,app-0,7,100,90,1", "p1,app-0,,,,", "p0,app-0,7,100,90,1", "p1,app-0,7,100,90,1",
+                        "p0,app-0,,,,", "p1,app-0,,,,");
+        assertThat(run.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE)).exists();
+    }
+
+    @Test
+    public void writesTheMessagesOfEachPartition() throws Exception {
+        broker.createContext("/metrics/", exchange -> {
+            byte[] body = ("pulsar_in_messages_total{topic=\"" + TOPIC + "-partition-0\"} 1.2E3\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+
+        MetricsStatsSampler.writeMessagesPerPartition(
+                List.of("http://" + broker.getAddress().getHostString() + ":" + broker.getAddress().getPort()),
+                PARTITIONS, run);
+
+        assertThat(Files.readAllLines(run.resolve(RunReport.MESSAGES_PER_PARTITION_FILE))).containsExactly(
+                RunReport.MESSAGES_PER_PARTITION_HEADER, TOPIC + "," + TOPIC + "-partition-0,1200",
+                TOPIC + "," + TOPIC + "-partition-1,");
+    }
+}

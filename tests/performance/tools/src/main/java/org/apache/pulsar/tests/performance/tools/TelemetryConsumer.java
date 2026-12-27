@@ -44,7 +44,6 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.Consumer;
@@ -52,14 +51,13 @@ import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
-import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
-import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.util.RetryMessageUtil;
+import org.apache.pulsar.tests.performance.tools.PodClients.PodClient;
 import picocli.CommandLine.Command;
 
 /**
@@ -67,7 +65,8 @@ import picocli.CommandLine.Command;
  * of its own on every topic, of the type {@code applications.subscriptionType}, consumed through its pods, each a
  * Pulsar client with a consumer of the subscription; the applications differ only in their subscription. Every pod's
  * client shares one set of client resources, the event loop and the thread pools, sized by
- * {@code applications.client}.
+ * {@code applications.client}, unless {@code applications.clientCount} has the pods share a number of clients, see
+ * {@link PodClients}. A pod of scalable topics is a {@link ScalablePod}, and the others have a message listener.
  *
  * <p>Each application checks its own delivery and, unless its subscription is Shared, ordering, and writes its outputs
  * into a directory named after its subscription in {@code --output}, as the run report names it. The progress stream
@@ -89,6 +88,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
     // Starts a line of the workload's startup progress, which the launcher shows on its console
     static final String PROGRESS_PREFIX = "PROGRESS ";
     private static final long STARTUP_PROGRESS_INTERVAL_SECONDS = 5;
+    private static final long ACKNOWLEDGE_TIMEOUT_MILLIS = 1000;
+    private static final long LISTENER_TIMEOUT_MILLIS = 30_000;
 
     @Override
     public Integer call() throws Exception {
@@ -97,7 +98,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         AtomicReference<String> phase = new AtomicReference<>("connecting");
         ProgressStream progress = null;
         MeasurementControl control = null;
-        PulsarClientSharedResources sharedResources = null;
+        PodClients clients = null;
+        Throwable workFailure = null;
         try {
             for (int index = 0; index < scenario.applicationCount(); index++) {
                 Path applicationOutput = output.resolve(scenario.subscriptionName(index));
@@ -110,9 +112,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 control = MeasurementControl.start(controlPort);
                 control.serveProgress(progress);
             }
-            sharedResources = SharedClientResources.create(scenario.applications().client().ioThreads(),
-                    scenario.applications().client().listenerThreads());
-            openPods(applications, sharedResources);
+            clients = PodClients.open(scenario);
+            openPods(applications, clients);
             for (Application application : applications) {
                 if (application.joinsLater()) {
                     // it doesn't take part in the warmup, which the gateways would otherwise wait for
@@ -127,30 +128,27 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             long deadlineNanos = System.nanoTime() + Duration.ofSeconds(scenario.timeoutSeconds()).toNanos();
             for (Application application : applications) {
                 if (application.joinsLater()) {
-                    application.scheduleJoin(sharedResources, coordinationDirectory(), runId, deadlineNanos);
+                    application.scheduleJoin(clients, coordinationDirectory(), runId, deadlineNanos);
                 } else {
-                    application.startRestarts(sharedResources);
+                    application.startRestarts(clients);
                 }
             }
             boolean succeeded = receive(scenario, applications);
             phase.set("finished");
             return succeeded ? 0 : 1;
+        } catch (Throwable e) {
+            workFailure = e;
+            throw e;
         } finally {
+            Cleanup cleanup = new Cleanup(workFailure);
             for (Application application : applications) {
-                application.close();
+                cleanup.close(application::close);
             }
-            if (sharedResources != null) {
-                sharedResources.close();
-            }
+            cleanup.close(clients);
             if (!"finished".equals(phase.get())) {
                 phase.set("failed");
             }
-            if (progress != null) {
-                progress.finish();
-            }
-            if (control != null) {
-                control.close();
-            }
+            cleanup.close(progress != null ? progress::finish : null).close(control).finish();
         }
     }
 
@@ -170,6 +168,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 application.markWarmupRounds(coordinationDirectory(), runId);
                 if (application.receivedEveryMessage()) {
                     succeeded &= application.finish();
+                    // What failed after the check above, such as with the last message
+                    application.checkRestarts();
                     iterator.remove();
                 }
             }
@@ -182,6 +182,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             application.checkRestarts();
             application.checkJoin();
             succeeded &= application.finish();
+            application.checkRestarts();
         }
         return succeeded;
     }
@@ -191,7 +192,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
      * pods one after another. Every {@link #STARTUP_PROGRESS_INTERVAL_SECONDS} s, it prints how many are open as a
      * {@link #PROGRESS_PREFIX} line, which the launcher shows while it waits for the applications to start.
      */
-    private static void openPods(List<Application> applications, PulsarClientSharedResources sharedResources)
+    private static void openPods(List<Application> applications, PodClients clients)
             throws Exception {
         long pods = applications.stream().filter(application -> !application.joinsLater()).count()
                 * applications.get(0).scenario.podsPerApplication();
@@ -215,9 +216,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             for (Application application : applications) {
                 starts.add(executor.submit(() -> {
                     if (application.joinsLater()) {
-                        application.createSubscription(sharedResources);
+                        application.createSubscription(clients);
                     } else {
-                        application.openPods(sharedResources, opened);
+                        application.openPods(clients, opened);
                     }
                     return null;
                 }));
@@ -284,12 +285,14 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // For an application that joins later: when it joined and when it caught up
         private final CatchUpTracker catchUp;
         private final AtomicReference<Throwable> joinFailure = new AtomicReference<>();
-        private final AtomicInteger listenersInFlight = new AtomicInteger();
+        private final ReceiptGate receipts = new ReceiptGate();
         private volatile Thread joiner;
         // Guarded by itself, as the restarts replace pods
-        private final List<ClientAndConsumer> pods;
+        private final List<Pod> pods;
         private final AtomicBoolean stopping = new AtomicBoolean();
         private final AtomicReference<Throwable> restartFailure = new AtomicReference<>();
+        // What ended a scalable pod's receiving thread
+        private final AtomicReference<Throwable> receiveFailure = new AtomicReference<>();
         private volatile Thread restarter;
         private volatile Thread pauser;
         // Read by the restarter
@@ -375,9 +378,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          * Creates the application's subscription on every topic at the earliest position, without keeping a
          * consumer, so that it keeps the backlog until the application joins.
          */
-        void createSubscription(PulsarClientSharedResources sharedResources) throws Exception {
-            try (PulsarClient client = SharedClientResources.clientBuilder(scenario, sharedResources).build()) {
-                client.newConsumer(Schema.BYTES)
+        void createSubscription(PodClients clients) throws Exception {
+            try (PodClient client = clients.client(index, 0)) {
+                client.client().newConsumer(Schema.BYTES)
                         .topics(scenario.topicNames())
                         .subscriptionName(scenario.subscriptionName(index))
                         .subscriptionType(scenario.subscriptionType())
@@ -396,7 +399,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         }
 
         /** Opens the application's pods at its join time, counted from the gateways' measurement start. */
-        void scheduleJoin(PulsarClientSharedResources sharedResources, Path coordinationDirectory, String runId,
+        void scheduleJoin(PodClients clients, Path coordinationDirectory, String runId,
                           long deadlineNanos) {
             joiner = new Thread(() -> {
                 try {
@@ -423,8 +426,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     long joinEpochMs = System.currentTimeMillis();
                     catchUp.joined(joinEpochMs);
                     System.out.println("JOIN application=" + index + " epochMs=" + joinEpochMs);
-                    openPods(sharedResources, new AtomicLong());
-                    startRestarts(sharedResources);
+                    openPods(clients, new AtomicLong());
+                    startRestarts(clients);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 } catch (TimeoutException notStarted) {
@@ -444,9 +447,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
-        void openPods(PulsarClientSharedResources sharedResources, AtomicLong opened) throws Exception {
+        void openPods(PodClients clients, AtomicLong opened) throws Exception {
             if (scenario.behaviors().processingFailures().enabled()) {
-                ClientAndConsumer created = createDeadLetterPod(sharedResources);
+                ClientAndConsumer created = createDeadLetterPod(clients);
                 synchronized (pods) {
                     if (stopping.get()) {
                         created.closeAsync().exceptionally(failure -> null).join();
@@ -456,7 +459,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 }
             }
             for (int pod = 0; pod < scenario.podsPerApplication(); pod++) {
-                ClientAndConsumer created = createPod(sharedResources, pod, false);
+                Pod created = createPod(clients, pod, false);
                 synchronized (pods) {
                     // a late application's joiner can open a pod after the application stopped
                     if (stopping.get()) {
@@ -470,9 +473,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
-        void startRestarts(PulsarClientSharedResources sharedResources) {
+        void startRestarts(PodClients clients) {
             if (scenario.behaviors().podRestarts().enabled() && !stopping.get()) {
-                Thread thread = new Thread(() -> restartPods(sharedResources), "iot-client-restarter-" + index);
+                Thread thread = new Thread(() -> restartPods(clients), "iot-client-restarter-" + index);
                 restarter = thread;
                 thread.start();
             }
@@ -486,6 +489,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         void checkRestarts() {
             if (restartFailure.get() != null) {
                 throw new IllegalStateException("Cannot restart IoT client", restartFailure.get());
+            }
+            if (receiveFailure.get() != null) {
+                throw new IllegalStateException("Application " + index + " couldn't receive", receiveFailure.get());
             }
         }
 
@@ -569,7 +575,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     return scenario.deviceCount();
                 }
                 long stale = 0;
-                for (ClientAndConsumer pod : pods) {
+                for (Pod pod : pods) {
                     stale = Math.max(stale, pod.state().staleDevices(next));
                 }
                 return stale;
@@ -591,12 +597,31 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          */
         boolean finish() throws Exception {
             stopRestarts();
-            awaitListeners();
             if (scenario.applications().keepsLatestState()) {
                 return finishReadingCompacted();
             }
-            DeviceSequenceTracker.Summary summary = tracker.summary();
             long expectedDeadLetters = expectedDeadLetters();
+            // For the listener that received the last message, which acknowledges it before its consumer closes
+            receipts.awaitIdle(ACKNOWLEDGE_TIMEOUT_MILLIS);
+            // Before the outputs, so that they have everything that the pods received and nothing changes them
+            // afterwards. A failure is thrown after them
+            Cleanup closing = new Cleanup().close(this::closePods).close(this::closeReceipts);
+            DeviceSequenceTracker.Summary summary = tracker.summary();
+            closing.close(() -> writeOutputs(summary, expectedDeadLetters));
+            finished = true;
+            closing.finish();
+            // with skipped messages, the count tells a lost message from a skipped one
+            return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
+                    && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
+                    && earlyDeliveries.get() == 0;
+        }
+
+        private void closeReceipts() throws InterruptedException, TimeoutException {
+            receipts.close(LISTENER_TIMEOUT_MILLIS);
+        }
+
+        private void writeOutputs(DeviceSequenceTracker.Summary summary, long expectedDeadLetters)
+                throws IOException {
             receiveLatency.close();
             tracker.writeState(output.resolve("application-state.bin"));
             tracker.writeViolationSamples(output.resolve("ordering-violations.txt"));
@@ -627,12 +652,6 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"retryPublishFailures\": " + retryPublishFailures.get() + ",\n"
                     + "  \"earlyDeliveries\": " + earlyDeliveries.get() + ",\n"
                     + "  \"maxEarlyMillis\": " + maxEarlyMillis.get() + "\n}\n");
-            closePods();
-            finished = true;
-            // with skipped messages, the count tells a lost message from a skipped one
-            return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
-                    && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0;
         }
 
         /**
@@ -693,6 +712,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 Thread.sleep(1000);
                 stale = staleDevices();
             }
+            // Before the pods close, whose states the outputs need: nothing changes them from here on
+            closeReceipts();
+            stale = staleDevices();
             long ahead = aheadDevices();
             receiveLatency.close();
             // the state of the pod that lacks the most devices' last messages, or the application's, which the
@@ -764,17 +786,6 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             interruptAndAwait(pauser);
         }
 
-        /**
-         * Waits briefly for the listeners that are handling a message, such as the one that received the last message
-         * and may record the catch-up with it, so that the summary includes what they record.
-         */
-        private void awaitListeners() throws InterruptedException {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            while (listenersInFlight.get() > 0 && deadline - System.nanoTime() > 0) {
-                Thread.sleep(1);
-            }
-        }
-
         /** Interrupts the thread and waits for it, which takes up to a client's close timeout when it opens a pod. */
         private static void interruptAndAwait(Thread thread) throws InterruptedException {
             if (thread == null) {
@@ -791,11 +802,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void closePods() throws Exception {
             synchronized (pods) {
                 try {
-                    List<ClientAndConsumer> all = new ArrayList<>(pods);
+                    List<Pod> all = new ArrayList<>(pods);
                     if (deadLetterPod != null) {
                         all.add(deadLetterPod);
                     }
-                    CompletableFuture.allOf(all.stream().map(ClientAndConsumer::closeAsync)
+                    CompletableFuture.allOf(all.stream().map(Pod::closeAsync)
                             .toArray(CompletableFuture[]::new)).get();
                 } catch (ExecutionException e) {
                     throw e.getCause() instanceof Exception cause ? cause : e;
@@ -806,14 +817,18 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
-        private ClientAndConsumer createPod(PulsarClientSharedResources sharedResources, int podIndex,
-                                            boolean restart) throws Exception {
+        private Pod createPod(PodClients clients, int podIndex, boolean restart) throws Exception {
             if (scenario.applications().readsCompacted()) {
-                return createReaderPod(sharedResources, restart);
+                return createReaderPod(clients, podIndex, restart);
             }
-            PulsarClient client = SharedClientResources.clientBuilder(scenario, sharedResources).build();
+            if (scenario.scalable()) {
+                return ScalablePod.open(clients.scalableClient(index, podIndex), scenario, index, podIndex,
+                        this::receivedScalable, receipts, error -> receiveFailure.compareAndSet(null, error));
+            }
+            PodClient client = clients.client(index, podIndex);
+            boolean cumulative = scenario.applications().acknowledgesCumulatively();
             try {
-                ConsumerBuilder<byte[]> builder = client.newConsumer(Schema.BYTES);
+                ConsumerBuilder<byte[]> builder = client.client().newConsumer(Schema.BYTES);
                 if (scenario.topics().subscribedByPattern()) {
                     builder.topicsPattern(scenario.topics().pattern())
                             .patternAutoDiscoveryPeriod(scenario.topics().patternDiscoverySeconds(), TimeUnit.SECONDS);
@@ -827,7 +842,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         .receiverQueueSize(receiverQueueSize())
                         .messageListener((currentConsumer, message) -> {
                             long receivedEpochMs = System.currentTimeMillis();
-                            listenersInFlight.incrementAndGet();
+                            if (!receipts.enter()) {
+                                return;
+                            }
                             try {
                                 TelemetryMessage.Decoded decoded = decode(message);
                                 // a failed attempt isn't a receipt: the message's latency is that of the attempt
@@ -841,24 +858,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                     receivedLatestState(currentConsumer, message, decoded, receivedEpochMs);
                                     return;
                                 }
-                                if (decoded.measurement()) {
-                                    firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
-                                            (current, received) -> current == 0 ? received
-                                                    : Math.min(current, received));
-                                    lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
+                                recordReceipt(message, decoded, receivedEpochMs);
+                                if (cumulative) {
+                                    currentConsumer.acknowledgeCumulativeAsync(message);
+                                } else {
+                                    currentConsumer.acknowledgeAsync(message);
                                 }
-                                receiveLatency.recordMillis(receivedEpochMs - deliveryDue(message, receivedEpochMs),
-                                        decoded.measurement());
-                                tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(),
-                                        decoded.sentNanos(), message.getTopicName(),
-                                        Thread.currentThread().getName(), message.getRedeliveryCount(),
-                                        receivedEpochMs);
-                                if (decoded.measurement()) {
-                                    // after counting the message, which then counts for the catch-up
-                                    catchUp.received(message.getTopicName(), message.getPublishTime(),
-                                            receivedEpochMs, tracker::uniqueMessages);
-                                }
-                                currentConsumer.acknowledgeAsync(message);
                             } catch (RuntimeException error) {
                                 tracker.invalidMessage();
                                 if (applicationState != null) {
@@ -866,9 +871,16 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 }
                                 currentConsumer.negativeAcknowledge(message);
                             } finally {
-                                listenersInFlight.decrementAndGet();
+                                receipts.exit();
                             }
                         });
+                IotScenario.Client settings = scenario.applications().client();
+                if (settings.acknowledgmentGroupMillis() != null) {
+                    builder.acknowledgmentGroupTime(settings.acknowledgmentGroupMillis(), TimeUnit.MILLISECONDS);
+                }
+                if (settings.maxTotalReceiverQueueSize() != null) {
+                    builder.maxTotalReceiverQueueSizeAcrossPartitions(settings.maxTotalReceiverQueueSize());
+                }
                 IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
                 if (failures.enabled()) {
                     DeadLetterPolicy.DeadLetterPolicyBuilder deadLetterPolicy = DeadLetterPolicy.builder()
@@ -887,6 +899,39 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 // uninterruptibly: an interrupted subscription would otherwise leave the client closing
                 client.closeAsync().exceptionally(failure -> null).join();
                 throw error;
+            }
+        }
+
+        // Records a valid message, whichever client received it: the checks of its device's sequence, and its latency
+        // and the receipt times unless it is a duplicate, whose delivery isn't the one that the application waited for
+        private void recordReceipt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedEpochMs) {
+            long latencyMillis = receivedEpochMs - deliveryDue(message, receivedEpochMs);
+            if (tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(), decoded.sentNanos(),
+                    message.getTopicName(), Thread.currentThread().getName(), message.getRedeliveryCount(),
+                    receivedEpochMs)) {
+                if (decoded.measurement()) {
+                    firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
+                            (current, received) -> current == 0 ? received : Math.min(current, received));
+                    lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
+                }
+                receiveLatency.recordMillis(latencyMillis, decoded.measurement());
+            }
+            if (decoded.measurement()) {
+                // after counting the message, which then counts for the catch-up
+                catchUp.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs,
+                        tracker::uniqueMessages);
+            }
+        }
+
+        // Processes a message of a scalable topic, and returns whether it is valid
+        private boolean receivedScalable(Message<byte[]> message) {
+            long receivedEpochMs = System.currentTimeMillis();
+            try {
+                recordReceipt(message, decode(message), receivedEpochMs);
+                return true;
+            } catch (RuntimeException error) {
+                tracker.invalidMessage();
+                return false;
             }
         }
 
@@ -975,18 +1020,20 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          * The application's consumer of its dead letter topic, which receives the messages that failed every
          * attempt: they count as received, once, and those that weren't to fail every attempt are unexpected.
          */
-        private ClientAndConsumer createDeadLetterPod(PulsarClientSharedResources sharedResources) throws Exception {
-            PulsarClient client = SharedClientResources.clientBuilder(scenario, sharedResources).build();
+        private ClientAndConsumer createDeadLetterPod(PodClients clients) throws Exception {
+            PodClient client = clients.client(index, 0);
             IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
             try {
-                Consumer<byte[]> consumer = client.newConsumer(Schema.BYTES)
+                Consumer<byte[]> consumer = client.client().newConsumer(Schema.BYTES)
                         .topic(scenario.deadLetterTopicName(index))
                         .subscriptionName(scenario.subscriptionName(index))
                         .consumerName("iot-application-" + index + "-dead-letters")
                         .subscriptionType(SubscriptionType.Shared)
                         .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                         .messageListener((currentConsumer, message) -> {
-                            listenersInFlight.incrementAndGet();
+                            if (!receipts.enter()) {
+                                return;
+                            }
                             try {
                                 TelemetryMessage.Decoded decoded = decode(message);
                                 if (deadLettered.add((decoded.deviceId() << 40) | decoded.sequence())) {
@@ -1004,7 +1051,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 tracker.invalidMessage();
                                 currentConsumer.acknowledgeAsync(message);
                             } finally {
-                                listenersInFlight.decrementAndGet();
+                                receipts.exit();
                             }
                         })
                         .subscribe();
@@ -1019,9 +1066,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          * A pod that reads each topic compacted from the start, as a digital twin service rebuilds the devices'
          * latest state, with each device's latest sequence its state.
          */
-        private ClientAndConsumer createReaderPod(PulsarClientSharedResources sharedResources, boolean restart)
-                throws Exception {
-            PulsarClient client = SharedClientResources.clientBuilder(scenario, sharedResources).build();
+        private Pod createReaderPod(PodClients clients, int podIndex, boolean restart) throws Exception {
+            PodClient client = clients.client(index, podIndex);
             LatestValueTracker state = new LatestValueTracker(scenario.deviceCount());
             long startEpochMs = System.currentTimeMillis();
             // A restarted pod has read the compacted state and the backlog when it receives a message published
@@ -1030,7 +1076,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             List<Reader<byte[]>> readers = new ArrayList<>(scenario.topicCount());
             try {
                 for (String topic : scenario.topicNames()) {
-                    readers.add(client.newReader(Schema.BYTES)
+                    readers.add(client.client().newReader(Schema.BYTES)
                             .topic(topic)
                             .startMessageId(MessageId.earliest)
                             .readCompacted(true)
@@ -1065,7 +1111,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void receivedState(Message<byte[]> message, LatestValueTracker state, long podStartEpochMs,
                                    AtomicBoolean startedUp) {
             long receivedEpochMs = System.currentTimeMillis();
-            listenersInFlight.incrementAndGet();
+            if (!receipts.enter()) {
+                return;
+            }
             try {
                 TelemetryMessage.Decoded decoded = decode(message);
                 switch (state.received(decoded.deviceId(), decoded.sequence())) {
@@ -1090,11 +1138,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             } catch (RuntimeException error) {
                 stateInvalid.incrementAndGet();
             } finally {
-                listenersInFlight.decrementAndGet();
+                receipts.exit();
             }
         }
 
-        private void restartPods(PulsarClientSharedResources sharedResources) {
+        private void restartPods(PodClients clients) {
             int restartCount = Math.max(1,
                     (int) Math.ceil(scenario.podsPerApplication() * scenario.behaviors().podRestarts().fraction()));
             while (!stopping.get() && !restartsFinished) {
@@ -1110,7 +1158,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         synchronized (pods) {
                             int podIndex = ThreadLocalRandom.current().nextInt(pods.size());
                             pods.get(podIndex).close();
-                            pods.set(podIndex, createPod(sharedResources, podIndex, true));
+                            pods.set(podIndex, createPod(clients, podIndex, true));
                         }
                     }
                 } catch (InterruptedException interrupted) {
@@ -1131,20 +1179,20 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void pausePods() {
             IotScenario.PodPauses podPauses = scenario.behaviors().podPauses();
             int pauseCount = Math.max(1, (int) Math.ceil(scenario.podsPerApplication() * podPauses.fraction()));
-            List<Consumer<byte[]>> paused = new ArrayList<>(pauseCount);
+            List<Pod> paused = new ArrayList<>(pauseCount);
             try {
                 while (!stopping.get()) {
                     Thread.sleep(TimeUnit.SECONDS.toMillis(podPauses.intervalSeconds()) - podPauses.pauseMillis());
                     synchronized (pods) {
-                        List<ClientAndConsumer> candidates = new ArrayList<>(pods);
+                        List<Pod> candidates = new ArrayList<>(pods);
                         Collections.shuffle(candidates);
-                        for (ClientAndConsumer pod : candidates.subList(0, Math.min(pauseCount, candidates.size()))) {
-                            pod.consumer().pause();
-                            paused.add(pod.consumer());
+                        for (Pod pod : candidates.subList(0, Math.min(pauseCount, candidates.size()))) {
+                            pod.pause();
+                            paused.add(pod);
                         }
                     }
                     Thread.sleep(podPauses.pauseMillis());
-                    paused.forEach(Consumer::resume);
+                    paused.forEach(Pod::resume);
                     paused.clear();
                 }
             } catch (InterruptedException interrupted) {
@@ -1152,7 +1200,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             } catch (RuntimeException error) {
                 restartFailure.compareAndSet(null, error);
             } finally {
-                paused.forEach(Consumer::resume);
+                paused.forEach(Pod::resume);
             }
         }
     }
@@ -1161,20 +1209,23 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
      * A pod: its client, and either its consumer of the subscription, or its readers of the topics with the devices'
      * state that they keep.
      */
-    private record ClientAndConsumer(PulsarClient client, Consumer<byte[]> consumer, List<Reader<byte[]>> readers,
-                                     LatestValueTracker state) implements AutoCloseable {
+    private record ClientAndConsumer(PodClient client, Consumer<byte[]> consumer, List<Reader<byte[]>> readers,
+                                     LatestValueTracker state) implements Pod {
+        @Override
+        public void pause() {
+            consumer.pause();
+        }
+
+        @Override
+        public void resume() {
+            consumer.resume();
+        }
+
         @Override
         public void close() throws Exception {
-            try {
-                if (consumer != null) {
-                    consumer.close();
-                }
-                for (Reader<byte[]> reader : readers) {
-                    reader.close();
-                }
-            } finally {
-                client.close();
-            }
+            Cleanup cleanup = new Cleanup().close(consumer);
+            readers.forEach(cleanup::close);
+            cleanup.close(client).finish();
         }
 
         /**
@@ -1182,7 +1233,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          * closed and couldn't replace, as when the application stops during the restart, is already closed, which
          * isn't a failure.
          */
-        CompletableFuture<Void> closeAsync() {
+        @Override
+        public CompletableFuture<Void> closeAsync() {
             CompletableFuture<Void> closed = consumer != null ? consumer.closeAsync()
                     : CompletableFuture.allOf(readers.stream().map(Reader::closeAsync)
                     .toArray(CompletableFuture[]::new));
