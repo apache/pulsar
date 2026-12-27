@@ -3605,7 +3605,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .addAllProperties(buildPropertiesMap(mdEntry.properties))
                     .addAllBatchedEntryDeletionIndexInfos(
                             buildBatchEntryDeletionIndexInfoList(resetAckStateSnapshot.batchDeletedIndexes));
-            return () -> persistPositionToMetaStore(mdEntry, cb, resetAcks);
+            return () -> persistPositionToMetaStore(mdEntry, cb, resetAcks, false);
         } else {
             // A regular ACK still needs the failure path to make the checkpoint available for retry.
             return () -> cb.operationFailed(new ManagedLedgerException("Switch new cursor ledger failed"));
@@ -4183,7 +4183,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     closeReadOnlyCursorLedger();
                     callback.closeFailed(e, ctx);
                 }
-            }, true);
+            }, true, null, true);
         }
     }
 
@@ -4309,17 +4309,19 @@ public class ManagedCursorImpl implements ManagedCursor {
                         // the close then writes its final ACK snapshot to the new ledger. When no
                         // switch is in flight the close has already run (and failed) on its own, so
                         // the publication must fail and the committed ledger stays retained for a
-                        // later owner instead of reopening the cursor. Only install while Closing
-                        // when the read-back confirms this publication committed: otherwise the
-                        // read-back found a newer checkpoint written by another owner, and
-                        // installing its version would let the close write pass its version check
-                        // and overwrite that checkpoint with this cursor's older ACK snapshot.
+                        // later owner instead of reopening the cursor. While Closing, only take the
+                        // read-back when it confirms that this publication committed, or, without an
+                        // ownership checker, when it is an earlier write of this cursor: otherwise it
+                        // may be a newer checkpoint written by another owner, and taking its version
+                        // would let the close write pass its version check and overwrite that
+                        // checkpoint with this cursor's older ACK snapshot.
                         boolean switchStillPending;
                         synchronized (pendingMarkDeleteOps) {
                             switchStillPending = !ledgerSwitchFuture.isDone();
                         }
                         boolean mayInstallLedger = !state.isClosed()
-                                || (state == State.Closing && switchStillPending && committed);
+                                || (state == State.Closing && switchStillPending && (committed
+                                || (ledger.mlOwnershipChecker == null && isWrittenByThisCursor(current))));
                         // Don't go back from a version that a concurrent write or refresh has moved past.
                         if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger
                                 && updateCursorLedgerStat(current, stat, expectedStat)) {
@@ -4443,12 +4445,12 @@ public class ManagedCursorImpl implements ManagedCursor {
     private void persistPositionMetaStore(long cursorsLedgerId, Position position, Map<String, Long> properties,
             MetaStoreCallback<Void> callback, boolean persistIndividualDeletedMessageRanges) {
         persistPositionMetaStore(cursorsLedgerId, position, properties, callback,
-                persistIndividualDeletedMessageRanges, null);
+                persistIndividualDeletedMessageRanges, null, false);
     }
 
     private void persistPositionMetaStore(long cursorsLedgerId, Position position, Map<String, Long> properties,
             MetaStoreCallback<Void> callback, boolean persistIndividualDeletedMessageRanges,
-            @Nullable PositionInfo submitted) {
+            @Nullable PositionInfo submitted, boolean closingWrite) {
         if (state == State.Closed) {
             ledger.getExecutor().execute(() -> callback.operationFailed(new MetaStoreException(
                     new CursorAlreadyClosedException(name + " cursor already closed"))));
@@ -4465,9 +4467,6 @@ public class ManagedCursorImpl implements ManagedCursor {
             cursorPropertiesSnapshot = this.cursorProperties;
         }
         final long lastActiveToPersist = lastActive;
-        // A close waits for a write that is in progress, and its own write then needs the version that this one leaves.
-        // Nothing follows the closing write itself.
-        final boolean startedBeforeClose = !state.isClosed();
 
         // When closing we store the last mark-delete position in the z-node itself, so we won't need the cursor ledger,
         // hence we write it as -1. The cursor ledger is deleted once the z-node write is confirmed.
@@ -4508,10 +4507,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                                                     // With a checker, the record may be a competing checkpoint, so a
                                                     // close waiting for this write must not overwrite it using its
                                                     // freshly read version. Without one, only this cursor's own record
-                                                    // is adopted, which that close can safely replace.
+                                                    // is adopted, which that close can safely replace. Nothing follows
+                                                    // the closing write itself.
                                                     boolean refresh = ledger.mlOwnershipChecker != null
                                                             ? !state.isClosed()
-                                                            : startedBeforeClose && isWrittenByThisCursor(info);
+                                                            : !closingWrite && isWrittenByThisCursor(info);
                                                     if (refresh) {
                                                         updateCursorLedgerStat(info, stat, lastCursorLedgerStat);
                                                     }
@@ -5317,7 +5317,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                     callback.operationFailed(getManagedLedgerException(e));
                     return;
                 }
-                persistPositionToMetaStore(mdEntry, callback, submitted);
+                // A closing write that cannot reach the cursor ledger goes to the cursor z-node instead.
+                persistPositionToMetaStore(mdEntry, callback, submitted, ignoreClosedStateAfterFailure);
             }
         }, null);
     }
@@ -5347,7 +5348,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private void persistPositionToMetaStore(MarkDeleteEntry mdEntry, final VoidCallback callback,
-                                            @Nullable PositionInfo submitted) {
+                                            @Nullable PositionInfo submitted, boolean closingWrite) {
         final Position newPosition = mdEntry.newPosition;
         STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Open, State.NoLedger);
         mbean.persistToLedger(false);
@@ -5370,7 +5371,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 mbean.persistToZookeeper(false);
                 callback.operationFailed(createManagedLedgerException(e));
             }
-        }, true, submitted);
+        }, true, submitted, closingWrite);
     }
 
     boolean shouldCloseLedger(LedgerHandle lh) {
@@ -5499,11 +5500,13 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     "Cursor metadata changed since this cursor last wrote it"));
                             return;
                         }
-                        if (!state.isClosed()) {
+                        // Without a checker, a usable record is this cursor's own, so a close can build on it.
+                        if (!state.isClosed()
+                                || (ledger.mlOwnershipChecker == null && state == State.Closing)) {
                             updateCursorLedgerStat(info, stat, localStat);
                         } else if (!sameVersion && cursorLedgerStat.getVersion() == localStat.getVersion()) {
-                            // A closing cursor does not refresh its version, so the publication would conflict.
-                            // Without an ownership checker, nothing would then delete the retained ledger.
+                            // The version stays behind, so the publication would conflict, and nothing would then
+                            // delete the retained ledger.
                             publication.rejected(new MetaStoreException.BadVersionException(
                                     "Cursor closed before it refreshed its metadata version"));
                             return;

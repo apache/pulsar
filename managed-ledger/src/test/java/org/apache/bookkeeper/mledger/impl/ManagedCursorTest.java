@@ -124,6 +124,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
+import org.apache.bookkeeper.mledger.ManagedCursorMXBean;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -6890,9 +6891,15 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertThat(recovered.getCursorProperties()).isEqualTo(Map.of("key", "retried"));
     }
 
-    @Test(timeOut = 20000)
-    public void testCloseDuringConflictingFallbackWriteWithoutOwnershipCheckerPersistsThePosition() throws Exception {
-        String ledgerName = "cursor_close_during_conflicting_fallback_write";
+    @DataProvider
+    public static Object[][] closeStartsDuringFallbackWrite() {
+        return new Object[][] {{"beforeFallbackWrite"}, {"duringStoredRecordRead"}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "closeStartsDuringFallbackWrite")
+    public void testCloseDuringConflictingFallbackWriteWithoutOwnershipCheckerPersistsThePosition(String closeStarts)
+            throws Exception {
+        String ledgerName = "cursor_close_during_conflicting_fallback_write_" + closeStarts;
         String cursorName = "c1";
         String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
         AtomicBoolean failNextPut = new AtomicBoolean();
@@ -6913,16 +6920,16 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 .hasMessageContaining("write response was lost");
         assertThat(committed.get()).as("the publication committed before its response failed").isNotNull();
 
-        // The fallback write conflicts, and the cursor closes before it has read the stored record.
+        CompletableFuture<Void> closing = new CompletableFuture<>();
         CountDownLatch readStarted = new CountDownLatch(1);
         CompletableFuture<Void> releaseRead = new CompletableFuture<>();
-        doAnswer(invocation -> {
-            @SuppressWarnings("unchecked")
-            CompletableFuture<Optional<GetResult>> real =
-                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
-            readStarted.countDown();
-            return releaseRead.thenCompose(ignored -> real);
-        }).when(spyStore).get(eq(path));
+        if (closeStarts.equals("beforeFallbackWrite")) {
+            // The cursor closes after the failed ledger write has decided to fall back to the cursor node.
+            onFallbackWrite(cursor, () -> closeAsync(cursor, closing));
+        } else {
+            // The cursor closes after the fallback write has conflicted, before it has read the stored record.
+            holdReads(spyStore, path, readStarted, releaseRead);
+        }
         bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
         CompletableFuture<Void> acknowledgment = new CompletableFuture<>();
         cursor.asyncMarkDelete(positions.get(1), new AsyncCallbacks.MarkDeleteCallback() {
@@ -6936,25 +6943,66 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 acknowledgment.completeExceptionally(error);
             }
         }, null);
-        assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the conflicting write must read the stored record");
-        CompletableFuture<Void> closing = new CompletableFuture<>();
-        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
-            @Override
-            public void closeComplete(Object context) {
-                closing.complete(null);
-            }
-
-            @Override
-            public void closeFailed(ManagedLedgerException error, Object context) {
-                closing.completeExceptionally(error);
-            }
-        }, null);
-        releaseRead.complete(null);
+        if (closeStarts.equals("duringStoredRecordRead")) {
+            assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the conflicting write must read the stored record");
+            closeAsync(cursor, closing);
+            releaseRead.complete(null);
+        }
 
         assertThat(acknowledgment).failsWithin(5, TimeUnit.SECONDS)
                 .withThrowableThat().withCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
         // The closing write waits for the fallback write, so it uses the refreshed version.
         assertThat(closing).succeedsWithin(5, TimeUnit.SECONDS);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor recovered = recoveryFactory.open(ledgerName, defaultConfig()).openCursor(cursorName);
+        assertThat(recovered.getMarkDeletedPosition()).isEqualTo(positions.get(1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testCloseDuringConflictingPublicationWithoutOwnershipCheckerPersistsTheAcknowledgment()
+            throws Exception {
+        String ledgerName = "cursor_close_during_conflicting_publication";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean failNextPut = new AtomicBoolean();
+        AtomicBoolean failNextRead = new AtomicBoolean();
+        AtomicReference<Stat> committed = new AtomicReference<>();
+        FaultInjectionMetadataStore spyStore =
+                cursorStoreWithLostPutResponseAndFailedRead(path, failNextPut, failNextRead, committed);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        // Brokers limit the rate of mark-delete writes. Only the first acknowledgment here is written at once.
+        config.setThrottleMarkDelete(0.001);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        List<Position> positions = addEntriesWithUnacknowledgedTail(ledger, 2);
+        cursor.markDelete(positions.get(0));
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+        failNextRead.set(true);
+        failNextPut.set(true);
+        cursor.startCreatingNewMetadataLedger();
+        Awaitility.await().until(() -> cursor.getState().equals("NoLedger"));
+        assertThat(committed.get()).as("the publication committed before its response failed").isNotNull();
+        // An acknowledgment over the rate limit succeeds at once, and only the close persists it.
+        cursor.markDelete(positions.get(1));
+
+        // The next publication conflicts, and the cursor closes before it has read the stored record.
+        CountDownLatch readStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        holdReads(spyStore, path, readStarted, releaseRead);
+        cursor.startCreatingNewMetadataLedger();
+        assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the conflicting publication must read the stored record");
+        CompletableFuture<Void> closing = new CompletableFuture<>();
+        closeAsync(cursor, closing);
+        releaseRead.complete(null);
+
+        assertThat(closing).succeedsWithin(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("the candidates of the failed publications are deleted").isEmpty());
 
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl recoveryFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
@@ -7050,10 +7098,15 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore)).isEmpty());
     }
 
-    @Test(timeOut = 20000)
-    public void testNewCursorWithoutOwnershipCheckerDeletesItsFirstLedgerWhenClosedBeforePublishingIt()
+    @DataProvider
+    public static Object[][] ownershipCheckers() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "ownershipCheckers")
+    public void testNewCursorClosedBeforeItsFirstPublicationLeavesNoUnreferencedLedger(boolean withChecker)
             throws Exception {
-        String ledgerName = "new_cursor_closed_before_first_publication";
+        String ledgerName = "new_cursor_closed_before_first_publication_" + withChecker;
         String cursorName = "c1";
         String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
         AtomicBoolean failNextPut = new AtomicBoolean();
@@ -7064,7 +7117,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         reportNoCreationTimestampOnCreate(spyStore, path);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        ManagedLedgerImpl ledger = withChecker ? openWithOwnershipChecker(isolatedFactory, ledgerName)
+                : (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
         // The cursor wrote the stored record, but it does not know that the write has committed.
         failNextRead.set(true);
@@ -7077,34 +7131,25 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         // The cursor closes while it reads the node before its first publication.
         CountDownLatch readStarted = new CountDownLatch(1);
         CompletableFuture<Void> releaseRead = new CompletableFuture<>();
-        doAnswer(invocation -> {
-            @SuppressWarnings("unchecked")
-            CompletableFuture<Optional<GetResult>> real =
-                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
-            readStarted.countDown();
-            return releaseRead.thenCompose(ignored -> real);
-        }).when(spyStore).get(eq(path));
+        holdReads(spyStore, path, readStarted, releaseRead);
         cursor.startCreatingNewMetadataLedger();
         assertTrue(readStarted.await(5, TimeUnit.SECONDS), "the cursor must read the node before publishing");
         assertThat(ledgersCreatedSince(ledgersBefore)).as("the first ledger is ready to be published").hasSize(1);
         CompletableFuture<Void> closing = new CompletableFuture<>();
-        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
-            @Override
-            public void closeComplete(Object context) {
-                closing.complete(null);
-            }
-
-            @Override
-            public void closeFailed(ManagedLedgerException error, Object context) {
-                closing.completeExceptionally(error);
-            }
-        }, null);
+        closeAsync(cursor, closing);
         releaseRead.complete(null);
-        closing.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
 
-        assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(stored.toByteArray());
+        if (withChecker) {
+            // The stored record could be another owner's, so a closing cursor neither adopts nor replaces it.
+            assertThat(closing).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+            assertThat(readCursorInfo(ledger, cursorName).toByteArray()).isEqualTo(stored.toByteArray());
+        } else {
+            assertThat(closing).succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(readCursorInfo(ledger, cursorName).getCursorsLedgerId()).isEqualTo(-1L);
+        }
         Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
-                .as("no node references the ledger that the closing cursor did not publish").isEmpty());
+                .as("no node references a ledger that the closing cursor created").isEmpty());
     }
 
     @Test(timeOut = 20000)
@@ -7660,6 +7705,44 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             return invocation.callRealMethod();
         }).when(spyStore).get(eq(path));
         return spyStore;
+    }
+
+    private static void closeAsync(ManagedCursorImpl cursor, CompletableFuture<Void> result) {
+        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object context) {
+                result.complete(null);
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException error, Object context) {
+                result.completeExceptionally(error);
+            }
+        }, null);
+    }
+
+    // Holds the reply of every read of the node until releaseRead completes.
+    private static void holdReads(FaultInjectionMetadataStore spyStore, String path, CountDownLatch readStarted,
+            CompletableFuture<Void> releaseRead) {
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            readStarted.countDown();
+            return releaseRead.thenCompose(ignored -> real);
+        }).when(spyStore).get(eq(path));
+    }
+
+    // Runs the action when the cursor gives up on its cursor ledger and is about to write the cursor node instead.
+    private static void onFallbackWrite(ManagedCursorImpl cursor, Runnable action) throws Exception {
+        Field statsField = ManagedCursorImpl.class.getDeclaredField("mbean");
+        statsField.setAccessible(true);
+        ManagedCursorMXBean stats = spy((ManagedCursorMXBean) statsField.get(cursor));
+        doAnswer(invocation -> {
+            action.run();
+            return invocation.callRealMethod();
+        }).when(stats).persistToLedger(false);
+        statsField.set(cursor, stats);
     }
 
     private CompletableFuture<Void> createCursorMetadataLedger(ManagedCursorImpl cursor) {
