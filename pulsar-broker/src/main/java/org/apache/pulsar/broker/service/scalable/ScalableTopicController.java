@@ -2166,7 +2166,17 @@ public class ScalableTopicController {
     private CompletableFuture<Boolean> hasSubscriptionCursor(SegmentLayout layout, String subscription) {
         List<CompletableFuture<Boolean>> checks = layout.getAllSegments().values().stream()
                 .map(segment -> segmentDurableSubscriptions(segment)
-                        .thenApply(durable -> durable.map(names -> names.contains(subscription)).orElse(false)))
+                        .handle((durable, ex) -> {
+                            if (ex != null) {
+                                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                log.warn().attr("subscription", subscription)
+                                        .attr("segment", SegmentTopicName.backingTopicName(topicName, segment))
+                                        .exceptionMessage(cause)
+                                        .log("Failed to read segment subscriptions while checking existence");
+                                return false;
+                            }
+                            return durable.map(names -> names.contains(subscription)).orElse(false);
+                        }))
                 .toList();
         return FutureUtil.waitForAll(checks).thenApply(__ -> checks.stream().anyMatch(CompletableFuture::join));
     }
@@ -2231,12 +2241,14 @@ public class ScalableTopicController {
      */
     public CompletableFuture<Void> seekSubscription(String subscription, long timestampMs) {
         checkLeader();
-        SegmentLayout layout = this.currentLayout;
-        return requireSubscriptionExists(subscription, layout).thenCompose(__ -> {
-            CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
-                    .map(segment -> seekSubscriptionOnSegment(segment, subscription, timestampMs))
-                    .toArray(CompletableFuture[]::new);
-            return CompletableFuture.allOf(futures);
+        return serializeSubscriptionMutation(() -> {
+            SegmentLayout layout = this.currentLayout;
+            return requireSubscriptionExists(subscription, layout).thenCompose(__ -> {
+                CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
+                        .map(segment -> seekSubscriptionOnSegment(segment, subscription, timestampMs))
+                        .toArray(CompletableFuture[]::new);
+                return CompletableFuture.allOf(futures);
+            });
         });
     }
 
@@ -2247,12 +2259,14 @@ public class ScalableTopicController {
      */
     public CompletableFuture<Void> clearBacklog(String subscription) {
         checkLeader();
-        SegmentLayout layout = this.currentLayout;
-        return requireSubscriptionExists(subscription, layout).thenCompose(__ -> {
-            CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
-                    .map(segment -> clearSubscriptionBacklogOnSegment(segment, subscription))
-                    .toArray(CompletableFuture[]::new);
-            return CompletableFuture.allOf(futures);
+        return serializeSubscriptionMutation(() -> {
+            SegmentLayout layout = this.currentLayout;
+            return requireSubscriptionExists(subscription, layout).thenCompose(__ -> {
+                CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
+                        .map(segment -> clearSubscriptionBacklogOnSegment(segment, subscription))
+                        .toArray(CompletableFuture[]::new);
+                return CompletableFuture.allOf(futures);
+            });
         });
     }
 

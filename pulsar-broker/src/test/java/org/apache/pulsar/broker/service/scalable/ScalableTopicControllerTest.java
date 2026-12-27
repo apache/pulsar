@@ -1738,6 +1738,80 @@ public class ScalableTopicControllerTest {
         verify(scalableTopics).deleteSegmentSubscriptionAsync(eq(segmentWithCursor), eq("queue-sub"));
     }
 
+    @Test
+    public void testRecordlessSubscriptionSurvivesOneUnreadableSegmentLedger() throws Exception {
+        controller.initialize().get();
+        String segmentWithCursor = backingTopicOf(0);
+        managedLedgers.put(managedLedgerOf(0), List.of("queue-sub"));
+        managedLedgers.put(managedLedgerOf(1),
+                new org.apache.pulsar.metadata.api.MetadataStoreException("metadata store read failed"));
+        Set<String> created = ConcurrentHashMap.newKeySet();
+        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    created.add(invocation.getArgument(0));
+                    return CompletableFuture.completedFuture(null);
+                });
+        when(scalableTopics.clearSegmentSubscriptionBacklogAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    String segment = invocation.getArgument(0);
+                    return segment.equals(segmentWithCursor) || created.contains(segment)
+                            ? CompletableFuture.completedFuture(null)
+                            : CompletableFuture.failedFuture(segmentSubscriptionNotFound());
+                });
+        when(scalableTopics.seekSegmentSubscriptionAsync(anyString(), anyString(), anyLong()))
+                .thenAnswer(invocation -> {
+                    String segment = invocation.getArgument(0);
+                    return segment.equals(segmentWithCursor) || created.contains(segment)
+                            ? CompletableFuture.completedFuture(null)
+                            : CompletableFuture.failedFuture(segmentSubscriptionNotFound());
+                });
+
+        controller.clearBacklog("queue-sub").get(5, TimeUnit.SECONDS);
+        controller.seekSubscription("queue-sub", System.currentTimeMillis()).get(5, TimeUnit.SECONDS);
+
+        managedLedgers.put(managedLedgerOf(0), List.of("queue-sub"));
+        controller.deleteSubscription("queue-sub").get(5, TimeUnit.SECONDS);
+        verify(scalableTopics).deleteSegmentSubscriptionAsync(eq(segmentWithCursor), eq("queue-sub"));
+    }
+
+    @Test
+    public void testConcurrentSeekDoesNotResurrectCursorAfterDelete() throws Exception {
+        resources.createSubscriptionAsync(topicName, "sub-a", SubscriptionType.STREAM).get();
+        controller.initialize().get();
+        Set<String> created = ConcurrentHashMap.newKeySet();
+        CompletableFuture<Void> createGate = new CompletableFuture<>();
+        AtomicInteger createCalls = new AtomicInteger();
+        when(scalableTopics.createSegmentSubscriptionAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    String segment = invocation.getArgument(0);
+                    createCalls.incrementAndGet();
+                    return createGate.thenApply(__ -> {
+                        created.add(segment);
+                        return null;
+                    });
+                });
+        when(scalableTopics.seekSegmentSubscriptionAsync(anyString(), anyString(), anyLong()))
+                .thenAnswer(invocation -> created.contains(invocation.<String>getArgument(0))
+                        ? CompletableFuture.completedFuture(null)
+                        : CompletableFuture.failedFuture(segmentSubscriptionNotFound()));
+        when(scalableTopics.deleteSegmentSubscriptionAsync(anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    created.remove(invocation.<String>getArgument(0));
+                    return CompletableFuture.completedFuture(null);
+                });
+
+        CompletableFuture<Void> seek = controller.seekSubscription("sub-a", System.currentTimeMillis());
+        Awaitility.await().until(() -> createCalls.get() == INITIAL_SEGMENTS);
+        CompletableFuture<Void> delete = controller.deleteSubscription("sub-a");
+        Awaitility.await().during(200, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS)
+                .until(() -> !delete.isDone());
+        createGate.complete(null);
+
+        seek.get(5, TimeUnit.SECONDS);
+        delete.get(5, TimeUnit.SECONDS);
+        assertThat(created).isEmpty();
+    }
+
     /**
      * 503 from the segment endpoint == "topic not loaded yet". This is a transient
      * unload (e.g. ownership churn); the controller MUST surface it so the caller can
