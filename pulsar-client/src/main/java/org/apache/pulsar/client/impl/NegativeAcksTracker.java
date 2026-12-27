@@ -49,7 +49,7 @@ class NegativeAcksTracker implements Closeable {
     private Long2ObjectSortedMap<Long2ObjectMap<Roaring64Bitmap>> nackedMessages = null;
     private final Long2ObjectMap<Long2ObjectMap<MessageId>> nackedMessageIds = new Long2ObjectOpenHashMap<>();
 
-    private final ConsumerBase<?> consumer;
+    private final ConsumerImpl<?> consumer;
     private final Timer timer;
     private final long nackDelayMs;
     private final RedeliveryBackoff negativeAckRedeliveryBackoff;
@@ -61,9 +61,8 @@ class NegativeAcksTracker implements Closeable {
 
     // Set a min delay to allow for grouping nacks within a single batch
     private static final long MIN_NACK_DELAY_MS = 100;
-    private static final int DUMMY_PARTITION_INDEX = -2;
 
-    public NegativeAcksTracker(ConsumerBase<?> consumer, ConsumerConfigurationData<?> conf) {
+    public NegativeAcksTracker(ConsumerImpl<?> consumer, ConsumerConfigurationData<?> conf) {
         this.consumer = consumer;
         this.timer = consumer.getClient().timer();
         this.nackDelayMs = Math.max(TimeUnit.MICROSECONDS.toMillis(conf.getNegativeAckRedeliveryDelayMicros()),
@@ -105,7 +104,7 @@ class NegativeAcksTracker implements Closeable {
                             }
                         }
                         if (msgId == null) {
-                            msgId = new MessageIdImpl(ledgerId, entryId, DUMMY_PARTITION_INDEX);
+                            msgId = new MessageIdImpl(ledgerId, entryId, consumer.getPartitionIndex());
                         }
                         addChunkedMessageIdsAndRemoveFromSequenceMap(msgId, messagesToRedeliver, this.consumer);
                         messagesToRedeliver.add(msgId);
@@ -202,8 +201,7 @@ class NegativeAcksTracker implements Closeable {
     }
 
     private MessageIdAdv bindChunkDelivery(MessageIdAdv id) {
-        if (id instanceof ChunkMessageIdImpl chunk && consumer instanceof ConsumerImpl<?> single
-                && single.chunkRedeliveryTracker() != null) {
+        if (id instanceof ChunkMessageIdImpl chunk && consumer.chunkRedeliveryTracker() != null) {
             // A deserialized ID lacks the first chunk reference that identifies this delivery at timeout.
             MessageIdImpl[] chunks = consumer.unAckedChunkedMessageIdSequenceMap.get(id);
             if (chunks != null && chunks[0] != chunk.getFirstChunkMessageId()) {
