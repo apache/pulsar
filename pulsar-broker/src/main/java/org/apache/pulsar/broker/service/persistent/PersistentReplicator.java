@@ -815,17 +815,17 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 rewindRequested = true;
             }
         }
+        if (exception instanceof CursorAlreadyClosedException) {
+            log.warn().exception(exception).log("Cursor closed while reading replication entries");
+            terminate();
+            return;
+        }
         if (state != Started) {
             if (state == Disconnected || state == Disconnecting) {
                 // The waiting read failed after the producer was disconnected due to inactivity.
                 // Restarting the producer triggers the next read when it connects, and retries startup on failure.
                 startProducer();
             }
-            return;
-        }
-        if (exception instanceof CursorAlreadyClosedException) {
-            log.warn().exception(exception).log("Cursor closed while reading replication entries");
-            terminate();
             return;
         }
         readBatchSize = brokerService.pulsar().getConfiguration().getDispatcherMinReadBatchSize();

@@ -580,6 +580,38 @@ public class PersistentReplicatorReadProcessingTest {
     }
 
     @Test
+    public void testCursorClosedReadFailureWhileDisconnectedTerminatesWithoutRestart() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            synchronized (requests) {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            }
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+        replicator.readMoreEntries();
+        ReadRequest failedRead;
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+            failedRead = requests.get(0);
+        }
+        replicator.markDisconnected();
+
+        failedRead.callback.readEntriesFailed(new ManagedLedgerException.CursorAlreadyClosedException("cursor closed"),
+                failedRead.context);
+
+        assertThat(replicator.getProducerStartCount()).isZero();
+        assertThat(replicator.getState()).isEqualTo(State.Terminated);
+        assertThat(fixture.scheduledWork).isEmpty();
+        verify(fixture.cursor).setInactive();
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
     public void testProducerRestartFailureKeepsScheduledRetry() throws Exception {
         TestReplicatorFixture fixture = newTestReplicatorFixture();
         fixture.replicator.markDisconnected();
