@@ -208,6 +208,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     public void beforeMethod() throws Exception {
         admin.namespaces().removeRetention("my-tenant/my-ns");
         conf.setManagedLedgerCursorMaxEntriesPerLedger(defaultCursorMaxEntriesPerLedger);
+        AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {};
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {};
         AbstractTwoPhaseCompactor.injectionPhaseTwoSeek = RawReader::seekAsync;
         consumerCreated = __ -> {};
@@ -878,6 +879,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     @Test
     public void testKeyedChunksAcrossCompactions() throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/interleaved");
+        admin.lookups().lookupTopic(topic);
         var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
         var ledger = persistentTopic.getManagedLedger();
         ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
@@ -915,6 +917,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     @Test
     public void testKeyedChunkCompactionIgnoresRetriedMiddleChunk() throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/retried-chunk");
+        admin.lookups().lookupTopic(topic);
         var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
         var ledger = persistentTopic.getManagedLedger();
         ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
@@ -973,6 +976,54 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
         compactor.compact(topic).get(30, TimeUnit.SECONDS);
         assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 2L);
+    }
+
+    @Test
+    public void testKeyedChunkExpiryUsesPhaseOneStartCutoff() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/expiry-cutoff");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
+        var injected = new AtomicBoolean();
+        AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {
+            if (injected.compareAndSet(false, true)) {
+                long publishTime = System.currentTimeMillis()
+                        - AbstractTwoPhaseCompactor.CHUNK_EXPIRY_MILLIS + 200;
+                try {
+                    ledger.addEntry(chunk("a", 0, 2, publishTime));
+                    ledger.addEntry(buildNonBatchEntry("other", new byte[]{2}, 2));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                } catch (ManagedLedgerException e) {
+                    throw new RuntimeException(e);
+                }
+                persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+            }
+        };
+        pulsarTestContext.getMockBookKeeper().setDefaultReadEntriesDelayMillis(1000);
+        try {
+            compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        } finally {
+            AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {};
+            pulsarTestContext.getMockBookKeeper().setDefaultReadEntriesDelayMillis(1);
+        }
+        ledger.addEntry(chunk("a", 1, 2));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            var other = reader.readNext(5, TimeUnit.SECONDS);
+            assertNotNull(other);
+            assertEquals(other.getKey(), "other");
+            assertEquals(other.getData(), new byte[]{2});
+            var message = reader.readNext(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "k");
+            assertEquals(message.getData(), new byte[]{'a', 'a'});
+            assertFalse(reader.hasMessageAvailable());
+        }
     }
 
     private static byte[] chunk(String uuid, int index, int count) {

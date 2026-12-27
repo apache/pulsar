@@ -69,11 +69,14 @@ import org.apache.pulsar.common.util.FutureUtil;
 public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
 
   @VisibleForTesting
+  static Runnable injectionBeforePhaseOne = () -> {};
+  @VisibleForTesting
   static Runnable injectionAfterSeekInPhaseTwo = () -> {};
   @VisibleForTesting
   static BiFunction<RawReader, MessageId, CompletableFuture<Void>> injectionPhaseTwoSeek =
       RawReader::seekAsync;
-  private static final long CHUNK_EXPIRY_MILLIS =
+  @VisibleForTesting
+  static final long CHUNK_EXPIRY_MILLIS =
       new ConsumerConfigurationData<>().getExpireTimeOfIncompleteChunkedMessageMillis();
   protected static final int MAX_OUTSTANDING = 500;
   protected final Duration phaseOneLoopReadTimeout;
@@ -104,7 +107,9 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     return reader.hasMessageAvailableAsync()
         .thenCompose(available -> {
           if (available) {
-            ChunkTracker chunks = new ChunkTracker();
+            // Capture the expiry cutoff before fixing lastMessageId. A long scan must not expire a prefix
+            // whose completing chunk lies beyond the scanned range.
+            ChunkTracker chunks = new ChunkTracker(System.currentTimeMillis() - CHUNK_EXPIRY_MILLIS);
             return phaseOne(reader, chunks).thenCompose(
                 (r) -> phaseTwo(reader, r.from, r.to, r.lastReadId, toLatestMessageIdForKey(r.latestForKey),
                     chunks, bk));
@@ -120,6 +125,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     Map<String, T> latestForKey = new HashMap<>();
     CompletableFuture<PhaseOneResult> loopPromise = new CompletableFuture<>();
 
+    injectionBeforePhaseOne.run();
     reader.getLastMessageIdAsync()
         .thenAccept(lastMessageId -> {
           log.info()
@@ -201,8 +207,13 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
 
   private final class ChunkTracker {
     private MessageId lastTombstone;
+    private final long expiryCutoff;
     private final Map<String, ChunkGroup> pending = new HashMap<>();
     private final Map<String, List<MessageId>> completed = new HashMap<>();
+
+    ChunkTracker(long expiryCutoff) {
+      this.expiryCutoff = expiryCutoff;
+    }
 
     void accept(String topic, Map<String, T> latestForKey, RawMessage message, MessageMetadata metadata,
                 MessageId id) {
@@ -238,9 +249,8 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     }
 
     MessageId lastPendingChunk() {
-      // Expire only unfinished groups after the scan. Old complete values must still be compacted.
-      long cutoff = System.currentTimeMillis() - CHUNK_EXPIRY_MILLIS;
-      pending.values().removeIf(group -> group.publishTime < cutoff);
+      // Expire only unfinished groups after the scan, using the cutoff captured before lastMessageId was fixed.
+      pending.values().removeIf(group -> group.publishTime < expiryCutoff);
       return pending.values().stream().map(group -> group.ids.get(group.ids.size() - 1))
           .max(MessageId::compareTo).orElse(null);
     }
