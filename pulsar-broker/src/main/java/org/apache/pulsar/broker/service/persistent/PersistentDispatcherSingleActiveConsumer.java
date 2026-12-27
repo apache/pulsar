@@ -85,6 +85,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+    // The epoch of the last read that was issued before a redelivery rewound the cursor. Guarded by "this".
+    private long readOpEpochAtRedelivery = 0L;
 
     // These positions are only tracked for a non-durable consumer that reads compacted data with a key hash range, see
     // acknowledgeDroppedEntries. Guarded by "this".
@@ -237,14 +239,22 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         boolean activeConsumerChanged = readConsumer != currentConsumer
                 || readConsumerGeneration != getActiveConsumerGeneration();
-        if (currentConsumer == null || activeConsumerChanged || topic.isTransferring()) {
+        // A read of the compacted ledger can't be cancelled. If no newer read replaced it after a redelivery, it
+        // completes here, having moved the cursor past what it read. Acknowledging dropped entries from there would
+        // skip the entries to redeliver, see acknowledgeDroppedEntries.
+        boolean startedBeforeRedelivery = currentConsumer != null && isTrackingDroppedEntries(currentConsumer)
+                && readOpEpoch == readOpEpochAtRedelivery;
+        if (currentConsumer == null || activeConsumerChanged || startedBeforeRedelivery || topic.isTransferring()) {
             readFailureBackoff.reduceToHalf();
-            // Active consumer has changed since the read request has been issued, or the topic is being transferred to
-            // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
+            // Active consumer has changed since the read request has been issued, the cursor was rewound for a
+            // redelivery, or the topic is being transferred to another broker. We need to rewind the cursor and
+            // re-issue the read request.
             if (currentConsumer == null) {
                 log.debug("rewind because no available consumer found");
             } else if (activeConsumerChanged) {
                 log.debug("rewind because active consumer changed");
+            } else if (startedBeforeRedelivery) {
+                log.debug("rewind because the read started before a redelivery");
             } else {
                 log.debug("rewind because topic is transferring");
             }
@@ -501,6 +511,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
+        readOpEpochAtRedelivery = readOpEpoch;
         resetSentAndDroppedEntries();
         cursor.rewind(consumer.readCompacted());
         log.debug()

@@ -75,6 +75,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
@@ -133,6 +134,7 @@ import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.DispatchRate;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
@@ -3202,6 +3204,69 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         consumer.resume();
         assertEndOfTopicOnlyAfterReading(reader, "inside-2");
+    }
+
+    @Test(timeOut = 60000)
+    public void testReadStartedBeforeRedeliveryDoesNotSkipRedeliveredMessage() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-read-before-redelivery");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var insideId = (MessageIdAdv) producer.newMessage().key(keyInLowerHashRange(true)).value("inside")
+                .send();
+        producer.newMessage().key(keyInLowerHashRange(false)).value("outside").send();
+        triggerAndWaitCompaction(topic);
+        admin.topics().terminateTopic(topic);
+
+        // Hold back the second read of the compacted ledger, which reads the message outside of the range
+        final var persistentTopic = getPersistentTopic(topic);
+        final var compactionService = spy(persistentTopic.getTopicCompactionService());
+        FieldUtils.writeDeclaredField(persistentTopic, "topicCompactionService", compactionService, true);
+        final var reads = new AtomicInteger();
+        final var heldRead = new CompletableFuture<Void>();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            final var read = (CompletableFuture<List<Entry>>) invocation.callRealMethod();
+            return reads.incrementAndGet() == 2 ? read.thenCombine(heldRead, (entries, __) -> entries) : read;
+        }).when(compactionService).readCompactedEntries(any(), anyInt());
+
+        final var namespace = "my-tenant/my-ns";
+        final var defaultMaxReadBatchSize = conf.getDispatcherMaxReadBatchSize();
+        conf.setDispatcherMaxReadBatchSize(1);
+        try {
+            @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic);
+            final var consumer = ((ReaderImpl<String>) reader).getConsumer();
+            final var subscription = getSubscription(reader);
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(consumer.numMessagesInQueue(), 1);
+                assertEquals(reads.get(), 2);
+            });
+
+            // Use up the dispatch quota, so that the redelivery doesn't start a new read
+            admin.namespaces().setSubscriptionDispatchRate(namespace, DispatchRate.builder()
+                    .dispatchThrottlingRateInMsg(1).ratePeriodInSecond(3600).build());
+            final var dispatcher = subscription.getDispatcher();
+            Awaitility.await().until(() -> dispatcher.getRateLimiter().isPresent()
+                    && dispatcher.getRateLimiter().get().getDispatchRateOnMsg() == 1);
+            dispatcher.getRateLimiter().get().consumeDispatchQuota(1, 0);
+            consumer.redeliverUnacknowledgedMessages();
+            final var insidePosition = PositionFactory.create(insideId.getLedgerId(), insideId.getEntryId());
+            Awaitility.await().until(() ->
+                    subscription.getCursor().getReadPosition().compareTo(insidePosition) <= 0);
+
+            // The held read completes after the redelivery rewound the cursor. "inside" is not sent again yet.
+            heldRead.complete(null);
+            Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertFalse(reader.hasReachedEndOfTopic());
+                assertEquals(subscription.getNumberOfEntriesInBacklog(true), 2);
+            });
+
+            admin.namespaces().removeSubscriptionDispatchRate(namespace);
+            assertEndOfTopicOnlyAfterReading(reader, "inside");
+        } finally {
+            heldRead.complete(null);
+            admin.namespaces().removeSubscriptionDispatchRate(namespace);
+            conf.setDispatcherMaxReadBatchSize(defaultMaxReadBatchSize);
+        }
     }
 
     @Test(timeOut = 60000)
