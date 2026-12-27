@@ -182,6 +182,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private final ConcurrentHashMap<Long, SegmentProducerFuture<T>> segmentProducers = new ConcurrentHashMap<>();
 
     /**
+     * The highest last sequence ID of the segment producers that are no longer in {@link #segmentProducers}, or that
+     * {@link #lastSequenceId()} has returned.
+     */
+    private final AtomicLong highestLastSequenceId = new AtomicLong(Long.MIN_VALUE);
+
+    /**
      * Per-segment dispatch chain. Each head drains a removable ordered queue whose sole job
      * is to call {@code v4Producer.sendAsync(...)} (normally a fast, synchronous queue insert).
      * This serializes the v4-side dispatch in
@@ -353,7 +359,14 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 max = Math.max(max, future.join().getLastSequenceId());
             }
         }
-        return max;
+        // After the map: the ID of a segment producer is added here before the producer is removed from the map.
+        return highestLastSequenceId.accumulateAndGet(max, Math::max);
+    }
+
+    private void keepLastSequenceId(SegmentProducerFuture<T> producer) {
+        if (producer.isDone() && !producer.isCompletedExceptionally()) {
+            highestLastSequenceId.accumulateAndGet(producer.join().getLastSequenceId(), Math::max);
+        }
     }
 
     @Override
@@ -1724,6 +1737,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
                 .whenComplete((__, ___) -> {
+                    segmentProducers.values().forEach(this::keepLastSequenceId);
                     segmentProducers.clear();
                     dispatchChains.clear();
                     client.deregisterProducer(this);
@@ -1804,6 +1818,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 producerFuture
                         .thenCompose(producerFuture::closeProducer)
                         .whenComplete((__, ex) -> {
+                            // Acknowledgements could still arrive until now.
+                            keepLastSequenceId(producerFuture);
                             // A producer whose creation failed, the segment having been sealed
                             // before it attached, has nothing to close.
                             if (ex != null && !producerFuture.isCompletedExceptionally()) {
@@ -1811,6 +1827,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                         .exceptionMessage(ex).log("Error closing producer for segment");
                             }
                         });
+                // Before the removal, so that lastSequenceId() finds it in one of the two places.
+                keepLastSequenceId(producerFuture);
                 segmentProducers.remove(entry.getKey());
                 dropDispatchChain(entry.getKey());
             }
