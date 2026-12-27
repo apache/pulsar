@@ -35,6 +35,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Range;
@@ -105,12 +106,20 @@ final class ScalableStreamConsumer<T>
     private boolean deliveryStarted;
 
     /**
-     * Tracks the latest message ID delivered from each segment. Updated atomically
-     * inside {@link #startReceiveLoop} before the message is enqueued, and snapshot
-     * into each {@link MessageIdV5} so cumulative acks cover all segments.
+     * Tracks the latest message ID delivered from each segment. {@link #startReceiveLoop} updates it, snapshots
+     * it into the message's {@link MessageIdV5} so cumulative acks cover all segments, and enqueues the message,
+     * all while holding {@link #deliveryLock}.
      */
     private final ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId> latestDelivered =
             new ConcurrentHashMap<>();
+
+    /**
+     * Makes publishing a message's position, snapshotting the position vector and enqueueing the message one step.
+     * The segments' receive loops run on different threads: if another segment's message could be enqueued between
+     * these, its vector would cover a message that the application receives only later, and acking it would lose
+     * that message if the application stopped there. No future may be completed while holding it.
+     */
+    private final Object deliveryLock = new Object();
 
     /**
      * PIP-486: for bucket-shared segments — Key_Shared under the hood, where cumulative acks are not
@@ -173,6 +182,10 @@ final class ScalableStreamConsumer<T>
     @VisibleForTesting
     volatile Runnable beforeAckWatermarkUpdateHook;
 
+    /** Test seam: runs under the delivery lock, once a message's position is published and before it is enqueued. */
+    @VisibleForTesting
+    volatile Consumer<MessageV5<T>> beforeEnqueueHook;
+
     /**
      * PIP-486: segments paused for a release — their receive loops stop re-arming so what was
      * already handed to the application can drain before the segment consumer is closed.
@@ -226,11 +239,11 @@ final class ScalableStreamConsumer<T>
     private final V5ReceiveQueue<T> receiveQueue;
     /**
      * Where each per-segment receive loop deposits a freshly-arrived message. Defaults
-     * to enqueueing on {@link #receiveQueue} for the user's {@link #receive()} to pull;
+     * to {@link #receiveQueue} for the user's {@link #receive()} to pull;
      * the multi-topic wrapper overrides this to forward into its shared multiplexed
      * queue, applying its own multi-topic position-vector capture in the process.
      */
-    private final MessageSink<T> messageSink;
+    private final StreamMessageSink<T> messageSink;
 
     private volatile boolean closed = false;
     private final AsyncStreamConsumerV5<T> asyncView;
@@ -240,7 +253,7 @@ final class ScalableStreamConsumer<T>
                                    ConsumerConfigurationData<T> consumerConf,
                                    ScalableConsumerClient session,
                                    String topicName,
-                                   MessageSink<T> messageSink) {
+                                   StreamMessageSink<T> messageSink) {
         this.client = client;
         this.v5Schema = v5Schema;
         this.v4Schema = SchemaAdapter.toV4(v5Schema);
@@ -251,7 +264,7 @@ final class ScalableStreamConsumer<T>
         this.receiveQueue = new V5ReceiveQueue<>(
                 client.v4Client().externalExecutorProvider().getExecutor(), client.v4Client().timer(),
                 consumerConf.getReceiverQueueSize());
-        this.messageSink = messageSink != null ? messageSink : receiveQueue::offer;
+        this.messageSink = messageSink != null ? messageSink : receiveQueue;
         this.log = LOG.with().attr("topic", topicName).attr("subscription", subscriptionName).build();
         this.asyncView = new AsyncStreamConsumerV5<>(this);
     }
@@ -285,7 +298,7 @@ final class ScalableStreamConsumer<T>
             ScalableConsumerClient session,
             String topicName,
             List<ActiveSegment> initialAssignment,
-            MessageSink<T> messageSink) {
+            StreamMessageSink<T> messageSink) {
         ScalableStreamConsumer<T> consumer = new ScalableStreamConsumer<>(
                 client, v5Schema, consumerConf, session, topicName, messageSink);
         consumer.latestAssignment = initialAssignment;
@@ -1052,6 +1065,9 @@ final class ScalableStreamConsumer<T>
      * 3. Wraps the message with a {@link MessageIdV5} carrying that vector
      * 4. Enqueues the wrapped message for the application to receive
      *
+     * <p>These steps run under {@link #deliveryLock}, so that a message's vector covers only the messages enqueued
+     * before it, and itself. Waking receivers and re-arming the loop happen after releasing it.
+     *
      * <p>{@code armedEpoch} is the segment's {@link #segmentReceiveEpoch} at arm time: a release
      * drain bumps the epoch, so a completion carrying a stale epoch belongs to a consumer being
      * (or already) released and is discarded — the message stays unacked and redelivers, in
@@ -1060,34 +1076,46 @@ final class ScalableStreamConsumer<T>
     private void startReceiveLoop(org.apache.pulsar.client.api.Consumer<T> v4Consumer, long segmentId,
                                   long armedEpoch) {
         v4Consumer.receiveAsync().thenAccept(v4Msg -> {
-            if (segmentReceiveEpoch.getOrDefault(segmentId, 0L) != armedEpoch) {
-                return;
-            }
-            // Update the latest delivered position for this segment
-            var previous = latestDelivered.put(segmentId, v4Msg.getMessageId());
-            if (previous != null && previous.compareTo(v4Msg.getMessageId()) >= 0) {
-                // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
-                // Acks issued before it may never have reached the broker, so forget what this
-                // segment has covered and let the application's re-acks through.
-                resetAckWatermark(segmentId);
-            }
+            org.apache.pulsar.client.api.MessageId v4MsgId = v4Msg.getMessageId();
+            boolean enqueued;
+            synchronized (deliveryLock) {
+                if (segmentReceiveEpoch.getOrDefault(segmentId, 0L) != armedEpoch) {
+                    return;
+                }
+                // Update the latest delivered position for this segment
+                var previous = latestDelivered.put(segmentId, v4MsgId);
+                if (previous != null && previous.compareTo(v4MsgId) >= 0) {
+                    // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
+                    // Acks issued before it may never have reached the broker, so forget what this
+                    // segment has covered and let the application's re-acks through.
+                    resetAckWatermark(segmentId);
+                }
 
-            // PIP-486 bucket-shared segment: remember the id so a cumulative ack can be translated
-            // into individual acks (Key_Shared consumers cannot ack cumulatively).
-            var unacked = sharedSegmentUnacked.get(segmentId);
-            if (unacked != null) {
-                unacked.add(v4Msg.getMessageId());
+                // PIP-486 bucket-shared segment: remember the id so a cumulative ack can be translated
+                // into individual acks (Key_Shared consumers cannot ack cumulatively).
+                var unacked = sharedSegmentUnacked.get(segmentId);
+                if (unacked != null) {
+                    unacked.add(v4MsgId);
+                }
+
+                // Snapshot the position vector (all segments, including this one). Already immutable,
+                // so MessageIdV5's own defensive Map.copyOf() returns it as is instead of copying again.
+                Map<Long, org.apache.pulsar.client.api.MessageId> positionVector = Map.copyOf(latestDelivered);
+
+                // Create the V5 message with the position vector embedded in the ID
+                var message = new MessageV5<>(v4Msg, new MessageIdV5(v4MsgId, segmentId, positionVector));
+                var hook = beforeEnqueueHook;
+                if (hook != null) {
+                    hook.accept(message);
+                }
+                enqueued = messageSink.enqueueToBuffer(message);
             }
-
-            // Snapshot the position vector (all segments, including this one). Already immutable,
-            // so MessageIdV5's own defensive Map.copyOf() returns it as is instead of copying again.
-            Map<Long, org.apache.pulsar.client.api.MessageId> positionVector = Map.copyOf(latestDelivered);
-
-            // Create the V5 message with the position vector embedded in the ID
-            var msgId = new MessageIdV5(v4Msg.getMessageId(), segmentId, positionVector);
+            // A sink that is closed drops the message: the loop then stops when it finds this consumer closed.
+            CompletableFuture<Void> ready = enqueued ? messageSink.afterEnqueue()
+                    : CompletableFuture.completedFuture(null);
             // Re-arm only once the sink has room, so a slow consumer pauses this segment's
             // receive loop (and the v4 flow-control permits) instead of buffering unboundedly.
-            messageSink.accept(new MessageV5<>(v4Msg, msgId)).thenRun(() -> {
+            ready.thenRun(() -> {
                 // A paused segment is being released (PIP-486): stop pulling so the messages
                 // already handed to the application can drain before the close.
                 if (!closed && !pausedSegments.contains(segmentId)) {

@@ -101,8 +101,9 @@ public class RunReportTest {
                 .contains("## Catch-up")
                 // the threshold that the application wrote
                 .contains("within 500 ms of its publishing")
-                .contains("| `app-1` | 20.0 s | 570,000 | 10.0 s | 150,000 msg/s | 100.0 s |")
-                .contains("| `app-2` | 40.0 s | 1,170,000 | 80.4 s, after the gateways finished | 49,751 msg/s"
+                .contains("| `app-1` | 20.0 s | 570,000 (1.0 s before) | 10.0 s | 150,000 msg/s | 100.0 s |")
+                .contains("| `app-2` | 40.0 s | 1,170,000 (1.0 s before) | 80.4 s, after the gateways finished |"
+                        + " 49,751 msg/s"
                         + " | 100.0 s |")
                 .contains("| `app-3` | 0.5 s | – | not caught up | 30,769 msg/s until its last message | 149.5 s |")
                 .contains("| `app-4` | 60.0 s | – | not caught up | – | – |")
@@ -472,8 +473,8 @@ public class RunReportTest {
         // Seconds 1–2 and 2–3 are the measurement without its first and last second. sub-1 dispatches nothing in
         // the first and catches up in the second, so the total's minimum drops to 100,000.
         assertThat(report).contains("| Dispatched msg/s, all subscriptions | 250,000 | 100,000 |");
-        assertThat(report).contains("| `sub-1` | 100,000 | 2 s | 50,000 |");
-        assertThat(report).contains("| `sub-0` | 0 | 0 s | 0 |");
+        assertThat(report).contains("| `sub-1` | 100,000 | 2 s | 50,000 (0.0 s after) |");
+        assertThat(report).contains("| `sub-0` | 0 | 0 s | 0 (0.0 s after) |");
         // Only sub-1 had entries in replay, sampled at most 4,000
         assertThat(report).containsPattern("\\| `sub-1` \\| [0-9,]+ \\| 0 \\| 4,000 \\|\n");
         assertThat(report).contains("](replay.svg)");
@@ -840,12 +841,65 @@ public class RunReportTest {
 
         assertThat(samples.backlog()).containsOnlyKeys("a", "b");
         assertThat(samples.dispatched()).containsOnlyKeys("a", "b");
-        assertThat(samples.backlog().get("a")).containsExactly(30.0, 30.0, 90.0, 0.0);
-        assertThat(samples.backlog().get("b")).containsExactly(3.0, 3.0, 9.0, 0.0);
         // Round 2 has t-0 only, and round 3 has t-1 without a previous sample: the sums would be partial
-        assertThat(samples.dispatched().get("a")[1]).isEqualTo(70.0);
+        assertThat(samples.backlog().get("a")).containsExactly(30.0, Double.NaN, 90.0, 0.0);
+        assertThat(samples.backlog().get("b")).containsExactly(3.0, Double.NaN, 9.0, 0.0);
+        assertThat(samples.dispatched().get("a")[1]).isNaN();
         assertThat(samples.dispatched().get("a")[2]).isNaN();
         assertThat(samples.dispatched().get("a")[3]).isEqualTo(140.0 + 150.0);
+    }
+
+    @Test
+    public void leavesOutTheRatesOfACounterThatRestarted() throws IOException {
+        // t-0 was reloaded in the second round, which t-1's messages would hide in the sum
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t-0,a,0,500,500\n1000,t-1,a,0,500,500\n"
+                + "2000,t-0,a,0,100,100\n2000,t-1,a,0,1500,1500\n"
+                + "3000,t-0,a,0,200,200\n3000,t-1,a,0,1700,1700\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.published()).containsExactly(Double.NaN, Double.NaN, 300.0);
+        assertThat(samples.dispatched().get("a")).containsExactly(Double.NaN, Double.NaN, 300.0);
+    }
+
+    @Test
+    public void keepsTheSumsOfSegmentsThatAreGoneForGood() throws IOException {
+        String s0 = "segment://public/default/t/0000-ffff-0";
+        String s1 = "segment://public/default/t/0000-7fff-1";
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000," + s0 + ",a,5,100,100\n1000," + s1 + ",a,1,0,0\n"
+                + "2000," + s1 + ",a,2,10,10\n3000," + s1 + ",a,3,30,30\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.backlog().get("a")).containsExactly(6.0, 2.0, 3.0);
+        // the first segment's last messages aren't in the second round
+        assertThat(samples.dispatched().get("a")).containsExactly(Double.NaN, Double.NaN, 20.0);
+    }
+
+    @Test
+    public void totalsTheSubscriptionsOnlyWhenEachIsKnown() throws IOException {
+        // b joins in the second round, and the third doesn't know its backlog
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t,a,10,0,0\n2000,t,a,20,10,10\n2000,t,b,1,10,0\n3000,t,a,30,20,20\n3000,t,b,,20,\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.totalBacklog()).containsExactly(10.0, 21.0, Double.NaN);
+        assertThat(samples.totalDispatched()).containsOnly(Double.NaN);
+    }
+
+    @Test
+    public void reportsHowTheMessagesSpreadOverThePartitions() throws IOException {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendMessagesPerPartition(report, run);
+        assertThat(report).isEmpty();
+        Files.writeString(run.resolve(RunReport.MESSAGES_PER_PARTITION_FILE), RunReport.MESSAGES_PER_PARTITION_HEADER
+                + "\nt,t-partition-0,1000\nt,t-partition-1,3000\nu,u-partition-0,5\nu,u-partition-1,\n");
+        RunReport.appendMessagesPerPartition(report, run);
+        assertThat(report.toString()).contains("| `t` | 2 | 4,000 | 1,000 | 2,000 | 3,000 | 1.500 |")
+                .contains("| `u` | 2 | unknown for 1 |");
     }
 
     @Test
@@ -906,5 +960,181 @@ public class RunReportTest {
                 mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"iot-application-\"}}"), mapper);
 
         assertThat(report.toString()).isEmpty();
+    }
+
+    @Test
+    public void leavesTheSumsWithoutEverySegmentsStatsUnknown() throws IOException {
+        // Segment s-1's backlog is missing in the second round, and its counters in the third
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,s-0,a,10,100,90,0\n1000,s-1,a,5,100,95,0\n"
+                + "2000,s-0,a,10,200,190,0\n2000,s-1,a,,200,195,\n"
+                + "3000,s-0,a,0,300,300,0\n3000,s-1,a,7,,,0\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.backlog().get("a")).containsExactly(15.0, Double.NaN, 7.0);
+        assertThat(samples.replay().get("a")).containsExactly(0.0, Double.NaN, 0.0);
+        assertThat(samples.published()).containsExactly(Double.NaN, 200.0, Double.NaN);
+        assertThat(samples.dispatched().get("a")).containsExactly(Double.NaN, 200.0, Double.NaN);
+    }
+
+    @Test
+    public void namesTheConsumersAndTheTopicsDivision() throws IOException {
+        JsonNode scalable = mapper.readTree("{\"topics\": {\"count\": 1, \"scalable\": {\"initialSegments\": 16}},"
+                + " \"applications\": {\"scalableConsumer\": \"stream\"}}");
+        assertThat(RunReport.topicDivision(scalable.path("topics")))
+                .isEqualTo(" of 16 segments (scalable topics, V5 client)");
+        assertThat(RunReport.consumerType(scalable)).isEqualTo("stream consumers, cumulative acknowledgment");
+        JsonNode control = mapper.readTree("{\"topics\": {\"count\": 1, \"partitions\": 16}, \"applications\":"
+                + " {\"subscriptionType\": \"Failover\", \"acknowledgment\": \"cumulative\"}}");
+        assertThat(RunReport.topicDivision(control.path("topics"))).isEqualTo(" of 16 partitions");
+        assertThat(RunReport.consumerType(control)).isEqualTo("Failover, cumulative acknowledgment");
+        JsonNode defaults = mapper.readTree("{\"topics\": {\"count\": 1}, \"applications\": {}}");
+        assertThat(RunReport.topicDivision(defaults.path("topics"))).isEmpty();
+        assertThat(RunReport.consumerType(defaults)).isEqualTo("Key_Shared");
+    }
+
+    @Test
+    public void reportsTheScalableTopicsLayouts() throws IOException {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report).isEmpty();
+        String before = "{\"epoch\": 0, \"segments\": [{\"segmentId\": 0, \"state\": \"ACTIVE\","
+                + " \"entryBuckets\": 1}]}";
+        Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"autoScale\": true, \"changed\": true,"
+                + " \"topics\": [{\"topic\": \"topic://public/default/t\", \"before\": " + before + ", \"after\":"
+                + " {\"epoch\": 1, \"segments\": [{\"segmentId\": 0, \"state\": \"SEALED\","
+                + " \"entryBuckets\": 1}, {\"segmentId\": 1, \"state\": \"ACTIVE\", \"entryBuckets\": 2},"
+                + " {\"segmentId\": 2, \"state\": \"ACTIVE\", \"entryBuckets\": 2}]},"
+                + " \"consumers\": {\"app-0\": {\"pod-0\": [0]}}}]}");
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report.toString()).contains("## Scalable topics").contains("splits and merges on")
+                .contains("**The layout changed during the run.**")
+                .contains("| `topic://public/default/t` | 0 | 1 active (0); entry buckets per segment: 1 | 1 |"
+                        + " 2 active (1, 2), 1 sealed (0); entry buckets per segment: 1 to 2 |")
+                .contains("| `topic://public/default/t` | `app-0` | `pod-0` | 1 (0) |");
+        // a run that failed before it read the layouts again
+        Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"topics\": [{\"topic\": \"t\","
+                + " \"before\": " + before + ", \"after\": null}]}");
+        report.setLength(0);
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report.toString()).contains("| `t` | 0 | 1 active (0); entry buckets per segment: 1 | not recorded |"
+                        + " not recorded |")
+                .contains("| `t` | not recorded | | |")
+                .contains("Whether the layout changed is unknown");
+    }
+
+    @Test
+    public void leavesTheRatesUnknownWhileATopicIsMissing() throws IOException {
+        // t-1 is missing in the second and third rounds, between which t-0's messages aren't those of both
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t-0,a,1,0,0,0\n1000,t-1,a,1,0,0,0\n2000,t-0,a,1,100,100,0\n3000,t-0,a,1,200,200,0\n"
+                + "4000,t-0,a,1,300,300,0\n4000,t-1,a,1,300,300,0\n"
+                + "5000,t-0,a,1,400,400,0\n5000,t-1,a,1,400,400,0\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        double[] rates = {Double.NaN, Double.NaN, Double.NaN, Double.NaN, 200};
+        assertThat(samples.published()).containsExactly(rates);
+        assertThat(samples.dispatched().get("a")).containsExactly(rates);
+        assertThat(samples.totalDispatched()).containsExactly(rates);
+        assertThat(samples.totalBacklog()).containsExactly(2.0, Double.NaN, Double.NaN, 2.0, 2.0);
+    }
+
+    @Test
+    public void totalsTheSubscriptionsThatExistWhenReadersRestart() throws IOException {
+        // The reader r-1 is replaced by r-2 after the second round, and the topic isn't sampled in the fifth
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t,a,1,0,0,0\n1000,t,r-1,2,0,0,0\n2000,t,a,1,10,10,0\n2000,t,r-1,2,10,20,0\n"
+                + "3000,t,a,1,20,20,0\n3000,t,r-2,3,20,5,0\n4000,t,a,1,30,30,0\n4000,t,r-2,3,30,25,0\n"
+                + "5000,u,a,1,0,0,0\n6000,t,a,1,50,50,0\n6000,t,r-2,3,50,45,0\n6000,u,a,1,0,0,0\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.totalBacklog()).containsExactly(3.0, 3.0, 4.0, 4.0, Double.NaN, 5.0);
+        // unknown in the round of the change, since r-1 received messages after its last sample
+        assertThat(samples.totalDispatched()).containsExactly(Double.NaN, 30.0, Double.NaN, 30.0, Double.NaN,
+                Double.NaN);
+        assertThat(samples.removed("r-1", 1)).isFalse();
+        assertThat(samples.removed("r-1", 2)).isTrue();
+        assertThat(samples.removed("a", 5)).isFalse();
+    }
+
+    @Test
+    public void reportsTheCommittedBatches() throws IOException {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendCommits(report, mapper.readTree("{\"applications\": {}}"), List.of(), 0);
+        assertThat(report).isEmpty();
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\","
+                + " \"scalableConsumer\": \"stream\", \"acknowledgmentBatch\": {\"mode\": \"transaction\","
+                + " \"messages\": 10}}, \"topics\": {\"scalable\": {}}}");
+        assertThat(RunReport.consumerType(workload)).isEqualTo("stream consumers, cumulative acknowledgment after up"
+                + " to 10 messages, in a transaction");
+        assertThat(RunReport.consumerType(mapper.readTree("{\"applications\": {\"scalableConsumer\": \"stream\","
+                + " \"acknowledgmentBatch\": {\"mode\": \"plain\", \"messages\": 1}}, "
+                + "\"topics\": {\"scalable\": {}}}")))
+                .isEqualTo("stream consumers, cumulative acknowledgment after every message");
+        JsonNode consumer = mapper.readTree("{\"applicationIndex\": 0, \"acknowledgmentBatch\":"
+                + " {\"failedCommits\": 0, \"measuredBatches\": 1000, \"measuredPartialBatches\": 3,"
+                + " \"measuredMessages\": 9990, \"lastMeasuredCommitEpochMs\": 11000,"
+                + " \"batchMessages\": {\"min\": 2, \"p10\": 10, \"p50\": 10, \"max\": 10},"
+                + " \"createMillis\": null, \"commitMillis\": {\"p50\": 4.25, \"p99\": 9.5},"
+                + " \"publishToCommitMillis\": {\"p50\": 20, \"p99\": 40}}}");
+
+        RunReport.appendCommits(report, workload, List.of(consumer), 1000);
+
+        assertThat(report.toString()).contains("## Committed batches")
+                .contains("| 1,000 | 3 | 0 | 2 / 10 / 10 / 10 | 100.0 | 999.0 | – | ")
+                .contains(" / 9.5 ms | 20.0 / 40.0 ms |");
+    }
+
+    @Test
+    public void reportsTheMetadataOperationsOfTheMeasuredTime() throws IOException {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendMetadataOperations(report, run, 1_000, 11_000);
+        assertThat(report).isEmpty();
+        Files.write(run.resolve(RunReport.METADATA_OPERATIONS_FILE), List.of(RunReport.METADATA_OPERATIONS_HEADER,
+                "500,600,0,0,0,0,0",
+                // collected across the start, and across the last commit
+                "900,1100,50,500,5,0,0", "1000,1200,100,1000,10,1,0", "6000,6200,110,2000,20,1,0",
+                "10000,10200,118,3700,28,19,9", "10900,11100,900,9000,90,99,99"));
+
+        RunReport.appendMetadataOperations(report, run, 1_000, 11_000);
+
+        assertThat(report.toString()).contains("2.0 gets, 300.0 puts and 2.0 deletes per second")
+                .contains("2.0 puts and 1.0 deletes per second failed")
+                .contains("over 9 s");
+    }
+
+    @Test
+    public void countsAMetadataSampleAtTheMiddleOfItsRequests() throws IOException {
+        StringBuilder report = new StringBuilder();
+        Files.write(run.resolve(RunReport.METADATA_OPERATIONS_FILE), List.of(RunReport.METADATA_OPERATIONS_HEADER,
+                "1000,1200,0,0,0,0,0", "9000,13200,1000,2000,0,0,0"));
+
+        RunReport.appendMetadataOperations(report, run, 1_000, 14_000);
+
+        // from 1,100 to 11,100 ms
+        assertThat(report.toString()).contains("100.0 gets, 200.0 puts").contains("over 10 s");
+    }
+
+    @Test
+    public void saysWhichSideSupportsTransactions() throws IOException {
+        assertThat(RunReport.transactionSupport(mapper.readTree("{\"transactionCoordinatorEnabled\": \"false\"}"),
+                mapper.readTree("{\"transactionClient\": false}"))).isEqualTo("`transactionCoordinatorEnabled` `false`"
+                + " on the brokers, `transactionClient` `false` for the applications");
+        assertThat(RunReport.transactionSupport(mapper.readTree("{}"), mapper.readTree("{}")))
+                .contains("not set on the brokers").contains("`transactionClient` `true`");
+    }
+
+    @Test
+    public void describesTheOxiaMetadataStore() throws IOException {
+        assertThat(RunReport.metadataStore(mapper.readTree("{\"image\": \"oxia/oxia:0.16.13\","
+                + " \"version\": \"0.16.13\", \"revision\": \"e1a750f4dfb1ea7735e0\", \"shards\": 1,"
+                + " \"walSyncData\": false, \"start\": {\"databaseKilobytes\": 1024, \"walKilobytes\": 2048},"
+                + " \"end\": {\"databaseKilobytes\": 3072}}")))
+                .isEqualTo("Oxia 0.16.13 (`oxia/oxia:0.16.13`, revision `e1a750f4dfb1`), 1 shard, write-ahead log not"
+                        + " synced to the disk; database in `/oxia/data/db` 1.0 MB to 3.0 MB, write-ahead log in"
+                        + " `/oxia/data/wal` 2.0 MB to unknown from the start to the end of the workloads");
     }
 }

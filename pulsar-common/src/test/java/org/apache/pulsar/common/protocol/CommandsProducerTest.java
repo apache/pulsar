@@ -27,6 +27,8 @@ import java.util.Optional;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandSendError;
+import org.apache.pulsar.common.api.proto.CommandTopicMigrated;
+import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -62,6 +64,29 @@ public class CommandsProducerTest {
         assertEquals(error.getError(), ServerError.PersistenceError);
         assertTrue(error.hasMessage());
         assertEquals(error.getMessage(), expectedMessage);
+    }
+
+    @Test
+    public void testTopicMigratedWithSingleBrokerUrl() {
+        String brokerUrl = "pulsar://broker:6650";
+        String brokerUrlTls = "pulsar+ssl://broker:6651";
+
+        BaseCommand first = parseFrame(Commands.newTopicMigrated(ResourceType.Producer, 11L, brokerUrl, null));
+        assertEquals(first.getType(), BaseCommand.Type.TOPIC_MIGRATED);
+        CommandTopicMigrated plain = first.getTopicMigrated();
+        assertEquals(plain.getResourceType(), ResourceType.Producer);
+        assertEquals(plain.getResourceId(), 11L);
+        assertEquals(plain.getBrokerServiceUrl(), brokerUrl);
+        assertFalse(plain.hasBrokerServiceUrlTls());
+
+        // The encoder reuses its command on this thread. The previous URL must not carry over.
+        BaseCommand second = parseFrame(Commands.newTopicMigrated(ResourceType.Producer, 22L, null, brokerUrlTls));
+        assertEquals(second.getType(), BaseCommand.Type.TOPIC_MIGRATED);
+        CommandTopicMigrated tls = second.getTopicMigrated();
+        assertEquals(tls.getResourceType(), ResourceType.Producer);
+        assertEquals(tls.getResourceId(), 22L);
+        assertFalse(tls.hasBrokerServiceUrl());
+        assertEquals(tls.getBrokerServiceUrlTls(), brokerUrlTls);
     }
 
     @Test

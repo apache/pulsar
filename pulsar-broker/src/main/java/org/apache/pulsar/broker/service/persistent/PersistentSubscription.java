@@ -1079,7 +1079,8 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
-    CompletableFuture<Void> getLastCursorResetFuture() {
+    /** The latest admitted reset, including after completion, or null if none was admitted. */
+    public CompletableFuture<Void> getLastCursorResetFuture() {
         return lastCursorResetFuture;
     }
 
@@ -1197,6 +1198,8 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
+                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
@@ -1233,7 +1236,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             try {
                                 pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                                 if (dispatcher != null) {
-                                    dispatcher.cursorIsReset();
+                                    dispatcher.cursorIsReset(finalPosition);
                                     dispatcher.afterAckMessages(null, finalPosition);
                                 }
                             } catch (RuntimeException e) {
@@ -1573,6 +1576,10 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
+            if (closeIfConsumersConnected) {
+                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                resumeAfterFence();
+            }
             IS_FENCED_UPDATER.set(this, FALSE);
             logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
@@ -1617,7 +1624,7 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     private CompletableFuture<Void> unsubscribe() {
         if (!config.isTransactionCoordinatorEnabled() || !TopicName.get(topicName).isSegment()) {
-            return topic.unsubscribe(subName);
+            return topic.unsubscribe(subName, this);
         }
         TxnMetadataStore txnStore = new TxnMetadataStore(topic.getBrokerService().getPulsar().getLocalMetadataStore());
         return txnStore.collectAckOpsForSegmentSubscription(topicName, subName)
@@ -1626,7 +1633,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Failed to collect the transaction ack records of the subscription to delete");
                     return List.of();
                 })
-                .thenCompose(ackOps -> topic.unsubscribe(subName)
+                .thenCompose(ackOps -> topic.unsubscribe(subName, this)
                         .thenCompose(__ -> txnAckRecordsDeleteGate)
                         .thenCompose(__ -> txnStore.deleteOps(ackOps)
                                 .exceptionally(ex -> {

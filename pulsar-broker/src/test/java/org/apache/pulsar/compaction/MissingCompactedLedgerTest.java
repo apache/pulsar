@@ -53,6 +53,12 @@ public class MissingCompactedLedgerTest extends SharedPulsarBaseTest {
     public void testMissingLedgerDoesNotBecomeAnUncompactedTopic(boolean retainSource, boolean appendTail)
             throws Exception {
         String topic = createTopicWithMissingLedger(retainSource, appendTail);
+        assertThat(admin.topics().getStats(topic)).isNotNull();
+        var stats = admin.topics().getInternalStats(topic);
+        assertThat(stats.ledgers).isNotEmpty();
+        assertThat(stats.cursors).containsKey(Compactor.COMPACTION_SUBSCRIPTION);
+        assertThat(stats.compactedLedger.ledgerId).isEqualTo(-1);
+
         try (Reader<String> reader = reader(topic, true)) {
             assertThatThrownBy(() -> reader.getLastMessageIdsAsync().get(10, TimeUnit.SECONDS))
                     .as("missing compacted data must not be reported as an empty or partial topic")
