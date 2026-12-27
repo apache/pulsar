@@ -173,10 +173,25 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
 
     @Override
     public CompletableFuture<Void> deleteAsync(String path) {
-        return namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path)
-            .thenCompose(uri -> uri.map(value -> namespace.getNamespaceDriver()
-                .getLogStreamMetadataStore(NamespaceDriver.Role.WRITER).deleteLog(value, path))
-                .orElse(null));
+        CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
+        try {
+            executor.execute(() -> {
+                try {
+                    if (!namespace.logExists(path)) {
+                        deleteFuture.completeExceptionally(
+                            new ZKException("Log " + path + " isn't found.", KeeperException.Code.NONODE));
+                        return;
+                    }
+                    namespace.deleteLog(path);
+                    deleteFuture.complete(null);
+                } catch (Exception e) {
+                    deleteFuture.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            deleteFuture.completeExceptionally(e);
+        }
+        return deleteFuture;
     }
 
 

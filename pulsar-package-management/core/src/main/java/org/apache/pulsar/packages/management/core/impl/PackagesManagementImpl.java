@@ -181,9 +181,9 @@ public class PackagesManagementImpl implements PackagesManagement {
 
     @Override
     public CompletableFuture<Void> delete(PackageName packageName) {
-        return CompletableFuture.allOf(
-            storage.deleteAsync(metadataPath(packageName)),
-            storage.deleteAsync(packagePath(packageName)));
+        // BookKeeper stores the metadata log below the data log's ZooKeeper path, so delete it first.
+        return storage.deleteAsync(metadataPath(packageName))
+            .thenCompose(ignore -> storage.deleteAsync(packagePath(packageName)));
     }
 
     @Override
