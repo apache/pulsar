@@ -3420,6 +3420,55 @@ public class BrokerServiceTest extends BrokerTestBase {
         }
     }
 
+    @Test
+    public void testDelayedTopicStatsUpdateAfterTopicClose() throws Exception {
+        final String namespace = "prop/delayedStatsClose" + UUID.randomUUID().toString().replace("-", "");
+        admin.namespaces().createNamespace(namespace, Sets.newHashSet("test"));
+        admin.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("test"), false);
+        final String topicName = "persistent://" + namespace + "/topic";
+        final TopicName parsedTopic = TopicName.get(topicName);
+        final BrokerService brokerService = pulsar.getBrokerService();
+        final NamespaceService namespaceService = pulsar.getNamespaceService();
+        final CompletableFuture<NamespaceBundle> capturedLookup = new CompletableFuture<>();
+        final CompletableFuture<NamespaceBundle> delayedLookup = new CompletableFuture<>();
+        final AtomicBoolean intercepted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<NamespaceBundle> real =
+                    (CompletableFuture<NamespaceBundle>) invocation.callRealMethod();
+            if (isAddTopicToStatsMapsCall() && intercepted.compareAndSet(false, true)) {
+                real.whenComplete((bundle, ex) -> {
+                    if (ex != null) {
+                        capturedLookup.completeExceptionally(ex);
+                    } else {
+                        capturedLookup.complete(bundle);
+                    }
+                });
+                return delayedLookup;
+            }
+            return real;
+        }).when(namespaceService).getBundleAsync(parsedTopic);
+
+        try {
+            try (Producer<byte[]> ignored = pulsarClient.newProducer().topic(topicName).create()) {
+                // Producer creation triggers the broker-side topic load and the delayed stats update.
+            }
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            NamespaceBundle bundle = capturedLookup.get(10, TimeUnit.SECONDS);
+            topic.close().get(10, TimeUnit.SECONDS);
+            assertThat(brokerService.getTopicReference(topicName)).isEmpty();
+
+            delayedLookup.complete(bundle);
+            Awaitility.await().during(200, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(brokerService.getTopicReference(topicName)).isEmpty();
+                assertThat(brokerService.getAllTopicsFromNamespaceBundle(
+                        bundle.getNamespaceObject().toString(), bundle.toString())).isEmpty();
+            });
+        } finally {
+            reset(namespaceService);
+        }
+    }
+
     private static boolean isAddTopicToStatsMapsCall() {
         for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
             if (BrokerService.class.getName().equals(element.getClassName())

@@ -3228,9 +3228,13 @@ public class BrokerService implements Closeable {
             return CompletableFuture.completedFuture(null);
         }
         boolean retry;
+        boolean skipped = false;
         synchronized (multiLayerTopicsMap) {
             if (refreshVersion != topicStatsMapsRefreshVersion.get()) {
                 retry = true;
+            } else if (isTopicRemovedOrRemoving(topicName, topic)) {
+                retry = false;
+                skipped = true;
             } else {
                 String serviceUnit = namespaceBundle.toString();
                 multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
@@ -3239,6 +3243,9 @@ public class BrokerService implements Closeable {
                 ).put(topicName.toString(), topic);
                 retry = false;
             }
+        }
+        if (skipped) {
+            return CompletableFuture.completedFuture(null);
         }
         if (retry) {
             // A split or transfer refreshed the index while this lookup was in flight. Re-resolve the current
@@ -3250,6 +3257,15 @@ public class BrokerService implements Closeable {
         }
         invalidateOfflineTopicStatCache(topicName);
         return CompletableFuture.completedFuture(null);
+    }
+
+    private boolean isTopicRemovedOrRemoving(TopicName topicName, Topic topic) {
+        if (!(topic instanceof AbstractTopic abstractTopic)) {
+            return false;
+        }
+        CompletableFuture<Optional<Topic>> createFuture = abstractTopic.getCreateFuture();
+        return createFuture != null && (topics.get(topicName.toString()) != createFuture
+                || topicCacheRemovalsInProgress.contains(createFuture));
     }
 
     public void refreshTopicToStatsMaps(NamespaceBundle oldBundle) {
