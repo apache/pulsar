@@ -5970,21 +5970,41 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void deleteMetadata(DeleteLedgerCallback callback, Object ctx) {
-        store.removeManagedLedger(name, ledgersStat, new MetaStoreCallback<Void>() {
-            @Override
-            public void operationComplete(Void result, Stat stat) {
-                log.info("Successfully deleted managed ledger");
-                factory.close(ManagedLedgerImpl.this);
-                callback.deleteLedgerComplete(ctx);
+        // Wait for any metadata update in progress so that ledgersStat is the version currently stored when the
+        // conditional delete is issued. A metadata update from another owner still makes the delete fail.
+        if (!metadataMutex.tryLock()) {
+            try {
+                scheduledExecutor.schedule(() -> deleteMetadata(callback, ctx), 100, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                callback.deleteLedgerFailed(new ManagedLedgerException(e), ctx);
             }
+            return;
+        }
+        Stat stat = ledgersStat;
+        try {
+            store.removeManagedLedger(name, stat, new MetaStoreCallback<Void>() {
+                @Override
+                public void operationComplete(Void result, Stat newStat) {
+                    metadataMutex.unlock();
+                    log.info("Successfully deleted managed ledger");
+                    factory.close(ManagedLedgerImpl.this);
+                    callback.deleteLedgerComplete(ctx);
+                }
 
-            @Override
-            public void operationFailed(MetaStoreException e) {
-                log.warn().exception(e).log("Failed to delete managed ledger");
-                factory.close(ManagedLedgerImpl.this);
-                callback.deleteLedgerFailed(e, ctx);
-            }
-        });
+                @Override
+                public void operationFailed(MetaStoreException e) {
+                    metadataMutex.unlock();
+                    log.warn().exception(e).log("Failed to delete managed ledger");
+                    factory.close(ManagedLedgerImpl.this);
+                    callback.deleteLedgerFailed(e, ctx);
+                }
+            });
+        } catch (Throwable t) {
+            metadataMutex.unlock();
+            log.warn().exception(t).log("Failed to delete managed ledger");
+            factory.close(ManagedLedgerImpl.this);
+            callback.deleteLedgerFailed(t instanceof MetaStoreException e ? e : new MetaStoreException(t), ctx);
+        }
     }
 
     @Override
