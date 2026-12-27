@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
+import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.AsyncResponse;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
@@ -152,8 +153,7 @@ public class TopicsBase extends PersistentTopicsBase {
                 });
             }
         } catch (Exception e) {
-            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
-                    + e.getMessage()));
+            resumePublishFailure(asyncResponse, e);
         }
     }
 
@@ -202,9 +202,24 @@ public class TopicsBase extends PersistentTopicsBase {
                 });
             }
         } catch (Exception e) {
-            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
-                    + e.getMessage()));
+            resumePublishFailure(asyncResponse, e);
         }
+    }
+
+    private static void resumePublishFailure(AsyncResponse asyncResponse, Exception error) {
+        WebApplicationException httpFailure = getHttpFailure(error);
+        asyncResponse.resume(httpFailure != null ? httpFailure
+                : new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: " + error.getMessage()));
+    }
+
+    private static WebApplicationException getHttpFailure(Throwable error) {
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        // Keep the existing 500 response body, since a wrapped internal failure can contain a stack trace.
+        if (cause instanceof WebApplicationException httpFailure
+                && httpFailure.getResponse().getStatus() != Status.INTERNAL_SERVER_ERROR.getStatusCode()) {
+            return httpFailure;
+        }
+        return null;
     }
 
     // Answer a schema error caused by the request with a client error, as the admin schema endpoint does.
@@ -869,6 +884,10 @@ public class TopicsBase extends PersistentTopicsBase {
                         config().getMetadataStoreOperationTimeoutSeconds(), topicName);
                 throw new RestException(Status.INTERNAL_SERVER_ERROR, "Time-out while checking authorization");
             } catch (Exception e) {
+                WebApplicationException httpFailure = getHttpFailure(e);
+                if (httpFailure != null) {
+                    throw httpFailure;
+                }
                 log.warn("Producer-client  with Role - {} {} failed to get permissions for topic - {}. {}",
                         authParams.getClientRole(), authParams.getOriginalPrincipal(), topicName, e.getMessage());
                 throw new RestException(Status.INTERNAL_SERVER_ERROR, "Failed to get permissions");
