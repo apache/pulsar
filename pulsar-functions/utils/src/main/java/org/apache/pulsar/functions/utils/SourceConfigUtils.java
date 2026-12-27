@@ -402,11 +402,18 @@ public class SourceConfigUtils {
         if (!StringUtils.isEmpty(newConfig.getTopicName())) {
             mergedConfig.setTopicName(newConfig.getTopicName());
         }
-        if (!StringUtils.isEmpty(newConfig.getSerdeClassName())) {
+        boolean hasSerdeClassName = !StringUtils.isEmpty(newConfig.getSerdeClassName());
+        boolean hasSchemaType = !StringUtils.isEmpty(newConfig.getSchemaType());
+        if (hasSerdeClassName) {
             mergedConfig.setSerdeClassName(newConfig.getSerdeClassName());
         }
-        if (!StringUtils.isEmpty(newConfig.getSchemaType())) {
+        if (hasSchemaType) {
             mergedConfig.setSchemaType(newConfig.getSchemaType());
+        }
+        if (hasSerdeClassName && !hasSchemaType) {
+            mergedConfig.setSchemaType(null);
+        } else if (!hasSerdeClassName && hasSchemaType) {
+            mergedConfig.setSerdeClassName(null);
         }
         if (newConfig.getConfigs() != null) {
             mergedConfig.setConfigs(newConfig.getConfigs());

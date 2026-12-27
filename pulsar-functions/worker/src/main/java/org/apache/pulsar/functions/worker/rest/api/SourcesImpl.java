@@ -370,6 +370,13 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            // copyFrom merges the sink spec without clearing omitted fields.
+            // Clear the mutually exclusive encoding field when switching between SerDe and schema.
+            if (isNotBlank(functionDetails.getSink().getSchemaType())) {
+                functionMetaDataObj.getFunctionDetails().getSink().clearSerDeClassName();
+            } else if (isNotBlank(functionDetails.getSink().getSerDeClassName())) {
+                functionMetaDataObj.getFunctionDetails().getSink().clearSchemaType();
+            }
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

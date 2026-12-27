@@ -22,6 +22,7 @@ import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuaran
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.gson.Gson;
@@ -580,5 +581,48 @@ public class SourceConfigUtilsTest {
         SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig,
                 createUpdatedSourceConfig("clientApi", FunctionConfig.ClientApi.V5));
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testMergeSwitchFromSerdeToSchema() {
+        SourceConfig sourceConfig = createSourceConfig();
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("schemaType", "STRING");
+        newSourceConfig.setSerdeClassName(null);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getSchemaType(), "STRING");
+        assertNull(mergedConfig.getSerdeClassName());
+        assertEquals(mergedConfig.getTopicName(), sourceConfig.getTopicName());
+    }
+
+    @Test
+    public void testMergeSwitchFromSchemaToSerde() {
+        SourceConfig sourceConfig = createSourceConfig();
+        sourceConfig.setSerdeClassName(null);
+        sourceConfig.setSchemaType("STRING");
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("serdeClassName", "updated-serde");
+        newSourceConfig.setSchemaType(null);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getSerdeClassName(), "updated-serde");
+        assertNull(mergedConfig.getSchemaType());
+    }
+
+    @Test
+    public void testMergePreservesEncodingWhenNeitherEncodingIsUpdated() {
+        SourceConfig sourceConfig = createSourceConfig();
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("parallelism", 2);
+        newSourceConfig.setSerdeClassName(null);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getSerdeClassName(), sourceConfig.getSerdeClassName());
+        assertNull(mergedConfig.getSchemaType());
+        assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+    }
+
+    @Test
+    public void testMergeKeepsBothEncodingsWhenBothAreProvided() {
+        SourceConfig sourceConfig = createSourceConfig();
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("schemaType", "STRING");
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getSerdeClassName(), sourceConfig.getSerdeClassName());
+        assertEquals(mergedConfig.getSchemaType(), "STRING");
     }
 }
