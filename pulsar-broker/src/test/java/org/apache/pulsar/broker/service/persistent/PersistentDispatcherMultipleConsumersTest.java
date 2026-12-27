@@ -1243,6 +1243,24 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         }
     }
 
+    @Test
+    public void testClearDelayedMessagesIgnoresDisabledDelayedDeliveryPolicy() {
+        // Unsubscribing must also clear a tracker that was installed before the policy was disabled.
+        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
+        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
+        Mockito.doReturn(CompletableFuture.completedFuture(null)).when(tracker).clear();
+        PersistentDispatcherMultipleConsumers dispatcher =
+                newDispatcherWithDelayedTrackerFuture(CompletableFuture.completedFuture(tracker));
+        assertThat(dispatcher.trackDelayedDelivery(1, 1,
+                newDelayedMessageMetadata(System.currentTimeMillis() + 5_000))).isTrue();
+
+        PersistentTopic topic = dispatcher.getTopic();
+        Mockito.doReturn(false).when(topic).isDelayedDeliveryEnabled();
+
+        assertThat(dispatcher.clearDelayedMessages()).succeedsWithin(5, TimeUnit.SECONDS);
+        Mockito.verify(tracker).clear();
+    }
+
     private PersistentDispatcherMultipleConsumers newDispatcherWithDelayedTrackerFuture(
             CompletableFuture<DelayedDeliveryTracker> trackerFuture) {
         DelayedDeliveryTrackerFactory factory = Mockito.mock(DelayedDeliveryTrackerFactory.class);
