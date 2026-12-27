@@ -366,6 +366,40 @@ public class UnAckedMessageRedeliveryTrackerTest {
         }
     }
 
+    @Test(dataProvider = "subscriptionTypes")
+    @SuppressWarnings("unchecked")
+    public void testRemoveBatchTrackedAgainDuringBackoff(SubscriptionType subscriptionType,
+                                                         boolean redeliversAll) throws Exception {
+        ManualTimer timer = new ManualTimer();
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.timer()).thenReturn(timer.timer);
+        when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
+        ConsumerBase<byte[]> consumer = mock(ConsumerBase.class);
+        ConsumerConfigurationData<byte[]> conf = configuration();
+        conf.setSubscriptionType(subscriptionType);
+        conf.setAckTimeoutRedeliveryBackoff(count -> TimeUnit.MINUTES.toMillis(10));
+
+        try (UnAckedMessageRedeliveryTracker tracker = new UnAckedMessageRedeliveryTracker(client, consumer, conf)) {
+            var ackSet = BatchMessageIdImpl.newAckSet(2);
+            var first = new BatchMessageIdImpl(1, 1, -1, 0, 2, ackSet);
+            var second = new BatchMessageIdImpl(1, 1, -1, 1, 2, ackSet);
+            // ConsumerImpl tracks both messages by entry even if the second is received after the first times out.
+            MessageId entry = MessageIdAdvUtils.discardBatch(first);
+            assertThat(tracker.add(entry)).isTrue();
+            timer.runTick();
+            timer.runTick();
+            assertThat(tracker.contains(entry)).isTrue();
+            assertThat(tracker.getLocalRedeliveryCount(entry)).isEqualTo(redeliversAll ? 1 : 0);
+
+            tracker.add(MessageIdAdvUtils.discardBatch(second));
+            assertThat(tracker.remove(entry)).isTrue();
+            assertThat(tracker.contains(entry)).as("entry after acknowledging the batch").isFalse();
+            assertThat(tracker.size()).isZero();
+            assertThat(tracker.getLocalRedeliveryCount(entry)).isZero();
+            assertThat(tracker.remove(entry)).isFalse();
+        }
+    }
+
     private static ConsumerConfigurationData<byte[]> configuration() {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("test-subscription");
