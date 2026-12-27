@@ -19,6 +19,7 @@
 package org.apache.pulsar.tests.performance.launcher;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.entry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
@@ -26,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Stream;
 import org.apache.pulsar.tests.performance.common.YamlScenarioLoader;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
@@ -281,6 +283,24 @@ public class ScenarioFilesTest {
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
         }
         assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void onlyTheScalableMaxRateScenariosAndTheirControlsSendFromSeveralThreads() throws IOException {
+        Map<String, Integer> several = new TreeMap<>();
+        try (Stream<Path> files = Files.list(SCENARIOS)) {
+            for (Path file : files.filter(path -> path.toString().endsWith(".yaml")).toList()) {
+                int threads = resolve(file, List.of()).at("/workloads/iotTelemetry/gateways/producer/sendThreads")
+                        .asInt(1);
+                if (threads != 1) {
+                    several.put(file.getFileName().toString(), threads);
+                }
+            }
+        }
+        assertThat(several).containsOnly(entry("iot-scalable-telemetry-max-rate.yaml", 4),
+                entry("iot-scalable-telemetry-max-rate-control.yaml", 4),
+                entry("iot-scalable-telemetry-stream-max-rate.yaml", 4),
+                entry("iot-scalable-telemetry-stream-max-rate-control.yaml", 4));
     }
 
     @Test

@@ -130,10 +130,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param keyRouting with partitioned topics and string keys, {@code segmentRanges} routes each key to the partition
      *                   with the index of the segment that a scalable topic with as many segments routes it to, by the
      *                   Murmur3 hash; null for the client's default, the Java string hash modulo the partitions
+     * @param sendThreads the threads that generate and send the messages, which share the gateways evenly. The rate,
+     *                    the numbers of messages and {@code maxOutstanding} are for all of them together; 1, the
+     *                    default, for one thread
      */
     public record Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                            boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
-                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb, String keyRouting) {
+                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb, String keyRouting,
+                           Integer sendThreads) {
         /** Routes the keys as a scalable topic with as many segments as the partitions does. */
         public static final String SEGMENT_RANGES = "segmentRanges";
         /** The default of {@code precreateConcurrency}, for scenarios written before it existed. */
@@ -143,13 +147,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             if (precreateConcurrency == null) {
                 precreateConcurrency = DEFAULT_PRECREATE_CONCURRENCY;
             }
+            if (sendThreads == null) {
+                sendThreads = 1;
+            }
         }
 
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                         boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
                         Integer chunkMaxMessageSizeBytes) {
             this(ioThreads, listenerThreads, maxOutstanding, batchingEnabled, precreate, precreateConcurrency,
-                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null, null);
+                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null, null, null);
         }
 
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
@@ -903,6 +910,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(client.receiverQueueSize() == null || client.receiverQueueSize() >= 1,
                 "applications.client.receiverQueueSize must be at least 1");
         require(producer.precreateConcurrency() >= 1, "gateways.producer.precreateConcurrency must be at least 1");
+        // A thread without a gateway, or one that never gets a message, would only seem to send
+        require(producer.sendThreads() >= 1 && producer.sendThreads() <= Math.min(gateways.count(),
+                        Math.min(producer.maxOutstanding(), devices.count())),
+                "gateways.producer.sendThreads must be at least 1 and at most gateways.count, devices.count and "
+                        + "gateways.producer.maxOutstanding");
         require(producer.batchingMaxPublishDelayMillis() == null || producer.batchingMaxPublishDelayMillis() >= 1,
                 "gateways.producer.batchingMaxPublishDelayMillis must be at least 1");
         if (timeoutSeconds < minimumRuntimeSeconds) {

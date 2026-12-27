@@ -210,7 +210,8 @@ gateways that connected one at a time put every data connection on every other I
 I/O threads served the traffic. Concurrent connections spread the data connections over the I/O threads on average,
 not evenly. Runs made before this setting existed created the producers one at a time in the order of the gateways;
 `precreateConcurrency: 1` reproduces that, and a scenario without the setting gets 32. With `precreate: false`, the
-gateways create each producer when they first send to its topic, one at a time, so the pattern remains.
+gateways create each producer when they first send to its topic, one at a time in each sending thread, so with the
+default of one thread the pattern remains.
 
 The gateways' summary, `gateways-summary.json`, reports `messagesPerSecond` only for the post-warmup measurement phase
 and retains `wholeRunMessagesPerSecond` as startup and warmup context.
@@ -250,6 +251,7 @@ workloads:
         batchingEnabled: true
         precreate: false       # open every producer before the first message
         precreateConcurrency: 32  # with precreate, producers created at the same time, in a random order
+        sendThreads: 1         # threads that generate and send the messages, for all the gateways together
         # batchingMaxPublishDelayMillis: 10  # how long a batch waits for more messages; the client's default is 1 ms
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
         # keyRouting: segmentRanges  # with topics.partitions, route the keys as a scalable topic does
@@ -481,6 +483,10 @@ comparable, which the scenarios inherit:
   topic, segments have several when there are fewer than 4, and the producers then batch the messages of each bucket
   separately and several stream consumers share a segment, neither of which a partition has.
 - `topicStats` samples both in the same way, see [Stats and layout](#stats-and-layout).
+- Without a rate limit, `gateways.producer.sendThreads: 4` sends from four threads, so that the load doesn't depend
+  on what a single thread can send. That limit can differ between the two clients, and the comparison would then show the
+  load generator's limit. Results of these four scenarios from before they had the setting,
+  with one thread, aren't comparable. The pair at 5,000 msg/s keeps one thread.
 
 Run both with the same segments and
 partitions, consumer type and payload:
@@ -574,12 +580,13 @@ on and off. The launcher checks the setting by the name `transactionCoordinatorE
 - The run report's Committed batches section has the batches' sizes, their rate, and the latencies of creating and
   committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
   the client has taken its acknowledgment.
-- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in the metadata
-  store. The brokers' metric counts no other operations, such as the range scan of each commit, so these aren't all of
-  the reads. `metadata-operations.csv` has the samples. Each counts at the middle of its requests to the brokers, so
-  the rates are uncertain by the time that the requests of the first and the last one took. The puts aren't only those
-  of the transactions: with the transaction coordinator on, the broker also stores a segment's watermark after
-  publishes, one write for each published entry or for several at once, in the `plain` control too.
+- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in their
+  metadata stores, summed with those in the configuration metadata store. The brokers' metric counts no other
+  operations, such as the range scan of each commit, so these aren't all of the reads. `metadata-operations.csv` has
+  the samples. Each counts at the middle of its requests to the brokers, so the rates are uncertain by the time that
+  the requests of the first and the last one took. The puts aren't only those of the transactions: with the transaction
+  coordinator on, the broker also stores a segment's watermark after publishes, one write for each published entry or
+  for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
 
 ### Running with splits
@@ -621,8 +628,9 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
   stream control has 64 consumers on its partitions, of which 32 are on standby, and the scalable scenario only the 32.
 - A V5 producer collects a segment's batches by entry bucket, and a v4 one with the client's default batching. With one
   entry bucket per segment, both have a batch for each partition or segment, but not the same code for it.
-- Both runs draw the devices from the same random sequence, but a device that waits for its previous message is drawn
-  again, which depends on the timing. The message streams match statistically, not message by message.
+- Both runs draw the devices from the same random sequences, one for each sending thread. A device that waits for its
+  previous message is drawn again, and how the threads' messages interleave varies, which both depend on the timing. The
+  message streams match statistically, not message by message.
 - The V5 client has threads of its own besides the ones that the settings count.
 - The V5 producer counts 1,024 bytes besides the payload against the client's memory limit for each pending message, and
   the v4 one only the payload. With 64 MB and small payloads, the V5 producers may wait for memory at a
@@ -634,10 +642,17 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
 
 These limits are the workload's, for both clients:
 
-- One thread, `main` in the gateways' container, generates and sends all messages. When it's the limit, the scenario
-  measures the client's send path, not the broker: the thread uses close to a whole CPU while the pending messages stay
-  below `maxOutstanding`. `docker exec <gateways' container> top -H` shows its CPU use during a run, and the
-  `cpu-threads.html` flame graph of a run with `--extends configs/profile-gateways` shows its share of the samples.
+- By default, one thread, `main` in the gateways' container, generates and sends all messages. When it's the limit, the
+  scenario measures the client's send path, not the broker: the thread uses close to a whole CPU while the pending
+  messages stay below `maxOutstanding`. `docker exec <gateways' container> top -H` shows its CPU use during a run, named
+  `java` there; on a host whose CPUs are all busy, the thread also waits for one and uses less. The `cpu-threads.html`
+  flame graph of a run with `--extends configs/profile-gateways` shows its share of the samples.
+  With `gateways.producer.sendThreads` above 1, that many threads, `gateway-send-<n>`, share the work. The gateways are
+  divided evenly among them, so each producer is used by one thread only. A device may send through any gateway, as with
+  one thread; its order holds since it has at most one message in flight. The rate, the numbers of messages and
+  `maxOutstanding` are for all the threads together, and each thread takes the next message as soon as it can, so at the
+  maximum rate the gateways of a faster thread send more. The setting can be at most `gateways.count`, `devices.count`
+  and `maxOutstanding`. Compare only runs with the same number of threads.
 - The checks of the received messages share state between an application's pods: the sequence per device, the counters and
   the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client
   and `pulsar-external-listener-*` for the v4 one, use close to a whole CPU each or wait for each other's locks, and the

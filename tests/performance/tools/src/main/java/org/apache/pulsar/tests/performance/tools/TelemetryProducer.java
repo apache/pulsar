@@ -25,19 +25,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
-import java.util.Set;
-import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntFunction;
-import java.util.function.LongSupplier;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
@@ -59,25 +53,17 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
     private volatile String phase = "connecting";
     private volatile int warmupRound;
     private volatile long measurementStartEpochMs = -1;
+    private volatile long measurementStartedNanos = -1;
 
     @Override
     public Integer call() throws Exception {
         IotScenario scenario = scenario();
-        IotScenario.ScheduledDelivery scheduledDelivery = scenario.behaviors().scheduledDelivery();
         Files.createDirectories(output);
-        long[] deviceSequences = new long[scenario.deviceCount()];
-        long[] producerSequences = new long[Math.multiplyExact(scenario.gatewayCount(), scenario.topicCount())];
-        GatewayProducer[] producers = new GatewayProducer[producerSequences.length];
+        GatewayProducer[] producers =
+                new GatewayProducer[Math.multiplyExact(scenario.gatewayCount(), scenario.topicCount())];
         GatewayClients clients = null;
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        AtomicLong completed = new AtomicLong();
-        AtomicLong warmupCompleted = new AtomicLong();
-        AtomicLong measurementCompleted = new AtomicLong();
         HdrLatencyRecorder sendLatency = new HdrLatencyRecorder(output.resolve("gateways-latency.hdr"),
                 PerformanceTool.MAX_LATENCY_MICROS);
-        int maxOutstanding = Math.min(scenario.gateways().producer().maxOutstanding(), scenario.deviceCount());
-        Semaphore outstanding = new Semaphore(maxOutstanding);
-        Set<Integer> devicesInFlight = ConcurrentHashMap.newKeySet();
 
         if (awaitMeasurementStart && controlPort == null) {
             throw new IllegalArgumentException("--await-measurement-start needs --control-port");
@@ -85,11 +71,14 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
         if (awaitRunStart && controlPort == null) {
             throw new IllegalArgumentException("--await-run-start needs --control-port");
         }
+        AtomicReference<GatewayClients> openClients = new AtomicReference<>();
+        GatewaySenders senders = new GatewaySenders(scenario, producers,
+                (gateway, topic) -> createProducer(openClients.get(), gateway, topic), sendLatency);
         ProgressStream progress = new ProgressStream(sendLatency, line -> {
             line.put("role", "producer");
             line.put("phase", phase);
-            line.put("sent", completed.get());
-            line.put("pending", maxOutstanding - outstanding.availablePermits());
+            line.put("sent", senders.completed());
+            line.put("pending", senders.pending());
             line.put("messageCount", scenario.messageCount());
             line.put("warmupMessageCount", scenario.warmupMessageCount());
             line.put("warmupRound", warmupRound);
@@ -111,119 +100,39 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
         }
         try {
             clients = GatewayClients.open(scenario);
+            openClients.set(clients);
             if (scenario.gateways().producer().precreate()) {
                 precreateProducers(scenario, clients, producers);
             }
             phase = scenario.warmupMessageCount() > 0 ? "warmup" : "measurement";
-            SplittableRandom random = new SplittableRandom(0x51c0ffeeL);
-            // The time that the client sends to the broker, which the applications compare the receipt with
-            LongSupplier scheduledDeliverAt = !scheduledDelivery.enabled() ? null : () -> {
-                long delayMillis = scheduledDelivery.minDelayMillis() + random.nextInt(
-                        scheduledDelivery.maxDelayMillis() - scheduledDelivery.minDelayMillis() + 1);
-                return System.currentTimeMillis() + delayMillis;
-            };
-            long intervalNanos = scenario.rate() == 0 ? 0 : TimeUnit.SECONDS.toNanos(1) / scenario.rate();
-            long nextSend = System.nanoTime();
-            long startedNanos = nextSend;
+            long startedNanos = System.nanoTime();
             long runDeadlineNanos = startedNanos
                     + TimeUnit.SECONDS.toNanos(scenario.timeoutSeconds());
-            long warmupMessageCount = scenario.warmupMessageCount();
             long warmupMessagesPerRound = scenario.warmupMessageCountPerRound();
-            long measurementStartedNanos = -1;
-            long measurementStartEpochMs = -1;
-            for (long sent = 0; sent < scenario.messageCount(); sent++) {
-                Throwable sendFailure = failure.get();
-                if (sendFailure != null) {
-                    throw new IllegalStateException("Telemetry send failed", sendFailure);
+            for (int round = 1; warmupMessagesPerRound > 0 && round <= scenario.warmupRounds(); round++) {
+                senders.send(warmupMessagesPerRound, false, null);
+                senders.drain();
+                if (senders.failure() != null) {
+                    throw new IllegalStateException("Telemetry warmup send failed", senders.failure());
                 }
-                outstanding.acquire();
-                int device;
-                do {
-                    device = random.nextInt(scenario.deviceCount());
-                } while (!devicesInFlight.add(device));
-                int gateway = random.nextInt(scenario.gatewayCount());
-                int topic = device % scenario.topicCount();
-                int producerIndex = gateway * scenario.topicCount() + topic;
-                GatewayProducer producer = producers[producerIndex];
-                if (producer == null) {
-                    producer = createProducer(clients, gateway, topic);
-                    producers[producerIndex] = producer;
-                }
-
-                boolean measurementMessage = sent >= warmupMessageCount;
-                if (measurementMessage && measurementStartedNanos < 0) {
-                    if (awaitMeasurementStart) {
-                        // The warmup rounds have been received; the launcher lets the host cool down first.
-                        phase = "awaiting-measurement-start";
-                        control.markReady();
-                        System.out.println("MEASUREMENT_READY");
-                        control.awaitStart(runDeadlineNanos);
-                        // Do not turn the wait into a rate-limiter catch-up burst.
-                        nextSend = System.nanoTime();
-                    }
-                    measurementStartedNanos = System.nanoTime();
-                    measurementStartEpochMs = System.currentTimeMillis();
-                    this.measurementStartEpochMs = measurementStartEpochMs;
-                    phase = "measurement";
-                    System.out.println("MEASUREMENT_START epochMs=" + measurementStartEpochMs);
-                    if (scenario.hasLateApplications()) {
-                        // the applications that join later count their join time from it
-                        MeasurementStartMarker.mark(coordinationDirectory(), runId, measurementStartEpochMs);
-                    }
-                }
-                long deviceSequence = deviceSequences[device]++;
-                long producerSequence = producerSequences[producerIndex]++;
-                byte[] payload = TelemetryMessage.encode(device, deviceSequence, measurementMessage,
-                        scenario.payloadBytes());
-                int completedDevice = device;
-                long sendStartedNanos = System.nanoTime();
-                producer.send(device, producerSequence, payload, measurementMessage ? scheduledDeliverAt : null)
-                        .whenComplete((messageId, error) -> {
-                            if (error != null) {
-                                failure.compareAndSet(null, error);
-                            } else {
-                                completed.incrementAndGet();
-                                sendLatency.recordNanos(System.nanoTime() - sendStartedNanos, measurementMessage);
-                                if (measurementMessage) {
-                                    measurementCompleted.incrementAndGet();
-                                } else {
-                                    warmupCompleted.incrementAndGet();
-                                }
-                            }
-                            devicesInFlight.remove(completedDevice);
-                            outstanding.release();
-                        });
-
-                nextSend += intervalNanos;
-                long wait = nextSend - System.nanoTime();
-                if (wait > 0) {
-                    LockSupport.parkNanos(wait);
-                }
-                if (!measurementMessage && warmupMessagesPerRound > 0
-                        && (sent + 1) % warmupMessagesPerRound == 0) {
-                    awaitOutstanding(outstanding, maxOutstanding);
-                    if (failure.get() != null) {
-                        throw new IllegalStateException("Telemetry warmup send failed", failure.get());
-                    }
-                    int round = Math.toIntExact((sent + 1) / warmupMessagesPerRound);
-                    warmupRound = round;
-                    WarmupBarrier.awaitApplications(coordinationDirectory(), runId, round, scenario.applicationCount(),
-                            runDeadlineNanos);
-                    System.out.println("WARMUP_ROUND_COMPLETE round=" + round + "/" + scenario.warmupRounds()
-                            + " produced=" + warmupCompleted.get()
-                            + " applicationsReceived=" + scenario.applicationCount()
-                            + " delaySeconds=" + scenario.warmupRoundDelaySeconds());
-                    if (scenario.warmupRoundDelaySeconds() > 0) {
-                        TimeUnit.SECONDS.sleep(scenario.warmupRoundDelaySeconds());
-                    }
-                    // Do not turn time spent draining or paused into a rate-limiter catch-up burst.
-                    nextSend = System.nanoTime();
+                warmupRound = round;
+                WarmupBarrier.awaitApplications(coordinationDirectory(), runId, round, scenario.applicationCount(),
+                        runDeadlineNanos);
+                System.out.println("WARMUP_ROUND_COMPLETE round=" + round + "/" + scenario.warmupRounds()
+                        + " produced=" + senders.warmupCompleted()
+                        + " applicationsReceived=" + scenario.applicationCount()
+                        + " delaySeconds=" + scenario.warmupRoundDelaySeconds());
+                if (scenario.warmupRoundDelaySeconds() > 0) {
+                    TimeUnit.SECONDS.sleep(scenario.warmupRoundDelaySeconds());
                 }
             }
+            MeasurementControl measurementControl = control;
+            senders.send(scenario.measurementMessageCount(), true,
+                    startNanos -> startMeasurement(scenario, measurementControl, startNanos, runDeadlineNanos));
             phase = "draining";
-            awaitOutstanding(outstanding, maxOutstanding);
-            if (failure.get() != null) {
-                throw new IllegalStateException("Telemetry send failed", failure.get());
+            senders.drain();
+            if (senders.failure() != null) {
+                throw new IllegalStateException("Telemetry send failed", senders.failure());
             }
             phase = "finished";
             long measurementEndEpochMs = System.currentTimeMillis();
@@ -231,33 +140,34 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             long elapsedNanos = finishedNanos - startedNanos;
             long measurementElapsedNanos = finishedNanos - measurementStartedNanos;
             sendLatency.close();
-            writeState(deviceSequences);
+            writeState(senders.deviceSequences());
             if (scenario.handsOverFinalSequences()) {
                 // the applications check what they received against each device's last message
-                FinalSequencesMarker.mark(coordinationDirectory(), runId, deviceSequences);
+                FinalSequencesMarker.mark(coordinationDirectory(), runId, senders.deviceSequences());
             }
             Files.writeString(output.resolve("gateways-summary.json"),
-                    "{\n  \"sent\": " + completed.get()
-                            + ",\n  \"warmupMessages\": " + warmupCompleted.get()
+                    "{\n  \"sent\": " + senders.completed()
+                            + ",\n  \"warmupMessages\": " + senders.warmupCompleted()
                             + ",\n  \"warmupMessagesPerRound\": " + warmupMessagesPerRound
                             + ",\n  \"warmupRounds\": " + scenario.warmupRounds()
                             + ",\n  \"warmupRoundDelaySeconds\": " + scenario.warmupRoundDelaySeconds()
-                            + ",\n  \"measurementMessages\": " + measurementCompleted.get()
+                            + ",\n  \"measurementMessages\": " + senders.measurementCompleted()
+                            + ",\n  \"sendThreads\": " + scenario.gateways().producer().sendThreads()
                             + ",\n  \"devices\": " + scenario.deviceCount()
                             + ",\n  \"elapsedSeconds\": " + elapsedNanos / 1_000_000_000.0
                             + ",\n  \"measurementElapsedSeconds\": "
                             + measurementElapsedNanos / 1_000_000_000.0
                             + ",\n  \"wholeRunMessagesPerSecond\": "
-                            + completed.get() * 1_000_000_000.0 / elapsedNanos
+                            + senders.completed() * 1_000_000_000.0 / elapsedNanos
                             + ",\n  \"messagesPerSecond\": "
-                            + measurementCompleted.get() * 1_000_000_000.0 / measurementElapsedNanos
+                            + senders.measurementCompleted() * 1_000_000_000.0 / measurementElapsedNanos
                             + ",\n  \"measurementStartEpochMs\": " + measurementStartEpochMs
                             + ",\n  \"measurementEndEpochMs\": " + measurementEndEpochMs + "\n}\n");
         } catch (Throwable e) {
             workFailure = e;
             throw e;
         } finally {
-            Cleanup cleanup = new Cleanup(workFailure);
+            Cleanup cleanup = new Cleanup(workFailure).close(senders);
             for (GatewayProducer producer : producers) {
                 cleanup.close(producer != null ? producer::close : null);
             }
@@ -270,9 +180,32 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
         return 0;
     }
 
-    private static void awaitOutstanding(Semaphore outstanding, int permits) throws InterruptedException {
-        outstanding.acquire(permits);
-        outstanding.release(permits);
+    /**
+     * Starts the measurement, right before its first message is sent.
+     *
+     * @return when the measurement's schedule starts: {@code startNanos}, or once the launcher has started it
+     */
+    private long startMeasurement(IotScenario scenario, MeasurementControl control, long startNanos,
+                                  long runDeadlineNanos) throws Exception {
+        long scheduleStartNanos = startNanos;
+        if (awaitMeasurementStart) {
+            // The warmup rounds have been received; the launcher lets the host cool down first.
+            phase = "awaiting-measurement-start";
+            control.markReady();
+            System.out.println("MEASUREMENT_READY");
+            control.awaitStart(runDeadlineNanos);
+            // Do not turn the wait into a rate-limiter catch-up burst.
+            scheduleStartNanos = System.nanoTime();
+        }
+        measurementStartedNanos = System.nanoTime();
+        measurementStartEpochMs = System.currentTimeMillis();
+        phase = "measurement";
+        System.out.println("MEASUREMENT_START epochMs=" + measurementStartEpochMs);
+        if (scenario.hasLateApplications()) {
+            // the applications that join later count their join time from it
+            MeasurementStartMarker.mark(coordinationDirectory(), runId, measurementStartEpochMs);
+        }
+        return scheduleStartNanos;
     }
 
     private static GatewayProducer createProducer(GatewayClients clients, int gateway, int topic) throws Exception {
