@@ -169,7 +169,7 @@ public class BacklogQuotaManager {
         }
         ManagedCursor evictable = slowestEvictableCursor(ledger);
         return evictable != null && ledger.getEstimatedBacklogSize(evictable.getMarkDeletedPosition())
-                <= computeEvictionTarget(sizeQuota.getLimitSize());
+                <= sizeQuota.getLimitSize();
     }
 
     private static ManagedCursor slowestEvictableCursor(ManagedLedger ledger) {

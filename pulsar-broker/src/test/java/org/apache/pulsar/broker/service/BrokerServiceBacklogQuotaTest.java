@@ -119,6 +119,52 @@ public class BrokerServiceBacklogQuotaTest {
     }
 
     @Test
+    public void testAgeQuotaRunsWhenBacklogIsBetweenEvictionTargetAndSizeLimit() throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            context.getConfig().setPreciseTimeBasedBacklogQuotaCheck(true);
+            PersistentTopic topic = mock(PersistentTopic.class);
+            ManagedLedger ledger = mock(ManagedLedger.class);
+            ManagedCursor compaction = mock(ManagedCursor.class);
+            ManagedCursor regular = mock(ManagedCursor.class);
+            var regularPosition = PositionFactory.create(1, 10);
+            var compactionSubscription = mock(PersistentSubscription.class);
+            var regularSubscription = mock(PersistentSubscription.class);
+            var expiryMonitor = mock(PersistentMessageExpiryMonitor.class);
+            var metrics = new PersistentTopicMetrics();
+            var quota = BacklogQuota.builder().limitSize(3000).limitTime(60)
+                    .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build();
+
+            when(topic.updateOldPositionInfo()).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(true));
+            when(topic.isSizeBacklogExceeded()).thenReturn(true);
+            when(topic.getBacklogQuota(destination_storage)).thenReturn(quota);
+            when(topic.getBacklogQuota(message_age)).thenReturn(quota);
+            when(topic.getManagedLedger()).thenReturn(ledger);
+            when(topic.getPersistentTopicMetrics()).thenReturn(metrics);
+            when(topic.getSubscription(COMPACTION_SUBSCRIPTION)).thenReturn(compactionSubscription);
+            when(topic.getSubscriptions()).thenReturn(Map.of(COMPACTION_SUBSCRIPTION, compactionSubscription,
+                    "regular", regularSubscription));
+            when(ledger.getSlowestConsumer()).thenReturn(compaction);
+            when(ledger.getCursors()).thenReturn(List.of(compaction, regular));
+            // Above the 90% eviction target (2700) but not above the configured size limit (3000).
+            when(ledger.getEstimatedBacklogSize(regularPosition)).thenReturn(2800L);
+            when(compaction.getName()).thenReturn(COMPACTION_SUBSCRIPTION);
+            when(compaction.getMarkDeletedPosition()).thenReturn(PositionFactory.create(1, 0));
+            when(compactionSubscription.getCursor()).thenReturn(compaction);
+            when(regular.getName()).thenReturn("regular");
+            when(regular.isDurable()).thenReturn(true);
+            when(regular.getMarkDeletedPosition()).thenReturn(regularPosition);
+            when(regularSubscription.getExpiryMonitor()).thenReturn(expiryMonitor);
+            when(expiryMonitor.expireMessages(54)).thenReturn(true);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            verify(expiryMonitor).expireMessages(54);
+            assertThat(metrics.getBacklogQuotaMetrics().getSizeBasedBacklogQuotaExceededEvictionCount()).isZero();
+        }
+    }
+
+    @Test
     public void testPropagatesTimeQuotaFailure() throws Exception {
         try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext()
                 .spyConfigCustomizer(spies -> spies.brokerService(SpyType.SPY))
