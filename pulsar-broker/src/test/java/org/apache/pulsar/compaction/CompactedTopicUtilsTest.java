@@ -143,6 +143,34 @@ public class CompactedTopicUtilsTest {
     }
 
     @Test
+    public void testTrimmedUnreadPositionFallsBackWhenOnlyEmptyLedgerRemains() throws Exception {
+        // Only an empty current ledger remains, so getFirstPosition() reports the trimmed ledger as 10:-1.
+        // The next unread entry 10:1 was trimmed too and must be read from the compacted ledger.
+        TopicCompactionService service = mockService(PositionFactory.create(12, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(10, 1), PositionFactory.create(10, -1));
+        ManagedLedger managedLedger = cursor.getManagedLedger();
+        Mockito.doReturn(PositionFactory.create(10, 1)).when(managedLedger).getLastTrimmedPosition();
+        Entry compacted = mockEntry(PositionFactory.create(11, 0));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted))))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+        Entry original = mockEntry(PositionFactory.create(10, 1));
+        Mockito.doAnswer(invocation -> {
+            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(2);
+            callback.readEntriesComplete(new ArrayList<>(List.of(original)), invocation.getArgument(3));
+            return null;
+        }).when(cursor).asyncReadEntries(Mockito.anyInt(), Mockito.anyLong(), Mockito.any(), Mockito.any(),
+                Mockito.any());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(5, 2), null).get();
+
+        Assert.assertEquals(entries, List.of(compacted));
+        Mockito.verify(service).readCompactedEntries(PositionFactory.create(10, 1), 10);
+        Mockito.verify(cursor, Mockito.never()).asyncReadEntries(Mockito.anyInt(), Mockito.anyLong(),
+                Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
     public void testOriginalLedgerReaderContinuesAfterFinishingTrimmedLedger() throws Exception {
         // The reader switched to the original ledger at 1:91 and read through 1:95 before trim.
         TopicCompactionService service = mockService(PositionFactory.create(3, 0));

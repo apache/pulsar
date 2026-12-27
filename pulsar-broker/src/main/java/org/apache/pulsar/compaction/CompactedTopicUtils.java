@@ -185,12 +185,18 @@ public class CompactedTopicUtils {
     }
 
     private static boolean isRetained(ManagedCursor cursor, Position position) {
+        Position lastTrimmed = cursor.getManagedLedger().getLastTrimmedPosition();
+        // With only an empty current ledger left, getFirstPosition() can report the last confirmed ledger
+        // with entry id -1 even after it was trimmed. Reject trimmed positions before comparing.
+        if (lastTrimmed != null && position.compareTo(lastTrimmed) <= 0) {
+            return false;
+        }
         Position firstPosition = cursor.getManagedLedger().getFirstPosition();
         if (firstPosition == null || position.compareTo(firstPosition) > 0) {
             return true;
         }
         // The reader may have finished the ledger before rollover. Its next position then still uses the old id.
-        Position lastTrimmed = cursor.getManagedLedger().getLastTrimmedPosition();
-        return lastTrimmed != null && position.compareTo(lastTrimmed.getLedgerId(), lastTrimmed.getEntryId() + 1) == 0;
+        return lastTrimmed != null
+                && position.compareTo(lastTrimmed.getLedgerId(), lastTrimmed.getEntryId() + 1) == 0;
     }
 }
