@@ -217,7 +217,7 @@ public class SegmentLayout {
         SegmentInfo seg1 = allSegments.get(segmentId1);
         SegmentInfo seg2 = allSegments.get(segmentId2);
         if (seg1 == null || seg2 == null) {
-            throw new SegmentNotFoundException("Segment not found");
+            throw new SegmentNotFoundException("Segment not found: " + segmentId1 + ", " + segmentId2);
         }
         if (!seg1.isActive() || !seg2.isActive()) {
             throw new IllegalArgumentException("Both segments must be active");

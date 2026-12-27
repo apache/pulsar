@@ -136,7 +136,13 @@ public class SegmentLayoutTest {
         SegmentLayout layout = SegmentLayout.fromMetadata(metadata);
 
         assertThrows(SegmentNotFoundException.class, () -> layout.splitSegment(99, 0L));
-        assertThrows(SegmentNotFoundException.class, () -> layout.mergeSegments(0, 99, 0L));
+        try {
+            layout.mergeSegments(0, 99, 0L);
+            org.testng.Assert.fail("expected SegmentNotFoundException");
+        } catch (SegmentNotFoundException e) {
+            assertTrue(e.getMessage().contains("0"));
+            assertTrue(e.getMessage().contains("99"));
+        }
         assertThrows(SegmentNotFoundException.class, () -> layout.mergeSegments(99, 0, 0L));
     }
 
