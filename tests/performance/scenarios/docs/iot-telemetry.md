@@ -653,9 +653,10 @@ transaction takes 100 ms.
   `scheduledMillis` from when the transaction was due, which only a rate gives and which includes an aborted one before
   it. The gateways' latency is that of each
   message's send.
-- With `topicStats.source: metrics`, `metadata-operations.csv` has samples of all the brokers' puts and deletes in the metadata store. The brokers write
-  records for the messages of a transaction and delete them after its end, so the deletes over many transactions show
-  about how many there are for each. They can't show that none is left.
+- With `topicStats.source: metrics`, `metadata-operations.csv` has samples of all the brokers' puts and deletes in their
+  metadata stores, the configuration metadata store included. The brokers write records for the messages of a
+  transaction and delete them after its end, so the deletes over many transactions show about how many there are for
+  each. They can't show that none is left.
 - The gateways' clients connect to the transaction coordinators in both modes, so the broker needs
   `transactionCoordinatorEnabled: "true"`, and `PULSAR_PREFIX_transactionCoordinatorScalableTopicsEnabled` must not be
   `"false"`. The launcher doesn't notice when `PULSAR_PREFIX_transactionCoordinatorEnabled` switches them off.
