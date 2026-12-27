@@ -270,6 +270,56 @@ public class PulsarSinkTest {
         assertEquals(sent.get(5, TimeUnit.SECONDS).byteValue(), (byte) 1);
     }
 
+    @Test
+    public void testImmediateSendSnapshotsReusedBytesOnFirstRecord() throws Exception {
+        PulsarSink<byte[]> sink = new PulsarSink<>(getPulsarClient(), getPulsarConfigs(), Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        var processor = sink.new PulsarSinkEffectivelyOnceProcessor();
+        CompletableFuture<byte[]> sent = new CompletableFuture<>();
+        byte[] value = {1};
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES) {
+            @Override
+            public CompletableFuture<MessageId> sendAsync() {
+                sent.complete(getMessage().getData());
+                return CompletableFuture.completedFuture(MessageId.latest);
+            }
+        };
+        Message<byte[]> message = mock(Message.class);
+        when(message.getMessageId()).thenReturn(new MessageIdImpl(0, 1, -1));
+        var input = PulsarRecord.<byte[]>builder().message(message)
+                .ackFunction(() -> { }).build();
+        processor.sendOutputMessage(builder.value(value), new SinkRecord<>(input, value));
+        value[0] = 2;
+        assertEquals(sent.get(5, TimeUnit.SECONDS)[0], (byte) 1);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSourceConnectorKeepsBatchingInEffectivelyOnceMode() throws Exception {
+        PulsarClient client = getPulsarClient();
+        PulsarSinkConfig config = getPulsarConfigs();
+        config.setProcessingGuarantees(ProcessingGuarantees.EFFECTIVELY_ONCE);
+        PulsarSink<String> sink = new PulsarSink<>(client, config, Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        sink.open(Map.of(), mock(SinkContext.class));
+        Record<String> source = mock(Record.class);
+        when(source.getDeliverAtTime()).thenReturn(Optional.empty());
+        when(source.getDestinationTopic()).thenReturn(Optional.of(TOPIC));
+        when(source.getEventTime()).thenReturn(Optional.of(123L));
+        when(source.getPartitionId()).thenReturn(Optional.of("partition-1"));
+        when(source.getRecordSequence()).thenReturn(Optional.of(7L));
+        when(source.getProperties()).thenReturn(Map.of());
+        TypedMessageBuilder<?> builder = client.newProducer().create().newMessage();
+        when(builder.sendAsync()).thenReturn(CompletableFuture.completedFuture(MessageId.earliest));
+
+        sink.write(new SinkRecord<>(source, "value"));
+
+        verify(builder).sendAsync();
+        verify(client.newProducer(), never()).enableBatching(false);
+        verify(source).ack();
+        sink.close();
+    }
+
     @Test(dataProvider = "deliveryTimes")
     @SuppressWarnings("unchecked")
     public void testDeliverAtTime(Long timestamp, boolean forwardProperties, ProcessingGuarantees guarantee)

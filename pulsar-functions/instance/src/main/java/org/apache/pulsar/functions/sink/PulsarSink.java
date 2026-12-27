@@ -81,13 +81,19 @@ public class PulsarSink<T> implements Sink<T> {
 
     abstract class PulsarSinkProcessorBase implements PulsarSinkProcessor<T> {
         protected Producer<T> getProducer(String destinationTopic, Schema<T> schema) {
-            return getProducer(destinationTopic, schema, null, null);
+            return getProducer(destinationTopic, schema, null, null, false);
         }
 
         protected Producer<T> getProducer(String topicName, Schema<T> schema, String producerName, String partitionId) {
+            return getProducer(topicName, schema, producerName, partitionId, false);
+        }
+
+        protected Producer<T> getProducer(String topicName, Schema<T> schema, String producerName, String partitionId,
+                                          boolean disableBatchingForOrderedOutput) {
             return producerCache.getOrCreateProducer(ProducerCache.CacheArea.SINK_RECORD_CACHE, topicName, partitionId,
                     () -> {
-                        Producer<T> producer = createProducer(topicName, schema, producerName);
+                        Producer<T> producer = createProducer(topicName, schema, producerName,
+                                disableBatchingForOrderedOutput);
                         log.info()
                                 .attr("producerName", producerName)
                                 .attr("topic", topicName)
@@ -213,7 +219,9 @@ public class PulsarSink<T> implements Sink<T> {
             String topicName = record.getDestinationTopic().orElse(pulsarSinkConfig.getTopic());
             String partitionId = record.getPartitionId().get();
             String producerName = partitionId;
-            Producer<T> producer = getProducer(topicName, schemaToWrite, producerName, partitionId);
+            boolean orderedFunctionOutput = record.getSourceRecord() instanceof PulsarRecord;
+            Producer<T> producer = getProducer(topicName, schemaToWrite, producerName, partitionId,
+                    orderedFunctionOutput);
             if (schemaToWrite != null) {
                 return producer.newMessage(schemaToWrite);
             } else {
@@ -235,8 +243,7 @@ public class PulsarSink<T> implements Sink<T> {
             Runnable publish = () -> msg.sendAsync().thenAccept(messageId -> record.ack())
                     .exceptionally(getPublishErrorHandler(record, true));
             if (record.getSourceRecord() instanceof PulsarRecord<?> input) {
-                if (input.getPreviousRecord() != null && !input.getPreviousRecord().isDone()
-                        && msg instanceof TypedMessageBuilderImpl<?> builder) {
+                if (msg instanceof TypedMessageBuilderImpl<?> builder) {
                     builder.snapshotValue();
                 }
                 input.runAfterPrevious(publish);
@@ -347,6 +354,11 @@ public class PulsarSink<T> implements Sink<T> {
     }
 
     Producer<T> createProducer(String topicName, Schema<T> schema, String producerName) {
+        return createProducer(topicName, schema, producerName, false);
+    }
+
+    Producer<T> createProducer(String topicName, Schema<T> schema, String producerName,
+                               boolean disableBatchingForOrderedOutput) {
         Schema<T> schemaToUse = schema != null ? schema : this.schema;
         try {
             log.info()
@@ -359,8 +371,9 @@ public class PulsarSink<T> implements Sink<T> {
             }
             ProducerBuilder<T> builder = producerBuilderFactory.createProducerBuilder(topicName, schemaToUse,
                     producerName);
-            if (pulsarSinkConfig.getProcessingGuarantees() == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
-                // Only one send per input partition can be outstanding, so a batch cannot fill.
+            if (disableBatchingForOrderedOutput
+                    && pulsarSinkConfig.getProcessingGuarantees() == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
+                // Ordered function output has only one send per input partition outstanding, so a batch cannot fill.
                 builder.enableBatching(false);
             }
             return builder.properties(properties).create();
