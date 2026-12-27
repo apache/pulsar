@@ -565,6 +565,19 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     @Test
+    public void lastSequenceIdSurvivesADropWhenFirstReadAfterTheSegmentWasRemoved() {
+        // The close stays pending, so that only the drop itself can have kept the ID.
+        segmentCloseResult = new CompletableFuture<>();
+        create(L0);
+        lastSequenceIds.put(0L, 41L);
+        send(KEY_A, "a");
+
+        applyLayout(L1, L0);
+        assertThat(closedSegments).containsExactly(0L);
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+    }
+
+    @Test
     public void closingTheClientDoesNotWaitForASegmentProducerThatIsNotCreatedYet() {
         // The segment producer waits for exclusive access, which another client holds.
         var creation = new CompletableFuture<Producer<String>>();
