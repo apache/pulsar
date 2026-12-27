@@ -837,4 +837,73 @@ public class IotScenarioTest {
                 "behaviors.podRestarts", Map.of("intervalSeconds", 30, "fraction", 0.1)))
                 .hasMessageContaining("doesn't support behaviors.podRestarts");
     }
+
+    @Test
+    public void sendsInTransactionsToStreamConsumers() {
+        String transactions = "gateways.producer.transactions";
+        Object[] valid = {"topics.count", 1, "applications.scalableConsumer", "stream"};
+        assertThat(scalable().gateways().producer().transactions()).isNull();
+        IotScenario.SendTransactions defaults = scalable(with(valid, transactions,
+                Map.of("mode", "transaction", "messages", 10))).gateways().producer().transactions();
+        assertThat(defaults).isEqualTo(new IotScenario.SendTransactions("transaction", 10, false, 0, 60));
+        assertThat(defaults.transactional()).isTrue();
+        assertThat(scalable(with(valid, transactions, Map.of("mode", "plain", "messages", 1))).gateways().producer()
+                .transactions().transactional()).isFalse();
+
+        for (Map<String, Object> invalid : List.<Map<String, Object>>of(Map.of("messages", 10),
+                Map.of("mode", "other", "messages", 10), Map.of("mode", "plain"),
+                Map.of("mode", "plain", "messages", 10, "timeoutSeconds", 0))) {
+            assertThatThrownBy(() -> scalable(with(valid, transactions, invalid))).as("%s", invalid)
+                    .hasMessageContaining("transactions needs a mode, one of [transaction, plain]");
+        }
+        for (Map<String, Object> invalid : List.<Map<String, Object>>of(
+                Map.of("mode", "plain", "messages", 10, "abortEvery", 5),
+                Map.of("mode", "transaction", "messages", 10, "abortEvery", -1))) {
+            assertThatThrownBy(() -> scalable(with(valid, transactions, invalid))).as("%s", invalid)
+                    .hasMessageContaining("abortEvery must be at least 0, and 0 in mode plain");
+        }
+        Map<String, Object> ten = Map.of("mode", "transaction", "messages", 10);
+        for (Object[] unsupported : new Object[][] {{"topics.count", 2},
+                {"topics.scalable", Map.of("initialSegments", 4, "autoScale", true)},
+                {"applications.scalableConsumer", "queue"}}) {
+            assertThatThrownBy(() -> scalable(with(with(valid, unsupported), transactions, ten)))
+                    .hasMessageContaining("transactions needs topics.count 1, topics.scalable without autoScale");
+        }
+        assertThatThrownBy(() -> partitioned(transactions, ten))
+                .hasMessageContaining("transactions needs topics.count 1, topics.scalable without autoScale");
+        assertThatThrownBy(() -> scalable(with(valid, transactions, ten, "applications.podsPerApplication", 1000)))
+                .hasMessageContaining("needs an applications.podsPerApplication of at most");
+        assertThatThrownBy(() -> scalable(with(valid, transactions, ten, "behaviors.podRestarts",
+                Map.of("intervalSeconds", 30, "fraction", 0.1))))
+                .hasMessageContaining("transactions doesn't support applications.acknowledgmentBatch");
+        assertThatThrownBy(() -> scalable(with(valid, transactions, ten, "applications.acknowledgmentBatch",
+                Map.of("mode", "plain", "messages", 10))))
+                .hasMessageContaining("transactions doesn't support applications.acknowledgmentBatch");
+    }
+
+    @Test
+    public void sendsWholeTransactionsWithEnoughDevices() {
+        String transactions = "gateways.producer.transactions";
+        Object[] valid = {"topics.count", 1, "applications.scalableConsumer", "stream"};
+        // 120 s at 100 msg/s
+        assertThatThrownBy(() -> scalable(with(valid, transactions, Map.of("mode", "plain", "messages", 7))))
+                .hasMessageContaining("messages must divide the messages of a warmup round, 0, and of the measurement,"
+                        + " 12000");
+        assertThatThrownBy(() -> scalable(with(valid, transactions, Map.of("mode", "plain", "messages", 10),
+                "warmup", Map.of("messages", 15, "rounds", 2))))
+                .hasMessageContaining("messages must divide the messages of a warmup round, 15,");
+        Map<String, Object> ten = Map.of("mode", "plain", "messages", 10);
+        Object[] threads = with(valid, "gateways.producer.sendThreads", 4);
+        assertThat(scalable(with(threads, transactions, ten, "devices.count", 80)).deviceCount()).isEqualTo(80);
+        assertThatThrownBy(() -> scalable(with(threads, transactions, ten, "devices.count", 79)))
+                .hasMessageContaining("needs a devices.count of at least 80");
+        assertThat(scalable(with(threads, transactions, Map.of("mode", "plain", "messages", 10, "sameDevice", true),
+                "devices.count", 8)).deviceCount()).isEqualTo(8);
+    }
+
+    private static Object[] with(Object[] settings, Object... more) {
+        Object[] all = Arrays.copyOf(settings, settings.length + more.length);
+        System.arraycopy(more, 0, all, settings.length, more.length);
+        return all;
+    }
 }
