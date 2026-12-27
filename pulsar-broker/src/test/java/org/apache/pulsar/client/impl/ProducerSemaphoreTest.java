@@ -190,7 +190,9 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         // (replicator itself would block)
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
         Assert.assertFalse(producer.isErrorStat());
-        producer.getClientCnx().channel().config().setAutoRead(false);
+        // Disabling auto-read off the event loop can leave a pending epoll read that consumes a send receipt.
+        var channel = producer.getClientCnx().channel();
+        channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
         try {
             for (int i = 0; i < pendingQueueSize; i++) {
                 MessageMetadata metadata = new MessageMetadata()
@@ -217,7 +219,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
                 Assert.assertFalse(producer.isErrorStat());
             }
         } finally {
-            producer.getClientCnx().channel().config().setAutoRead(true);
+            channel.config().setAutoRead(true);
         }
         FutureUtil.waitForAll(futures).get();
         futures.clear();
@@ -225,7 +227,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         // Test that when we fill the queue with normal messages, we get an error
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
         Assert.assertFalse(producer.isErrorStat());
-        producer.getClientCnx().channel().config().setAutoRead(false);
+        channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
         try {
             for (int i = 0; i < pendingQueueSize; i++) {
                 futures.add(producer.newMessage().value(("Semaphore-test-" + i).getBytes()).sendAsync());
@@ -243,7 +245,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
 
             }
         } finally {
-            producer.getClientCnx().channel().config().setAutoRead(true);
+            channel.config().setAutoRead(true);
         }
         FutureUtil.waitForAll(futures).get();
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
