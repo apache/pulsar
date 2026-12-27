@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.api.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -47,6 +48,21 @@ import org.testng.annotations.Test;
  * ({@code admin.scalableTopics().getSegmentStats}).
  */
 public class V5ScalableTopicStatsTest extends V5ClientBaseTest {
+
+    @Test
+    public void testStatsAndSubscriptionsOnMissingTopic() {
+        String topic = "topic://" + getNamespace() + "/missing";
+        var topics = admin.scalableTopics();
+
+        assertSoftly(softly -> {
+            softly.assertThatThrownBy(() -> topics.getStats(topic))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.deleteSubscription(topic, "sub"))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class);
+        });
+    }
 
     @Test
     public void testTopicStatsAggregateAcrossSegments() throws Exception {

@@ -162,6 +162,40 @@ public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testBatchReceiveRespectsReceiverQueueSize() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("my-sub")
+                .receiverQueueSize(10)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(9).build())
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        for (int i = 0; i < 18; i++) {
+            producer.send(new byte[1]);
+        }
+
+        Awaitility.await().until(consumer.scaleReceiverQueueHint::get);
+        Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 10);
+        Assert.assertEquals(consumer.numMessagesInQueue(), 10);
+        // After the first batch, holding back four permits would leave only six messages for the next batch.
+        Assert.assertEquals(consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS).size(), 9);
+        Assert.assertEquals(consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS).size(), 9);
+
+        // Permits can also accumulate while another batch is already waiting.
+        var first = consumer.batchReceiveAsync();
+        var second = consumer.batchReceiveAsync();
+        for (int i = 0; i < 18; i++) {
+            producer.send(new byte[1]);
+        }
+        Assert.assertEquals(first.get(10, TimeUnit.SECONDS).size(), 9);
+        Assert.assertEquals(second.get(10, TimeUnit.SECONDS).size(), 9);
+    }
+
+    @Test
     public void testMultiConsumerImpl() throws Exception {
         String topic = "persistent://" + getNamespace() + "/testMultiConsumerImpl" + System.currentTimeMillis();
         admin.topics().createPartitionedTopic(topic, 3);

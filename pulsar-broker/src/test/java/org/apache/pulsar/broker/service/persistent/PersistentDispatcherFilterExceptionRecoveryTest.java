@@ -245,7 +245,8 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
 
     @DataProvider(name = "singleActiveConsumerSubscriptionTypes")
     public Object[][] singleActiveConsumerSubscriptionTypes() {
-        return new Object[][] {{SubscriptionType.Exclusive}, {SubscriptionType.Failover}};
+        return new Object[][] {{SubscriptionType.Exclusive, false}, {SubscriptionType.Failover, false},
+                {SubscriptionType.Exclusive, true}, {SubscriptionType.Failover, true}};
     }
 
     /**
@@ -256,8 +257,8 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
      * the remaining entries of that read and everything published afterwards.
      */
     @Test(timeOut = 60000, dataProvider = "singleActiveConsumerSubscriptionTypes")
-    public void recoveredDispatchAfterEntryFilterExceptionSingleActiveConsumer(SubscriptionType subscriptionType)
-            throws Exception {
+    public void recoveredDispatchAfterEntryFilterExceptionSingleActiveConsumer(
+            SubscriptionType subscriptionType, boolean readCompacted) throws Exception {
         conf.setAllowOverrideEntryFilters(true);
         // the read after the failed filtering waits for the read failure backoff
         conf.setDispatcherReadFailureBackoffInitialTimeInMs(10);
@@ -266,25 +267,39 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
 
         try (org.apache.pulsar.client.api.Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
                 .enableBatching(false).topic(topic).create()) {
-            producer.newMessage().value("m1").send();
-            producer.newMessage().value("m2").send();
-            producer.newMessage().value("m3").property("filter", "reject").send();
-            producer.newMessage().value("m4").send();
-            producer.newMessage().value("m5").property("filter", "throw-once").send();
+            PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopicReference(topic).get();
+            producer.newMessage().key("k1").value("m1").send();
+            producer.newMessage().key("k2").value("m2").send();
+            producer.newMessage().key("k3").value("m3").property("filter", "reject").send();
+            producer.newMessage().key("k4").value("m4").send();
+            producer.newMessage().key("k5").value("m5").property("filter", "throw-once").send();
+            if (readCompacted) {
+                // Only the compacted ledger can serve the failed read once the original ledger is trimmed.
+                topicRef.getTopicCompactionService().compact().get(20, TimeUnit.SECONDS);
+                var ledger = topicRef.getManagedLedger();
+                long originalLedgerId = ledger.getFirstPosition().getLedgerId();
+                ledger.getConfig().setMaxEntriesPerLedger(5);
+                ledger.getConfig().setMinimumRolloverTime(0, TimeUnit.SECONDS);
+                ledger.rollCurrentLedgerIfFull();
+                Awaitility.await().until(() -> {
+                    admin.topics().trimTopic(topic);
+                    return !ledger.getLedgersInfo().containsKey(originalLedgerId);
+                });
+            }
             producer.newMessage().value("m6").send();
             producer.newMessage().value("m7").send();
             producer.newMessage().value("m8").send();
 
-            PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
-                    .getTopicReference(topic).get();
-            writeField(topicRef, "entryFilters", org.apache.commons.lang3.tuple.Pair.of(null,
-                    List.of(new ThrowOnceEntryFilter())), true);
+            ThrowOnceEntryFilter filter = new ThrowOnceEntryFilter();
+            writeField(topicRef, "entryFilters", Pair.of(null, List.of(filter)), true);
 
             List<String> received = new ArrayList<>();
             try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
                     .topic(topic)
                     .subscriptionName(subName)
                     .subscriptionType(subscriptionType)
+                    .readCompacted(readCompacted)
                     .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                     .messageListener((c, msg) -> {
                         received.add(msg.getValue());
@@ -298,6 +313,7 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
 
                 producer.newMessage().value("m9").send();
 
+                Awaitility.await().until(filter.thrown::get);
                 Awaitility.await()
                         .atMost(20, TimeUnit.SECONDS)
                         .untilAsserted(() -> org.testng.Assert.assertEquals(received,
