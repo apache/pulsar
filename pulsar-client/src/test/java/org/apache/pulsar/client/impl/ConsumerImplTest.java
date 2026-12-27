@@ -44,16 +44,22 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -703,6 +709,58 @@ public class ConsumerImplTest {
     }
 
     /**
+     * Acks that another thread has handed to the connection's event loop can still wait in its queue when the consumer
+     * subscribes again after a seek, or closes, on that event loop.
+     */
+    @Test
+    public void testSubscribeAndCloseOnEventLoopFollowQueuedAcks() {
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client,
+                "persistent://tenant/ns1/my-topic", consumerConf, executorProvider, -1, false,
+                new CompletableFuture<>(), null, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        ChannelHandlerContext ctx = cnx.ctx();
+        EventExecutor eventLoop = mock(EventExecutor.class);
+        Queue<Runnable> queue = new ArrayDeque<>();
+        List<String> written = new ArrayList<>();
+        doReturn(eventLoop).when(ctx).executor();
+        doReturn(true).when(eventLoop).inEventLoop();
+        doAnswer(invocation -> queue.add(invocation.getArgument(0))).when(eventLoop).execute(any());
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            written.add("request");
+            return CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        for (Supplier<CompletableFuture<Void>> action : List.<Supplier<CompletableFuture<Void>>>of(
+                () -> subscriber.connectionOpened(cnx), subscriber::closeAsync)) {
+            queue.add(() -> written.add("acks"));
+            CompletableFuture<Void> result = action.get();
+            while (!queue.isEmpty()) {
+                queue.remove().run();
+            }
+            assertThat(written).containsExactly("acks", "request");
+            assertThat(result).succeedsWithin(10, TimeUnit.SECONDS);
+            written.clear();
+        }
+    }
+
+    @Test
+    public void testCloseCompletesWhenItsRequestThrowsOnEventLoop() {
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client,
+                "persistent://tenant/ns1/my-topic", consumerConf, executorProvider, -1, false,
+                new CompletableFuture<>(), null, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        subscriber.connectionOpened(cnx).join();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            throw new IllegalStateException("can't be sent");
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        assertThat(subscriber.closeAsync()).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(subscriber.getState()).isEqualTo(HandlerState.State.Closed);
+    }
+
+    /**
      * The broker can close the consumer while a subscribe attempt is pending, and the consumer then subscribes again
      * on the same pooled connection. When the superseded attempt times out, the consumer must stay registered on the
      * connection, and must neither close its consumer on the broker nor reconnect.
@@ -863,6 +921,54 @@ public class ConsumerImplTest {
         assertThat(acknowledged).succeedsWithin(10, TimeUnit.SECONDS);
     }
 
+    @DataProvider
+    public static Object[][] receipts() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** Writing the acks can run callbacks of the application, for example those of other writes that fail with it. */
+    @Test(dataProvider = "receipts", timeOut = 60000)
+    public void testCallbackInWriteOfAcksDuringClose(boolean receipts) {
+        consumerConf = new ConsumerConfigurationData<>();
+        consumerConf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        consumerConf.setAckReceiptEnabled(receipts);
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.acknowledgeAsync(new MessageIdImpl(1, 1, -1));
+
+        AtomicReference<CompletableFuture<Void>> closed = new AtomicReference<>();
+        AtomicReference<Thread> closeThread = new AtomicReference<>();
+        Runnable callback = () -> {
+            closed.set(runInDaemonThread("close", () -> {
+                closeThread.set(Thread.currentThread());
+                consumer.closeAsync();
+            }));
+            // The close has got as far as it can during the write
+            Awaitility.await().until(() -> closed.get().isDone() || (closeThread.get() != null
+                    && EnumSet.of(Thread.State.WAITING, Thread.State.BLOCKED).contains(closeThread.get().getState())));
+            // Takes the lock of the consumer
+            consumer.resume();
+        };
+        ChannelHandlerContext ctx = cnx.ctx();
+        ChannelFuture written = mock(ChannelFuture.class);
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            callback.run();
+            return written;
+        }).when(ctx).write(any());
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            callback.run();
+            return null;
+        }).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+
+        assertThat(runInDaemonThread("flush", () -> consumer.getAcknowledgmentsGroupingTracker().flush()))
+                .succeedsWithin(20, TimeUnit.SECONDS);
+        assertThat(closed.get()).succeedsWithin(20, TimeUnit.SECONDS);
+    }
+
     // Acks a message with the grouping delay pending, then reconnects the consumer on a mocked connection and
     // returns the types of the commands it writes there.
     private List<BaseCommand.Type> reconnectWithPendingAck() {
@@ -873,6 +979,11 @@ public class ConsumerImplTest {
         ChannelHandlerContext ctx = cnx.ctx();
         List<BaseCommand.Type> written = new ArrayList<>();
         ChannelHandlerContext recordingCtx = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(recordingCtx).executor();
+        doAnswer(invocation -> {
+            written.add(commandType(invocation.getArgument(0)));
+            return ctx.write(invocation.getArgument(0));
+        }).when(recordingCtx).write(any());
         doAnswer(invocation -> {
             written.add(commandType(invocation.getArgument(0)));
             return ctx.writeAndFlush(invocation.getArgument(0));
@@ -2679,6 +2790,7 @@ public class ConsumerImplTest {
         };
         doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class), any());
         doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class));
+        doAnswer(capture).when(ctx).write(any(ByteBuf.class));
         return writtenCommands;
     }
 
