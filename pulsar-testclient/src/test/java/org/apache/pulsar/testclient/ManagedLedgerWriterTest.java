@@ -55,14 +55,14 @@ public class ManagedLedgerWriterTest {
 
     @Test(dataProvider = "messageLimits", timeOut = 60000)
     public void writesTheConfiguredNumberOfMessages(int numMessages, int numThreads) throws Exception {
-        runUntilExit(numMessages, numThreads, 10_000);
+        runWriter(numMessages, numThreads, 10_000);
 
         assertThat(writes).as("messages written").hasValue(numMessages);
     }
 
     @Test(timeOut = 60000)
     public void keepsToARateBelowTheNumberOfThreads() throws Exception {
-        runUntilExit(20, 10, 9);
+        runWriter(20, 10, 9);
 
         assertThat(writes).as("messages written").hasValue(20);
         // 20 messages take 2.2 s at 9 msg/s.
@@ -73,31 +73,30 @@ public class ManagedLedgerWriterTest {
     @DataProvider
     public Object[][] runLimits() {
         // The threads, the message limit, the test duration in seconds, the expected messages and the longest
-        // run time in ms, which includes the 5 to 10 s that the command leaves for writes in flight.
-        return new Object[][] {{6, 6, 0, 6, 14_000}, {10, 0, 1, 0, 9_000}};
+        // time from the open to the end of the run in ms.
+        return new Object[][] {{6, 6, 0, 6, 10_000}, {10, 0, 1, 0, 5_000}};
     }
 
     /**
      * At 1 msg/s in total, each thread writes one message every {@code numThreads} seconds. The run ends
-     * while the threads wait for their next message, without another message.
+     * without waiting for a message that it does not write.
      */
     @Test(dataProvider = "runLimits", timeOut = 60000)
     public void endsWhileTheThreadsWaitForTheirNextMessage(int numThreads, int numMessages, int testTime,
                                                            int expectedMessages, long maxMillis) throws Exception {
-        long start = System.nanoTime();
-        runUntilExit(numMessages, numThreads, 1, testTime);
+        runWriter(numMessages, numThreads, 1, testTime);
 
         assertThat(writes).as("messages written").hasValue(expectedMessages);
-        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
-                .as("run time in ms").isLessThan(maxMillis);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - openNanos.get()))
+                .as("time from the open to the end of the run in ms").isLessThan(maxMillis);
     }
 
-    private void runUntilExit(int numMessages, int numThreads, int msgRate) throws Exception {
-        runUntilExit(numMessages, numThreads, msgRate, 0);
+    private void runWriter(int numMessages, int numThreads, int msgRate) throws Exception {
+        runWriter(numMessages, numThreads, msgRate, 0);
     }
 
-    /** Runs the command until it exits, or for 20 s if it does not. */
-    private void runUntilExit(int numMessages, int numThreads, int msgRate, int testTime) throws Exception {
+    /** Runs the command until it ends, and interrupts it after 20 s if it does not. */
+    private void runWriter(int numMessages, int numThreads, int msgRate, int testTime) throws Exception {
         writes.set(0);
         ManagedLedger ledger = mock(ManagedLedger.class, withSettings().stubOnly());
         doAnswer(invocation -> {
@@ -126,16 +125,11 @@ public class ManagedLedgerWriterTest {
                     }).when(factory).asyncOpen(any(), any(), any(), any(), any()))) {
                 writer.run();
             } catch (InterruptedException e) {
-                // Every writer thread that exits interrupts the run, which may already be shutting down.
+                // The run did not end by itself, which the number of writes shows.
             }
             return null;
         });
         Thread runThread = new Thread(run, "managed-ledger-writer-run");
-        PerfClientUtils.setExitProcedure(code -> {
-            runThread.interrupt();
-            // The exit of the JVM would not return to the writer thread either.
-            throw new IllegalStateException("Exited with code " + code);
-        });
         runThread.start();
         runThread.join(TimeUnit.SECONDS.toMillis(20));
         runThread.interrupt();
