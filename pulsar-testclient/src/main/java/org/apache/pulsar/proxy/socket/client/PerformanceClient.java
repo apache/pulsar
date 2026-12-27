@@ -447,6 +447,7 @@ public class PerformanceClient extends CmdBase {
     }
 
     private int awaitOutstandingResponses(Map<String, Tuple> producersMap) throws InterruptedException {
+        // One shared response-timeout budget bounds the whole run across all sockets.
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(responseTimeoutMillis);
         boolean allResponsesReceived = true;
         for (Tuple tuple : producersMap.values()) {

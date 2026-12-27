@@ -122,6 +122,11 @@ public class SimpleTestProducerSocket {
         return this.session;
     }
 
+    /**
+     * Sends a publish frame and waits until it is written, discarding the asynchronous publish response.
+     * Unlike earlier versions, a closed session now propagates an {@link IOException} instead of only being
+     * logged.
+     */
     public void sendMsg(String context, byte[] payloadData)
             throws IOException, JsonParseException, InterruptedException, ExecutionException {
         sendMsgAsync(context, payloadData);
