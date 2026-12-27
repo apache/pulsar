@@ -418,6 +418,48 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
                 .sum();
     }
 
+    /***
+     * Verify the messages of a terminated topic still expire after a reload when its last ledger is empty.
+     */
+    @Test
+    void testExpireMessagesOfReloadedTerminatedTopicWithEmptyLastLedger() throws Exception {
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
+        final String cursorName = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, cursorName, MessageId.earliest);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create()) {
+            for (int i = 0; i < 3; i++) {
+                producer.send("" + i);
+            }
+        }
+        // The first reload creates a new ledger, which is still empty when the termination closes it.
+        admin.topics().unload(topicName);
+        admin.topics().terminateTopic(topicName);
+
+        admin.topics().unload(topicName);
+        PersistentTopic topic =
+                (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join().orElseThrow();
+        assertThat(topic.getManagedLedger().getLedgersInfo()).as("ledgers").hasSize(2);
+        PersistentSubscription subscription = topic.getSubscription(cursorName);
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog before the check").isEqualTo(3);
+
+        // Without a clock skew, the check starts the search after every ledger that was closed before the TTL.
+        int clockSkewMillis = conf.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis();
+        conf.setManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(0);
+        try {
+            admin.topicPolicies().setMessageTTL(topicName, 1);
+            Awaitility.await().untilAsserted(() -> {
+                topic.checkMessageExpiry();
+                assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog after the check").isZero();
+            });
+        } finally {
+            conf.setManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(clockSkewMillis);
+        }
+
+        // cleanup.
+        admin.topics().delete(topicName);
+    }
+
     @Test
     void testExpireMessagesRaceWithTopicCloseDoesNotMarkDelete() throws Exception {
         final String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp-closing-expiry");

@@ -31,6 +31,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
@@ -39,11 +40,16 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyClosedException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.ContentDeserializationException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.testng.annotations.Test;
 
 public class NamespaceResourcesTest {
@@ -119,6 +125,47 @@ public class NamespaceResourcesTest {
 
             assertThatThrownBy(resources::getPoliciesReadOnly)
                     .isInstanceOf(AlreadyClosedException.class);
+        }
+    }
+
+    @Test
+    public void testListNamespacesReportsClosedStore() throws Exception {
+        try (MetadataStore store = newMemoryStore(); Closer caches = Closer.create()) {
+            NamespaceResources resources = newNamespaceResources(store, caches);
+            String tenant = "tenant-" + UUID.randomUUID();
+            store.close();
+
+            assertThat(resources.listNamespacesAsync(tenant))
+                    .as("listing the namespaces of a tenant on a closed store")
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(AlreadyClosedException.class);
+        }
+    }
+
+    @Test
+    public void testListNamespacesReportsFailureOfChildNode() throws Exception {
+        try (FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(
+                     MetadataStoreExtended.create("memory:local", MetadataStoreConfig.builder().build()));
+             Closer caches = Closer.create()) {
+            NamespaceResources resources = newNamespaceResources(store, caches);
+            String tenant = "tenant-" + UUID.randomUUID();
+            resources.createPolicies(NamespaceName.get(tenant, "ns1"), new Policies());
+            resources.createPolicies(NamespaceName.get(tenant, "ns2"), new Policies());
+            MetadataStoreException failure = new MetadataStoreException("injected failure");
+            store.failConditional(failure, (op, path) -> op == FaultInjectionMetadataStore.OperationType.GET_CHILDREN
+                    && path.equals("/admin/policies/" + tenant + "/ns1"));
+
+            assertThat(resources.listNamespacesAsync(tenant))
+                    .as("listing the namespaces of a tenant when reading one of them fails")
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCause(failure);
+            assertThat(resources.listNamespacesAsync(tenant))
+                    .as("listing the namespaces of a tenant after the store recovered")
+                    .succeedsWithin(5, TimeUnit.SECONDS)
+                    .asInstanceOf(InstanceOfAssertFactories.list(String.class))
+                    .containsExactlyInAnyOrder("ns1", "ns2");
         }
     }
 
