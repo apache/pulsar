@@ -276,7 +276,8 @@ public class MigrationCoordinator implements AutoCloseable {
     }
 
     private CompletableFuture<List<String>> getChildren(String parent) {
-        return sourceStore.getChildren(parent)
+        // The copy has to be complete, so don't use the cached children, which can miss a node
+        return sourceStore.getChildrenFromStore(parent)
                 .thenApply(list -> list.stream().map(x -> {
                     if ("/".equals(parent)) {
                         return "/" + x;
