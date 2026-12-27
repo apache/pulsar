@@ -87,19 +87,20 @@ final class DeviceSequenceTracker {
         }
     }
 
-    void received(long deviceId, long sequence) {
-        received(deviceId, sequence, null, 0, null, null, -1, 0);
+    boolean received(long deviceId, long sequence) {
+        return received(deviceId, sequence, null, 0, null, null, -1, 0);
     }
 
     /**
      * Counts a received message. The message's ID, send time, topic, receiving thread, redelivery count and receipt
-     * time go into the samples of ordering violations and republished duplicates.
+     * time go into the samples of ordering violations and republished duplicates. Returns whether it is the message's
+     * first receipt, rather than a duplicate or an invalid message.
      */
-    void received(long deviceId, long sequence, Object messageId, long sentNanos, String topic, String thread,
+    boolean received(long deviceId, long sequence, Object messageId, long sentNanos, String topic, String thread,
                   int redeliveryCount, long receivedEpochMs) {
         if (deviceId < 0 || deviceId >= nextExpected.length || sequence < 0) {
             invalidMessages.incrementAndGet();
-            return;
+            return false;
         }
         int index = Math.toIntExact(deviceId);
         synchronized (locks[index & (locks.length - 1)]) {
@@ -119,14 +120,15 @@ final class DeviceSequenceTracker {
                                 + formatContext(messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs));
                     }
                 }
-                return;
+                return false;
             }
             if (sequence > expected) {
                 Set<Long> devicePending = pending.computeIfAbsent(index, ignored -> new HashSet<>());
-                if (devicePending.add(sequence)) {
+                boolean first = devicePending.add(sequence);
+                if (first) {
                     uniqueMessages.incrementAndGet();
                     if (!checkOrdering) {
-                        return;
+                        return true;
                     }
                     long violationNumber = orderingViolations.incrementAndGet();
                     if (violationNumber <= MAX_VIOLATION_SAMPLES) {
@@ -136,7 +138,7 @@ final class DeviceSequenceTracker {
                 } else {
                     duplicates.incrementAndGet();
                 }
-                return;
+                return first;
             }
             uniqueMessages.incrementAndGet();
             if (messageId instanceof MessageIdAdv id) {
@@ -158,6 +160,7 @@ final class DeviceSequenceTracker {
             if (devicePending != null && devicePending.isEmpty()) {
                 pending.remove(index, devicePending);
             }
+            return true;
         }
     }
 

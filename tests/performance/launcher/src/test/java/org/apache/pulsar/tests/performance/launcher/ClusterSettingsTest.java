@@ -236,4 +236,28 @@ public class ClusterSettingsTest {
                     replicas: 0
                 """))).hasMessageContaining("cluster.remote.bookies.replicas must be a positive number");
     }
+
+    private ClusterSettings withMetadataStore(String settings) throws Exception {
+        return ClusterSettings.read(mapper, mapper.readTree("""
+                brokers:
+                  replicas: 1
+                bookies:
+                  replicas: 1
+                """ + settings));
+    }
+
+    @Test
+    public void choosesTheMetadataStore() throws Exception {
+        assertThat(withMetadataStore("").oxiaImage()).isNull();
+        assertThat(withMetadataStore("metadataStore: zookeeper\n").oxiaImage()).isNull();
+        assertThat(withMetadataStore("metadataStore: oxia\n").oxiaImage()).isEqualTo("oxia/oxia:0.16.13");
+        assertThat(withMetadataStore("metadataStore: oxia\noxiaImage: oxia/oxia:main\n").oxiaImage())
+                .isEqualTo("oxia/oxia:main");
+        assertThatThrownBy(() -> withMetadataStore("metadataStore: etcd\n"))
+                .hasMessageContaining("cluster.metadataStore must be zookeeper or oxia, not etcd");
+        assertThatThrownBy(() -> withMetadataStore("oxiaImage: oxia/oxia:main\n"))
+                .hasMessageContaining("cluster.oxiaImage needs cluster.metadataStore oxia");
+        assertThatThrownBy(() -> withMetadataStore("metadataStore: oxia\nremote:\n  applications:\n    count: 1\n"))
+                .hasMessageContaining("cluster.remote needs cluster.metadataStore zookeeper");
+    }
 }

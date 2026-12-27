@@ -167,6 +167,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
     private final MessageCrypto<?, ?> msgCrypto;
 
+    private static final long DATA_KEY_REFRESH_INTERVAL_HOURS = 4;
     private ScheduledFuture<?> keyGeneratorTask = null;
     // Completed by the key task once the first key load has succeeded; null without encryption. The creation
     // completes only after it, so a producer whose key cannot be loaded fails its creation whether the connection
@@ -3325,7 +3326,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
      */
     private synchronized void scheduleKeyGeneratorTask() {
         keyGeneratorTask = client.eventLoopGroup().scheduleWithFixedDelay(
-                catchingAndLoggingThrowables(this::addPublicKeyCipher), 0L, 4L, TimeUnit.HOURS);
+                catchingAndLoggingThrowables(this::addPublicKeyCipher), 0L, DATA_KEY_REFRESH_INTERVAL_HOURS,
+                TimeUnit.HOURS);
         if (isTerminalState()) {
             keyGeneratorTask.cancel(false);
         }
@@ -3348,11 +3350,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 // stays in the client and keeps the connection it is about to open, which registers it on the
                 // broker and then reconnects it as if it had been created.
                 closeAsync();
-            } else if (e instanceof RuntimeException) {
-                // A later refresh: leave it to the task wrapper to log, as before.
-                throw (RuntimeException) e;
-            } else if (e instanceof Error) {
-                throw (Error) e;
+            } else if (isTerminalState() || producerCreatedFuture.isCompletedExceptionally()) {
+                log.warn().exception(e).log("Failed to load the data key for encryption. The producer is closed");
+            } else {
+                log.error().exception(e).attr("nextAttemptInHours", DATA_KEY_REFRESH_INTERVAL_HOURS)
+                        .log("Failed to refresh the data key for encryption");
             }
         }
     }

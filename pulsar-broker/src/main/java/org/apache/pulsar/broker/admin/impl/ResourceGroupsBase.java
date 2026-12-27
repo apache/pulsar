@@ -201,7 +201,7 @@ public abstract class ResourceGroupsBase extends AdminResource {
              * walk the namespaces and make sure it is not in use.
              */
             if (internalCheckRgInUse(rgName)) {
-                throw new RestException(Response.Status.PRECONDITION_FAILED, "ResourceGroup is in use");
+                throw new RestException(Response.Status.CONFLICT, "ResourceGroup is in use");
             }
             resourceGroupResources().deleteResourceGroup(rgName);
             log.info().attr("resourceGroup", rgName).log("Deleted ResourceGroup");
