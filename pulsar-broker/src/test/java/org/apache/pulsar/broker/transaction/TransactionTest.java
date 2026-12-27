@@ -134,6 +134,7 @@ import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TransactionBufferClient;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -141,6 +142,7 @@ import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConsumerBase;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessagesImpl;
+import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
@@ -2181,5 +2183,53 @@ public class TransactionTest extends TransactionTestBase {
         }
         assertEquals(messages1.size(), 1);
         assertEquals(messages1.get(0).getValue(), body);
+    }
+
+    @Test(timeOut = 120_000)
+    public void testGetLastMessageIdAfterLargeAbortedTransaction() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/test-get-last-message-id");
+        final String subscriptionName = "sub";
+        final int abortedMessages = 1_000;
+
+        ManagedLedgerFactory managedLedgerFactory = pulsarServiceList.get(0).getDefaultManagedLedgerFactory();
+        long previousEvictionThreshold = managedLedgerFactory.getCacheEvictionTimeThreshold();
+        managedLedgerFactory.updateCacheEvictionTimeThreshold(TimeUnit.MINUTES.toNanos(1));
+        try {
+            admin.topics().createNonPartitionedTopic(topic);
+            // The subscription keeps the published entries in the managed ledger's entry cache.
+            admin.topics().createSubscription(topic, subscriptionName, MessageId.earliest);
+
+            @Cleanup
+            Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic)
+                    .enableBatching(false)
+                    .create();
+
+            MessageId normalMessageId = producer.send("normal");
+
+            Transaction txn = pulsarClient.newTransaction()
+                    .withTransactionTimeout(5, TimeUnit.MINUTES)
+                    .build()
+                    .get();
+            for (int i = 0; i < abortedMessages; i++) {
+                producer.newMessage(txn).value("aborted-" + i).send();
+            }
+            txn.abort().get(30, TimeUnit.SECONDS);
+
+            @Cleanup
+            Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                    .topic(topic)
+                    .subscriptionName(subscriptionName)
+                    .subscribe();
+
+            List<TopicMessageId> lastMessageIds = consumer.getLastMessageIds();
+            assertEquals(lastMessageIds.size(), 1);
+            TopicMessageIdImpl actual = (TopicMessageIdImpl) lastMessageIds.get(0);
+            MessageIdImpl expected = (MessageIdImpl) normalMessageId;
+            assertEquals(actual.getLedgerId(), expected.getLedgerId());
+            assertEquals(actual.getEntryId(), expected.getEntryId());
+        } finally {
+            managedLedgerFactory.updateCacheEvictionTimeThreshold(previousEvictionThreshold);
+        }
     }
 }

@@ -37,40 +37,106 @@ public class ManagedLedgerImplUtils {
                                                                         final Predicate<Entry> predicate,
                                                                         final Position startPosition) {
         CompletableFuture<Position> future = new CompletableFuture<>();
-        internalAsyncReverseFindPositionOneByOne(ledger, predicate, startPosition, future);
+        new ReverseFindPosition(ledger, predicate, future).resume(startPosition);
         return future;
     }
 
-    private static void internalAsyncReverseFindPositionOneByOne(final ManagedLedgerImpl ledger,
-                                                                 final Predicate<Entry> predicate,
-                                                                 final Position position,
-                                                                 final CompletableFuture<Position> future) {
-        if (!ledger.isValidPosition(position)) {
-            future.complete(position);
-            return;
+    /**
+     * Trampoline for the reverse search: an entry cache hit completes the read callback inline, so recursing from
+     * the callback would grow the stack once per skipped entry.
+     */
+    private static final class ReverseFindPosition {
+        private final ManagedLedgerImpl ledger;
+        private final Predicate<Entry> predicate;
+        private final CompletableFuture<Position> future;
+        private Position nextPosition;
+        private boolean driving;
+        private boolean completed;
+
+        private ReverseFindPosition(ManagedLedgerImpl ledger, Predicate<Entry> predicate,
+                                    CompletableFuture<Position> future) {
+            this.ledger = ledger;
+            this.predicate = predicate;
+            this.future = future;
         }
-        ledger.asyncReadEntry(position, new AsyncCallbacks.ReadEntryCallback() {
-            @Override
-            public void readEntryComplete(Entry entry, Object ctx) {
-                final Position position = entry.getPosition();
-                try {
-                    if (predicate.test(entry)) {
-                        future.complete(position);
+
+        private void resume(Position position) {
+            synchronized (this) {
+                if (completed) {
+                    return;
+                }
+                nextPosition = position;
+                if (driving) {
+                    return;
+                }
+                driving = true;
+            }
+            while (true) {
+                final Position currentPosition;
+                synchronized (this) {
+                    if (completed || nextPosition == null) {
+                        driving = false;
                         return;
                     }
-                    Position previousPosition = ledger.getPreviousPosition(position);
-                    internalAsyncReverseFindPositionOneByOne(ledger, predicate, previousPosition, future);
-                } catch (Exception e) {
-                    future.completeExceptionally(e);
-                } finally {
-                    entry.release();
+                    currentPosition = nextPosition;
+                    nextPosition = null;
+                }
+                if (!ledger.isValidPosition(currentPosition)) {
+                    complete(currentPosition);
+                    return;
+                }
+                try {
+                    ledger.asyncReadEntry(currentPosition, new AsyncCallbacks.ReadEntryCallback() {
+                        @Override
+                        public void readEntryComplete(Entry entry, Object ctx) {
+                            Position previousPosition;
+                            try {
+                                if (predicate.test(entry)) {
+                                    complete(entry.getPosition());
+                                    return;
+                                }
+                                previousPosition = ledger.getPreviousPosition(entry.getPosition());
+                            } catch (Exception e) {
+                                fail(e);
+                                return;
+                            } finally {
+                                entry.release();
+                            }
+                            resume(previousPosition);
+                        }
+
+                        @Override
+                        public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                            fail(exception);
+                        }
+                    }, null);
+                } catch (Throwable t) {
+                    fail(t);
+                    return;
                 }
             }
+        }
 
-            @Override
-            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                future.completeExceptionally(exception);
+        private void complete(Position position) {
+            if (markCompleted()) {
+                future.complete(position);
             }
-        }, null);
+        }
+
+        private void fail(Throwable throwable) {
+            if (markCompleted()) {
+                future.completeExceptionally(throwable);
+            }
+        }
+
+        private synchronized boolean markCompleted() {
+            if (completed) {
+                return false;
+            }
+            completed = true;
+            nextPosition = null;
+            driving = false;
+            return true;
+        }
     }
 }

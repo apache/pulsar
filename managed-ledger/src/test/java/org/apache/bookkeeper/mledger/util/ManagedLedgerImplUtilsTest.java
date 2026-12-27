@@ -20,15 +20,27 @@ package org.apache.bookkeeper.mledger.util;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.fail;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import lombok.CustomLog;
+import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.testng.annotations.Test;
@@ -72,6 +84,64 @@ public class ManagedLedgerImplUtilsTest extends MockedBookKeeperTestCase {
         assertEquals(position, lastMatchPosition);
 
         ledger.close();
+    }
+
+    @Test(timeOut = 60_000)
+    public void testGetLastValidPositionWithManyInlineCachedEntries() throws Exception {
+        final int entryCount = 1_000;
+        final String matchEntry = "match-entry";
+        final byte[] noMatchEntry = "nomatch-entry".getBytes(UTF_8);
+
+        long previousEvictionThreshold = factory.getCacheEvictionTimeThreshold();
+        factory.updateCacheEvictionTimeThreshold(TimeUnit.HOURS.toNanos(1));
+        try {
+            ManagedLedgerConfig managedLedgerConfig = defaultConfig();
+            managedLedgerConfig.setMaxEntriesPerLedger(entryCount + 1);
+            managedLedgerConfig.setRetentionSizeInMB(10);
+            managedLedgerConfig.setRetentionTime(5, TimeUnit.MINUTES);
+            ManagedLedger ledger = factory.open("testGetLastValidPositionWithManyInlineCachedEntries",
+                    managedLedgerConfig);
+            // Added entries are cached only while the ledger has an active cursor.
+            ledger.openCursor("test-cursor");
+
+            Position expectedPosition = ledger.addEntry(matchEntry.getBytes(UTF_8));
+            for (int i = 1; i < entryCount; i++) {
+                ledger.addEntry(noMatchEntry);
+            }
+
+            // Reads are served from the entry cache and complete inline, so the reverse search must not recurse
+            // once per skipped entry.
+            Predicate<Entry> predicate = entry -> matchEntry.equals(entry.getDataBuffer().toString(UTF_8));
+            Position position = ManagedLedgerImplUtils.asyncGetLastValidPosition((ManagedLedgerImpl) ledger,
+                    predicate, ledger.getLastConfirmedEntry()).get();
+            assertEquals(position, expectedPosition);
+
+            ledger.close();
+        } finally {
+            factory.updateCacheEvictionTimeThreshold(previousEvictionThreshold);
+        }
+    }
+
+    @Test
+    public void testGetLastValidPositionCompletesExceptionallyWhenInlineReadFails() throws Exception {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        Position position = PositionFactory.create(1, 0);
+        ManagedLedgerException failure = new ManagedLedgerException("read failed");
+        when(ledger.isValidPosition(position)).thenReturn(true);
+        doAnswer(invocation -> {
+            AsyncCallbacks.ReadEntryCallback callback = invocation.getArgument(1);
+            callback.readEntryFailed(failure, invocation.getArgument(2));
+            return null;
+        }).when(ledger).asyncReadEntry(eq(position), any(AsyncCallbacks.ReadEntryCallback.class), any());
+
+        CompletableFuture<Position> future = ManagedLedgerImplUtils.asyncGetLastValidPosition(ledger, entry -> true,
+                position);
+        try {
+            future.get();
+            fail("Expected the read failure to complete the future exceptionally");
+        } catch (ExecutionException e) {
+            assertSame(e.getCause(), failure);
+        }
     }
 
 }
