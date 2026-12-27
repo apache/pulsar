@@ -468,8 +468,12 @@ public final class WorkerUtils {
                     functionInstanceStats.setMetrics(functionInstanceStatsData);
                 } catch (InterruptedException | ExecutionException e) {
                     log.warn().attr("instance", fullyQualifiedInstanceName)
+                        .attr("instanceId", instanceId)
                         .exception(e)
                         .log("Failed to collect metrics for function instance");
+                    if (functionRuntimeSpawner.getRuntimeFactory().externallyManaged()) {
+                        functionInstanceStats.setMetrics(null);
+                    }
                 }
             }
         }
