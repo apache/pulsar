@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import java.time.Duration;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 
@@ -57,5 +58,25 @@ final class V5Utils {
                     "V5 does not support non-persistent:// topics: " + topic);
         }
         return tn;
+    }
+
+    /**
+     * Convert a duration to whole milliseconds for a setting that 0 turns off. A positive duration
+     * below one millisecond becomes 1, so that it doesn't turn the setting off.
+     */
+    static long toMillisKeepingPositive(Duration duration) {
+        return keepPositive(duration, duration.toMillis());
+    }
+
+    /**
+     * Convert a duration to whole seconds for a setting that 0 turns off. A positive duration
+     * below one second becomes 1, so that it doesn't turn the setting off.
+     */
+    static long toSecondsKeepingPositive(Duration duration) {
+        return keepPositive(duration, duration.toSeconds());
+    }
+
+    private static long keepPositive(Duration duration, long converted) {
+        return duration.compareTo(Duration.ZERO) > 0 ? Math.max(1L, converted) : converted;
     }
 }

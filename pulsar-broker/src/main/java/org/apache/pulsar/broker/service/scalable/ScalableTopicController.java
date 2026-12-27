@@ -2051,15 +2051,22 @@ public class ScalableTopicController {
      * Explicit unregister: the consumer is leaving the subscription for good. Deletes the
      * persisted session entry and rebalances remaining consumers.
      */
+    @VisibleForTesting
+    CompletableFuture<Void> unregisterConsumer(String subscription, String consumerName,
+                                               long consumerId) {
+        return unregisterConsumer(subscription, consumerName, consumerId, null);
+    }
+
+    /** Explicit unregister of the session that the connection {@code cnx} owns; null for whatever connection. */
     public CompletableFuture<Void> unregisterConsumer(String subscription, String consumerName,
-                                                      long consumerId) {
+                                                      long consumerId, TransportCnx cnx) {
         checkLeader();
         return serializeSessionChange(() -> {
             SubscriptionCoordinator coordinator = subscriptions.get(subscription);
             if (coordinator == null) {
                 return CompletableFuture.completedFuture(null);
             }
-            return coordinator.unregisterConsumer(consumerName, consumerId)
+            return coordinator.unregisterConsumer(consumerName, consumerId, cnx)
                     .thenCompose(__ -> retireEmptyCoordinator(subscription, coordinator));
         });
     }
@@ -2310,15 +2317,7 @@ public class ScalableTopicController {
         try {
             return brokerService.getPulsar().getAdminClient()
                     .scalableTopics()
-                    .createSegmentSubscriptionAsync(segmentTopicName, subscription)
-                    .exceptionally(ex -> {
-                        Throwable cause = org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
-                        if (cause instanceof org.apache.pulsar.client.admin.PulsarAdminException.ConflictException) {
-                            // Subscription already exists on this segment — treat as success.
-                            return null;
-                        }
-                        throw org.apache.pulsar.common.util.FutureUtil.wrapToCompletionException(cause);
-                    });
+                    .createSegmentSubscriptionAsync(segmentTopicName, subscription);
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);
         }

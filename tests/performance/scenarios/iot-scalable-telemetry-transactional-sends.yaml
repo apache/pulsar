@@ -1,0 +1,54 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Services that send in transactions: 64 threads, each with a gateway of its own, send 10 messages one after another in a
+# transaction, wait for each to be stored, commit, and start the next. 1,000 msg/s, so 100 transactions per second, to
+# one scalable topic of 16 segments, read by an application of 16 pods with the V5 client's stream consumers. The
+# metadata store is Oxia, which transactions of scalable topics are designed for.
+# The messages of a transaction are of one device and so go to one segment. The other case, as important, is 10 different
+# devices, whose messages go to several segments:
+# --set workloads.iotTelemetry.gateways.producer.transactions.sameDevice=false
+# The control sends the same messages in the same way without transactions:
+# --set workloads.iotTelemetry.gateways.producer.transactions.mode=plain
+extends: iot-scalable-telemetry.yaml
+cluster:
+  metadataStore: oxia
+  brokers:
+    env:
+      transactionCoordinatorEnabled: "true"
+workloads:
+  iotTelemetry:
+    rate: 1000
+    topics:
+      count: 1
+    gateways:
+      count: 64
+      producer:
+        # The most transactions at the same time
+        sendThreads: 64
+        transactions:
+          mode: transaction
+          messages: 10
+          sameDevice: true
+          # 50 aborts every 50th transaction once before it commits the same messages. A comparison with mode plain
+          # needs 0, since plain sends have no aborts
+          abortEvery: 0
+          timeoutSeconds: 60
+    applications:
+      count: 1
+      podsPerApplication: 16
+      scalableConsumer: stream

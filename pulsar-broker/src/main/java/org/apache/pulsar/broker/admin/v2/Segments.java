@@ -45,7 +45,6 @@ import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
-import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.web.RestException;
@@ -515,14 +514,16 @@ public class Segments extends AdminResource {
         TopicName segmentTopic = segmentTopicName(tenant, namespace, encodedTopic, descriptor);
 
         validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
                 .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(segmentTopic.toString()))
                 .thenCompose(optTopic -> {
                     if (optTopic.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    Topic t = optTopic.get();
-                    return (force ? t.deleteForcefully() : t.delete()).thenApply(__ -> null);
+                    // Not the topic's own method: if the managed ledger is fenced, that one only closes the topic, and
+                    // the callers don't retry.
+                    return pulsar().getBrokerService().deleteTopic(segmentTopic.toString(), force);
                 })
                 .thenCompose(__ -> deleteSegmentTxnState(segmentTopic))
                 .thenAccept(__ -> {

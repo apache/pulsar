@@ -734,7 +734,8 @@ public abstract class AdminResource extends PulsarWebResource {
      * Creates the partitioned topic on the other replication clusters of the namespace. Only an existing remote topic
      * with a different number of partitions fails the returned future; other errors are logged and ignored, because
      * the replicator creates the remote topic when it starts. The wait is bounded so that an unreachable remote
-     * cluster does not hold the request until the remote admin client times out.
+     * cluster does not hold the request until the remote admin client times out. When the wait times out, only the
+     * clusters that have answered by then are taken into account.
      */
     private CompletableFuture<Void> internalCreatePartitionedTopicToReplicatedClusters(int numPartitions) {
         return getNamespaceReplicatedClustersAsync(namespaceName)
@@ -752,15 +753,17 @@ public abstract class AdminResource extends PulsarWebResource {
                         })));
                 return FutureUtil.waitForAll(futures)
                         .orTimeout(pulsar().getConfig().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS)
-                        .exceptionally(ex -> {
+                        .exceptionallyCompose(ex -> {
                             if (FutureUtil.unwrapCompletionException(ex) instanceof TimeoutException) {
                                 log.warn()
                                         .attr("topic", topicName)
                                         .log("Timed out waiting for the remote clusters to create the partitioned"
                                                 + " topic");
-                                return null;
+                                // Ignore only the clusters that did not answer, not a conflict reported by another one.
+                                return FutureUtil.waitForAll(
+                                        futures.stream().filter(CompletableFuture::isDone).toList());
                             }
-                            throw FutureUtil.wrapToCompletionException(ex);
+                            return CompletableFuture.failedFuture(ex);
                         });
             });
     }

@@ -30,6 +30,7 @@ import lombok.CustomLog;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.FailureDomain;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
@@ -72,6 +73,15 @@ public class AdminApiClusterTest extends MockedPulsarServiceBaseTest {
         String cluster = "test-non-exist-cluster-" + UUID.randomUUID();
 
         assertThrows(PulsarAdminException.NotFoundException.class, () -> admin.clusters().deleteCluster(cluster));
+    }
+
+    @Test
+    public void testUpdateClusterMigrationForNonExistentCluster() {
+        String cluster = "no-such-cluster";
+        ClusterUrl url = new ClusterUrl("http://a:1", null, "pulsar://a:2", null);
+        assertThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.clusters().updateClusterMigration(cluster, false, url));
+        assertThrows(PulsarAdminException.NotFoundException.class, () -> admin.clusters().getClusterMigration(cluster));
     }
 
     @Test

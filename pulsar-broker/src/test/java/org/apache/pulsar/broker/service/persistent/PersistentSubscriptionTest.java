@@ -20,13 +20,16 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -34,7 +37,6 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.channel.DefaultEventLoop;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -44,7 +46,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -73,10 +74,9 @@ import org.apache.pulsar.broker.service.PendingAcksMap;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
-import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
-import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.impl.InMemoryPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
-import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -122,7 +122,7 @@ public class PersistentSubscriptionTest {
                 .configCustomizer(config -> {
                     config.setTransactionCoordinatorEnabled(true);
                     config.setTransactionPendingAckStoreProviderClassName(
-                            CustomTransactionPendingAckStoreProvider.class.getName());
+                            InMemoryPendingAckStoreProvider.class.getName());
                     config.setTransactionBufferProviderClassName(InMemTransactionBufferProvider.class.getName());
                 })
                 .useTestPulsarResources()
@@ -155,6 +155,42 @@ public class PersistentSubscriptionTest {
             pulsarTestContext.close();
             pulsarTestContext = null;
         }
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseFailsImmediately() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseThrows() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doThrow(failure).doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    private void assertTopicCloseFailsAndCanBeRetried(Dispatcher testDispatcher, Throwable failure) {
+        persistentSubscription.dispatcher = testDispatcher;
+        topic.getSubscriptions().put(subName, persistentSubscription);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.CloseCallback>getArgument(0).closeComplete(null);
+            return null;
+        }).when(ledgerMock).asyncClose(any(AsyncCallbacks.CloseCallback.class), any());
+
+        assertThat(topic.close()).as("close while the dispatcher fails to close")
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+        assertThat(topic.isClosingOrDeleting()).as("topic is closing after the failed close").isFalse();
+
+        assertThat(topic.close()).as("close after the dispatcher has recovered").succeedsWithin(5, TimeUnit.SECONDS);
     }
 
     @Test
@@ -811,6 +847,36 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testResetCursorWhenPendingAckRebuildFails() {
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            persisted.thenRun(() -> callback.resetComplete(null));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        try (var handles = mockConstruction(PendingAckHandleImpl.class)) {
+            var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            var handle = handles.constructed().get(0);
+            var replay = new CompletableFuture<PendingAckHandle>();
+            doReturn(replay).when(handle).pendingAckHandleFuture();
+            var failure = new IllegalStateException("Failed to rebuild pending acks");
+            doThrow(failure).doNothing().when(handle).rebuildIndividualAckPositionsAfterReset();
+
+            Position target = PositionFactory.create(1, 20);
+            CompletableFuture<Void> reset = subscription.resetCursor(target);
+            verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+            replay.complete(handle);
+            verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+            assertThat(reset).isNotDone();
+            persisted.complete(null);
+
+            assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+            assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     public void testResetCursorWhenResumeReadRejected() throws Exception {
         topic.getHierarchyTopicPolicies().getDispatcherPauseOnAckStatePersistentEnabled().updateBrokerValue(true);
         var dispatcher = new PersistentDispatcherMultipleConsumers(topic, cursorMock, persistentSubscription);
@@ -1023,54 +1089,5 @@ public class PersistentSubscriptionTest {
         Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(2));
         resetCallbacks.get(1).resetComplete(null);
         assertThat(retryReset).succeedsWithin(5, TimeUnit.SECONDS);
-    }
-
-    public static class CustomTransactionPendingAckStoreProvider implements TransactionPendingAckStoreProvider {
-        @Override
-        public CompletableFuture<PendingAckStore> newPendingAckStore(PersistentSubscription subscription) {
-            return CompletableFuture.completedFuture(new PendingAckStore() {
-                @Override
-                public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService executorService) {
-                    try {
-                        Field field = PendingAckHandleState.class.getDeclaredField("state");
-                        field.setAccessible(true);
-                        field.set(pendingAckHandle, PendingAckHandleState.State.Ready);
-                    } catch (NoSuchFieldException | IllegalAccessException e) {
-                        fail();
-                    }
-                }
-
-                @Override
-                public CompletableFuture<Void> closeAsync() {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendIndividualAck(TxnID txnID,
-                                                                   List<MutablePair<Position, Integer>> positions) {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendCumulativeAck(TxnID txnID, Position position) {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendCommitMark(TxnID txnID, AckType ackType) {
-                    return CompletableFuture.completedFuture(null);
-                }
-
-                @Override
-                public CompletableFuture<Void> appendAbortMark(TxnID txnID, AckType ackType) {
-                    return CompletableFuture.completedFuture(null);
-                }
-            });
-        }
-
-        @Override
-        public CompletableFuture<Boolean> checkInitializedBefore(PersistentSubscription subscription) {
-            return CompletableFuture.completedFuture(true);
-        }
     }
 }

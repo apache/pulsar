@@ -19,15 +19,18 @@
 package org.apache.pulsar.broker.service;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType.destination_storage;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType.message_age;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testcontext.SpyConfig.SpyType;
@@ -35,6 +38,30 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class BrokerServiceBacklogQuotaTest {
+
+    @Test
+    public void testSizeQuotaEnforcedBeforeBacklogAgeReadFails() throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext()
+                .spyConfigCustomizer(spies -> spies.brokerService(SpyType.SPY))
+                .build()) {
+            PersistentTopic topic = mock(PersistentTopic.class);
+            when(topic.isSizeBacklogExceeded()).thenReturn(true);
+            CompletableFuture<Void> ageRead = new CompletableFuture<>();
+            when(topic.updateOldPositionInfo()).thenReturn(ageRead);
+            BacklogQuotaManager quotaManager = mock(BacklogQuotaManager.class);
+            doReturn(quotaManager).when(context.getBrokerService()).getBacklogQuotaManager();
+
+            CompletableFuture<Void> check = context.getBrokerService().checkBacklogQuota(topic);
+
+            // Size eviction must run on the checker thread, before the storage callback can run.
+            verify(quotaManager).handleExceededBacklogQuota(topic, destination_storage, false);
+            assertThat(check).isNotDone();
+            var failure = new ManagedLedgerException("Failed to read the oldest entry");
+            ageRead.completeExceptionally(failure);
+            assertThat(check).failsWithin(5, SECONDS)
+                    .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+        }
+    }
 
     @Test
     public void testPropagatesTimeQuotaFailure() throws Exception {

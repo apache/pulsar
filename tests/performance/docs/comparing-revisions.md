@@ -187,7 +187,8 @@ same axes for both runs, so that their values can be compared by position:
 
 It writes the throughput (published and consumed), the backlog, and the publish and end-to-end latency by
 percentile, the latency both on a linear and on a logarithmic axis (`latency-percentiles-log`), for latencies that
-differ by orders of magnitude. Each chart comes in two forms:
+differ by orders of magnitude. When a run has no `topic-stats.csv`, as with `topicStats.source: none`, it writes only
+the latency charts and says so. Each chart comes in two forms:
 
 | File | Form |
 |---|---|
