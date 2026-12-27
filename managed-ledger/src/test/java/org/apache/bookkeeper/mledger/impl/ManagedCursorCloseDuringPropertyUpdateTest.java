@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import java.util.ArrayList;
 import java.util.List;
@@ -40,10 +41,12 @@ import java.util.function.Supplier;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
@@ -69,9 +72,10 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
     private ManagedLedgerFactoryImpl ownerFactory;
     private ManagedLedger ledger;
     private ManagedCursorImpl cursor;
+    private FaultInjectionMetadataStore store;
 
     @DataProvider
-    public Object[][] ownershipChecker() {
+    public Object[][] booleans() {
         return new Object[][]{{true}, {false}};
     }
 
@@ -118,7 +122,7 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
         assertAcksAndPropertyRecovered();
     }
 
-    @Test(timeOut = 30000, dataProvider = "ownershipChecker")
+    @Test(timeOut = 30000, dataProvider = "booleans")
     public void testCloseAfterPropertyUpdateWithLostReply(boolean withOwnershipChecker) throws Exception {
         openCursorWithThrottledAck(withOwnershipChecker);
         // The update commits, but its reply is lost after the cursor has started to close.
@@ -151,16 +155,46 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
         assertAcksAndPropertyRecovered();
     }
 
+    @Test(timeOut = 30000, dataProvider = "booleans")
+    public void testCloseSavesAcksWhenDeletionFails(boolean loseReply) throws Exception {
+        openCursorWithThrottledAck(true);
+        CompletableFuture<Void> releaseReply = new CompletableFuture<>();
+        nextWrite.set(write -> write.get().thenCompose(stat -> releaseReply.thenCompose(__ -> loseReply
+                ? CompletableFuture.failedFuture(new MetadataStoreException("injected lost reply"))
+                : CompletableFuture.completedFuture(stat))));
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected delete failure")))
+                .when(store).delete(eq("/managed-ledgers/" + LEDGER_NAME + "/" + CURSOR_NAME), any());
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+
+        // The cursor is deleted while its close waits for the update, and the deletion fails.
+        CompletableFuture<Void> closed = closeCursor();
+        CompletableFuture<Void> deleted = deleteCursor();
+        releaseReply.complete(null);
+
+        assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(closed).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(deleted).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class);
+        assertAcksAndPropertyRecovered();
+    }
+
     @Test(timeOut = 30000)
     public void testDeletionDuringCloseReleasesPropertyUpdate() throws Exception {
         openCursorWithThrottledAck(true);
         CompletableFuture<Void> releaseReply = new CompletableFuture<>();
         nextWrite.set(write -> write.get().thenCompose(stat -> releaseReply.thenApply(__ -> stat)));
         CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+        // The close waits for a reset, and the deletion takes over before it gets to the update.
+        CompletableFuture<Void> releaseReset = bkc.promiseAfter(0);
+        CompletableFuture<Void> reset = resetCursor(PositionFactory.LATEST);
+        Awaitility.await().until(() -> cursor.inProgressMarkDeletePersistPosition != null);
         CompletableFuture<Void> closed = closeCursor();
+        CompletableFuture<Void> deleted = deleteCursor();
+        releaseReset.complete(null);
+        // The reset is reported once the close has moved on to wait for the property update.
+        assertThat(reset).succeedsWithin(10, TimeUnit.SECONDS);
         // This update waits for the closing write, which the deletion makes unnecessary.
         CompletableFuture<Void> laterUpdate = cursor.putCursorProperty("k2", "v2");
-        CompletableFuture<Void> deleted = deleteCursor();
+        assertThat(laterUpdate).isNotDone();
         releaseReply.complete(null);
 
         assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
@@ -172,7 +206,7 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
 
     /** Opens a cursor whose successful acknowledgment of entry 4 is only kept in memory until the cursor closes. */
     private void openCursorWithThrottledAck(boolean withOwnershipChecker) throws Exception {
-        FaultInjectionMetadataStore store = spy(metadataStore);
+        store = spy(metadataStore);
         doAnswer(invocation -> {
             Supplier<CompletableFuture<Stat>> write = () -> metadataStore.put(invocation.getArgument(0),
                     invocation.getArgument(1), invocation.<Optional<Long>>getArgument(2),
@@ -223,6 +257,22 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
             }
         }, null);
         return closed;
+    }
+
+    private CompletableFuture<Void> resetCursor(Position position) {
+        CompletableFuture<Void> reset = new CompletableFuture<>();
+        cursor.asyncResetCursor(position, false, new ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                reset.complete(null);
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                reset.completeExceptionally(exception);
+            }
+        });
+        return reset;
     }
 
     private CompletableFuture<Void> deleteCursor() {

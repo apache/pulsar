@@ -239,6 +239,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     // Guarded by cursorPropertiesLock. Null until the closing write is ready to wait for the updates in progress.
     private CompletableFuture<Void> cursorPropertyUpdatesFinished;
     private final CompletableFuture<Void> closingWriteFinished = new CompletableFuture<>();
+    // Written under cursorPropertiesLock. Set while a closing write that is not submitted yet counts as a pending
+    // metadata write, so that a deletion does not remove the cursor before it.
+    private volatile boolean closingWriteReserved;
     private volatile ManagedCursorInfo managedCursorInfo;
 
     // Cursor ledgers whose publication in the cursor z-node may have committed, by ledger ID. Each is deleted once
@@ -796,10 +799,32 @@ public class ManagedCursorImpl implements ManagedCursor {
      */
     private CompletableFuture<Void> holdCursorPropertyUpdates() {
         synchronized (cursorPropertiesLock) {
-            cursorPropertyUpdatesFinished = cursorPropertyUpdatesInProgress == 0
-                    ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
+            if (cursorPropertyUpdatesInProgress == 0) {
+                cursorPropertyUpdatesFinished = CompletableFuture.completedFuture(null);
+            } else {
+                cursorPropertyUpdatesFinished = new CompletableFuture<>();
+                // A deletion waits for a submitted closing write before it removes the cursor. It has to wait for
+                // this one too: if the removal fails, the acknowledgments must have been saved.
+                if (state == State.Closing && ledger.beginCursorMetadataOperation()) {
+                    closingWriteReserved = true;
+                    pendingMetadataWrites++;
+                }
+            }
             return cursorPropertyUpdatesFinished;
         }
+    }
+
+    private void finishClosingWrite() {
+        final boolean reserved;
+        synchronized (cursorPropertiesLock) {
+            reserved = closingWriteReserved;
+            closingWriteReserved = false;
+        }
+        if (reserved) {
+            metadataWriteFinished();
+        }
+        // Release the held updates last: the reservation must not admit them while a deletion is in progress.
+        closingWriteFinished.complete(null);
     }
 
     private CompletableFuture<Void> persistCursorProperties(
@@ -863,8 +888,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     // Nobody has changed the record since this write, so adopting its version cannot
                                     // let a later write overwrite another writer, even without the ownership. An
                                     // unload gives up the ownership before it closes the cursor, and the closing
-                                    // write needs this version. Once the cursor is closed, nothing is adopted.
-                                    if ((!state.isClosed() || state == State.Closing)
+                                    // write needs this version. Once the cursor is closed, nothing is adopted,
+                                    // unless a deletion is still waiting for the closing write.
+                                    if ((!state.isClosed() || state == State.Closing || closingWriteReserved)
                                             && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
                                         deleteUnreferencedRetainedCursorLedgers(current, stat);
                                     }
@@ -4391,7 +4417,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         boolean accepted;
         synchronized (cursorPropertiesLock) {
             State current = state;
-            accepted = !current.isDeletingOrDeleted() && current != State.DeletingFailed
+            // A deletion waits for a reserved closing write, so writing is still safe then.
+            accepted = (closingWriteReserved || !current.isDeletingOrDeleted() && current != State.DeletingFailed)
                     && ledger.beginCursorMetadataOperation();
             if (accepted) {
                 pendingMetadataWrites++;
@@ -4619,17 +4646,17 @@ public class ManagedCursorImpl implements ManagedCursor {
         readyToClose.thenCompose(__ -> holdCursorPropertyUpdates())
                 .thenRun(() -> persistPositionAndCompleteClose(result, ctx))
                 .exceptionally(error -> {
-                    closingWriteFinished.complete(null);
+                    finishClosingWrite();
                     result.completeExceptionally(error);
                     return null;
                 });
     }
 
     private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
-        if (state != State.Closing) {
-            // Deletion took ownership while close waited for a reset, a ledger switch or a property update.
+        if (state != State.Closing && !closingWriteReserved) {
+            // Deletion took ownership while close waited for a reset or a ledger switch.
             // There is no closing write, so release the property updates that wait for it.
-            closingWriteFinished.complete(null);
+            finishClosingWrite();
             callback.closeComplete(ctx);
             return;
         }
@@ -4640,7 +4667,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     @Override
                     public void closeComplete(Object ctx) {
                         STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Closing, State.Closed);
-                        closingWriteFinished.complete(null);
+                        finishClosingWrite();
                         callback.closeComplete(ctx);
                     }
 
@@ -4649,7 +4676,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         log.warn("Persistent position failure when closing,"
                                 + " the state will remain in state-closing"
                                 + " and will no longer work");
-                        closingWriteFinished.complete(null);
+                        finishClosingWrite();
                         callback.closeFailed(exception, ctx);
                     }
                 }, ctx);
