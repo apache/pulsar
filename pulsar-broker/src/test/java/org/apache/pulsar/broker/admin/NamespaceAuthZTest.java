@@ -891,12 +891,13 @@ public class NamespaceAuthZTest extends MockedPulsarStandalone {
         String compactionPosition = superUserAdmin.topics().getInternalStats(topic)
                 .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition;
 
+        producer.send("msg-2".getBytes());
         subAdmin.namespaces().clearNamespaceBacklog(namespace);
         assertEquals(superUserAdmin.topics().getStats(topic).getSubscriptions().get(sub).getMsgBacklog(), 0);
         assertEquals(superUserAdmin.topics().getInternalStats(topic)
                 .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
 
-        producer.send("msg-2".getBytes());
+        producer.send("msg-3".getBytes());
         subAdmin.namespaces().clearNamespaceBundleBacklog(namespace, defaultBundle);
         assertEquals(superUserAdmin.topics().getStats(topic).getSubscriptions().get(sub).getMsgBacklog(), 0);
         assertEquals(superUserAdmin.topics().getInternalStats(topic)
