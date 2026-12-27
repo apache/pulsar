@@ -2319,6 +2319,37 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertRecoveredCheckpoint(ledger, next, latest);
     }
 
+    @Test(timeOut = 20000)
+    public void testFlushPreservesAcknowledgedBoundaryMarkerWhenAckAdvancesDuringFlush() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("flush-marker-race", 0.001);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = ledger.addEntry(new byte[] {1});
+        cursor.markDelete(first, Map.of("version", 1L));
+        cursor.markDelete(first, Map.of("version", 2L));
+        assertThat(cursor.isDirty()).isTrue();
+        Position next = rollDataLedgerBeforeFlush(ledger, cursor);
+        cursor.setThrottleMarkDelete(0);
+
+        AtomicBoolean advanced = new AtomicBoolean();
+        doAnswer(invocation -> {
+            long ledgerId = invocation.getArgument(0);
+            Object result = invocation.callRealMethod();
+            if (ledgerId == first.getLedgerId() && advanced.compareAndSet(false, true)) {
+                cursor.markDelete(first, Map.of("version", 3L));
+            }
+            return result;
+        }).when(ledger).getNextValidLedger(anyLong());
+
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            PositionInfo persisted = readCursorLedgerPositionInfo(cursor);
+            assertThat(persisted.getLedgerId()).isEqualTo(next.getLedgerId());
+            assertThat(persisted.getEntryId()).isEqualTo(-1L);
+            assertThat(persisted.isAcknowledgedLedgerBoundary()).isTrue();
+        });
+        ledger.close();
+    }
+
     @Test(dataProvider = "advancingAckThrottled", timeOut = 20000)
     public void testAckValidatedBeforeRolloverSurvivesThrottledFlush(boolean throttleAck) throws Exception {
         ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("ack-before-rollover", 0.001);

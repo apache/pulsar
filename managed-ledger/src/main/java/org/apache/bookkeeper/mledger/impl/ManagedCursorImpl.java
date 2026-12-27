@@ -3259,6 +3259,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                         && moveForwardPosition.getLedgerId() > newPosition.getLedgerId()) {
                     moveForwardPosition = setAcknowledgedPosition(moveForwardPosition);
                     flushRollover = new FlushRollover(flush.originalPosition(), moveForwardPosition);
+                } else if (moveForwardPosition.equals(markDeletePosition)) {
+                    // Keep the live checkpoint (including its acknowledged-ledger-boundary marker) when a
+                    // concurrent mark-delete already advanced to the same ledger boundary.
+                    moveForwardPosition = markDeletePosition;
                 }
             } else if (!covered) {
                 if (properties == null && isDurable()) {
