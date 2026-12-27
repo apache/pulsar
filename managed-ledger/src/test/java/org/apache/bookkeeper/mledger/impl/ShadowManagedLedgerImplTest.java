@@ -54,6 +54,7 @@ import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.client.impl.OpenBuilderBase;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -994,6 +995,69 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertBacklog(cursor, 1);
         cursor.markDelete(position);
         assertBacklog(cursor, 0);
+    }
+
+    @Test(timeOut = 30000)
+    public void testAcksOfDeletedLedgerWhileShadowOpensNewLedger() throws Exception {
+        ManagedLedgerImpl source = openSourceWithFiveEntriesPerLedger("source_ack_deleted_ledger");
+        String sourcePath = "/managed-ledgers/" + source.getName();
+        AtomicReference<CompletableFuture<Void>> readGate =
+                new AtomicReference<>(CompletableFuture.completedFuture(null));
+        AtomicReference<CompletableFuture<Void>> openGate =
+                new AtomicReference<>(CompletableFuture.completedFuture(null));
+        FaultInjectionMetadataStore shadowStore = spy(metadataStore);
+        doAnswer(inv -> readGate.get().thenCompose(__ -> metadataStore.get(sourcePath)))
+                .when(shadowStore).get(sourcePath);
+        PulsarMockBookKeeper shadowBk = spy(bkc);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory =
+                new ManagedLedgerFactoryImpl(shadowStore, shadowBk);
+        ShadowManagedLedgerImpl shadow = openShadowWithLedgerOpenGate(shadowFactory, shadowBk,
+                "shadow_ack_deleted_ledger", source.getName(), openGate);
+        ManagedCursor cursor = shadow.openCursor("sub", CommandSubscribe.InitialPosition.Earliest);
+        ManagedCursor idleCursor = shadow.openCursor("idle", CommandSubscribe.InitialPosition.Earliest);
+
+        // The shadow sees that the source closed and deleted the ledger in one update, and can't open the new one yet
+        CompletableFuture<Void> read = new CompletableFuture<>();
+        readGate.set(read);
+        CompletableFuture<Void> open = new CompletableFuture<>();
+        openGate.set(open);
+        List<Position> positions = addEntries(source, 5);
+        for (Position position : positions.subList(0, 4)) {
+            addReplicatedEntry(shadow, position);
+        }
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> source.ledgers.size() == 2);
+        source.asyncTruncate().get(5, TimeUnit.SECONDS);
+        long newLedgerId = source.ledgers.firstKey();
+        read.complete(null);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> shadow.ledgers.containsKey(newLedgerId));
+        awaitExecutorTasks(shadow);
+
+        cursor.markDelete(positions.get(2));
+        assertBacklog(cursor, 1);
+        // This entry is replicated after the shadow has read that the source deleted its ledger
+        addReplicatedEntry(shadow, positions.get(4));
+        cursor.markDelete(positions.get(3));
+        assertBacklog(cursor, 1);
+        cursor.markDelete(positions.get(4));
+        assertBacklog(cursor, 0);
+        assertBacklog(idleCursor, 5);
+
+        open.complete(null);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> ledgerIds(shadow).equals(Set.of(newLedgerId)));
+        awaitExecutorTasks(shadow);
+        assertBacklog(cursor, 0);
+        // The subscription that is behind is moved past the deleted ledger
+        assertBacklog(idleCursor, 0);
+
+        Position position = source.addEntry(new byte[10]);
+        addReplicatedEntry(shadow, position);
+        for (ManagedCursor subscription : List.of(cursor, idleCursor)) {
+            assertBacklog(subscription, 1);
+            List<Entry> entries = subscription.readEntries(10);
+            assertEquals(entries.stream().map(Entry::getPosition).toList(), List.of(position));
+            entries.forEach(Entry::release);
+        }
     }
 
     private record SourceInfo(ManagedLedgerInfo info, Stat stat) {

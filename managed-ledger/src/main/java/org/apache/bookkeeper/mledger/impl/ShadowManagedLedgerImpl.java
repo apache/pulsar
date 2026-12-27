@@ -262,6 +262,26 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * The source can't report the number of entries of a ledger that it has deleted, and the shadow's count of such a
+     * ledger can be the one from when it opened the ledger. A cursor that acknowledges an entry beyond that count is
+     * moved to the next ledger, so count the entries up to the given one, which the shadow has received.
+     */
+    private void countEntriesOfDeletedLedger(Position received) {
+        if (received.getLedgerId() >= firstSourceLedgerId) {
+            return;
+        }
+        ledgers.computeIfPresent(received.getLedgerId(), (ledgerId, info) -> info.getEntries() > received.getEntryId()
+                ? info : new LedgerInfo().copyFrom(info).setEntries(received.getEntryId() + 1));
+    }
+
+    @Override
+    void updateLastPositionAndCounter(Position addedEntry) {
+        // Before the entry is the last confirmed one, so that an acknowledgment of it finds it counted
+        countEntriesOfDeletedLedger(addedEntry);
+        super.updateLastPositionAndCounter(addedEntry);
+    }
+
     @Override
     protected synchronized void internalAsyncAddEntry(OpAddEntry addOperation) {
         if (!beforeAddEntry(addOperation)) {
@@ -437,6 +457,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
      * next ledger, and would be left at a position in a ledger that doesn't exist anymore.
      */
     private synchronized void removeLedgersDeletedInSource() {
+        if (lastConfirmedEntry != null) {
+            // Also when no ledger is removed yet: cursors acknowledge entries of a current ledger that is kept
+            countEntriesOfDeletedLedger(lastConfirmedEntry);
+        }
         long firstLedgerIdToKeep = currentLedger == null ? firstSourceLedgerId
                 : Math.min(firstSourceLedgerId, currentLedger.getId());
         List<LedgerInfo> ledgersToDelete = new ArrayList<>(ledgers.headMap(firstLedgerIdToKeep, false).values());
