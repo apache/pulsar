@@ -1632,7 +1632,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // has nothing to unregister and the idempotent unregister below tolerates that.
         ref.registration().handle((__, ___) -> (Void) null)
                 .thenCompose(__ -> scalableTopicService.unregisterConsumer(
-                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId))
+                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId, this))
                 .whenCompleteAsync((__, ex) -> {
                     if (ex != null) {
                         // Keep the ref: the channelInactive sweep can still report the
@@ -3687,7 +3687,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             Consumer consumer = consumerFuture.getNow(null);
 
             Topic topic = consumer.getSubscription().getTopic();
-            topic.checkIfTransactionBufferRecoverCompletely()
+            CompletableFuture<Void> transactionBufferRecoverFuture = topic.checkIfTransactionBufferRecoverCompletely();
+            transactionBufferRecoverFuture
                  .thenCompose(__ -> topic.getLastDispatchablePosition())
                  .thenApply(lastPosition -> {
                      int partitionIndex = TopicName.getPartitionIndex(topic.getName());
@@ -3709,8 +3710,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                              true);
                     return null;
                  }).exceptionally(e -> {
-                     writeAndFlush(Commands.newError(requestId,
-                             ServerError.UnknownError, "Failed to recover Transaction Buffer."));
+                     log.warn()
+                             .attr("topic", topic.getName())
+                             .attr("subscription", consumer.getSubscription().getName())
+                             .exception(e)
+                             .log("Failed to get last message id");
+                     String errorMessage = transactionBufferRecoverFuture.isCompletedExceptionally()
+                             ? "Failed to recover Transaction Buffer."
+                             : "Failed to get last message id: "
+                                     + FutureUtil.unwrapCompletionException(e).getMessage();
+                     writeAndFlush(Commands.newError(requestId, ServerError.UnknownError, errorMessage));
                      return null;
                  });
         } else {

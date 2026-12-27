@@ -143,6 +143,7 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public void put(T e) {
+        Objects.requireNonNull(e);
         long stamp = tailLock.writeLock();
 
         boolean wasEmpty = false;
@@ -288,6 +289,11 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public int drainTo(Collection<? super T> c, int maxElements) {
+        Objects.requireNonNull(c);
+        if (c == this) {
+            throw new IllegalArgumentException("Cannot drain a queue to itself");
+        }
+
         int drainedItems = 0;
         headLock.lock();
 
