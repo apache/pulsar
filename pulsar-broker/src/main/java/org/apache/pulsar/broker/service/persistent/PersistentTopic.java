@@ -332,6 +332,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     // Once the ledger is deleted, failures can only retry cleanup; clients must never resume on this instance.
     private volatile boolean managedLedgerDeleted;
+    // Set when this instance starts to close its managed ledger, and never cleared: from then on, another instance can
+    // load the topic. The ledger's own state doesn't tell, since a ledger that is fenced stays Fenced when closed.
+    private volatile boolean managedLedgerClosed;
     // Guarded by lock.writeLock(). Each attempt includes partitioned-topic deletion-marker cleanup.
     private CompletableFuture<Void> deletionFuture;
     // Accessed only by serialized deletion attempts; successful steps must not require idempotent cleanup.
@@ -1423,6 +1426,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
      *
      * @param subscriptionName Subscription for which the cursor ledger is to be deleted
      * @return Completable future indicating completion of unsubscribe operation Completed exceptionally with:
+     *         TopicFencedException if this topic has closed its managed ledger
      *         ManagedLedgerException if cursor ledger delete fails
      */
     @Override
@@ -1432,6 +1436,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @VisibleForTesting
     public CompletableFuture<Void> unsubscribe(String subscriptionName, PersistentSubscription expectedSubscription) {
+        if (managedLedgerClosed) {
+            // The pending ack store and the delayed delivery snapshots are deleted by name and ledger ID, which would
+            // take them from the subscription of the topic that is loaded after this one.
+            return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
+        }
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
 
         TopicName tn = TopicName.get(MLPendingAckStore
@@ -1754,6 +1763,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             if (isClosingOrDeleting) {
                 log.warn("[{}] Topic is already being closed or deleted", topic);
                 return FutureUtil.failedFuture(new TopicFencedException("Topic is already fenced"));
+            }
+            if (managedLedgerClosed) {
+                // A close failed after the managed ledger was closed. Refuse before the schema and the topic policies
+                // are deleted, since the subscriptions can't be deleted through this instance.
+                return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
             }
             // We can proceed with the deletion if either:
             //  1. No one is connected and no subscriptions
@@ -2119,6 +2133,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // If disconnecting the clients fails, the topic resumes and still needs its compaction service.
         disconnectClientsInCurrentCall.thenRun(() -> {
             closeTopicCompactionService();
+            managedLedgerClosed = true;
             closeLedgerAfterCloseClients.run();
         }).exceptionally(exception -> {
             log.error("[{}] Error closing topic", topic, exception);
@@ -2152,6 +2167,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
 
         return closeFuture;
+    }
+
+    boolean isManagedLedgerClosed() {
+        return managedLedgerClosed;
     }
 
     private boolean isClosed() {
