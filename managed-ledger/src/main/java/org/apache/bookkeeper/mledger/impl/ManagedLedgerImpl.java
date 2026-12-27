@@ -114,6 +114,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerAttributes;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.BadVersionException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
@@ -233,6 +234,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private volatile boolean readHandlesReleased = false;
     protected final NavigableMap<Long, LedgerInfo> ledgers = new ConcurrentSkipListMap<>();
     protected volatile Stat ledgersStat;
+    // The last ledger skipped by managedLedgerForceRecovery, reported once the ledger list without it is stored
+    private volatile long skippedLastLedgerId = -1;
 
     // contains all cursors, where durable cursors are ordered by mark delete position
     private final ManagedCursorContainer cursors = new ManagedCursorContainerImpl();
@@ -275,6 +278,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // The deletes of durable cursors in progress, by cursor name: a concurrent delete of the same cursor completes
     // with the one in progress
     final Map<String, CompletableFuture<Void>> deletingCursors;
+
+    // The factory must not hand the same name to a new ledger while a cursor PUT or DELETE can still commit.
+    // Keep this lock independent of the ledger monitor: writes can start with cursor locks held.
+    private final Object cursorMetadataLock = new Object();
+    private int cursorMetadataOperations;
+    private CompletableFuture<Void> cursorMetadataDrained;
 
     // Cursors whose lazy recovery failed: they are recovered again when opened, and until then they block trimming,
     // since their mark-delete position is unknown
@@ -335,6 +344,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private boolean terminationLedgerCloseFailed;
     // Guarded by this. A successful BookKeeper close or recovery lets a retry skip straight to the metadata write.
     private boolean terminationPositionReady;
+    // A terminated ledger never rolls over. Only a read handle retained on reopen or recovery is safe to close
+    // after fencing, since closing a write handle can change the ledger metadata.
+    private volatile boolean hasTerminationReadHandle;
     // Ordinary metadata writes carry the position only after the dedicated termination write succeeds.
     private volatile Position persistedTerminationPosition;
     // Guarded by this.
@@ -633,20 +645,30 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     .attr("rc", BKException.getMessage(rc))
                                     .log("Opened ledger");
                             if (rc == BKException.Code.OK) {
-                                boolean retainHandle = State.Terminated.equals(state);
-                                if (retainHandle) {
-                                    currentLedger = lh;
-                                }
-                                ledgers.compute(id, (ledgerId, oldInfo) -> {
+                                LedgerInfo recoveredInfo = ledgers.compute(id, (ledgerId, oldInfo) -> {
                                     LedgerInfo info = new LedgerInfo();
                                     if (oldInfo != null) {
                                         info.copyFrom(oldInfo);
                                     } else {
                                         info.setLedgerId(ledgerId);
                                     }
-                                    return info.setEntries(lh.getLastAddConfirmed() + 1)
-                                            .setSize(lh.getLength()).setTimestamp(clock.millis());
+                                    long entries = lh.getLastAddConfirmed() + 1;
+                                    // A terminated managed ledger keeps its empty last ledger. Leave its timestamp
+                                    // at 0, as before the reopen: with a close timestamp, a search by timestamp could
+                                    // start after all the entries, and the time-based offload would pick the ledger.
+                                    return info.setEntries(entries).setSize(lh.getLength())
+                                            .setTimestamp(entries > 0 ? clock.millis() : 0);
                                 });
+                                // If recovery previously dropped an empty terminal ledger, its predecessor
+                                // is a historical ledger and must keep using its own entry count.
+                                boolean retainHandle = state == State.Terminated
+                                        && id == lastConfirmedEntry.getLedgerId();
+                                if (retainHandle) {
+                                    currentLedgerEntries = recoveredInfo.getEntries();
+                                    currentLedgerSize = recoveredInfo.getSize();
+                                    currentLedger = lh;
+                                    hasTerminationReadHandle = true;
+                                }
                                 if (managedLedgerInterceptor != null) {
                                     CompletableFuture<Void> interceptorResult = FutureUtil.supplySafely(
                                             () -> managedLedgerInterceptor.onManagedLedgerLastLedgerInitialize(
@@ -665,6 +687,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             } else if (isNoSuchLedgerExistsException(rc)) {
                                 log.warn().attr("ledgerId", id).log("Ledger not found");
                                 ledgers.remove(id);
+                                initializeBookKeeper(callback);
+                            } else if (shouldSkipUnrecoverableLastLedger(rc)) {
+                                log.warn().attr("ledgerId", id)
+                                        .attr("rc", BKException.getMessage(rc))
+                                        .log("Failed to recover the last ledger, skipping it because"
+                                                + " managedLedgerForceRecovery is enabled");
+                                ledgers.remove(id);
+                                skippedLastLedgerId = id;
                                 initializeBookKeeper(callback);
                             } else {
                                 log.error().attr("ledgerId", id)
@@ -735,6 +765,30 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         });
     }
 
+    /**
+     * Whether the last ledger, which failed to open with {@code rc}, may be dropped instead of failing the open, as
+     * PIP-327 allows. Opening with recovery reports any recovery failure as {@code LedgerRecoveryException}, including
+     * one caused by bookies that are only temporarily unavailable; timeouts, authorization failures and errors raised
+     * before recovery starts still fail the open. A managed ledger that doesn't own its ledgers never drops one here.
+     */
+    private boolean shouldSkipUnrecoverableLastLedger(int rc) {
+        return config.isLedgerForceRecovery() && ownsLedgerData() && rc == BKException.Code.LedgerRecoveryException;
+    }
+
+    private void reportSkippedLastLedger() {
+        long ledgerId = skippedLastLedgerId;
+        if (ledgerId == -1) {
+            return;
+        }
+        skippedLastLedgerId = -1;
+        log.error().attr("ledgerId", ledgerId)
+                .log("Skipped the last ledger, which can't be recovered, because managedLedgerForceRecovery is"
+                        + " enabled. Its entries are lost, and the ledger is left in BookKeeper");
+        if (config.getNonRecoverableDataMetricsCallback() != null) {
+            config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(ledgerId);
+        }
+    }
+
     private boolean isLastLedgerDeletedFromBookKeeper() {
         LedgerInfo lastLedger = ledgers.lastEntry().getValue();
         return lastLedger.hasOffloadContext()
@@ -756,7 +810,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (li.getEntries() > 0) {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
-            } else {
+            } else if (state != State.Terminated) {
+                // A terminated managed ledger keeps its empty ledgers in the list, as it did before it was reopened,
+                // because deleting the managed ledger only deletes the ledgers in this list.
                 iterator.remove();
                 emptyLedgersToBeDeleted.add(li.getLedgerId());
             }
@@ -774,6 +830,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationComplete(Void v, Stat stat) {
                 ledgersStat = stat;
+                reportSkippedLastLedger();
                 emptyLedgersToBeDeleted.forEach(ledgerId -> {
                     long timestampOfDeletingEmptyLedgers = System.currentTimeMillis();
                     asyncDeleteLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
@@ -1396,9 +1453,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             });
             return;
         }
-        ManagedCursor cachedCursor = cursors.get(cursorName);
+        ManagedCursor cachedCursor;
+        try {
+            cachedCursor = getCachedCursor(cursorName);
+        } catch (CursorAlreadyClosedException e) {
+            callback.openCursorFailed(e, ctx);
+            return;
+        }
         if (cachedCursor != null) {
-            log.debug().attr("cursor", cachedCursor).log("Cursor was already created");
             callback.openCursorComplete(cachedCursor, ctx);
             return;
         }
@@ -1484,59 +1546,142 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        // If the cursor is active, we need to deactivate it first
-        cursor.setInactive();
-        // Set the state to deleting (which is a closed state) to avoid any new writes
-        ManagedCursorImpl.State beforeChangingState = cursor.changeStateToDeletingIfNotDeleted();
-        if (beforeChangingState.isDeletingOrDeleted()) {
-            // A cursor stays listed until its delete in progress completes, such as the delete of a subscription that
-            // two clients unsubscribe at the same time: complete with that delete
+        // Cursor ledger cleanup can already have set DeletingFailed while the metadata delete is still finishing.
+        // Join that delete until it has removed the cursor or released the name for a retry.
+        CompletableFuture<Void> pendingDelete = deletingCursors.get(consumerName);
+        if (pendingDelete != null) {
             log.debug().attr("cursorName", consumerName).log("Cursor is already being deleted");
-            deletingCursors.get(consumerName).whenComplete((__, ex) -> {
-                if (ex == null) {
-                    callback.deleteCursorComplete(ctx);
-                } else {
-                    callback.deleteCursorFailed(ManagedLedgerException
-                            .getManagedLedgerException(FutureUtil.unwrapCompletionException(ex)), ctx);
-                }
-            });
+            pendingDelete.whenComplete((__, ex) -> notifyDeleteCursorCallback(consumerName, callback, ctx, ex));
             return;
         }
+        if (state == State.Fenced) {
+            callback.deleteCursorFailed(new ManagedLedgerFencedException(), ctx);
+            return;
+        }
+        // Register the delete before waiting for a previous PUT. Closing the ledger must include both.
+        if (state == State.Closed || !beginCursorMetadataOperation()) {
+            callback.deleteCursorFailed(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"), ctx);
+            return;
+        }
+        cursor.setInactive();
+        ManagedCursorImpl.State beforeChangingState = cursor.changeStateToDeletingIfNotDeleted();
         CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
         deletingCursors.put(consumerName, deleteFuture);
 
-        // First remove the consumer form the MetaStore. If this operation succeeds and the next one (removing the
-        // ledger from BK) don't, we end up having a loose ledger leaked but the state will be consistent.
-        store.asyncRemoveCursor(ManagedLedgerImpl.this.name, consumerName, new MetaStoreCallback<Void>() {
+        // Remove the metadata before the cursor ledger. Old writes must finish before another
+        // cursor can reuse the same name and metadata version.
+        var removal = new MetaStoreCallback<Void>() {
+            private void submit() {
+                // A previous PUT can delay submission until another owner has taken over. Serialize
+                // the recheck and submission with setFenced(), just as for an immediate delete.
+                synchronized (ManagedLedgerImpl.this) {
+                    if (state != State.Fenced) {
+                        store.asyncRemoveCursor(name, consumerName, this);
+                        return;
+                    }
+                }
+                fail(new ManagedLedgerFencedException());
+            }
+
             @Override
             public void operationComplete(Void result, Stat stat) {
                 cursor.asyncDeleteCursorLedger();
-                cursors.removeCursor(consumerName);
                 synchronized (ManagedLedgerImpl.this) {
+                    // A new cursor with this name must never see the previous cursor's pending delete.
+                    if (cursors.get(consumerName) == cursor) {
+                        cursors.removeCursor(consumerName);
+                    }
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
+                endCursorMetadataOperation();
+                cursor.failPendingMarkDeletesOnDelete();
 
-                trimConsumedLedgersInBackground();
+                try {
+                    trimConsumedLedgersInBackground();
+                } catch (RejectedExecutionException e) {
+                    // The metadata deletion already succeeded even if the BookKeeper worker has shut down.
+                    log.debug().attr("cursorName", consumerName).exception(e)
+                            .log("Trim rejected after cursor deletion");
+                }
 
                 log.info().attr("cursorName", consumerName).log("Deleted cursor");
-                callback.deleteCursorComplete(ctx);
-                deleteFuture.complete(null);
+                try {
+                    notifyDeleteCursorCallback(consumerName, callback, ctx, null);
+                } finally {
+                    deleteFuture.complete(null);
+                }
             }
 
             @Override
             public void operationFailed(MetaStoreException e) {
-                cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
-                cursor.failPendingMarkDeletesOnDelete("Cursor deletion failed");
+                fail(e);
+            }
+
+            private void fail(ManagedLedgerException e) {
+                // Drain only writes queued before deletion. Reopening admits new writes immediately.
+                cursor.failPendingMarkDeletesOnDelete();
+                boolean reopened = cursor.reopenAfterFailedDeletion(beforeChangingState);
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
-                // Unload skips normal cursor cleanup in the DeletingFailed state.
-                cursor.closeReadOnlyCursorLedger();
-                callback.deleteCursorFailed(e, ctx);
-                deleteFuture.completeExceptionally(e);
+                endCursorMetadataOperation();
+                if (!reopened) {
+                    // Unload skips normal cursor cleanup in the DeletingFailed state.
+                    cursor.closeReadOnlyCursorLedger();
+                }
+                try {
+                    notifyDeleteCursorCallback(consumerName, callback, ctx, e);
+                } finally {
+                    deleteFuture.completeExceptionally(e);
+                }
             }
+        };
+        cursor.drainMetadataWrites().thenRun(removal::submit);
+    }
 
-        });
+    boolean beginCursorMetadataOperation() {
+        synchronized (cursorMetadataLock) {
+            if (cursorMetadataDrained != null) {
+                return false;
+            }
+            cursorMetadataOperations++;
+            return true;
+        }
+    }
+
+    void endCursorMetadataOperation() {
+        CompletableFuture<Void> drained;
+        synchronized (cursorMetadataLock) {
+            drained = --cursorMetadataOperations == 0 ? cursorMetadataDrained : null;
+        }
+        if (drained != null) {
+            drained.complete(null);
+        }
+    }
+
+    private CompletableFuture<Void> stopCursorMetadataOperations() {
+        synchronized (cursorMetadataLock) {
+            if (cursorMetadataDrained == null) {
+                cursorMetadataDrained = cursorMetadataOperations == 0
+                        ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
+            }
+            return cursorMetadataDrained;
+        }
+    }
+
+    private void notifyDeleteCursorCallback(String cursorName, DeleteCursorCallback callback, Object ctx,
+                                            @Nullable Throwable error) {
+        try {
+            if (error == null) {
+                callback.deleteCursorComplete(ctx);
+            } else {
+                callback.deleteCursorFailed(ManagedLedgerException.getManagedLedgerException(
+                        FutureUtil.unwrapCompletionException(error)), ctx);
+            }
+        } catch (RuntimeException e) {
+            // A throwing callback must not prevent other callers from receiving the same delete result.
+            log.warn().attr("cursorName", cursorName).exception(e).log("Delete cursor callback failed");
+        }
     }
 
     @Override
@@ -1584,13 +1729,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return newNonDurableCursor(startPosition, subscriptionName, InitialPosition.Latest, false);
     }
 
-    private ManagedCursor getCachedNonDurableCursor(String cursorName) {
+    private ManagedCursor getCachedCursor(String cursorName) throws CursorAlreadyClosedException {
         ManagedCursor cachedCursor = cursors.get(cursorName);
-        if (cachedCursor != null) {
+        if (cachedCursor instanceof ManagedCursorImpl cursor) {
+            if (cursor.isMarkedForDeletion()) {
+                throw new CursorAlreadyClosedException("Cursor is being deleted: " + cursorName);
+            }
             log.debug().attr("cursor", cachedCursor).log("Cursor was already created");
-            return cachedCursor;
         }
-        return null;
+        return cachedCursor;
     }
 
     @Override
@@ -1601,7 +1748,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         checkManagedLedgerIsOpen();
         checkFenced();
 
-        ManagedCursor cachedNonDurableCursor = getCachedNonDurableCursor(cursorName);
+        ManagedCursor cachedNonDurableCursor = getCachedCursor(cursorName);
         if (cachedNonDurableCursor != null) {
             return cachedNonDurableCursor;
         }
@@ -1612,7 +1759,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         synchronized (this) {
             checkManagedLedgerIsOpen();
             checkFenced();
-            cachedNonDurableCursor = getCachedNonDurableCursor(cursorName);
+            cachedNonDurableCursor = getCachedCursor(cursorName);
             if (cachedNonDurableCursor != null) {
                 return cachedNonDurableCursor;
             }
@@ -2096,12 +2243,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return;
             }
             boolean adopted = false;
+            boolean hasNewEntries = false;
             synchronized (ManagedLedgerImpl.this) {
                 if (state == State.Terminated) {
                     adopted = true;
                     currentLedger = recovered;
+                    hasTerminationReadHandle = true;
                     terminationLedgerCloseFailed = false;
                     long lastAddConfirmed = recovered.getLastAddConfirmed();
+                    hasNewEntries = lastAddConfirmed >= 0
+                            && lastConfirmedEntry.compareTo(ledgerId, lastAddConfirmed) < 0;
                     lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
                     updateClosedLedgerInfo(recovered, lastAddConfirmed, false);
                     terminationPositionReady = true;
@@ -2117,6 +2268,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 });
             }
             storeTerminatedPosition(result);
+            if (hasNewEntries) {
+                notifyCursors();
+            }
         };
         bookKeeper.newOpenLedgerOp()
                 .withRecovery(true)
@@ -2325,6 +2479,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             factory.close(this);
             invalidateAllReadHandles();
             closeReadOnlyCursorLedgers();
+            if (hasTerminationReadHandle) {
+                closeReadHandleAsync(currentLedger, log);
+            }
             callback.closeFailed(new ManagedLedgerFencedException(), ctx);
             return;
         } else if (state == State.Closed) {
@@ -2342,9 +2499,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         log.info("Closing managed ledger");
 
         Futures.CloseFuture result = new Futures.CloseFuture();
-        closeResult = result;
-        notifyCloseResult(result, callback, ctx);
-        factory.close(this);
+        closeResult = new Futures.CloseFuture();
+        notifyCloseResult(closeResult, callback, ctx);
+        // Stop accepting metadata writes after the cursors have submitted their final positions. A failed
+        // close must also wait for the remaining operations before the factory can reuse this name.
+        result.whenComplete((__, error) -> stopCursorMetadataOperations().thenRun(() -> {
+            factory.close(this);
+            if (error == null) {
+                closeResult.complete(null);
+            } else {
+                closeResult.completeExceptionally(error);
+            }
+        }));
         STATE_UPDATER.set(this, State.Closed);
         cancelScheduledTasks();
 
@@ -2374,6 +2540,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             log.debug().attr("ledgerId", lh.getId()).exception(e).log("BookKeeper rejected the close of the ledger");
             finishCloseAfterLedgerClose(result, ManagedLedgerException.getManagedLedgerException(e));
         }
+    }
+
+    // A reader observing State.Closed also sees the close result published before it.
+    CompletableFuture<Void> getCloseResult() {
+        return closeResult;
     }
 
     private void finishCloseAfterLedgerClose(Futures.CloseFuture result, ManagedLedgerException ledgerCloseFailure) {
@@ -2427,7 +2598,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return completion;
     }
 
-    private static void notifyCloseResult(CompletableFuture<Void> result, CloseCallback callback, Object ctx) {
+    static void notifyCloseResult(CompletableFuture<Void> result, CloseCallback callback, Object ctx) {
         result.whenComplete((ignore, e) -> {
             if (e != null) {
                 callback.closeFailed(ManagedLedgerException.getManagedLedgerException(e), ctx);
@@ -2455,11 +2626,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             futures.add(closeFuture);
         }
 
-        Futures.waitForAll(futures)
-                .thenRun(() -> callback.closeComplete(ctx))
-                .exceptionally(exception -> {
-            callback.closeFailed(ManagedLedgerException.getManagedLedgerException(exception.getCause()), ctx);
-            return null;
+        FutureUtil.waitForAll(futures).whenComplete((__, error) -> {
+            if (error == null) {
+                callback.closeComplete(ctx);
+            } else {
+                callback.closeFailed(ManagedLedgerException.getManagedLedgerException(
+                        FutureUtil.unwrapCompletionException(error)), ctx);
+            }
         });
     }
 
@@ -2488,9 +2661,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (lh != null) {
                 log.warn().attr("rc", rc)
                         .attr("ledgerId", lh != null ? lh.getId() : -1)
-                        .log("Ledger create completed after the managed ledger is closed,"
-                                + " so just close this ledger handle");
-                lh.closeAsync();
+                        .log("Ledger create completed after the managed ledger is closed, deleting the ledger");
+                // The ledger was not added to the ledgers list, so nothing else would delete it
+                discardUnpublishedLedger(lh);
             }
             return;
         }
@@ -2620,7 +2793,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (lh != null) {
             log.warn().attr("ledgerId", lh.getId())
                     .log("Ledger created after its creation was given up on, deleting it");
-            lh.closeAsync().whenComplete((ignore, ex) -> asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES));
+            FutureUtil.supplySafely(lh::closeAsync)
+                    .whenComplete((ignore, ex) -> asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES));
         }
     }
 
@@ -2775,6 +2949,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 STATE_UPDATER.set(this, State.ClosingLedger);
                 op.setCloseWhenDone(true);
                 op.initiateAfterOpen(opened);
+                if (STATE_UPDATER.get(this) == State.LedgerOpened) {
+                    // The add failed before it was written and left the ledger open: go on with the next add
+                    continue;
+                }
                 log.debug().attr("ledgerId", currentLedger.getId())
                         .attr("queueSize", pendingAddEntries.size())
                         .log("Stop writing into ledger");
@@ -3616,12 +3794,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Position lastPosition = lastConfirmedEntry;
 
         if (ledger.getId() == lastPosition.getLedgerId()) {
-            // For the current ledger, we only give read visibility to the last entry we have received a confirmation in
-            // the managed ledger layer
             lastEntryInLedger = lastPosition.getEntryId();
-        } else {
-            // For other ledgers, already closed the BK lastAddConfirmed is appropriate
+        } else if (ledger.getId() < lastPosition.getLedgerId()) {
+            // Only older ledgers have a final BookKeeper LAC.
             lastEntryInLedger = ledger.getLastAddConfirmed();
+        } else {
+            // After rollover, BookKeeper and the cache can expose the first entry before the managed
+            // ledger confirms it. Keep the cursor here even if the ledger rolls again during this read.
+            opReadEntry.updateReadPosition(opReadEntry.readPosition);
+            opReadEntry.readUpToLastConfirmedEntry = true;
+            opReadEntry.checkReadCompletion();
+            return;
         }
 
         // can read max position entryId
@@ -3733,6 +3916,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         final IntSupplier expectedReadCount = opReadEntry.cursor::getNumberOfCursorsAtSamePositionOrBefore;
         final long maxSizeBytes = opReadEntry.maxSizeBytes;
         final Object readCtx = opReadEntry.ctx;
+        final boolean hasReadEntries = opReadEntry.hasReadEntries();
         BatchReadEntriesCallback callback = new BatchReadEntriesCallback(ranges, expectedCount, opReadEntry,
                 lastReadPosition, readCtx, shouldSkipEntry, mergedHoles);
         for (int i = 0; i < ranges.size(); i++) {
@@ -3741,13 +3925,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
             LongLongPair range = ranges.get(i);
             callback.onRangeSubmitted();
-            // The first range acquires its inflight-read permits the way a regular read does, queueing
-            // for them under limiter pressure: no entry of this batch exists yet, so it cannot wait on
-            // permits held by its own batch. The later ranges must not queue: the entries already read
-            // by this batch hold their permits until the batched read has been delivered and the
-            // entries deallocated, so a later range queueing for them would wait on its own batch.
-            // Those ranges fail fast instead and the batch delivers the prefix read so far.
-            boolean failFastWhenThrottled = i > 0;
+            // Only the first range of a read with no buffered entries can queue for permits.
+            // Later ranges and continuations could wait on permits held by their own read.
+            boolean failFastWhenThrottled = hasReadEntries || i > 0;
             // The range itself is the ctx of its read: readEntriesFailed uses it to tell the first
             // range from the later ones, whose failures must not skip entries of the ranges that are
             // still being read (see BatchReadEntriesCallback.readEntriesFailed).
@@ -4341,9 +4521,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 ? ReadEntryCallbackWrapper.create(this, ledger.getId(), firstEntry, opReadEntry, ctx,
                         timeoutAtNanos(config.getReadEntryTimeoutSeconds()))
                 : null;
+        // A continuation must return its buffered entries if it would have to wait for permits they may hold.
         readEntryWithTimeout(readCallback, () -> entryCache.asyncReadEntry(ledger, firstEntry, lastEntry,
                 opReadEntry.maxSizeBytes, expectedReadCount,
-                readCallback != null ? readCallback : opReadEntry, ctx));
+                readCallback != null ? readCallback : opReadEntry, ctx, opReadEntry.hasReadEntries()));
         if (readAhead != null) {
             try {
                 readAhead.run();
@@ -4574,14 +4755,20 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // start a new eviction task that will invalidate entries up to slowest reader position when the task
             // gets executed. The cacheEvictionPosition could get updates by other threads before the task gets
             // executed. This minimizes the number of eviction tasks that get executed.
-            executor.execute(() -> {
-                Position latestEvictionPosition = cacheEvictionPosition.getAndSet(null);
-                if (latestEvictionPosition == PositionFactory.LATEST) {
-                    entryCache.clear();
-                } else if (latestEvictionPosition != null) {
-                    entryCache.invalidateEntries(latestEvictionPosition);
-                }
-            });
+            try {
+                executor.execute(() -> {
+                    Position latestEvictionPosition = cacheEvictionPosition.getAndSet(null);
+                    if (latestEvictionPosition == PositionFactory.LATEST) {
+                        entryCache.clear();
+                    } else if (latestEvictionPosition != null) {
+                        entryCache.invalidateEntries(latestEvictionPosition);
+                    }
+                });
+            } catch (RejectedExecutionException rejected) {
+                // No task owns this slot. Keep publishing cursor positions during worker shutdown.
+                cacheEvictionPosition.set(null);
+                log.debug().exception(rejected).log("Could not schedule cache eviction");
+            }
         }
     }
 
@@ -5642,13 +5829,21 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @VisibleForTesting
     CompletableFuture<Void> asyncDeleteLedger(long ledgerId, long retry) {
+        if (!ownsLedgerData()) {
+            log.debug().attr("ledgerId", ledgerId).log("Skipping deletion of ledger not owned by this managed ledger");
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         asyncDeleteLedgerWithRetry(future, ledgerId, retry);
         return future;
     }
 
+    /**
+     * Deletes a ledger without checking {@link #ownsLedgerData()}. The caller must make sure that the ledger doesn't
+     * belong to another managed ledger.
+     */
     private void asyncDeleteLedgerWithRetry(CompletableFuture<Void> future, long ledgerId, long retry) {
-        asyncDeleteLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
+        asyncDeleteOwnedLedgerWithConcurrencyLimit(ledgerId, (rc, ctx) -> {
             if (isNoSuchLedgerExistsException(rc)) {
                 log.warn().attr("ledgerId", ledgerId).log("Ledger was already deleted");
                 future.complete(null);
@@ -5675,7 +5870,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Delete a ledger asynchronously, applying a concurrency limit if configured.
+     * Delete a ledger asynchronously, applying a concurrency limit if configured. Reports success without deleting the
+     * ledger if this managed ledger doesn't own the ledgers it lists.
      * @param ledgerId
      * @param cb
      * @param ctx
@@ -5688,6 +5884,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             cb.deleteComplete(BKException.Code.OK, ctx);
             return;
         }
+        asyncDeleteOwnedLedgerWithConcurrencyLimit(ledgerId, cb, ctx);
+    }
+
+    private void asyncDeleteOwnedLedgerWithConcurrencyLimit(long ledgerId, AsyncCallback.DeleteCallback cb,
+                                                            Object ctx) {
         if (deleteLedgerSemaphore != null) {
             AsyncCallback.DeleteCallback cbWrapper = (rc, ctx1) -> {
                 deleteLedgerSemaphore.release();
@@ -5950,6 +6151,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
         LedgerInfo info = ledgersToOffload.poll();
+        // The list can be outdated: a manual offload builds it before it takes the offload mutex, and the offload that
+        // held the mutex until then can have completed some of its ledgers. Offloading such a ledger again would delete
+        // the completed data.
+        while (info != null && isOffloadComplete(info.getLedgerId())) {
+            log.info().attr("ledgerId", info.getLedgerId()).log("Skipping ledger that is already offloaded");
+            info = ledgersToOffload.poll();
+        }
         if (info == null) {
             if (firstError.isPresent()) {
                 promise.completeExceptionally(firstError.get());
@@ -6041,6 +6249,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         }
                     });
         }
+    }
+
+    private boolean isOffloadComplete(long ledgerId) {
+        LedgerInfo info = ledgers.get(ledgerId);
+        return info != null && info.hasOffloadContext() && info.getOffloadContext().isComplete();
     }
 
     interface LedgerInfoTransformation {
@@ -6159,24 +6372,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private CompletableFuture<Void> prepareLedgerInfoForOffloaded(long ledgerId, UUID uuid, String offloadDriverName,
             Map<String, String> offloadDriverMetadata) {
         log.info().attr("ledgerId", ledgerId).attr("uuid", uuid).log("Preparing metadata to offload ledger");
+        AtomicReference<LedgerInfo> previousAttempt = new AtomicReference<>();
         return transformLedgerInfo(ledgerId,
                                    (oldInfo) -> {
                                        if (oldInfo.getOffloadContext().hasUidMsb()) {
-                                           UUID oldUuid = new UUID(oldInfo.getOffloadContext().getUidMsb(),
-                                                                   oldInfo.getOffloadContext().getUidLsb());
-                                           log.info().attr("ledgerId", ledgerId)
-                                                   .attr("oldUuid", oldUuid)
-                                                   .attr("uuid", uuid)
-                                                   .log("Found previous offload attempt, cleaning up");
-                                           OffloadUtils.cleanupOffloaded(
-                                               ledgerId,
-                                               oldUuid,
-                                               config,
-                                               OffloadUtils.getOffloadDriverMetadata(oldInfo,
-                                                   config.getLedgerOffloader().getOffloadDriverMetadata()),
-                                               "Previous failed offload",
-                                               name,
-                                               scheduledExecutor);
+                                           previousAttempt.set(oldInfo);
                                        }
                                        LedgerInfo newInfo = new LedgerInfo();
                                        newInfo.copyFrom(oldInfo);
@@ -6199,8 +6399,33 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         log.info().attr("ledgerId", ledgerId)
                                 .attr("uuid", uuid)
                                 .log("Metadata prepared for offload");
+                        // The previous attempt can be complete in the metadata store without this broker knowing it.
+                        // This write only succeeds if the broker's metadata was current, so the data of the previous
+                        // attempt must not be deleted until it has succeeded.
+                        if (previousAttempt.get() != null) {
+                            cleanupPreviousOffloadAttempt(previousAttempt.get(), uuid);
+                        }
                     }
                 });
+    }
+
+    private void cleanupPreviousOffloadAttempt(LedgerInfo previousInfo, UUID uuid) {
+        long ledgerId = previousInfo.getLedgerId();
+        UUID oldUuid = new UUID(previousInfo.getOffloadContext().getUidMsb(),
+                                previousInfo.getOffloadContext().getUidLsb());
+        log.info().attr("ledgerId", ledgerId)
+                .attr("oldUuid", oldUuid)
+                .attr("uuid", uuid)
+                .log("Found previous offload attempt, cleaning up");
+        OffloadUtils.cleanupOffloaded(
+            ledgerId,
+            oldUuid,
+            config,
+            OffloadUtils.getOffloadDriverMetadata(previousInfo,
+                config.getLedgerOffloader().getOffloadDriverMetadata()),
+            "Previous failed offload",
+            name,
+            scheduledExecutor);
     }
 
     private CompletableFuture<Void> completeLedgerInfoForOffloaded(long ledgerId, UUID uuid) {
@@ -6411,8 +6636,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     currentEntryId = totalEntriesInCurrentLedger;
                     break;
                 }
-                Long lid = ledgers.ceilingKey(currentLedgerId + 1);
-                currentLedgerId = lid != null ? lid : ledgers.lastKey();
+                Long nextLedgerId = ledgers.higherKey(currentLedgerId);
+                if (nextLedgerId == null) {
+                    // Recovery may leave no current handle. Do not count the last retained ledger twice.
+                    Position last = lastConfirmedEntry;
+                    if (last.getEntryId() >= 0 && ledgerExists(last.getLedgerId())) {
+                        return last;
+                    }
+                    Position previous = getPreviousPosition(PositionFactory.create(last.getLedgerId(), -1));
+                    return previous.getEntryId() >= 0 ? previous : last;
+                }
+                currentLedgerId = nextLedgerId;
                 currentEntryId = 0;
             }
         }
@@ -7031,7 +7265,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        ScheduledFuture<?> timeoutChecker = scheduledExecutor.schedule(() -> {
+        Runnable checkTimeout = () -> {
             if (!ledgerFutureHook.isDone()
                     && ledgerFutureHook.completeExceptionally(new TimeoutException(name + " Create ledger timeout"))) {
                 log.debug("Timeout creating ledger");
@@ -7039,11 +7273,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 log.debug("Ledger already created when timeout task is triggered");
             }
-        }, config.getMetadataOperationsTimeoutSeconds(), TimeUnit.SECONDS);
-
-        ledgerFutureHook.whenComplete((ignore, ex) -> {
-            timeoutChecker.cancel(false);
-        });
+        };
+        try {
+            ScheduledFuture<?> timeoutChecker = scheduledExecutor.schedule(checkTimeout,
+                    config.getMetadataOperationsTimeoutSeconds(), TimeUnit.SECONDS);
+            ledgerFutureHook.whenComplete((ignore, ex) -> timeoutChecker.cancel(false));
+        } catch (RejectedExecutionException rejected) {
+            // BookKeeper may still complete the create. Use the timeout hook to discard a late ledger.
+            log.debug().exception(rejected).log("Could not schedule ledger creation timeout");
+            checkTimeout.run();
+        }
     }
 
     public Clock getClock() {
@@ -7061,9 +7300,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (((CompletableFuture<LedgerHandle>) ctx).complete(lh) || rc == BKException.Code.TimeoutException) {
                 return false;
             } else {
-                if (rc == BKException.Code.OK) {
+                if (rc == BKException.Code.OK && lh != null) {
                     log.warn().attr("ledgerId", lh.getId()).log("Ledger creation timed-out, deleting ledger");
-                    asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
+                    // The ledger was just created for this managed ledger or one of its cursors, and nothing references
+                    // it. Delete it even if this managed ledger doesn't own the ledgers it lists.
+                    FutureUtil.supplySafely(lh::closeAsync).whenComplete((ignore, ex) ->
+                            asyncDeleteLedgerWithRetry(new CompletableFuture<>(), lh.getId(),
+                                    DEFAULT_LEDGER_DELETE_RETRIES));
                 }
                 return true;
             }
@@ -7536,8 +7779,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 && currentLedgerEntries > 0
                 && inactiveLedgerRollOverTimeMs > 0
                 && System.currentTimeMillis() > (lastAddEntryTimeMs + inactiveLedgerRollOverTimeMs)) {
-            log.info().attr("lastAddEntryTimeMs", lastAddEntryTimeMs).log("Closing inactive ledger");
             if (STATE_UPDATER.compareAndSet(this, State.LedgerOpened, State.ClosingLedger)) {
+                log.info().attr("lastAddEntryTimeMs", lastAddEntryTimeMs).log("Closing inactive ledger");
                 LedgerHandle currentLedger = this.currentLedger;
                 currentLedger.asyncClose((rc, lh, o) -> {
                     checkArgument(currentLedger.getId() == lh.getId(), "ledgerId %s doesn't match with "
