@@ -580,12 +580,13 @@ on and off. The launcher checks the setting by the name `transactionCoordinatorE
 - The run report's Committed batches section has the batches' sizes, their rate, and the latencies of creating and
   committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
   the client has taken its acknowledgment.
-- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in the metadata
-  store. The brokers' metric counts no other operations, such as the range scan of each commit, so these aren't all of
-  the reads. `metadata-operations.csv` has the samples. Each counts at the middle of its requests to the brokers, so
-  the rates are uncertain by the time that the requests of the first and the last one took. The puts aren't only those
-  of the transactions: with the transaction coordinator on, the broker also stores a segment's watermark after
-  publishes, one write for each published entry or for several at once, in the `plain` control too.
+- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in their
+  metadata stores, summed with those in the configuration metadata store. The brokers' metric counts no other
+  operations, such as the range scan of each commit, so these aren't all of the reads. `metadata-operations.csv` has
+  the samples. Each counts at the middle of its requests to the brokers, so the rates are uncertain by the time that
+  the requests of the first and the last one took. The puts aren't only those of the transactions: with the transaction
+  coordinator on, the broker also stores a segment's watermark after publishes, one write for each published entry or
+  for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
 
 ### Running with splits

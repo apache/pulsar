@@ -44,7 +44,8 @@ import org.apache.pulsar.tests.performance.report.RunReport;
  * they're as fresh as the admin API's stats, which lack a segment's message counters. The sampler records what the
  * requests took, in {@code topic-stats-sampling.json}, for judging their cost.
  *
- * <p>It also samples the brokers' operations on the metadata store, into {@code metadata-operations.csv}.
+ * <p>It also samples the brokers' operations on their metadata stores, the configuration metadata store included, into
+ * {@code metadata-operations.csv}.
  *
  * <p>What a round couldn't read stays empty in its row: a topic that no broker has loaded, or whose broker didn't
  * answer, has an unknown backlog, not an empty one. When the brokers may split and merge the segments, each round also
