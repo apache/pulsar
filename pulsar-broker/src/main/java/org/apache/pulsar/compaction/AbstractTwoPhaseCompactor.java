@@ -278,6 +278,10 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     if (pending != null && latestForKey.values().stream().noneMatch(id -> id.compareTo(pending) > 0)) {
       if (chunks.lastTombstone == null || chunks.lastTombstone.compareTo(pending) <= 0) {
         // Leave the cursor untouched until the prefix completes or expires.
+        log.info()
+            .attr("topic", reader.getTopic())
+            .attr("pendingChunkPosition", pending)
+            .log("Skipping compaction pass while the newest entry is an unfinished chunk");
         return CompletableFuture.completedFuture(-1L);
       }
       retained.add(chunks.lastTombstone);

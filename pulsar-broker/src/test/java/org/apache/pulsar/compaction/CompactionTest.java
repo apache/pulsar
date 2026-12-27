@@ -999,15 +999,19 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 } catch (ManagedLedgerException e) {
                     throw new RuntimeException(e);
                 }
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
                 persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
             }
         };
-        pulsarTestContext.getMockBookKeeper().setDefaultReadEntriesDelayMillis(1000);
         try {
             compactor.compact(topic).get(30, TimeUnit.SECONDS);
         } finally {
             AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {};
-            pulsarTestContext.getMockBookKeeper().setDefaultReadEntriesDelayMillis(1);
         }
         ledger.addEntry(chunk("a", 1, 2));
         persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
