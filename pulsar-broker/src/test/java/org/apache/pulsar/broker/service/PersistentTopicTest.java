@@ -113,6 +113,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -167,6 +168,7 @@ import org.apache.pulsar.compaction.CompactorMXBean;
 import org.apache.pulsar.compaction.PulsarCompactionServiceFactory;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -824,6 +826,36 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         closeOrder.verify(pulsarTestContext.getPulsarService().getNamespaceService())
                 .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
         closeOrder.verify(ledgerMock).asyncClose(any(CloseCallback.class), any());
+    }
+
+    @Test
+    public void testFencedDurableSubscribeLogsWarningInsteadOfError() throws Exception {
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
+        try (TestLogAppender logAppender = TestLogAppender.create(PersistentTopic.class)) {
+            ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("cursor open observed fencing");
+            doAnswer(invocation -> {
+                OpenCursorCallback callback = invocation.getArgument(4);
+                callback.openCursorFailed(fenced, invocation.getArgument(5));
+                return null;
+            }).when(ledgerMock).asyncOpenCursor(eq(successSubName), any(InitialPosition.class), any(), any(), any(),
+                    any());
+            CommandSubscribe command = new CommandSubscribe().setConsumerId(1).setConsumerName("consumer-name")
+                    .setTopic(successTopicName).setSubscription(successSubName).setRequestId(1)
+                    .setSubType(SubType.Exclusive).setDurable(true);
+
+            assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(command)).get(30, TimeUnit.SECONDS))
+                    .hasRootCause(fenced);
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(logAppender.getEvents()).anySatisfy(event -> {
+                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                    assertThat(event.getMessage().getFormattedMessage()).contains("has been fenced. closing the topic");
+                });
+                assertThat(logAppender.getEvents()).noneMatch(event ->
+                        event.getLevel() == Level.ERROR
+                                && event.getMessage().getFormattedMessage().contains("Failed to create subscription"));
+            });
+        }
     }
 
     @Test
