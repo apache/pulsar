@@ -199,7 +199,10 @@ final class PerfStatSidecar implements AutoCloseable {
         for (String line : lines) {
             String[] fields = line.split(",", -1);
             if (fields[0].equals("U") && fields.length == 3) {
-                usage.put(fields[1], fields[2].isEmpty() ? 0 : Long.parseLong(fields[2]));
+                // Without a CPU time, the container exited
+                if (!fields[2].isEmpty()) {
+                    usage.put(fields[1], Long.parseLong(fields[2]));
+                }
             } else if (fields[0].equals("T") && fields.length == 5 && !fields[3].isEmpty() && !fields[4].isEmpty()) {
                 threads.computeIfAbsent(fields[1], name -> new HashMap<>()).put(fields[2],
                         new long[] {Long.parseLong(fields[3]), Long.parseLong(fields[4])});

@@ -21,9 +21,11 @@ package org.apache.pulsar.client.impl;
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.FastThreadLocal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -32,6 +34,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -74,7 +77,10 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     private final LastCumulativeAck lastCumulativeAck = new LastCumulativeAck();
 
-    // When we flush the command, we should ensure current ack request will send correct
+    // Each flush holds the write lock from taking the acks until they are handed to the connection's event loop, so
+    // that the consumer's close waits for a flush on another thread. With receipts, adding an ack holds the read lock,
+    // to return the receipt of the flush that sends it. Never write commands or complete futures while holding the
+    // write lock: that can run callbacks of the application, and the consumer takes the lock under its own lock.
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     // Serializes flush snapshots, cleanup and failed-write restoration. ACK additions and duplicate checks use the
@@ -534,7 +540,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
 
         CompletableFuture<Void> completableFuture = newMessageAckCommandAndWrite(cnx, consumer.consumerId,
-                msgId.getLedgerId(), msgId.getEntryId(), bitSet, ackType, properties, true, null, null, null, null);
+                msgId.getLedgerId(), msgId.getEntryId(), bitSet, ackType, properties, null);
         bitSet.recycle();
         return completableFuture;
     }
@@ -567,31 +573,129 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
      */
     @Override
     public void flush() {
-        ClientCnx cnx = getSubscribedCnx();
+        flush(false);
+    }
 
-        if (cnx == null) {
+    private void flush(boolean clean) {
+        AckWrites writes = null;
+        boolean onEventLoop = false;
+        Throwable failure = null;
+        lock.writeLock().lock();
+        try {
+            ClientCnx cnx = getSubscribedCnx();
+            if (cnx != null) {
+                writes = new AckWrites(cnx);
+                takePendingAcks(writes);
+            } else {
                 log.debug().attr("consumer", consumer)
                         .log("Cannot flush pending acks since we're not subscribed on the broker");
-            return;
-        }
-
-        Optional<Lock> writeLock = acquireWriteLock();
-        try {
-            flushAsync(cnx);
+            }
+            if (writes != null && !writes.commands.isEmpty()) {
+                EventExecutor connectionEventLoop = writes.ctx.executor();
+                onEventLoop = connectionEventLoop.inEventLoop();
+                if (!onEventLoop) {
+                    connectionEventLoop.execute(writes);
+                }
+            }
+        } catch (Throwable t) {
+            failure = t;
         } finally {
-            writeLock.ifPresent(Lock::unlock);
+            if (clean) {
+                // Also keeps acks that fail to be sent from being restored
+                discardPendingAcks();
+            }
+            lock.writeLock().unlock();
+        }
+        if (failure != null) {
+            writes.fail(failure);
+        } else if (onEventLoop) {
+            // At once, since the consumer writes other commands after this flush. What other threads hand to the event
+            // loop meanwhile, such as the consumer's close, waits until this has returned
+            writes.run();
         }
     }
 
-    private void flushAsync(ClientCnx cnx) {
+    /**
+     * The commands of a flush, to be written to the connection on its event loop.
+     */
+    @VisibleForTesting
+    static class AckWrites implements Runnable {
+        private final ClientCnx cnx;
+        private final ChannelHandlerContext ctx;
+        // Not written yet
+        final Queue<AckCommand> commands = new ArrayDeque<>(2);
+        // Of acks that the connection sends without a receipt
+        private List<CompletableFuture<Void>> unsupportedReceipts = List.of();
+
+        private AckWrites(ClientCnx cnx) {
+            this.cnx = cnx;
+            this.ctx = cnx.ctx();
+        }
+
+        @Override
+        public void run() {
+            AckCommand command = null;
+            try {
+                while ((command = commands.poll()) != null) {
+                    write(command);
+                }
+                ctx.flush();
+                unsupportedReceipts.forEach(receipt -> receipt.complete(null));
+            } catch (Throwable t) {
+                if (command != null) {
+                    // The write has released its buffer
+                    command.fail(t);
+                }
+                fail(t);
+            }
+        }
+
+        private void write(AckCommand command) {
+            if (command.receipt != null) {
+                cnx.newAckForReceiptWithFuture(command.buffer, command.requestId, command.receipt);
+            } else if (command.restore != null) {
+                ctx.write(command.buffer).addListener(writeFuture -> {
+                    if (!writeFuture.isSuccess()) {
+                        command.restore.run();
+                    }
+                });
+            } else {
+                ctx.write(command.buffer, ctx.voidPromise());
+            }
+        }
+
+        private void fail(Throwable cause) {
+            log.warn().exception(cause).log("Failed to send acknowledgments");
+            commands.forEach(command -> {
+                command.buffer.release();
+                command.fail(cause);
+            });
+            unsupportedReceipts.forEach(receipt -> receipt.complete(null));
+        }
+    }
+
+    // Has a receipt, or restores the acks when they can't be written
+    record AckCommand(ByteBuf buffer, long requestId, @Nullable TimedCompletableFuture<Void> receipt,
+                      @Nullable Runnable restore) {
+        private void fail(Throwable cause) {
+            if (receipt != null) {
+                receipt.completeExceptionally(cause);
+            } else if (restore != null) {
+                restore.run();
+            }
+        }
+    }
+
+    private void takePendingAcks(AckWrites writes) {
         final LastCumulativeAck lastCumulativeAckToFlush;
         final List<MessageIdAdv> entriesToAck;
         final List<MessageIdAdv> individualAcksToFlush;
         final Map<MessageIdAdv, MessageIdImpl[]> chunkedMessageIdsToRestore;
         final List<Map.Entry<MessageIdAdv, ConcurrentBitSet>> batchIndexAcksToFlush;
         final long generation;
+        final int protocolVersion = writes.cnx.getRemoteEndpointProtocolVersion();
         final boolean supportsMultiMessageAcknowledgment =
-                Commands.peerSupportsMultiMessageAcknowledgment(cnx.getRemoteEndpointProtocolVersion());
+                Commands.peerSupportsMultiMessageAcknowledgment(protocolVersion);
         synchronized (pendingAcksLock) {
             // Capture the generation and take its ACKs together: cleanup must not let an older flush take newer ACKs.
             generation = ackGeneration;
@@ -643,49 +747,62 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             }
         }
 
-        boolean shouldFlush = false;
+        final boolean receipts = ackReceiptEnabled && Commands.peerSupportsAckReceipt(protocolVersion);
+        if (ackReceiptEnabled && !receipts) {
+            // if we don't complete the futures, the client will block
+            writes.unsupportedReceipts = List.of(currentCumulativeAckFuture, currentIndividualAckFuture);
+            // A close must not fail them before the acks are written
+            currentCumulativeAckFuture = new TimedCompletableFuture<>();
+            currentCumulativeAckFuture.complete(null);
+            currentIndividualAckFuture = new TimedCompletableFuture<>();
+            currentIndividualAckFuture.complete(null);
+        }
         if (lastCumulativeAckToFlush != null) {
-            shouldFlush = true;
             final MessageIdAdv messageId = lastCumulativeAckToFlush.getMessageId();
-            newMessageAckCommandAndWrite(cnx, consumer.consumerId, messageId.getLedgerId(), messageId.getEntryId(),
-                    lastCumulativeAckToFlush.getBitSetRecyclable(), AckType.Cumulative,
-                    Collections.emptyMap(), false,
-                    (TimedCompletableFuture<Void>) this.currentCumulativeAckFuture, null, null, null);
+            final long requestId = receipts ? consumer.getClient().newRequestId() : -1;
+            writes.commands.add(new AckCommand(Commands.newAck(consumer.consumerId, messageId.getLedgerId(),
+                    messageId.getEntryId(), lastCumulativeAckToFlush.getBitSetRecyclable(), AckType.Cumulative, null,
+                    Collections.emptyMap(), requestId), requestId,
+                    receipts ? (TimedCompletableFuture<Void>) currentCumulativeAckFuture : null, null));
+            if (receipts) {
+                currentCumulativeAckFuture = new TimedCompletableFuture<>();
+            }
         }
 
         if (!supportsMultiMessageAcknowledgment) {
-            // When talking to older brokers, send the acknowledgements individually.
+            // When talking to older brokers, which don't support receipts, send the acknowledgements individually.
             for (MessageIdAdv msgId : individualAcksToFlush) {
-                newMessageAckCommandAndWrite(cnx, consumer.consumerId, msgId.getLedgerId(), msgId.getEntryId(),
-                        null, AckType.Individual, Collections.emptyMap(), false,
-                        null, null, null, () -> restoreIndividualAck(generation, msgId, null));
-                shouldFlush = true;
+                writes.commands.add(new AckCommand(Commands.newAck(consumer.consumerId, msgId.getLedgerId(),
+                        msgId.getEntryId(), null, AckType.Individual, null, Collections.emptyMap(), -1), -1, null,
+                        () -> restoreIndividualAck(generation, msgId, null)));
             }
         }
 
         if (!entriesToAck.isEmpty() || !batchIndexAcksToFlush.isEmpty()) {
-            newMessageAckCommandAndWrite(cnx, consumer.consumerId, 0L, 0L,
-                    null, AckType.Individual, null, true,
-                    (TimedCompletableFuture<Void>) currentIndividualAckFuture, entriesToAck, batchIndexAcksToFlush,
+            final long requestId = receipts ? consumer.getClient().newRequestId() : -1;
+            writes.commands.add(new AckCommand(Commands.newMultiMessageAck(consumer.consumerId, entriesToAck,
+                    batchIndexAcksToFlush, requestId), requestId,
+                    receipts ? (TimedCompletableFuture<Void>) currentIndividualAckFuture : null,
                     () -> restoreIndividualAndBatchIndexAcks(generation, individualAcksToFlush,
-                            chunkedMessageIdsToRestore, batchIndexAcksToFlush));
-            shouldFlush = true;
+                            chunkedMessageIdsToRestore, batchIndexAcksToFlush)));
+            if (receipts) {
+                currentIndividualAckFuture = new TimedCompletableFuture<>();
+            }
         }
 
-        if (shouldFlush) {
-                log.debug().attr("consumer", consumer)
-                        .attr("lastCumulativeAck", lastCumulativeAck)
-                        .attr("individualAcks", pendingIndividualAcks)
-                        .attr("individualBatchIndexAcks", batchIndexAcksToFlush)
-                        .log("Flushing pending acks to broker");
-            cnx.ctx().flush();
-        }
-
+        log.debug().attr("consumer", consumer)
+                .attr("lastCumulativeAck", lastCumulativeAck)
+                .attr("individualAcks", pendingIndividualAcks)
+                .attr("individualBatchIndexAcks", batchIndexAcksToFlush)
+                .log("Flushing pending acks to broker");
     }
 
     @Override
     public void flushAndClean() {
-        flush();
+        flush(true);
+    }
+
+    private void discardPendingAcks() {
         synchronized (pendingAcksLock) {
             ackGeneration++;
             acksPending = false;
@@ -723,8 +840,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     private void failUnsentAckReceipts() {
         final CompletableFuture<Void> individualAckReceipt;
         final CompletableFuture<Void> cumulativeAckReceipt;
-        // Waits for a concurrent flush to hand the receipts of the acks it sends to their requests. acquireWriteLock()
-        // doesn't lock without a connection.
+        // Waits for a concurrent flush to take the receipts of the acks it sends
         lock.writeLock().lock();
         try {
             // They are not replaced, so that an ack that is added while the consumer closes fails as well.
@@ -755,19 +871,19 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                     }
                 }
                 completableFuture = newMessageAckCommandAndWrite(cnx, consumer.consumerId, 0L, 0L,
-                        null, ackType, null, true, null, entriesToAck, Collections.emptyList(), null);
+                        null, ackType, null, entriesToAck);
             } else {
                 // if don't support multi message ack, it also support ack receipt, so we should not think about the
                 // ack receipt in this logic
                 for (MessageIdImpl cMsgId : chunkMsgIds) {
                     newMessageAckCommandAndWrite(cnx, consumerId, cMsgId.getLedgerId(), cMsgId.getEntryId(),
-                            bitSet, ackType, map, true, null, null, null, null);
+                            bitSet, ackType, map, null);
                 }
                 completableFuture = CompletableFuture.completedFuture(null);
             }
         } else {
             completableFuture = newMessageAckCommandAndWrite(cnx, consumerId, msgId.getLedgerId(), msgId.getEntryId(),
-                    bitSet, ackType, map, true, null, null, null, null);
+                    bitSet, ackType, map, null);
         }
         return completableFuture;
     }
@@ -775,11 +891,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     private CompletableFuture<Void> newMessageAckCommandAndWrite(
             ClientCnx cnx, long consumerId, long ledgerId,
             long entryId, BitSetRecyclable ackSet, AckType ackType,
-            Map<String, Long> properties, boolean flush,
-            TimedCompletableFuture<Void> timedCompletableFuture,
-            List<MessageIdAdv> entriesToAck,
-            List<Map.Entry<MessageIdAdv, ConcurrentBitSet>> batchIndexAcksToFlush,
-            Runnable writeFailureCallback) {
+            Map<String, Long> properties, @Nullable List<MessageIdAdv> entriesToAck) {
         if (consumer.isAckReceiptEnabled()) {
             final long requestId = consumer.getClient().newRequestId();
             final ByteBuf cmd;
@@ -787,19 +899,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 cmd = Commands.newAck(consumerId, ledgerId, entryId, ackSet,
                         ackType, null, properties, requestId);
             } else {
-                cmd = Commands.newMultiMessageAck(consumerId, entriesToAck, batchIndexAcksToFlush, requestId);
+                cmd = Commands.newMultiMessageAck(consumerId, entriesToAck, Collections.emptyList(), requestId);
             }
-            if (timedCompletableFuture == null) {
-                return cnx.newAckForReceipt(cmd, requestId);
-            } else {
-                if (ackType == AckType.Individual) {
-                    this.currentIndividualAckFuture = new TimedCompletableFuture<>();
-                } else {
-                    this.currentCumulativeAckFuture = new TimedCompletableFuture<>();
-                }
-                cnx.newAckForReceiptWithFuture(cmd, requestId, timedCompletableFuture);
-                return timedCompletableFuture;
-            }
+            return cnx.newAckForReceipt(cmd, requestId);
         } else {
             // client cnx don't support ack receipt, if we don't complete the future, the client will block.
             if (ackReceiptEnabled) {
@@ -818,29 +920,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 cmd = Commands.newAck(consumerId, ledgerId, entryId, ackSet,
                         ackType, null, properties, -1);
             } else {
-                cmd = Commands.newMultiMessageAck(consumerId, entriesToAck, batchIndexAcksToFlush, -1);
+                cmd = Commands.newMultiMessageAck(consumerId, entriesToAck, Collections.emptyList(), -1);
             }
-            if (flush) {
-                if (writeFailureCallback == null) {
-                    cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
-                } else {
-                    cnx.ctx().writeAndFlush(cmd).addListener(writeFuture -> {
-                        if (!writeFuture.isSuccess()) {
-                            writeFailureCallback.run();
-                        }
-                    });
-                }
-            } else {
-                if (writeFailureCallback == null) {
-                    cnx.ctx().write(cmd, cnx.ctx().voidPromise());
-                } else {
-                    cnx.ctx().write(cmd).addListener(writeFuture -> {
-                        if (!writeFuture.isSuccess()) {
-                            writeFailureCallback.run();
-                        }
-                    });
-                }
-            }
+            cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
             return CompletableFuture.completedFuture(null);
         }
     }
@@ -883,12 +965,6 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     public Optional<Lock> acquireReadLock() {
         Optional<Lock> optionalLock = Optional.ofNullable(consumer.isAckReceiptEnabled() ? lock.readLock() : null);
-        optionalLock.ifPresent(Lock::lock);
-        return optionalLock;
-    }
-
-    public Optional<Lock> acquireWriteLock() {
-        Optional<Lock> optionalLock = Optional.ofNullable(consumer.isAckReceiptEnabled() ? lock.writeLock() : null);
         optionalLock.ifPresent(Lock::lock);
         return optionalLock;
     }
