@@ -62,6 +62,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
 import org.mockito.InOrder;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -973,6 +974,30 @@ public class PersistentReplicatorReadProcessingTest {
         assertThat(replicator.getProducer()).isSameAs(currentProducer);
         verify(oldProducer, never()).closeAsync();
         verify(currentProducer, never()).closeAsync();
+    }
+
+    @Test
+    public void testTerminatedTargetCreationFailureKeepsTerminatedDiagnostics() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        replicator.producerStartFailed(
+                new PulsarClientException.TopicTerminatedException("target topic terminated"), false);
+
+        ReplicatorStatsImpl stats = new ReplicatorStatsImpl();
+        replicator.updateReplicationDiagnostics(stats);
+        assertThat(stats.producerState).isEqualTo("TERMINATED");
+        assertThat(stats.replicatorHealth).isNotNull();
+        assertThat(stats.replicatorHealth.healthy()).isFalse();
+        assertThat(stats.replicatorHealth.message()).contains("The target topic is terminated");
+        assertThat(stats.replicatorHealth.message()).contains("lastPublishFailure");
+
+        replicator.producerStartFailed(new IllegalStateException("other startup failure"), false);
+        stats = new ReplicatorStatsImpl();
+        replicator.updateReplicationDiagnostics(stats);
+        assertThat(stats.producerState).isNull();
+        assertThat(stats.replicatorHealth).isNotNull();
+        assertThat(stats.replicatorHealth.healthy()).isFalse();
+        assertThat(stats.replicatorHealth.message()).contains("lastProducerStartFailure");
     }
 
     @Test

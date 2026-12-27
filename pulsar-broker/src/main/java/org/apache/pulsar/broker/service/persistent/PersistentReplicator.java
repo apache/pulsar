@@ -1372,6 +1372,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private final class ReplicationDiagnostics {
         private static final long HEALTH_WINDOW_MS = TimeUnit.MINUTES.toMillis(1);
         private static final ReplicatorHealth HEALTHY = new ReplicatorHealth(true, null);
+        private static final String TARGET_TERMINATED_MESSAGE = "The target topic is terminated and cannot accept "
+                + "replicated messages. Check lastPublishFailure in stats-internal.";
         private final long createdAt = System.currentTimeMillis();
         private volatile long pendingSince;
         private volatile long lastCursorReadStartedAt;
@@ -1385,6 +1387,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         private volatile ReplicatorHealth startupFailureHealth;
         private volatile ReplicatorHealth retryingReadHealth;
         private volatile boolean waitingForDispatchRate;
+        private volatile boolean targetTopicTerminated;
 
         private ReplicationDiagnostics() {
             if (cursor.hasBacklog()) {
@@ -1394,6 +1397,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         private void producerStarted(ProducerImpl<?> current) {
             startupFailureHealth = null;
+            targetTopicTerminated = false;
             if (current instanceof GeoReplicationProducerImpl geo) {
                 geo.setRetryListener((reason, position) -> {
                     if (producer == geo) {
@@ -1461,6 +1465,12 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         private void producerStartFailed(Throwable error, boolean preparingTopic) {
             Throwable cause = failureCause(error);
+            targetTopicTerminated = false;
+            if (cause instanceof PulsarClientException.TopicTerminatedException) {
+                targetTopicTerminated = true;
+                startupFailureHealth = new ReplicatorHealth(false, TARGET_TERMINATED_MESSAGE);
+                return;
+            }
             String action;
             if (error instanceof TargetMetadataFailure metadataFailure) {
                 action = metadataFailure.action;
@@ -1524,7 +1534,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
             var current = producer;
             var geo = current instanceof GeoReplicationProducerImpl p ? p : null;
             row.replicatorState = lifecycle.name().toUpperCase(Locale.ROOT);
-            row.producerState = geo == null ? null : geo.getReplicationProducerState();
+            row.producerState = targetTopicTerminated ? "TERMINATED"
+                    : geo == null ? null : geo.getReplicationProducerState();
             long read = lastCursorReadStartedAt;
             row.lastCursorReadStartedAt = read != 0 && cursor.hasMoreEntries()
                     && cursor.getReadPosition().compareTo(topic.getMaxReadPosition()) <= 0 ? read : null;
@@ -1557,8 +1568,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 return null;
             }
             if ("TERMINATED".equals(row.producerState)) {
-                return new ReplicatorHealth(false, "The target topic is terminated and cannot accept "
-                        + "replicated messages. Check lastPublishFailure in stats-internal.");
+                return new ReplicatorHealth(false, TARGET_TERMINATED_MESSAGE);
             }
             if (geo != null && Boolean.FALSE.equals(geo.getSendingMessageSchemaCompatible())) {
                 return new ReplicatorHealth(false, "The target rejected the schema of the next message to replicate. "
