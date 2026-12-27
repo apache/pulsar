@@ -23,7 +23,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -34,12 +33,14 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
@@ -175,6 +176,11 @@ public class BrokerRegistryTest {
 
     @SneakyThrows
     private PulsarService createPulsarService() {
+        return createPulsarService(null);
+    }
+
+    @SneakyThrows
+    private PulsarService createPulsarService(AtomicReference<String> overrideBrokerId) {
         ServiceConfiguration config = new ServiceConfiguration();
         config.setLoadBalancerEnabled(false);
         config.setLoadManagerClassName(MockLoadManager.class.getName());
@@ -184,13 +190,21 @@ public class BrokerRegistryTest {
         config.setBrokerShutdownTimeoutMs(0L);
         config.setBrokerServicePort(Optional.of(0));
         config.setAdvertisedAddress("localhost");
-        PulsarService pulsar = spy(new PulsarService(config));
+        PulsarService pulsar = overrideBrokerId == null
+                ? new PulsarService(config)
+                : new PulsarService(config) {
+                    @Override
+                    public String getBrokerId() {
+                        String id = overrideBrokerId.get();
+                        return id != null ? id : super.getBrokerId();
+                    }
+                };
         pulsarServices.add(pulsar);
         return pulsar;
     }
 
     private BrokerRegistryImpl createBrokerRegistryImpl(PulsarService pulsar) {
-        BrokerRegistryImpl brokerRegistry = spy(new BrokerRegistryImpl(pulsar));
+        BrokerRegistryImpl brokerRegistry = new BrokerRegistryImpl(pulsar);
         brokerRegistries.add(brokerRegistry);
         return brokerRegistry;
     }
@@ -210,25 +224,29 @@ public class BrokerRegistryTest {
     @AfterMethod(alwaysRun = true)
     void cleanUp() {
         log.info("Cleaning up the broker registry...");
-        brokerRegistries.forEach(brokerRegistry -> {
-            if (brokerRegistry.isStarted()) {
+        try {
+            brokerRegistries.forEach(brokerRegistry -> {
                 try {
                     brokerRegistry.close();
                 } catch (PulsarServerException e) {
                     throw new RuntimeException(e);
                 }
-            }
-        });
-        brokerRegistries.clear();
-        log.info("Cleaning up the pulsar services...");
-        pulsarServices.forEach(pulsarService -> {
+            });
+        } finally {
+            brokerRegistries.clear();
+            log.info("Cleaning up the pulsar services...");
             try {
-                pulsarService.close();
-            } catch (PulsarServerException e) {
-                throw new RuntimeException(e);
+                pulsarServices.forEach(pulsarService -> {
+                    try {
+                        pulsarService.close();
+                    } catch (PulsarServerException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+            } finally {
+                pulsarServices.clear();
             }
-        });
-        pulsarServices.clear();
+        }
     }
 
     @Test(timeOut = 30 * 1000)
@@ -243,7 +261,7 @@ public class BrokerRegistryTest {
         BrokerRegistryImpl brokerRegistry2 = createBrokerRegistryImpl(pulsar2);
         BrokerRegistryImpl brokerRegistry3 = createBrokerRegistryImpl(pulsar3);
 
-        Set<String> brokerIds = new HashSet<>();
+        Set<String> brokerIds = ConcurrentHashMap.newKeySet();
         brokerRegistry1.addListener((brokerId, type) -> {
             brokerIds.add(brokerId);
         });
@@ -298,18 +316,16 @@ public class BrokerRegistryTest {
     @Test
     public void testRegisterWithSameBrokerId() throws Exception {
         PulsarService pulsar1 = createPulsarService();
-        PulsarService pulsar2 = createPulsarService();
+        AtomicReference<String> overrideBrokerId = new AtomicReference<>();
+        PulsarService pulsar2 = createPulsarService(overrideBrokerId);
         pulsar1.start();
         pulsar2.start();
 
-        doReturn(pulsar1.getBrokerId()).when(pulsar2).getBrokerId();
+        overrideBrokerId.set(pulsar1.getBrokerId());
         BrokerRegistryImpl brokerRegistry1 = createBrokerRegistryImpl(pulsar1);
         BrokerRegistryImpl brokerRegistry2 = createBrokerRegistryImpl(pulsar2);
         brokerRegistry1.start();
         brokerRegistry2.start();
-
-        pulsar1.close();
-        pulsar2.close();
     }
 
     @Test
@@ -408,7 +424,9 @@ public class BrokerRegistryTest {
         pulsar1.start();
         pulsar1.getConfiguration().setMetadataStoreOperationTimeoutSeconds(1);
         var metadataCache = mock(MetadataCache.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(metadataCache).delete(any());
         var brokerRegistry = new BrokerRegistryImpl(pulsar1, metadataCache);
+        brokerRegistries.add(brokerRegistry);
 
         // happy case
         doReturn(CompletableFuture.completedFuture(null)).when(metadataCache).put(any(), any(), any());
