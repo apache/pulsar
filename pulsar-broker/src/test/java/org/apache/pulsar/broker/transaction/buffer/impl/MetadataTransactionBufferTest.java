@@ -32,6 +32,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
@@ -186,6 +187,7 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getOngoingTxnCount()).isZero();
             assertThat(tb.getCommittedTxnCount()).isOne();
         });
+        verify(topic, atLeastOnce()).updateLastDispatchablePosition(null);
 
         // No OPEN txns pin the read position — should now sit at LAC.
         assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
@@ -207,6 +209,7 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getAbortedTxnCount()).isOne();
             assertThat(tb.getOngoingTxnCount()).isZero();
         });
+        verify(topic, atLeastOnce()).updateLastDispatchablePosition(null);
     }
 
     @Test

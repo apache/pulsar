@@ -381,6 +381,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     // The last position that can be dispatched to consumers
     private volatile Position lastDispatchablePosition;
+    private final AtomicLong lastDispatchablePositionVersion = new AtomicLong();
 
     // Cache the latest publish timestamp for idle topics to avoid repeated storage reads.
     // This cache is only used when the ledger doesn't have the timestamp (ledgerLastAddTime <= 0),
@@ -5174,9 +5175,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public CompletableFuture<Position> getLastDispatchablePosition() {
-        if (lastDispatchablePosition != null) {
-            return CompletableFuture.completedFuture(lastDispatchablePosition);
+        Position cachedPosition = lastDispatchablePosition;
+        if (cachedPosition != null) {
+            return CompletableFuture.completedFuture(cachedPosition);
         }
+        // Do not let a lookup started before an invalidation repopulate the cache with a stale value.
+        long positionVersion = lastDispatchablePositionVersion.get();
         Position lastPosition;
         if (transactionBuffer instanceof TransactionBufferDisable) {
             lastPosition = getLastPosition();
@@ -5198,8 +5202,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
             return true;
         }, lastPosition).thenApply(position -> {
-            // Update lastDispatchablePosition to the given position
-            updateLastDispatchablePosition(position);
+            // Update lastDispatchablePosition to the given position if it was not invalidated meanwhile.
+            updateLastDispatchablePosition(position, positionVersion);
             return position;
         });
     }
@@ -5213,10 +5217,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // Update lastDispatchablePosition to null if the position is null, fallback to
         // ManagedLedgerImplUtils#asyncGetLastValidPosition
         if (position == null) {
+            lastDispatchablePositionVersion.incrementAndGet();
             lastDispatchablePosition = null;
             return;
         }
+        updateLastDispatchablePositionLocked(position);
+    }
 
+    private synchronized void updateLastDispatchablePosition(Position position, long expectedVersion) {
+        if (expectedVersion != lastDispatchablePositionVersion.get()) {
+            return;
+        }
+        updateLastDispatchablePositionLocked(position);
+    }
+
+    private void updateLastDispatchablePositionLocked(Position position) {
         // If the position is greater than the maxReadPosition, ignore
         if (position.compareTo(getMaxReadPosition()) > 0) {
             return;
