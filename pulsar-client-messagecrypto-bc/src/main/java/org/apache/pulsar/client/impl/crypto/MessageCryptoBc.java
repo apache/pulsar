@@ -38,11 +38,14 @@ import java.security.interfaces.ECPrivateKey;
 import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.InvalidKeySpecException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import javax.crypto.BadPaddingException;
@@ -54,7 +57,6 @@ import javax.crypto.SecretKey;
 import javax.crypto.ShortBufferException;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
-import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.EncryptionKeyInfo;
@@ -96,14 +98,33 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
     private static final int tagLen = 16 * 8;
     private final String logCtx;
 
-    // Data key which is used to encrypt message
-    @Getter
-    private volatile SecretKey encryptionKey;
+    // The data key that encrypts messages, with its encrypted copies. The two are only replaced together: nobody can
+    // decrypt a message that is encrypted with one data key and carries the copy of another.
+    private volatile DataKey dataKey;
+    // Guards the replacement of dataKey and the fields below. It isn't held while the key reader, which is code of the
+    // application, is called.
+    private final Object dataKeyLock = new Object();
+    // For each running read of public keys, the key names that were removed since it began. They must not come back.
+    private final Set<Set<String>> removedDuringReads = Collections.newSetFromMap(new IdentityHashMap<>());
+    // Refreshes and messages that read public keys are numbered when they begin: of two public keys of a recipient, the
+    // one from the call that began last is used, and a refresh doesn't replace the data key of one that began after it.
+    private long lastRead;
+    private long publishedRefresh;
     private final Cache<SecretKeyCacheKey, SecretKeySpec> decryptionKeyCache;
     private final Cache<String, SecretKey> lastDecryptionKeyCache;
 
-    // Map of key name and encrypted gcm key, metadata pair which is sent with encrypted message
-    private final ConcurrentHashMap<String, EncryptionKeyInfo> encryptedDataKeyMap;
+    /**
+     * A data key and, by key name, its encrypted copies, which are sent with each message.
+     */
+    private record DataKey(SecretKey key, Map<String, EncryptedCopy> encryptedCopies) {
+    }
+
+    /**
+     * A data key that is encrypted for a recipient, with the metadata from the key reader. The public key is kept to
+     * encrypt the next data key with it, if a refresh for other recipients replaces this one.
+     */
+    private record EncryptedCopy(SecretKey dataKey, EncryptionKeyInfo info, PublicKey publicKey, long read) {
+    }
 
     private static final SecureRandom secureRandom;
     static {
@@ -183,7 +204,6 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
 
     public MessageCryptoBc(String logCtx, boolean keyGenNeeded) {
         this.logCtx = logCtx;
-        encryptedDataKeyMap = new ConcurrentHashMap<String, EncryptionKeyInfo>();
         decryptionKeyCache = Caffeine.newBuilder()
                 .expireAfterAccess(4, TimeUnit.HOURS)
                 .weigher((SecretKeyCacheKey key, SecretKeySpec value) -> key.encryptedKeyBytes.length
@@ -195,6 +215,7 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
                 .maximumWeight(10 * 1024 * 1024) // 10MB upperbound
                 .weigher((String key, SecretKey value) -> key.length() + value.getEncoded().length)
                 .build();
+        SecretKey encryptionKey = null;
         if (keyGenNeeded) {
             // Generate data key to encrypt messages
             try {
@@ -208,6 +229,11 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
                 }
             }
         }
+        dataKey = new DataKey(encryptionKey, Map.of());
+    }
+
+    public SecretKey getEncryptionKey() {
+        return dataKey.key();
     }
 
     public static PublicKey loadPublicKey(byte[] keyBytes) throws Exception {
@@ -305,7 +331,8 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
     /*
      * Encrypt data key using the public key(s) in the argument. <p> If more than one key name is specified, data key is
      * encrypted using each of those keys. If the public key is expired or changed, application is responsible to remove
-     * the old key and add the new key <p>
+     * the old key and add the new key <p> Each call creates a new data key. It is only used once it is encrypted for
+     * all key names; if that fails, the previous data key stays in use. <p>
      *
      * @param keyNames List of public keys to encrypt data key
      *
@@ -314,15 +341,95 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
      */
     @Override
     public void addPublicKeyCipher(Set<String> keyNames, CryptoKeyReader keyReader) throws CryptoException {
-        // Rotate the encryption key each time this method is called
-        encryptionKey = generateEncryptionKey();
-
-        for (String key : keyNames) {
-            addPublicKeyCipher(key, keyReader);
+        SecretKey newKey = generateEncryptionKey();
+        Set<String> removed = new HashSet<>();
+        long read;
+        synchronized (dataKeyLock) {
+            read = ++lastRead;
+            removedDuringReads.add(removed);
+            if (dataKey.key() == null) {
+                // There is no data key to keep, so messages can use this one also if a key can't be read now
+                dataKey = new DataKey(newKey, Map.of());
+            }
+        }
+        try {
+            Map<String, EncryptedCopy> encryptedCopies = new HashMap<>();
+            for (String keyName : keyNames) {
+                encryptedCopies.put(keyName, readPublicKeyAndEncrypt(newKey, keyName, keyReader, read));
+            }
+            synchronized (dataKeyLock) {
+                encryptedCopies.keySet().removeAll(removed);
+                publish(read > publishedRefresh ? newKey : dataKey.key(), encryptedCopies);
+                publishedRefresh = Math.max(read, publishedRefresh);
+            }
+        } catch (Throwable t) {
+            if (!dataKey.encryptedCopies().isEmpty()) {
+                log.warn("{} Failed to replace the data key. The previous one stays in use", logCtx, t);
+            }
+            throw t;
+        } finally {
+            synchronized (dataKeyLock) {
+                removedDuringReads.remove(removed);
+            }
         }
     }
 
-    private void addPublicKeyCipher(String keyName, CryptoKeyReader keyReader) throws CryptoException {
+    /**
+     * Reads the public keys that the current data key isn't encrypted for yet, and adds the encrypted copies.
+     *
+     * @return the data key with copies for all the key names. It is consistent also when the data key is replaced
+     *         meanwhile; only the message that needed the copies uses it then.
+     */
+    private DataKey addMissingCopies(List<String> keyNames, CryptoKeyReader keyReader) throws CryptoException {
+        Set<String> removed = new HashSet<>();
+        DataKey current;
+        long read;
+        synchronized (dataKeyLock) {
+            current = dataKey;
+            read = ++lastRead;
+            removedDuringReads.add(removed);
+        }
+        try {
+            Map<String, EncryptedCopy> missingCopies = new HashMap<>();
+            for (String keyName : keyNames) {
+                if (!current.encryptedCopies().containsKey(keyName)) {
+                    missingCopies.put(keyName, readPublicKeyAndEncrypt(current.key(), keyName, keyReader, read));
+                }
+            }
+            Map<String, EncryptedCopy> encryptedCopies = new HashMap<>(current.encryptedCopies());
+            encryptedCopies.putAll(missingCopies);
+            synchronized (dataKeyLock) {
+                missingCopies.keySet().removeAll(removed);
+                publish(dataKey.key(), missingCopies);
+            }
+            return new DataKey(current.key(), encryptedCopies);
+        } finally {
+            synchronized (dataKeyLock) {
+                removedDuringReads.remove(removed);
+            }
+        }
+    }
+
+    /**
+     * Replaces the data key, or only adds copies if it is the current one. The recipients of the current data key are
+     * kept. Must be called with the lock.
+     */
+    private void publish(SecretKey key, Map<String, EncryptedCopy> newCopies) throws CryptoException {
+        Map<String, EncryptedCopy> encryptedCopies = new HashMap<>(dataKey.encryptedCopies());
+        newCopies.forEach((keyName, newCopy) -> encryptedCopies.merge(keyName, newCopy,
+                (copy, other) -> other.read() > copy.read() ? other : copy));
+        for (Map.Entry<String, EncryptedCopy> entry : encryptedCopies.entrySet()) {
+            EncryptedCopy copy = entry.getValue();
+            if (copy.dataKey() != key) {
+                entry.setValue(encryptDataKey(key, entry.getKey(), copy.publicKey(), copy.info().getMetadata(),
+                        copy.read()));
+            }
+        }
+        dataKey = new DataKey(key, Map.copyOf(encryptedCopies));
+    }
+
+    private EncryptedCopy readPublicKeyAndEncrypt(SecretKey key, String keyName, CryptoKeyReader keyReader, long read)
+            throws CryptoException {
         if (keyName == null || keyReader == null) {
             throw new PulsarClientException.CryptoException("Keyname or KeyReader is null");
         }
@@ -331,15 +438,21 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
         EncryptionKeyInfo keyInfo = keyReader.getPublicKey(keyName, null);
 
         PublicKey pubKey;
-
+        Map<String, String> metadata;
         try {
+            // The key reader can change its metadata later, which would no longer belong to this key
+            metadata = keyInfo.getMetadata() != null ? new LinkedHashMap<>(keyInfo.getMetadata()) : null;
             pubKey = loadPublicKey(keyInfo.getKey());
         } catch (Exception e) {
             String msg = logCtx + "Failed to load public key " + keyName + ". " + e.getMessage();
             log.error(msg);
             throw new PulsarClientException.CryptoException(msg);
         }
+        return encryptDataKey(key, keyName, pubKey, metadata, read);
+    }
 
+    private EncryptedCopy encryptDataKey(SecretKey key, String keyName, PublicKey pubKey, Map<String, String> metadata,
+                                         long read) throws CryptoException {
         Cipher dataKeyCipher;
         byte[] encryptedKey;
         try {
@@ -360,14 +473,13 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
             } else {
                 dataKeyCipher.init(Cipher.ENCRYPT_MODE, pubKey);
             }
-            encryptedKey = dataKeyCipher.doFinal(encryptionKey.getEncoded());
+            encryptedKey = dataKeyCipher.doFinal(key.getEncoded());
         } catch (IllegalBlockSizeException | BadPaddingException | NoSuchAlgorithmException | NoSuchProviderException
                  | NoSuchPaddingException | InvalidKeyException | InvalidAlgorithmParameterException e) {
             log.error("{} Failed to encrypt data key {}. {}", logCtx, keyName, e.getMessage());
             throw new PulsarClientException.CryptoException(e.getMessage());
         }
-        EncryptionKeyInfo eki = new EncryptionKeyInfo(encryptedKey, keyInfo.getMetadata());
-        encryptedDataKeyMap.put(keyName, eki);
+        return new EncryptedCopy(key, new EncryptionKeyInfo(encryptedKey, metadata), pubKey, read);
     }
 
     // required since Bouncycastle 1.72 when using ECIES, it is required to pass in an IESParameterSpec
@@ -389,7 +501,12 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
         if (keyName == null) {
             return false;
         }
-        encryptedDataKeyMap.remove(keyName);
+        synchronized (dataKeyLock) {
+            removedDuringReads.forEach(removed -> removed.add(keyName));
+            Map<String, EncryptedCopy> encryptedCopies = new HashMap<>(dataKey.encryptedCopies());
+            encryptedCopies.remove(keyName);
+            dataKey = new DataKey(dataKey.key(), Map.copyOf(encryptedCopies));
+        }
         return true;
     }
 
@@ -410,39 +527,34 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
                         ByteBuffer payload, ByteBuffer outBuffer) throws PulsarClientException {
         MessageMetadata msgMetadata = messageMetadataBuilderSupplier.get();
 
-        if (encKeys.isEmpty()) {
+        // One copy, since the application could add a key name to the set meanwhile
+        List<String> keyNames = List.copyOf(encKeys);
+        if (keyNames.isEmpty()) {
             outBuffer.put(payload);
             outBuffer.flip();
             return;
         }
 
         msgMetadata.clearEncryptionKeys();
+        // Read once, so that the message gets the copies of the data key that encrypts it, also during a refresh
+        DataKey currentKey = dataKey;
+        if (!currentKey.encryptedCopies().keySet().containsAll(keyNames)) {
+            // Attempt to load the keys. This will allow us to load keys as soon as
+            // a new key is added to producer config
+            currentKey = addMissingCopies(keyNames, keyReader);
+        }
         // Update message metadata with encrypted data key
-        for (String keyName : encKeys) {
-            if (encryptedDataKeyMap.get(keyName) == null) {
-                // Attempt to load the key. This will allow us to load keys as soon as
-                // a new key is added to producer config
-                addPublicKeyCipher(keyName, keyReader);
-            }
-            EncryptionKeyInfo keyInfo = encryptedDataKeyMap.get(keyName);
-            if (keyInfo != null) {
-                if (keyInfo.getMetadata() != null && !keyInfo.getMetadata().isEmpty()) {
-                    EncryptionKeys encKey = msgMetadata.addEncryptionKey()
-                            .setKey(keyName)
-                            .setValue(keyInfo.getKey());
-                    keyInfo.getMetadata().forEach((key, value) -> {
-                        encKey.addMetadata()
-                                .setKey(key)
-                                .setValue(value);
-                    });
-                } else {
-                    msgMetadata.addEncryptionKey()
-                            .setKey(keyName)
-                            .setValue(keyInfo.getKey());
-                }
-            } else {
-                // We should never reach here.
-                log.error("{} Failed to find encrypted Data key for key {}.", logCtx, keyName);
+        for (String keyName : keyNames) {
+            EncryptionKeyInfo keyInfo = currentKey.encryptedCopies().get(keyName).info();
+            EncryptionKeys encKey = msgMetadata.addEncryptionKey()
+                    .setKey(keyName)
+                    .setValue(keyInfo.getKey());
+            if (keyInfo.getMetadata() != null) {
+                keyInfo.getMetadata().forEach((key, value) -> {
+                    encKey.addMetadata()
+                            .setKey(key)
+                            .setValue(value);
+                });
             }
         }
 
@@ -458,7 +570,7 @@ public class MessageCryptoBc implements MessageCrypto<MessageMetadata, MessageMe
         try {
             // Encrypt the data
             Cipher cipher = getAesGcmCipher();
-            cipher.init(Cipher.ENCRYPT_MODE, encryptionKey, gcmParam);
+            cipher.init(Cipher.ENCRYPT_MODE, currentKey.key(), gcmParam);
 
             int maxLength = cipher.getOutputSize(payload.remaining());
             if (outBuffer.remaining() < maxLength) {
