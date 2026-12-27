@@ -2362,15 +2362,19 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
             admin.topicPolicies(true).setMaxConsumersPerSubscription(topic, 3);
             assertAppliedConsumerLimit(target, 3, "only the global limit is set");
             try (Response response = target.request().get()) {
-                Assertions.assertThat(response.getStatus()).as("raw local read with only a global limit")
+                Assertions.assertThat(response.getStatus())
+                        .as("raw local read with only a global limit (applied=false, isGlobal=false)")
                         .isEqualTo(Response.Status.NO_CONTENT.getStatusCode());
             }
 
             admin.topicPolicies().setMaxConsumersPerSubscription(topic, 0);
             assertAppliedConsumerLimit(target, 0, "local zero overrides the global limit");
-            Assertions.assertThat(target.request().get(Integer.class)).as("raw local limit").isZero();
+            Assertions.assertThat(target.request().get(Integer.class))
+                    .as("raw local limit (applied=false, isGlobal=false)")
+                    .isZero();
             Assertions.assertThat(target.queryParam("isGlobal", true).request().get(Integer.class))
-                    .as("raw global limit").isEqualTo(3);
+                    .as("raw global limit (applied=false, isGlobal=true)")
+                    .isEqualTo(3);
 
             admin.topicPolicies().removeMaxConsumersPerSubscription(topic);
             assertAppliedConsumerLimit(target, 3, "local limit removed");
