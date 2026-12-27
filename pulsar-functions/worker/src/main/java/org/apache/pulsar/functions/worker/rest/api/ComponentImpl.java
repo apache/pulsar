@@ -79,6 +79,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.state.StateValue;
 import org.apache.pulsar.functions.instance.InstanceUtils;
@@ -1984,6 +1985,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                     .attr("namespace", namespaceName).log("Time-out sec while checking function authorization on");
             throw new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage());
         } catch (Exception e) {
+            if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                throw restException;
+            }
             log.warn().attr("clientRole", authParams.getClientRole())
                     .attr("originalPrincipal", authParams.getOriginalPrincipal())
                     .attr("namespace", namespaceName)
