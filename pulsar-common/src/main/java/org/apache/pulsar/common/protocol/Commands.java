@@ -2468,10 +2468,29 @@ public class Commands {
     public static ByteBuf deSerializeSingleMessageInBatch(ByteBuf uncompressedPayload,
             SingleMessageMetadata singleMessageMetadata, int index, int batchSize)
             throws IOException {
-        int singleMetaSize = (int) uncompressedPayload.readUnsignedInt();
-        singleMessageMetadata.parseFrom(uncompressedPayload, singleMetaSize);
+        if (uncompressedPayload.readableBytes() < Integer.BYTES) {
+            throw new IOException("Truncated single message metadata size in batch: readableBytes="
+                    + uncompressedPayload.readableBytes() + ", index=" + index + ", batchSize=" + batchSize);
+        }
+        long singleMetaSize = uncompressedPayload.readUnsignedInt();
+        if (singleMetaSize > uncompressedPayload.readableBytes()) {
+            throw new IOException("Truncated single message metadata in batch: metadataSize=" + singleMetaSize
+                    + ", readableBytes=" + uncompressedPayload.readableBytes()
+                    + ", index=" + index + ", batchSize=" + batchSize);
+        }
+        try {
+            singleMessageMetadata.parseFrom(uncompressedPayload, (int) singleMetaSize);
+        } catch (IndexOutOfBoundsException | IllegalArgumentException | IllegalStateException e) {
+            throw new IOException("Failed to parse single message metadata in batch at index "
+                    + index + " of " + batchSize, e);
+        }
 
         int singleMessagePayloadSize = singleMessageMetadata.getPayloadSize();
+        if (singleMessagePayloadSize < 0 || singleMessagePayloadSize > uncompressedPayload.readableBytes()) {
+            throw new IOException("Invalid single message payload size in batch: payloadSize="
+                    + singleMessagePayloadSize + ", readableBytes=" + uncompressedPayload.readableBytes()
+                    + ", index=" + index + ", batchSize=" + batchSize);
+        }
 
         int readerIndex = uncompressedPayload.readerIndex();
         ByteBuf singleMessagePayload = uncompressedPayload.retainedSlice(readerIndex, singleMessagePayloadSize);
