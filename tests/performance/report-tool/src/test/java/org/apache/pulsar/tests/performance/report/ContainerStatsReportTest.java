@@ -69,7 +69,7 @@ public class ContainerStatsReportTest {
                         + "12000,90.0,3.0,2.0,600.0,60.0\n");
         StringBuilder report = new StringBuilder();
 
-        ContainerStatsReport.append(report, run, 10_000, 12_000, 12_500, 1_000_000);
+        ContainerStatsReport.append(report, run, 10_000, 12_000, 12_500, 0, 1_000_000);
 
         assertThat(report.toString())
                 .contains("## Containers")
@@ -101,7 +101,7 @@ public class ContainerStatsReportTest {
         // the sampling ended before the last receipt, and no receipt was recorded
         for (long lastReceipt : new long[] {20_000, 0}) {
             StringBuilder report = new StringBuilder();
-            ContainerStatsReport.append(report, run, 10_000, 12_000, lastReceipt, 1_000_000);
+            ContainerStatsReport.append(report, run, 10_000, 12_000, lastReceipt, 0, 1_000_000);
             assertThat(report.toString()).contains("| broker-0 | 3.00 | 6.0 |  | 2,000 | 200 |");
             JsonNode broker = new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile())
                     .at("/containers/broker-0");
@@ -123,7 +123,7 @@ public class ContainerStatsReportTest {
                 + "10500,bookie-0,1.000,0,0\n11500,bookie-0,1.000,0,0\n12500,bookie-0,1.000,0,0\n"
                 + "10500,remote-applications,1.000,0,0\n11400,remote-applications,1.000,0,0\n"
                 + "11500,broker-1,1.000,0,0\n13500,broker-1,1.000,0,0\n");
-        ContainerStatsReport.append(new StringBuilder(), run, 10_000, 12_000, 13_000, 1_000_000);
+        ContainerStatsReport.append(new StringBuilder(), run, 10_000, 12_000, 13_000, 0, 1_000_000);
         JsonNode summary = new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile());
 
         String field = "cpuSecondsPerMillionMessagesUntilLastReceipt";
@@ -140,9 +140,34 @@ public class ContainerStatsReportTest {
     }
 
     @Test
+    public void keepsTheCpuUseUntilTheLastReceiptApartFromThatUntilTheLastCommit() throws IOException {
+        Files.writeString(run.resolve(RunReport.CONTAINER_STATS_FILE), RunReport.CONTAINER_STATS_HEADER + "\n"
+                + "11000,broker-0,2.000,1000.0,100.0\n12000,broker-0,4.000,3000.0,300.0\n"
+                + "13000,broker-0,6.000,1.0,1.0\n14000,broker-0,8.000,1.0,1.0\n");
+        StringBuilder report = new StringBuilder();
+        ContainerStatsReport.append(report, run, 10_000, 12_000, 13_000, 14_000, 1_000_000);
+
+        assertThat(report.toString()).contains("until the gateways' end or the last receipt | CPU s per million"
+                + " messages, until the gateways' end or the last commit |")
+                .contains("| broker-0 | 3.00 | 6.0 | 12.0 | 20.0 | 2,000 | 200 |");
+        JsonNode broker = new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile())
+                .at("/containers/broker-0");
+        assertThat(broker.path("cpuSecondsPerMillionMessagesUntilLastReceipt").asDouble()).isEqualTo(12.0);
+        assertThat(broker.path("cpuSecondsPerMillionMessagesUntilLastCommit").asDouble()).isEqualTo(20.0);
+
+        // Without commits, neither has the number
+        StringBuilder without = new StringBuilder();
+        ContainerStatsReport.append(without, run, 10_000, 12_000, 13_000, 0, 1_000_000);
+        assertThat(without.toString()).doesNotContain("last commit").contains("or the last receipt |")
+                .contains("| broker-0 | 3.00 | 6.0 | 12.0 | 2,000 | 200 |");
+        assertThat(new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile())
+                .at("/containers/broker-0").has("cpuSecondsPerMillionMessagesUntilLastCommit")).isFalse();
+    }
+
+    @Test
     public void appendsNothingWithoutTheFiles() throws IOException {
         StringBuilder report = new StringBuilder();
-        ContainerStatsReport.append(report, run, 0, 1_000, 1_000, 1);
+        ContainerStatsReport.append(report, run, 0, 1_000, 1_000, 0, 1);
         assertThat(report).isEmpty();
         assertThat(run.resolve(RunReport.CONTAINER_SUMMARY_FILE)).doesNotExist();
     }

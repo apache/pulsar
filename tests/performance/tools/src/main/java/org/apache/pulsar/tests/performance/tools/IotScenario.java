@@ -288,12 +288,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                         acknowledges cumulatively, as a Failover subscription of a partitioned topic
      * @param receiveThreads the threads that receive from each {@code queue} consumer and process its messages, 1 by
      *                       default. A {@code stream} consumer has one, which keeps the messages in order
+     * @param acknowledgmentBatch with {@code stream} consumers, one acknowledgment after a number of messages, plain
+     *                            or in a transaction; null to acknowledge after every message
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
                                List<Long> skipMessages, boolean unloadBeforeJoin, List<Long> resetToMillis,
                                String subscriptionType, String mode, Integer clientCount, String acknowledgment,
-                               String scalableConsumer, Integer receiveThreads) {
+                               String scalableConsumer, Integer receiveThreads,
+                               AcknowledgmentBatch acknowledgmentBatch) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -337,6 +340,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             if (receiveThreads == null) {
                 receiveThreads = 1;
             }
+        }
+
+        public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
+                            Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
+                            List<Long> skipMessages, boolean unloadBeforeJoin, List<Long> resetToMillis,
+                            String subscriptionType, String mode, Integer clientCount, String acknowledgment,
+                            String scalableConsumer, Integer receiveThreads) {
+            this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
+                    skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, clientCount,
+                    acknowledgment, scalableConsumer, receiveThreads, null);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -396,6 +409,48 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                             Map<String, String> env) {
             this(count, podsPerApplication, subscriptionPrefix, client, env, null, null);
+        }
+    }
+
+    /**
+     * How a pod acknowledges a batch: its thread receives messages until it has {@code messages} of them or until
+     * {@code maxMillis} after it received the first, acknowledges the last one cumulatively, and continues when the
+     * acknowledgment is committed. A warmup round and the run are complete when every message is committed.
+     *
+     * @param mode {@code transaction} acknowledges in a transaction of its own and waits for its commit;
+     *             {@code plain} makes the same acknowledgment without a transaction, which counts as committed when
+     *             the client has taken it
+     * @param messages the most messages of a batch
+     * @param maxMillis how long after its first message a batch is acknowledged with fewer messages, 1,000 by default
+     * @param timeoutSeconds the longest that creating a transaction, committing it, closing the pods, and the
+     *                       subscriptions' backlog reaching 0 after the last commit may each take, 60 by
+     *                       default; the run fails after it
+     * @param transactionClient whether the applications' clients connect to the transaction coordinators, true by
+     *                          default in both modes, so that the clients are the same. Only {@code plain} works
+     *                          without it, as it has to when the brokers have no transaction coordinator
+     */
+    public record AcknowledgmentBatch(String mode, int messages, Integer maxMillis, Integer timeoutSeconds,
+                                      Boolean transactionClient) {
+        /** The {@code mode} that acknowledges in a transaction. */
+        public static final String TRANSACTION_MODE = "transaction";
+        /** The {@code mode} that acknowledges without a transaction. */
+        public static final String PLAIN_MODE = "plain";
+        static final List<String> MODES = List.of(TRANSACTION_MODE, PLAIN_MODE);
+
+        public AcknowledgmentBatch {
+            if (maxMillis == null) {
+                maxMillis = 1000;
+            }
+            if (timeoutSeconds == null) {
+                timeoutSeconds = 60;
+            }
+            if (transactionClient == null) {
+                transactionClient = true;
+            }
+        }
+
+        public boolean transactional() {
+            return TRANSACTION_MODE.equals(mode);
         }
     }
 
@@ -700,6 +755,19 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         .anyMatch(seconds -> seconds != null && seconds > 0),
                 "applications.unloadBeforeJoin needs an application that joins later, with joinSeconds above 0");
         requireClients(topics, devices, gateways, applications);
+        AcknowledgmentBatch batch = applications.acknowledgmentBatch();
+        require(batch == null || batch.mode() != null && AcknowledgmentBatch.MODES.contains(batch.mode())
+                        && batch.messages() >= 1 && batch.maxMillis() >= 1 && batch.timeoutSeconds() >= 1,
+                "applications.acknowledgmentBatch needs a mode, one of " + AcknowledgmentBatch.MODES
+                        + ", and messages, maxMillis and timeoutSeconds of at least 1");
+        require(batch == null || !batch.transactional() || batch.transactionClient(),
+                "applications.acknowledgmentBatch.mode transaction needs transactionClient");
+        // A pod that closes with an uncommitted batch gets its messages delivered again, which the run counts as a
+        // failure
+        require(batch == null || Applications.STREAM_CONSUMER.equals(applications.scalableConsumer())
+                        && !podRestarts.enabled(),
+                "applications.acknowledgmentBatch needs applications.scalableConsumer stream, and doesn't support"
+                        + " behaviors.podRestarts");
         if (topics.scalable() != null) {
             require(gateways.clientCount() != null && applications.clientCount() != null,
                     "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"

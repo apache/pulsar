@@ -63,6 +63,25 @@ public class BrokerMetricsTest {
         assertThat(metrics.backlog(SEGMENT, "app-0")).isNull();
     }
 
+    @Test
+    public void sumsTheMetadataOperationsOfTheBrokersAndTheirStores() {
+        BrokerMetrics metrics = new BrokerMetrics();
+        assertThat(metrics.metadataOperations()).isNull();
+        String[] samples = {"metadata-store get success 10", "configuration-metadata-store get success 1",
+                "metadata-store get fail 2", "metadata-store put success 100", "metadata-store put success 50",
+                "metadata-store del success 7", "metadata-store put fail 3", "metadata-store del fail 1"};
+        for (String sample : samples) {
+            String[] values = sample.split(" ");
+            String labels = "{cluster=\"c\",name=\"" + values[0] + "\",type=\"" + values[1] + "\",status=\""
+                    + values[2] + "\"";
+            metrics.add("pulsar_metadata_store_ops_latency_ms_count" + labels + "} " + values[3]);
+            metrics.add("pulsar_metadata_store_ops_latency_ms_sum" + labels + "} 999");
+            metrics.add("pulsar_metadata_store_ops_latency_ms_bucket" + labels + ",le=\"1.0\"} 999");
+        }
+
+        assertThat(metrics.metadataOperations()).isEqualTo("13,150,7,3,1");
+    }
+
     @Test(timeOut = 30_000)
     public void failsWithoutAnyStatsWhenTheResponseIsNotCompleteInTime() throws Exception {
         String sample = "pulsar_in_messages_total{" + TOPIC_LABELS + "} 1200\n";

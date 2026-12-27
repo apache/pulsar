@@ -91,6 +91,7 @@ import org.apache.pulsar.tests.performance.report.ProfileReport;
 import org.apache.pulsar.tests.performance.report.ReportsUrl;
 import org.apache.pulsar.tests.performance.report.RunInfo;
 import org.apache.pulsar.tests.performance.report.RunReport;
+import org.apache.pulsar.tests.performance.tools.BacklogCheckMarkers;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.BindMode;
@@ -205,8 +206,8 @@ public class PerformanceLauncher implements Callable<Integer> {
 
     @Option(names = "--metrics", negatable = true, defaultValue = "${sys:performance.metrics:-true}",
             fallbackValue = "true", description = "Have VictoriaMetrics scrape the metrics of the brokers, the "
-                    + "bookies and ZooKeeper during the run, the default: the running metrics stack's, or else the "
-                    + "stack started for the run. --no-metrics doesn't. See docs/metrics.md")
+                    + "bookies and the metadata store during the run, the default: the running metrics stack's, or "
+                    + "else the stack started for the run. --no-metrics doesn't. See docs/metrics.md")
     boolean metrics;
 
     @Option(names = "--perf-stat", negatable = true, defaultValue = "${sys:performance.perfStat:-true}",
@@ -322,6 +323,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The launcher creates partitioned topics in its own cluster only, and offloading's seeks read each topic
         if (workload.path("topics").path("partitions").asInt(0) > 0 && (remote != null || offloadSettings != null)) {
             throw new IllegalArgumentException("topics.partitions doesn't support cluster.remote or offload");
+        }
+        // Oxia's container isn't one of the network impairments' endpoints
+        if (clusterSettings.oxiaImage() != null && networkSettings.any()) {
+            throw new IllegalArgumentException("network doesn't support cluster.metadataStore oxia");
         }
         String remoteClusterName = ClusterSettings.remoteClusterName(clusterName);
         ObjectNode remoteWorkload = null;
@@ -470,11 +475,19 @@ public class PerformanceLauncher implements Callable<Integer> {
             throw new IllegalArgumentException("applications.mode compactedReaders or latestState and"
                     + " behaviors.processingFailures don't support cluster.remote");
         }
+        IotScenario.AcknowledgmentBatch acknowledgmentBatch = iotScenario.applications().acknowledgmentBatch();
+        if (acknowledgmentBatch != null && acknowledgmentBatch.transactionClient()
+                && !"true".equals(clusterSettings.brokers().env().get("transactionCoordinatorEnabled"))) {
+            throw new IllegalArgumentException("applications.acknowledgmentBatch needs"
+                    + " cluster.brokers.env.transactionCoordinatorEnabled \"true\", except in mode plain with"
+                    + " transactionClient false");
+        }
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
         // can't resolve. Only offloading and the late applications' join preparation send them, which the random
-        // seeks are part of
-        boolean sendsTopicRequests = offloadSettings != null || iotScenario.preparesJoin();
+        // seeks are part of, and with several brokers the check of the segments' backlog
+        boolean sendsTopicRequests = offloadSettings != null || iotScenario.preparesJoin()
+                || acknowledgmentBatch != null && clusterSettings.brokers().replicas() > 1;
         PulsarClusterSpec spec = PulsarClusterSpec.builder()
                 .clusterName(clusterName)
                 .numBrokers(clusterSettings.brokers().replicas())
@@ -486,6 +499,8 @@ public class PerformanceLauncher implements Callable<Integer> {
                 .jonoffcpuAgentJar(agentJar != null ? agentJar.toString() : null)
                 .jonoffcpuOptions(profilingSettings.broker().offCpuOptions())
                 .clusterImage(clusterImage)
+                .enableOxia(clusterSettings.oxiaImage() != null)
+                .oxiaImage(clusterSettings.oxiaImage())
                 .brokerEnvs(brokerEnv)
                 .brokerMountFiles(brokerMounts)
                 .bookkeeperEnvs(metricsSettings.withBookieStatsSettings(clusterSettings.bookies().containerEnv()))
@@ -569,6 +584,8 @@ public class PerformanceLauncher implements Callable<Integer> {
         MetricsCollection metricsCollection = null;
         NetworkImpairments network = null;
         JoinPreparation joinPreparation = null;
+        BacklogCheck backlogCheck = null;
+        OxiaRecord oxiaRecord = null;
         Exception networkCleanupFailure = null;
         Instant gatewaysStarted = null;
         // When the seeks after the workloads ended, or 0 without them
@@ -578,8 +595,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         ZonedDateTime workloadFinished;
         try {
             String journalTmpfs = clusterSettings.bookies().journalTmpfs();
-            status(String.format(Locale.ROOT, "Starting the Pulsar cluster: %d broker(s), %d bookie(s)%s%s%s%s",
-                    spec.numBrokers(), spec.numBookies(), spec.numProxies() > 0 ? ", 1 proxy" : "",
+            status(String.format(Locale.ROOT, "Starting the Pulsar cluster: %d broker(s), %d bookie(s)%s%s%s%s%s",
+                    spec.numBrokers(), spec.numBookies(),
+                    clusterSettings.oxiaImage() != null ? ", Oxia " + clusterSettings.oxiaImage() : "",
+                    spec.numProxies() > 0 ? ", 1 proxy" : "",
                     journalTmpfs != null ? ", with each bookie's journal on a tmpfs of " + journalTmpfs : "",
                     tls.enabled() ? ", with TLS to the workloads (" + tls.keyAlgorithm() + " keys)" : "",
                     jwt.enabled() ? ", with JWT authentication (" + jwt.signatureAlgorithm() + ")" : ""));
@@ -716,6 +735,9 @@ public class PerformanceLauncher implements Callable<Integer> {
                         controlUrl(remoteConsumer), runningRemoteConsumer::isRunning);
             }
 
+            if (cluster.getOxia() != null) {
+                oxiaRecord = OxiaRecord.start(cluster.getOxia(), runOutput);
+            }
             Path producerOutput = runOutput.resolve(GATEWAYS_DIRECTORY);
             Files.createDirectories(producerOutput);
             boolean gatedMeasurement = cooldownCelsius != null || networkSettings.anyMeasurementAnchored();
@@ -784,7 +806,18 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (joinPreparation != null) {
                 runFailure = CompletableFuture.anyOf(runFailure, joinPreparation.failure());
             }
-            awaitWorkloads(workloads, workload.path("timeoutSeconds").intValue() + 60, runFailure);
+            if (acknowledgmentBatch != null) {
+                // Its time starts with that of awaitWorkloads, after any wait for the host to cool down
+                backlogCheck = BacklogCheck.start(cluster.getHttpServiceUrl(), adminToken, iotScenario,
+                        coordinationDirectory, runId, workload.path("timeoutSeconds").intValue() + 60,
+                        PerformanceLauncher::status);
+                runFailure = CompletableFuture.anyOf(runFailure, backlogCheck.failure());
+            }
+            awaitWorkloads(workloads, workloadLimitSeconds(workload.path("timeoutSeconds").intValue(),
+                    acknowledgmentBatch, iotScenario.applicationCount()), runFailure);
+            if (backlogCheck != null) {
+                backlogCheck.requirePassed();
+            }
             if (seekSettings != null) {
                 // While the network impairments still apply, such as the latency to the offload storage
                 JsonNode gatewaysSummary = loader.mapper().readTree(
@@ -813,6 +846,9 @@ public class PerformanceLauncher implements Callable<Integer> {
             }
             // The run's end in the charts: every consumer has finished, before the profiles are processed
             workloadFinished = ZonedDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+            if (oxiaRecord != null) {
+                oxiaRecord.recordEnd();
+            }
             if (layouts != null) {
                 recordLayoutsAfter(cluster, adminToken, layouts);
                 // Taken, so that a failure below doesn't record them again
@@ -874,6 +910,12 @@ public class PerformanceLauncher implements Callable<Integer> {
             shutDown("stopping the join preparation", () -> {
                 if (joinPreparationToClose != null) {
                     joinPreparationToClose.close();
+                }
+            });
+            BacklogCheck backlogCheckToClose = backlogCheck;
+            shutDown("stopping the backlog check", () -> {
+                if (backlogCheckToClose != null) {
+                    backlogCheckToClose.close();
                 }
             });
             GenericContainer<?> producerToStop = producer;
@@ -1454,6 +1496,9 @@ public class PerformanceLauncher implements Callable<Integer> {
         clusterContainers.addAll(cluster.getBookies());
         if (cluster.getZooKeeper() != null) {
             clusterContainers.add(cluster.getZooKeeper());
+        }
+        if (cluster.getOxia() != null) {
+            clusterContainers.add(cluster.getOxia());
         }
         // The proxy only forwards the launcher's admin requests, but counts in the totals of all the containers
         if (cluster.getProxy() != null) {
@@ -2152,6 +2197,16 @@ public class PerformanceLauncher implements Callable<Integer> {
             String reason = startup.failure() != null ? startup.failure() : "didn't start: " + e.getMessage();
             throw new IllegalStateException(name + " " + reason + " (log: " + log + ")", e);
         }
+    }
+
+    /**
+     * How long the launcher waits for the workloads. With acknowledgmentBatch, the backlog check, the time that the
+     * applications wait longer for it, and closing the applications' pods, one application after another, come after
+     * the workload's own timeout.
+     */
+    static int workloadLimitSeconds(int timeoutSeconds, IotScenario.AcknowledgmentBatch batch, int applications) {
+        return timeoutSeconds + 60 + (batch == null ? 0
+                : (int) BacklogCheckMarkers.MARGIN_SECONDS + batch.timeoutSeconds() * (1 + applications));
     }
 
     /**

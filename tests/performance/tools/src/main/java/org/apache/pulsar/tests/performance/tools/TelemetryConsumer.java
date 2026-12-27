@@ -79,6 +79,10 @@ import picocli.CommandLine.Command;
  * {@code applications.skipMessages} or unloading the topics with {@code applications.unloadBeforeJoin}, the late
  * applications wait for it at their join time; one that skips messages expects every message but those, each
  * device's from the first one it receives.
+ *
+ * <p>With {@code applications.acknowledgmentBatch}, a warmup round and the run are complete when every message is
+ * committed rather than received. The pods then stay open until the launcher has seen the subscriptions without a
+ * backlog, see {@link BacklogCheckMarkers}, and a duplicate or a failed commit fails the run.
  */
 @Command(name = "iot-consume", description = "Run the IoT applications, each consuming and validating its own "
         + "subscription")
@@ -160,6 +164,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         long deadline = System.nanoTime() + Duration.ofSeconds(scenario.timeoutSeconds()).toNanos();
         boolean succeeded = true;
         List<Application> receiving = new ArrayList<>(applications);
+        IotScenario.AcknowledgmentBatch batch = scenario.applications().acknowledgmentBatch();
+        // With acknowledgmentBatch, the applications seen to have committed every message, whose pods are still open
+        List<Application> committed = new ArrayList<>();
         while (!receiving.isEmpty() && System.nanoTime() < deadline) {
             for (Iterator<Application> iterator = receiving.iterator(); iterator.hasNext(); ) {
                 Application application = iterator.next();
@@ -167,6 +174,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 application.checkJoin();
                 application.markWarmupRounds(coordinationDirectory(), runId);
                 if (application.receivedEveryMessage()) {
+                    if (batch != null) {
+                        committed.add(application);
+                        iterator.remove();
+                        continue;
+                    }
                     succeeded &= application.finish();
                     // What failed after the check above, such as with the last message
                     application.checkRestarts();
@@ -177,7 +189,18 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 Thread.sleep(100);
             }
         }
-        // The applications that timed out write what they received too
+        if (batch != null) {
+            // By the times of the commits: the last look above can be before a commit that was still in time
+            boolean committedInTime = true;
+            for (Application application : applications) {
+                committedInTime &= application.committedEveryMessageBy(deadline);
+            }
+            // The launcher fails the run at its timeout, which says more than this one
+            succeeded &= BacklogCheckMarkers.check(committedInTime, coordinationDirectory(), runId,
+                    batch.timeoutSeconds() + BacklogCheckMarkers.MARGIN_SECONDS);
+        }
+        // The applications that timed out write what they received too, and those whose pods stayed open finish now
+        receiving.addAll(committed);
         for (Application application : receiving) {
             application.checkRestarts();
             application.checkJoin();
@@ -338,6 +361,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // that any arrived before it
         private final AtomicLong earlyDeliveries = new AtomicLong();
         private final AtomicLong maxEarlyMillis = new AtomicLong();
+        // With applications.acknowledgmentBatch, what the pods committed; null without it
+        private final AcknowledgmentBatches batches;
         // Guarded by pods
         private ClientAndConsumer deadLetterPod;
 
@@ -356,6 +381,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             expectedMessages = scenario.resetToMillis(index) >= 0 ? -1 : scenario.expectedMessageCount(index);
             catchUp = new CatchUpTracker(scenario.topicCount(), scenario.applications().caughtUpLatencyMillis());
             pods = new ArrayList<>(scenario.podsPerApplication());
+            batches = scenario.applications().acknowledgmentBatch() != null
+                    ? new AcknowledgmentBatches(scenario.applications().acknowledgmentBatch()) : null;
             receiveLatency = new HdrLatencyRecorder(output.resolve("application-latency.hdr"),
                     PerformanceTool.MAX_LATENCY_MICROS);
         }
@@ -510,6 +537,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (applicationState != null) {
                 return applicationState.receivedMessages();
             }
+            if (batches != null) {
+                return batches.committedMessages();
+            }
             if (!scenario.applications().readsCompacted()) {
                 return tracker.uniqueMessages();
             }
@@ -532,6 +562,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (expectedMessages < 0 || tracker.uniqueMessages() < expectedMessages) {
                 return false;
             }
+            if (batches != null && batches.committedMessages() < expectedMessages) {
+                return false;
+            }
             // The dead letters are checked against the poison messages of each device's sequences, which the
             // gateways hand over after their last send has completed
             if (scenario.behaviors().processingFailures().enabled() && finalSequences == null) {
@@ -539,6 +572,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 return finalSequences != null;
             }
             return true;
+        }
+
+        /** With acknowledgmentBatch: whether every message was received, and committed by the deadline. */
+        boolean committedEveryMessageBy(long deadlineNanos) throws IOException {
+            return receivedEveryMessage() && batches.committedBy(expectedMessages, deadlineNanos);
         }
 
         /**
@@ -613,7 +651,22 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             // with skipped messages, the count tells a lost message from a skipped one
             return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0;
+                    && earlyDeliveries.get() == 0 && committedOnce(summary);
+        }
+
+        // With acknowledgmentBatch, whether each message was committed, once: a duplicate would be in two batches
+        private boolean committedOnce(DeviceSequenceTracker.Summary summary) {
+            if (batches == null) {
+                return true;
+            }
+            boolean once = batches.failures() == 0 && summary.duplicates() == 0
+                    && batches.committedMessages() == expectedMessages;
+            if (!once) {
+                System.out.println(String.format(Locale.ROOT, "Application %d committed %,d of %,d messages, with"
+                                + " %,d duplicate(s) and %,d failed commit(s)", index, batches.committedMessages(),
+                        expectedMessages, summary.duplicates(), batches.failures()));
+            }
+            return once;
         }
 
         private void closeReceipts() throws InterruptedException, TimeoutException {
@@ -651,7 +704,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"unexpectedDeadLetters\": " + unexpectedDeadLetters.get() + ",\n"
                     + "  \"retryPublishFailures\": " + retryPublishFailures.get() + ",\n"
                     + "  \"earlyDeliveries\": " + earlyDeliveries.get() + ",\n"
-                    + "  \"maxEarlyMillis\": " + maxEarlyMillis.get() + "\n}\n");
+                    + "  \"maxEarlyMillis\": " + maxEarlyMillis.get()
+                    + (batches != null ? ",\n  \"acknowledgmentBatch\": " + batches.toJson() : "") + "\n}\n");
         }
 
         /**
@@ -806,8 +860,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     if (deadLetterPod != null) {
                         all.add(deadLetterPod);
                     }
-                    CompletableFuture.allOf(all.stream().map(Pod::closeAsync)
-                            .toArray(CompletableFuture[]::new)).get();
+                    CompletableFuture<Void> closed = CompletableFuture.allOf(all.stream().map(Pod::closeAsync)
+                            .toArray(CompletableFuture[]::new));
+                    if (batches != null) {
+                        closed.get(scenario.applications().acknowledgmentBatch().timeoutSeconds(), TimeUnit.SECONDS);
+                    } else {
+                        closed.get();
+                    }
                 } catch (ExecutionException e) {
                     throw e.getCause() instanceof Exception cause ? cause : e;
                 } finally {
@@ -823,7 +882,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
             if (scenario.scalable()) {
                 return ScalablePod.open(clients.scalableClient(index, podIndex), scenario, index, podIndex,
-                        this::receivedScalable, receipts, error -> receiveFailure.compareAndSet(null, error));
+                        this::receivedScalable, receipts, batches, error -> receiveFailure.compareAndSet(null, error));
             }
             PodClient client = clients.client(index, podIndex);
             boolean cumulative = scenario.applications().acknowledgesCumulatively();

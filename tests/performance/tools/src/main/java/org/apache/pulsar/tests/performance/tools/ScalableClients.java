@@ -19,6 +19,7 @@
 package org.apache.pulsar.tests.performance.tools;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -27,6 +28,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.auth.AuthenticationFactory;
 import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
+import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.tls.TlsPolicy;
 
 /**
@@ -37,12 +39,19 @@ import org.apache.pulsar.tls.TlsPolicy;
 final class ScalableClients implements AutoCloseable {
     private final List<PulsarClient> clients = new ArrayList<>();
 
+    /**
+     * Opens the clients.
+     *
+     * @param transactionTimeout when the broker aborts a transaction that is still open; null for clients without
+     *                           transactions
+     */
     static ScalableClients open(IotScenario scenario, int count, int ioThreads, int callbackThreads,
-                                Integer memoryLimitMb) throws Exception {
+                                Integer memoryLimitMb, Duration transactionTimeout) throws Exception {
         ScalableClients opened = new ScalableClients();
         try {
             for (int i = 0; i < count; i++) {
-                opened.clients.add(builder(scenario, ioThreads, callbackThreads, memoryLimitMb).build());
+                opened.clients.add(builder(scenario, ioThreads, callbackThreads, memoryLimitMb, transactionTimeout)
+                        .build());
             }
             return opened;
         } catch (PulsarClientException | RuntimeException e) {
@@ -52,13 +61,16 @@ final class ScalableClients implements AutoCloseable {
     }
 
     private static PulsarClientBuilder builder(IotScenario scenario, int ioThreads, int callbackThreads,
-                                               Integer memoryLimitMb) {
+                                               Integer memoryLimitMb, Duration transactionTimeout) {
         PulsarClientBuilder builder = PulsarClient.builder()
                 .serviceUrl(scenario.serviceUrl())
                 .connectionPolicy(ConnectionPolicy.builder().ioThreads(ioThreads).callbackThreads(callbackThreads)
                         .build());
         if (memoryLimitMb != null) {
             builder.memoryLimit(MemorySize.ofMegabytes(memoryLimitMb));
+        }
+        if (transactionTimeout != null) {
+            builder.transactionPolicy(TransactionPolicy.builder().timeout(transactionTimeout).build());
         }
         if (scenario.tlsTrustCertsFilePath() != null) {
             builder.tlsPolicy(TlsPolicy.builder().trustCertsFilePath(scenario.tlsTrustCertsFilePath()).build());

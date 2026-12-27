@@ -43,7 +43,7 @@ final class ScalableGatewayClients implements GatewayClients {
     static ScalableGatewayClients open(IotScenario scenario) throws Exception {
         IotScenario.Producer settings = scenario.gateways().producer();
         return new ScalableGatewayClients(scenario, ScalableClients.open(scenario, scenario.gateways().clientCount(),
-                settings.ioThreads(), settings.listenerThreads(), settings.memoryLimitMb()));
+                settings.ioThreads(), settings.listenerThreads(), settings.memoryLimitMb(), null));
     }
 
     @Override
