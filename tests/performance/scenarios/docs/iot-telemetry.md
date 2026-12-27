@@ -52,6 +52,12 @@ application-visible order across Key_Shared hash-range reassignment.
   consumers of a partitioned topic: the high-rate scenario's 500 gateways publish six million batched messages to one
   topic of 16 partitions without a rate limit, and two applications of two pods read it, each pod a multi-topics
   consumer of the 16 partitions. A change that serializes a consumer's partitions on fewer threads shows here first.
+- [`iot-scalable-telemetry.yaml`](../iot-scalable-telemetry.yaml),
+  [`iot-scalable-telemetry-max-rate.yaml`](../iot-scalable-telemetry-max-rate.yaml) and
+  [`iot-scalable-telemetry-stream-max-rate.yaml`](../iot-scalable-telemetry-stream-max-rate.yaml) run the two
+  partitioned scenarios' telemetry on scalable topics with the V5 client: at the moderate rate with queue consumers,
+  and without a rate limit with queue and with stream consumers. Each has a control with `-control` in its name on
+  partitioned topics with the v4 client. See [Scalable topics](#scalable-topics).
 - [`iot-device-shadow.yaml`](../iot-device-shadow.yaml) keeps device shadows on compacted topics: the broker compacts
   the four topics every 4 MB of updates, and two applications of three pods read them compacted from the start with
   `applications.mode: compactedReaders`, restarting one pod each every 30 seconds, which rebuilds its state from the
@@ -233,6 +239,7 @@ workloads:
       keyType: bytes           # not set in the base file: bytes, the device's ID as 8 bytes, or string, device-<ID>
     gateways:
       count: 100
+      # clientCount: 4         # the Pulsar clients that the gateways share, each with threads of its own
       producer:                # the gateways' Pulsar clients and producers
         ioThreads: 8
         listenerThreads: 16
@@ -241,6 +248,8 @@ workloads:
         precreate: false       # open every producer before the first message
         precreateConcurrency: 32  # with precreate, producers created at the same time, in a random order
         # batchingMaxPublishDelayMillis: 10  # how long a batch waits for more messages; the client's default is 1 ms
+        # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
+        # keyRouting: segmentRanges  # with topics.partitions, route the keys as a scalable topic does
         # chunkMaxMessageSizeBytes: 131072  # chunk larger messages into chunks of this size; needs no batching
       env:                     # the gateways' container, which runs every gateway; from the memory configuration
         PULSAR_MEM: -Xms512m -Xmx512m -XX:MaxDirectMemorySize=256m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
@@ -248,17 +257,27 @@ workloads:
       count: 30
       prefix: persistent://public/default/iot-telemetry-
       partitions: 0            # not set in the base file: the partitions of each topic, 0 for non-partitioned
+      # scalable:              # scalable topics instead, with a prefix that starts with topic://
+      #   initialSegments: 16  # the segments that the launcher creates each topic with
+      #   autoScale: false     # whether the broker may split and merge the segments
       # patternDiscoverySeconds: 30  # subscribe by the pattern <prefix>\d+, discovering topics every 30 s
     applications:              # each a subscription of its own, consumed through its pods
       count: 20
       podsPerApplication: 100  # a Pulsar client with a consumer of the subscription each
       subscriptionPrefix: iot-application-
       subscriptionType: Key_Shared  # not set in the base file: Key_Shared, Shared or Failover
+      # acknowledgment: individual  # or cumulative, with Failover
+      # scalableConsumer: queue  # with topics.scalable, instead of the two above: queue or stream
+      # receiveThreads: 1      # with scalableConsumer queue, the threads that receive from each consumer
+      # clientCount: 4         # the Pulsar clients that the pods of all the applications share
       mode: subscription       # not set in the base file: subscription, compactedReaders or latestState
       client:                  # the client resources that every pod's client shares
         ioThreads: 8
         listenerThreads: 16
         receiverQueueSize: 1000  # not set in the base file: each pod's consumer's receiver queue
+        # maxTotalReceiverQueueSize: 50000  # that of all the partitions of a topic; the v4 client's default
+        # acknowledgmentGroupMillis: 100  # how long acknowledgments are grouped; the client's default
+        # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
       env:                     # the applications' container, which runs every application; from the memory configuration
         PULSAR_MEM: -Xms1536m -Xmx1536m -XX:MaxDirectMemorySize=256m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
       joinSeconds: []          # not set in the base file: each application's join after the measurement starts, in s
@@ -391,6 +410,15 @@ applications check each device's order, and with Key_Shared the gateways keep a 
 section describes. Skipping messages and resetting subscriptions need Key_Shared or Failover, since an application
 then expects each device's messages from the first one that it receives.
 
+`applications.acknowledgment: cumulative` acknowledges each message cumulatively, which a Failover subscription's
+consumers can do since each has all of a partition's messages. The default, `individual`, acknowledges each message
+alone.
+
+`gateways.clientCount` and `applications.clientCount` set how many Pulsar clients the gateways, and the pods of all the
+applications, share. They take the clients in turn. Each client then has `ioThreads` and `listenerThreads` threads of
+its own, its own connections, and a memory limit, `memoryLimitMb`. Without the setting, every gateway and pod has a
+client, and all the gateways' clients, and all the pods', share one set of threads and have no memory limit.
+
 `devices.keyType` sets the messages' key. With `bytes`, the default, it's the device's ID as 8 big-endian bytes, which
 the broker receives base64-encoded; with `string`, it's `device-<ID>` as a plain string key, the key type of most
 applications, which Key_Shared hashes as a string. The applications check that each message has its device's key
@@ -402,6 +430,174 @@ a minute longer. It has to be at least the time that the warmup rounds, their de
 rate, and should leave room for startup and for the applications to catch up. The launcher checks the workload's
 settings before it starts a cluster, and rejects a shorter timeout with the time the workload needs. The launcher sets
 the broker's service URL itself.
+
+## Scalable topics
+
+`topics.scalable` runs the workload on scalable topics, `topic://` topics that consist of segments, through the V5
+client. The launcher creates each topic with `initialSegments` segments before the workloads start, and turns the
+broker's splits and merges off for it, unless `autoScale` is true. `applications.scalableConsumer` sets the
+applications' consumers:
+
+- `queue`: queue consumers, which share every segment's messages and acknowledge each one, as a Shared subscription
+  does. The applications check for lost, duplicated and invalid messages, but not for their order.
+- `stream`: stream consumers, which divide the segments between an application's pods and acknowledge cumulatively, as
+  on a Failover subscription. The applications check each device's order too.
+
+A V5 consumer has one topic, so a pod has a consumer for each topic. The V5 client has string keys only and can't share
+its threads between clients, so a scenario with scalable topics needs `devices.keyType: string`,
+`gateways.clientCount` and `applications.clientCount`.
+
+The launcher rejects a scenario that combines scalable topics with what they or the workload don't support:
+`topics.partitions` and `patternDiscoverySeconds`, `subscriptionType` and `acknowledgment`, which the consumer's type
+decides, `joinSeconds` and the join preparation, `mode` other than `subscription`, `podPauses`, `processingFailures`,
+`scheduledDelivery`, chunked messages, `offload` and `cluster.remote`. A stream consumer has no receiver queue
+setting, so `receiverQueueSize` is for queue consumers only.
+
+### The scenarios and their controls
+
+| Scalable topics | Control | Compares |
+|---|---|---|
+| `iot-scalable-telemetry.yaml` | `iot-scalable-telemetry-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s: the latency and the cost per message |
+| `iot-scalable-telemetry-max-rate.yaml` | `iot-scalable-telemetry-max-rate-control.yaml` | Queue consumers and Shared subscriptions without a rate limit |
+| `iot-scalable-telemetry-stream-max-rate.yaml` | `iot-scalable-telemetry-stream-max-rate-control.yaml` | Stream consumers and Failover subscriptions with cumulative acknowledgment, without a rate limit |
+
+Each scenario extends its control and changes only the topics and the client. The controls have what makes the two
+comparable, which the scenarios inherit:
+
+- `gateways.producer.keyRouting: segmentRanges` routes each key to the partition with the index of the segment that a
+  scalable topic with as many segments routes it to: by the high 16 bits of its Murmur3 hash, whose range the segments
+  divide equally. Partitions and segments then get the same devices. The client's default, the Java string hash modulo
+  the partitions, spreads `device-<ID>` keys unevenly over many partitions: with 64, the largest gets 1.7 times the mean
+  and the smallest 0.3 times, while the segments stay within 2 %. The scalable scenarios unset it. The report's Messages
+  per partition section, from `messages-per-partition.csv`, shows how the messages were spread in either. A run with
+  this routing fails when its topics exist already, as one with scalable topics does.
+- The broker setting `scalableTopicEntryBucketBudget` of 1 gives each segment one entry bucket. With the default, 4 for a
+  topic, segments have several when there are fewer than 4, and the producers then batch the messages of each bucket
+  separately and several stream consumers share a segment, neither of which a partition has.
+- `topicStats` samples both in the same way, see [Stats and layout](#stats-and-layout).
+
+Run both with the same segments and
+partitions, consumer type and payload:
+
+```bash
+S=tests/performance/scenarios
+./gradlew :tests:performance:launcher:run --args="--scenario $S/iot-scalable-telemetry-max-rate.yaml \
+  --set workloads.iotTelemetry.topics.scalable.initialSegments=64 --set workloads.iotTelemetry.payload.size=1024"
+./gradlew :tests:performance:launcher:run --args="--scenario $S/iot-scalable-telemetry-max-rate-control.yaml \
+  --set workloads.iotTelemetry.topics.partitions=64 --set workloads.iotTelemetry.payload.size=1024"
+```
+
+To change the consumer type of the queue scenario at the maximum rate, set `applications.scalableConsumer=stream` and
+`applications.receiveThreads=1`.
+
+### How the applications receive
+
+The V5 consumers have no message listener, so each pod has threads that call the consumer's blocking `receive()` and
+process the messages. It takes a message straight from the consumer's queue, while `receiveAsync()` would first hand
+each one over through one executor thread per consumer, which the workload would then measure. The v4 client calls its
+listener on the client's listener threads, and spreads a multi-topics consumer's partitions over them. The scenarios
+match the two:
+
+- With `queue`, `applications.receiveThreads` threads receive from each consumer. At the maximum rate it's 4, the
+  control's `listenerThreads`, with a client for each pod in both. If throughput grows with more of them, the
+  applications' threads, not the client or the broker, were the limit.
+- With `stream`, one thread receives from each consumer, since more would lose the order. Its control has one listener
+  thread per pod.
+
+### Running with splits
+
+`topics.scalable.autoScale: true` leaves the broker's splits and merges on. It evaluates the traffic every 60 seconds,
+longer than a short run, and splits a segment above 10,000 messages per second. `conf/broker.conf` doesn't have the
+settings, which an environment variable with the prefix `PULSAR_PREFIX_` adds:
+
+```bash
+./gradlew :tests:performance:launcher:run --args="--scenario $S/iot-scalable-telemetry-max-rate.yaml \
+  --set workloads.iotTelemetry.topics.scalable.initialSegments=2 \
+  --set workloads.iotTelemetry.topics.scalable.autoScale=true \
+  --set cluster.brokers.env.PULSAR_PREFIX_scalableTopicAutoScaleIntervalSeconds=5"
+```
+
+### What the comparison can't match
+
+Settings left unset have the same defaults in both clients: batching, the 1,000-message receiver queue, the 100 ms
+acknowledgment grouping and each client's 64 MB memory limit. These differences remain:
+
+- A stream consumer's receiver queue and either consumer's largest acknowledgment group can't be set through the V5
+  API.
+- A queue consumer has its receiver queue for every segment and once more for the messages of all of them. The v4
+  client limits a topic's partitions to 50,000 messages in all, which the controls raise with
+  `applications.client.maxTotalReceiverQueueSize`, since it would leave fewer than 1,000 to each of 64 partitions.
+- A V5 producer opens its producer on a segment with the first message for it, and a v4 one opens those of every
+  partition when it's created, so the V5 one opens them during the warmup.
+- A stream consumer's cumulative acknowledgment covers its position in every segment, and a v4 one only the message's
+  partition.
+- A pod has a V5 consumer per topic, but one v4 multi-topics consumer for all topics. With 3 topics, a pod has 3
+  receiving threads and queues.
+- At 5,000 msg/s, the V5 applications have 600 receiving threads, one for each pod's consumer of a topic, and the
+  control's 40 listener threads, 4 for each of 10 clients. Most of them wait, but the threads' memory and context
+  switches are part of the applications' CPU use. Compare the brokers' there.
+- With several threads for a pod, as in the queue pair at the maximum rate, the V5 threads take the messages of all
+  segments from one queue, and a v4 listener thread handles the messages of the partitions that it is assigned to. An
+  uneven load over the partitions keeps only some of the v4 threads busy.
+- A stream consumer connects only to the segments that it is assigned, and a v4 Failover consumer to every partition. The
+  stream control has 64 consumers on its partitions, of which 32 are on standby, and the scalable scenario only the 32.
+- A V5 producer collects a segment's batches by entry bucket, and a v4 one with the client's default batching. With one
+  entry bucket per segment, both have a batch for each partition or segment, but not the same code for it.
+- Both runs draw the devices from the same random sequence, but a device that waits for its previous message is drawn
+  again, which depends on the timing. The message streams match statistically, not message by message.
+- The V5 client has threads of its own besides the ones that the settings count.
+- The V5 producer counts 1,024 bytes besides the payload against the client's memory limit for each pending message, and
+  the v4 one only the payload. With 64 MB and small payloads, the V5 producers may wait for memory at a
+  `maxOutstanding` that the v4 ones don't. If so, the pending messages in the gateways' progress stay below
+  `maxOutstanding`; raise `gateways.producer.memoryLimitMb` in both.
+- The end-to-end latency starts at the message's publish time. The V5 producer sets it after it has chosen the segment
+  and waited for that segment's producer, so a wait there isn't in the end-to-end latency. It is in the gateways'
+  publish latency, which starts before the client is called: compare that too.
+
+These limits are the workload's, for both clients:
+
+- One thread, `main` in the gateways' container, generates and sends all messages. When it's the limit, the scenario
+  measures the client's send path, not the broker: the thread uses close to a whole CPU while the pending messages stay
+  below `maxOutstanding`. `docker exec <gateways' container> top -H` shows its CPU use during a run, and the
+  `cpu-threads.html` flame graph of a run with `--extends configs/profile-gateways` shows its share of the samples.
+- The checks of the received messages share state between an application's pods: the sequence per device, the counters and
+  the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client
+  and `pulsar-external-listener-*` for the v4 one, use close to a whole CPU each or wait for each other's locks, and the
+  backlog grows. With `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
+  `DeviceSequenceTracker.received` in the CPU and off-CPU flame graphs. If throughput grows with more
+  receiving or listener threads, the applications were the limit, not the broker.
+- A received message is checked for its length, its header and its key, not for the rest of its payload, nor for the
+  topic that it was sent to. Corruption in the filler bytes, or a delivery from another of the topics, isn't noticed.
+  Neither is a wrong measurement flag, which decides whether a message counts in the latency.
+- When an application has received every message, it closes its consumers and then takes its results, which no later
+  message changes. Receivers that are still busy after 30 seconds fail the run.
+
+### Stats and layout
+
+With `topicStats.source: metrics`, `topic-stats.csv` has a row for each partition or segment, sealed ones included, and
+subscription, from one request of each broker's Prometheus metrics per sample. The admin API, which other scenarios use,
+doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
+a sum that lacks one, rather than count it as 0. With `autoScale`, a sample in which a topic's layout changed, or couldn't
+be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
+split, so the samples just after one can lack the new segments without showing it.
+
+The report's backlog when the gateways finished is that of the first sample afterwards, up to 5 seconds later, by which
+time the applications may have received much of it. The report shows how much later the sample was: compare the backlogs
+of two runs only when their samples are about as old.
+
+The sampler and `messages-per-partition.csv` find a partition by its whole name in the metrics' `topic` label. The broker
+setting `splitTopicAndPartitionLabelInPrometheus=true`, which splits the name into two labels, isn't supported: the values
+would stay empty.
+
+Generating the metrics costs the broker CPU, which grows with the topics, subscriptions and consumers. A scenario and its
+control sample equally often, every 5 seconds, and `topic-stats-sampling.json` and the report show how long the requests
+took. To measure the cost, compare with runs with `--set topicStats.source=none`, which have neither the backlog nor the
+charts over time; the metrics collection's own scrapes, every 5 seconds too, are turned off with `--no-metrics`.
+
+`scalable-topics.json` has each topic's layout before and after the workloads, its epoch and segments with their entry
+buckets, and the segments that each consumer had when the gateways started, which the report's Scalable topics section
+shows. The launcher waits up to 20 seconds for the consumers to have their segments, so that the list can be incomplete
+when they take longer. A run without `autoScale` whose layout changed fails, as does one whose topics exist already.
 
 ## Profiling with jonoffcpu
 
@@ -452,8 +648,10 @@ synchronize their clocks; no clock-skew correction is applied.
 The gateways write `gateways-latency.hdr` containing send-to-completion latency for measured messages. Each backend
 application writes `application-latency.hdr` containing broker-publish-to-listener latency for measured messages. Warmup
 messages are excluded from both histograms. Each application captures its receipt timestamp on listener entry and
-records the sample after payload decoding and key validation, before sequence validation and acknowledgment.
-Decoding and validation time do not contribute to the latency value. Use the report tool's `renderHdrHistograms`
+records the sample after payload decoding, key validation and the check of the device's sequence, before the
+acknowledgment. Only a message's first receipt counts, in the latency and in the first and last receipt of the
+application's summary: earlier versions counted those of duplicates too, so the latencies of runs with redeliveries
+aren't comparable with theirs. Decoding and validation time do not contribute to the latency value. Use the report tool's `renderHdrHistograms`
 Gradle task to plot the publish latency and each application's end-to-end latency by percentile and over time
 as SVG and PNG; see [Latency logs](../../docs/run-reports.md#latency-logs) for the command.
 
