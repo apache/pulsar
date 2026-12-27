@@ -6172,18 +6172,28 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         c1.delete(pos3);
         c1.delete(pos4);
 
+        Position markBeforeLookup = c1.getMarkDeletedPosition();
+        Position readBeforeLookup = c1.getReadPosition();
         Entry e = c1.getNthEntry(3, IndividualDeletedEntries.Exclude);
         assertEquals(e.getDataAndRelease(), "msg5".getBytes());
 
         e = c1.getNthEntry(3, IndividualDeletedEntries.Include);
         assertEquals(e.getDataAndRelease(), "msg3".getBytes());
 
-        // Include counts all five physical entries, even though only three remain unacknowledged.
-        assertNull(c1.getNthEntry(4, IndividualDeletedEntries.Exclude));
+        // Entry 4 is already acknowledged and is beyond the three-entry backlog.
+        @Cleanup("release") Entry pastBacklog = c1.getNthEntry(4, IndividualDeletedEntries.Exclude);
+        assertThat(pastBacklog).isNull();
+        @Cleanup("release") Entry fourth = c1.getNthEntry(4, IndividualDeletedEntries.Include);
+        assertThat(fourth).isNotNull();
+        assertThat(fourth.getPosition()).isEqualTo(pos4);
+
         e = c1.getNthEntry(5, IndividualDeletedEntries.Include);
         assertNotNull(e);
         assertEquals(e.getDataAndRelease(), "msg5".getBytes());
-        assertNull(c1.getNthEntry(6, IndividualDeletedEntries.Include));
+        @Cleanup("release") Entry pastEnd = c1.getNthEntry(6, IndividualDeletedEntries.Include);
+        assertThat(pastEnd).isNull();
+        assertThat(c1.getMarkDeletedPosition()).isEqualTo(markBeforeLookup);
+        assertThat(c1.getReadPosition()).isEqualTo(readBeforeLookup);
     }
 
     @Test(timeOut = 20000)
