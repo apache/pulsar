@@ -23,6 +23,7 @@ import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import java.io.File;
 import java.io.IOException;
@@ -161,9 +162,12 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
 
     @Test(timeOut = 60000)
     public void testPackagesOperationsFailed() throws IOException {
-        // download a non-existent package should return not found exception
         String unknownPackageName = "function://public/default/unknown@v1";
+        PulsarAdminException deleteError =
+                expectThrows(PulsarAdminException.class, () -> admin.packages().delete(unknownPackageName));
+        assertEquals(deleteError.getStatusCode(), 404);
 
+        // download a non-existent package should return not found exception
         Path tmp = Files.createTempDirectory("package-test-tmp");
         try {
             admin.packages().download(unknownPackageName, tmp.toAbsolutePath() + "/unknown");
