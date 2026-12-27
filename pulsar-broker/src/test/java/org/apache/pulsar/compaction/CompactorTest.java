@@ -38,6 +38,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -377,6 +378,9 @@ public class CompactorTest extends MockedPulsarServiceBaseTest {
                 .messageRoutingMode(MessageRoutingMode.SinglePartition)
                 .create();
 
+        // The sends block, so they don't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService sender = Executors.newSingleThreadExecutor();
         var future = CompletableFuture.runAsync(() -> {
             for (int i = 0; i < 100; i++) {
                 try {
@@ -385,7 +389,7 @@ public class CompactorTest extends MockedPulsarServiceBaseTest {
                     throw new RuntimeException(e);
                 }
             }
-        });
+        }, sender);
 
         PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).get();
         PulsarTopicCompactionService topicCompactionService =

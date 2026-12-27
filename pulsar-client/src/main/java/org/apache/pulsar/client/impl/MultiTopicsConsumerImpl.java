@@ -316,6 +316,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 } else if (skipDueToSeek) {
                     log.info().attr("messageId", msg.getMessageId())
                             .log("Skip processing message received during seek");
+                    // The application never gets this message, so it can never be acknowledged: drop its chunk
+                    // mapping, which the sub consumer registered when it received the message.
+                    consumer.unAckedChunkedMessageIdSequenceMap.remove(msg.getMessageId());
                     // The application never gets this message, so release it here if it is pooled. A message of
                     // an older epoch needs no release: isValidConsumerEpoch() released it.
                     msg.release();
@@ -696,6 +699,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             }, internalPinnedExecutor)
             .whenComplete((r, ex) -> {
                 if (ex == null) {
+                    closeInterceptors();
                     unsubscribeFuture.complete(null);
                 } else {
                     setState(State.Failed);
@@ -854,9 +858,28 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         messageIds.stream()
                 .collect(Collectors.groupingBy(
                         msgId -> ((TopicMessageIdImpl) msgId).getOwnerTopic(), Collectors.toSet()))
-                .forEach((topicName, messageIds1) ->
-                        consumers.get(topicName).redeliverUnacknowledgedMessages(messageIds1));
+                .forEach((topicName, messageIds1) -> {
+                    ConsumerImpl<T> consumer = consumers.get(topicName);
+                    consumer.redeliverUnacknowledgedMessages(expandChunkedMessageIds(consumer, messageIds1));
+                });
         resumeReceivingFromPausedConsumersIfNeeded();
+    }
+
+    // The ids of this consumer are TopicMessageIdImpl wrappers that carry the position of the last chunk of a chunked
+    // message. Only the partition consumer that assembled the message knows the positions of all its chunks, and the
+    // broker has to redeliver every chunk for the message to be reassembled. As in the single-topic consumer, the
+    // sequence is removed once it is expanded: the redelivery registers it again if the message comes back here.
+    private static Set<MessageId> expandChunkedMessageIds(ConsumerImpl<?> consumer, Set<MessageId> messageIds) {
+        Set<MessageId> expanded = new HashSet<>(messageIds.size());
+        for (MessageId messageId : messageIds) {
+            MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.remove((MessageIdAdv) messageId);
+            if (chunkMsgIds != null && chunkMsgIds.length > 0) {
+                Collections.addAll(expanded, chunkMsgIds);
+            } else {
+                expanded.add(messageId);
+            }
+        }
+        return expanded;
     }
 
     @Override
@@ -890,8 +913,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     @Override
     public void seek(Function<String, Object> function) throws PulsarClientException {
+        // Keep callback failures on the caller's stack so they propagate with their original type.
         try {
-            seekAsync(function).get();
+            seekPartitions(function).get();
         } catch (Exception e) {
             throw PulsarClientException.unwrap(e);
         }
@@ -899,103 +923,129 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     @Override
     public CompletableFuture<Void> seekAsync(Function<String, Object> function) {
-        if (function == null) {
+        return FutureUtil.supplySafely(() -> seekPartitions(function));
+    }
+
+    private record SeekTarget<T>(ConsumerImpl<T> consumer, Object position) {
+    }
+
+    private CompletableFuture<Void> seekPartitions(Function<String, Object> positionForTopic) {
+        if (positionForTopic == null) {
             return FutureUtil.failedFuture(new PulsarClientException("Function must be set"));
         }
-        // A consumer seeks only if the function gives a position for its topic, see ConsumerImpl#seekAsync(Function).
-        // Apply the function here, once per topic, to know which consumers seek.
-        Map<ConsumerImpl<T>, Object> positions = new HashMap<>();
-        consumers.values().forEach(consumer -> {
-            Object position = function.apply(consumer.getTopic());
+        Map<String, SeekTarget<T>> targets = new HashMap<>();
+        // Select one child per topic before a position callback can remove and reinsert a partition.
+        Map<String, ConsumerImpl<T>> snapshot = new HashMap<>(consumers);
+        snapshot.forEach((topic, consumer) -> {
+            Object position = positionForTopic.apply(topic);
             if (position != null) {
-                positions.put(consumer, position);
+                targets.put(topic, new SeekTarget<>(consumer, position));
             }
         });
-        return seekAsyncInternal(positions.keySet(), consumer -> consumer.seekAsync(topic -> positions.get(consumer)));
+        return executeSeek(targets);
     }
 
     @Override
     public CompletableFuture<Void> seekAsync(MessageId messageId) {
-        final ConsumerImpl<T> internalConsumer;
-        if (messageId instanceof TopicMessageId) {
-            TopicMessageId topicMessageId = (TopicMessageId) messageId;
+        if (messageId instanceof TopicMessageId topicMessageId) {
             String ownerTopic = topicMessageId.getOwnerTopic();
             if (ownerTopic == null) {
                 return FutureUtil.failedFuture(new PulsarClientException.NotAllowedException(
                         "The owner topic is null"));
             }
-            internalConsumer = consumers.get(ownerTopic);
-            if (internalConsumer == null) {
+            ConsumerImpl<T> consumer = consumers.get(ownerTopic);
+            if (consumer == null) {
                 return FutureUtil.failedFuture(new PulsarClientException.NotAllowedException(
                         "The owner topic " + ownerTopic + " is not subscribed"));
             }
-        } else {
-            internalConsumer = null;
+            return executeSeek(Map.of(ownerTopic, new SeekTarget<>(consumer, messageId)));
         }
-        if (internalConsumer == null && isIllegalMultiTopicsMessageId(messageId)) {
+        if (isIllegalMultiTopicsMessageId(messageId)) {
             return FutureUtil.failedFuture(
                     new PulsarClientException("Illegal messageId, messageId can only be earliest/latest")
             );
         }
 
-        if (internalConsumer == null) {
-            return seekAllAsync(consumer -> consumer.seekAsync(messageId));
-        } else {
-            return seekAsyncInternal(Collections.singleton(internalConsumer), __ -> __.seekAsync(messageId));
-        }
+        return seekPartitions(topic -> messageId);
     }
 
     @Override
     public CompletableFuture<Void> seekAsync(long timestamp) {
-        return seekAllAsync(consumer -> consumer.seekAsync(timestamp));
+        Long position = timestamp;
+        return seekPartitions(topic -> position);
     }
 
-    private CompletableFuture<Void> seekAsyncInternal(Set<ConsumerImpl<T>> consumers,
-                                                      Function<ConsumerImpl<T>, CompletableFuture<Void>> seekFunc) {
-        beforeSeek(consumers);
-        final CompletableFuture<Void> future = new CompletableFuture<>();
-        FutureUtil.waitForAll(consumers.stream().map(seekFunc).collect(Collectors.toList()))
-                .whenComplete((__, e) -> afterSeek(consumers, future, e));
-        return future;
+    private CompletableFuture<Void> executeSeek(Map<String, SeekTarget<T>> targets) {
+        if (targets.values().stream()
+                .anyMatch(target -> !ConsumerImpl.isSupportedSeekPosition(target.position()))) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
+        }
+        beforeSeek(targets);
+        List<CompletableFuture<Void>> seeks = new ArrayList<>(targets.size());
+        targets.forEach((topic, target) -> {
+            if (consumers.get(topic) == target.consumer()) {
+                seeks.add(FutureUtil.supplySafely(() -> target.consumer().seekAsyncAtPosition(target.position())));
+            } else {
+                seeks.add(FutureUtil.failedFuture(new PulsarClientException(
+                        "Consumer for topic " + topic + " was removed or replaced before seek")));
+            }
+        });
+        // Cancellation by the caller must leave the receive-loop cleanup scheduled.
+        return FutureUtil.waitForAll(seeks).whenComplete((__, e) -> afterSeek(targets)).copy();
     }
 
-    private CompletableFuture<Void> seekAllAsync(Function<ConsumerImpl<T>, CompletableFuture<Void>> seekFunc) {
-        return seekAsyncInternal(new HashSet<>(consumers.values()), seekFunc);
-    }
-
-    // A seek invalidates only the queued and unacknowledged messages of the consumers that seek. The others keep their
-    // connection, so the broker would not deliver their messages again if they were dropped here.
-    private void beforeSeek(Set<ConsumerImpl<T>> soughtConsumers) {
-        seekingConsumers.addAll(soughtConsumers);
-        Set<String> soughtTopics = soughtConsumers.stream().map(ConsumerImpl::getTopic).collect(Collectors.toSet());
-        Predicate<TopicMessageId> sought = messageId -> soughtTopics.contains(messageId.getOwnerTopic());
-        removeTopicMessagesFromUnackedTracker(sought);
+    private void beforeSeek(Map<String, SeekTarget<T>> targets) {
+        targets.values().forEach(target -> seekingConsumers.add(target.consumer()));
+        // Tracker IDs carry only the topic. A replacement can deliver only after it is in the map.
+        removeTopicMessagesFromUnackedTracker(messageId -> {
+            String topic = messageId.getOwnerTopic();
+            SeekTarget<T> target = topic == null ? null : targets.get(topic);
+            if (target == null) {
+                return false;
+            }
+            ConsumerImpl<T> current = consumers.get(topic);
+            return current == null || current == target.consumer();
+        });
         List<Message<T>> discarded = new ArrayList<>();
         incomingMessages.removeIf(message -> {
-            if (sought.test((TopicMessageId) message.getMessageId())) {
-                discarded.add(message);
-                return true;
+            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
+            String topic = ((TopicMessageId) topicMessage.getMessageId()).getOwnerTopic();
+            SeekTarget<T> target = topic == null ? null : targets.get(topic);
+            if (target == null) {
+                return false;
             }
-            return false;
+            // Keep messages only from the current replacement. Earlier subscriptions may also have left messages.
+            ConsumerImpl<T> current = consumers.get(topic);
+            if (current != null && current != target.consumer() && current == topicMessage.receivedByconsumer) {
+                return false;
+            }
+            discarded.add(message);
+            return true;
         });
-        discarded.forEach(this::discardIncomingMessage);
+        discarded.forEach(message -> {
+            // Discarded by the seek, never acknowledged: drop the chunk mapping that the sub consumer registered.
+            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
+            topicMessage.receivedByconsumer.unAckedChunkedMessageIdSequenceMap
+                    .remove(topicMessage.getMessage().getMessageId());
+            discardIncomingMessage(message);
+        });
         // Dropping the messages may make room for the paused consumers. One that seeks stops again, until the seek
         // completes.
         resumeReceivingFromPausedConsumersIfNeeded();
     }
 
-    private void afterSeek(Set<ConsumerImpl<T>> soughtConsumers, CompletableFuture<Void> seekFuture,
-                           @Nullable Throwable throwable) {
-        seekingConsumers.removeAll(soughtConsumers);
-        List<String> soughtTopics = soughtConsumers.stream().map(ConsumerImpl::getTopic).collect(Collectors.toList());
-        log.info().attr("topics", soughtTopics)
+    private void afterSeek(Map<String, SeekTarget<T>> targets) {
+        targets.values().forEach(target -> seekingConsumers.remove(target.consumer()));
+        log.info().attr("topics", targets.keySet())
                 .log("Resume receiving messages for since seek is done");
-        for (ConsumerImpl<T> consumer : soughtConsumers) {
+        targets.forEach((topic, target) -> {
+            ConsumerImpl<T> consumer = target.consumer();
             boolean paused = consumersPausedForSeek.remove(consumer);
             // Leave alone a consumer that was replaced during the seek, by unsubscribing and subscribing its topic
             // again: the replacement has its own receive loop and permits.
-            if (getState() != State.Ready || consumers.get(consumer.getTopic()) != consumer) {
-                continue;
+            if (getState() != State.Ready || consumers.get(topic) != consumer) {
+                return;
             }
             // Refill the consumers that sought, whose seek dropped their queued messages without giving back their
             // permits. A seek disconnects a consumer of a persistent topic, whose reconnection resets its permits,
@@ -1008,12 +1058,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             if (paused) {
                 internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
             }
-        }
-        if (throwable == null) {
-            seekFuture.complete(null);
-        } else {
-            seekFuture.completeExceptionally(throwable);
-        }
+        });
     }
 
     @Override
@@ -1081,25 +1126,32 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     private void removeExpiredMessagesFromQueue(Set<MessageId> messageIds) {
-        Message<T> peek = incomingMessages.peek();
-        if (peek != null) {
-            if (!messageIds.contains(peek.getMessageId())) {
-                // first message is not expired, then no message is expired in queue.
-                return;
+        // The broker redelivers whole entries, so the other messages of an entry with an expired message come again
+        // with it. A non-persistent topic gives all its messages the same position and never redelivers them.
+        Set<EntryKey> redeliveredEntries = new HashSet<>();
+        for (MessageId messageId : messageIds) {
+            TopicMessageIdImpl topicMessageId = (TopicMessageIdImpl) messageId;
+            if (TopicName.get(topicMessageId.getOwnerTopic()).isPersistent()) {
+                redeliveredEntries.add(EntryKey.of(topicMessageId));
             }
-
-            // try not to remove elements that are added while we remove
-            Message<T> message = incomingMessages.poll();
+        }
+        // Only remove messages at the head of the queue, so that the messages behind them keep their order. Apart
+        // from the expired messages, a message of a redelivered entry is removed if the tracker still holds its id.
+        // The tracker normally holds an id from the time the application receives the message until it acknowledges
+        // it, so the queued one is then a second copy. Any other message stays, because the application may not
+        // have received it yet.
+        Message<T> message;
+        while ((message = incomingMessages.pollIf(msg -> messageIds.contains(msg.getMessageId())
+                || (redeliveredEntries.contains(EntryKey.of((TopicMessageIdImpl) msg.getMessageId()))
+                        && unAckedMessageTracker.contains(msg.getMessageId())))) != null) {
             checkState(message instanceof TopicMessageImpl);
-            while (message != null) {
-                MessageId messageId = message.getMessageId();
-                discardIncomingMessage(message);
-                if (!messageIds.contains(messageId)) {
-                    messageIds.add(messageId);
-                    break;
-                }
-                message = incomingMessages.poll();
-            }
+            discardIncomingMessage(message);
+        }
+    }
+
+    private record EntryKey(String ownerTopic, long ledgerId, long entryId) {
+        static EntryKey of(TopicMessageIdImpl messageId) {
+            return new EntryKey(messageId.getOwnerTopic(), messageId.getLedgerId(), messageId.getEntryId());
         }
     }
 
@@ -1205,6 +1257,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 // Failed before it leaves the client, so that the client doesn't keep it if it registers it later
                 consumer.setState(State.Failed);
                 consumer.cleanupMultiConsumer();
+                consumer.closeInterceptors();
                 subscribeFuture.completeExceptionally(
                     PulsarClientException.wrap(((Throwable) e).getCause(),
                             String.format("Failed to subscribe %s with %d partitions", topicName, numPartitions)));
@@ -1263,6 +1316,32 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     .attr("metadataPartitions", numPartitions)
                     .log("Subscribe to topic metadata.partitions");
 
+        // The children are published below. Register the publication so that unsubscribe and close wait for it
+        // and then release the children, instead of missing the ones that are inserted after they read the map.
+        CompletableFuture<Void> publication = registerChildPublication();
+        if (publication == null) {
+            subscribeResult.completeExceptionally(
+                    new PulsarClientException.AlreadyClosedException("Topics Consumer was already closed"));
+            return;
+        }
+
+        try {
+            publishChildrenOfTopicSubscribe(schema, subscribeResult, topicName, numPartitions, createIfDoesNotExist,
+                    publication);
+        } catch (Throwable t) {
+            // Nothing will complete the publication after an exception that escapes before the children are
+            // published, and close and unsubscribe would wait for it forever.
+            completeChildPublication(publication);
+            throw t;
+        }
+    }
+
+    private void publishChildrenOfTopicSubscribe(Schema<T> schema,
+                                                 CompletableFuture<Void> subscribeResult,
+                                                 String topicName,
+                                                 int numPartitions,
+                                                 boolean createIfDoesNotExist,
+                                                 CompletableFuture<Void> publication) {
         CompletableFuture<Boolean> subscribedToPartitions;
         if (numPartitions != PartitionedTopicMetadata.NON_PARTITIONED) {
             // Below condition is true if subscribeAsync() has been invoked second time with same
@@ -1273,6 +1352,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 String errorMessage = String.format("[%s] Failed to subscribe for topic [%s] in topics consumer. "
                     + "Topic is already being subscribed for in other thread.", topic, topicName);
                 log.warn(errorMessage);
+                completeChildPublication(publication);
                 subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
                 return;
             }
@@ -1295,21 +1375,27 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 if (error != null) {
                     // No children were created, so child cleanup cannot release this reservation.
                     allTopicPartitionsNumber.addAndGet(-numPartitions);
+                    completeChildPublication(publication);
                 }
             }).thenCompose(partitions -> {
-                // Metadata can include partitions that have not been created yet. Only actual
-                // children can release their reservations during failed-subscription cleanup.
-                allTopicPartitionsNumber.addAndGet(partitions.size() - numPartitions);
-                if (partitions.isEmpty()) {
-                    partitionedTopics.remove(topicName, numPartitions);
-                    return CompletableFuture.completedFuture(false);
-                }
                 List<CompletableFuture<Consumer<T>>> subscribeList = new ArrayList<>();
-                for (int partitionIndex : partitions) {
-                    String partitionName = TopicName.get(topicName).getPartition(partitionIndex).toString();
-                    subscribeList.add(addNewConsumerIfNotExists(partitionName,
-                            () -> createInternalConsumer(configurationData, partitionName, partitionIndex,
-                                    new CompletableFuture<>(), createIfDoesNotExist, schema)));
+                try {
+                    // Metadata can include partitions that have not been created yet. Only actual
+                    // children can release their reservations during failed-subscription cleanup.
+                    allTopicPartitionsNumber.addAndGet(partitions.size() - numPartitions);
+                    if (partitions.isEmpty()) {
+                        partitionedTopics.remove(topicName, numPartitions);
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    for (int partitionIndex : partitions) {
+                        String partitionName = TopicName.get(topicName).getPartition(partitionIndex).toString();
+                        subscribeList.add(addNewConsumerIfNotExists(partitionName,
+                                () -> createInternalConsumer(configurationData, partitionName, partitionIndex,
+                                        new CompletableFuture<>(), createIfDoesNotExist, schema)));
+                    }
+                } finally {
+                    // All the children are in the map now (or none will be), what is left is their own subscribe.
+                    completeChildPublication(publication);
                 }
                 return FutureUtil.waitForAll(subscribeList).thenApply(__ -> true);
             });
@@ -1319,20 +1405,25 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             CompletableFuture<Consumer<T>> subscribeFuture = new CompletableFuture<>();
             subscribedToPartitions = subscribeFuture.thenApply(__ -> false);
 
-            ConsumerImpl<T> consumer = consumers.compute(topicName, (key, existingValue) -> {
-                if (existingValue != null) {
-                    String errorMessage =
-                            String.format("[%s] Failed to subscribe for topic [%s] in topics consumer. "
-                            + "Topic is already being subscribed for in other thread.", topic, topicName);
-                    log.warn(errorMessage);
-                    subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
-                    return existingValue;
-                } else {
-                    ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
-                            -1, subscribeFuture, createIfDoesNotExist, schema);
-                    return newConsumer;
-                }
-            });
+            ConsumerImpl<T> consumer;
+            try {
+                consumer = consumers.compute(topicName, (key, existingValue) -> {
+                    if (existingValue != null) {
+                        String errorMessage =
+                                String.format("[%s] Failed to subscribe for topic [%s] in topics consumer. "
+                                + "Topic is already being subscribed for in other thread.", topic, topicName);
+                        log.warn(errorMessage);
+                        subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
+                        return existingValue;
+                    } else {
+                        ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
+                                -1, subscribeFuture, createIfDoesNotExist, schema);
+                        return newConsumer;
+                    }
+                });
+            } finally {
+                completeChildPublication(publication);
+            }
             synchronizeConsumerPauseState(consumer);
         }
 
@@ -1387,7 +1478,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 configurationData, client.externalExecutorProvider(),
                 partitionIndex, true, listener != null, subFuture,
                 startMessageId, schema, this.internalConsumerInterceptors,
-                createIfDoesNotExist, startMessageRollbackDurationInSec);
+                createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId);
     }
 
     // The child must already be published. Sharing the parent transition lock ensures that either
@@ -1660,6 +1751,31 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                             + " if new partitions are added");
             return null;
         });
+    }
+
+    /**
+     * Registers the publication of the children of a topic subscribe, which {@link #beginClosing} waits for.
+     *
+     * @return the publication, to be completed with {@link #completeChildPublication} once the children are in
+     *         {@link #consumers}, or null if the consumer is already closing or closed
+     */
+    @Nullable
+    private CompletableFuture<Void> registerChildPublication() {
+        synchronized (partitionPublications) {
+            if (getState() == State.Closing || getState() == State.Closed) {
+                return null;
+            }
+            CompletableFuture<Void> publication = new CompletableFuture<>();
+            partitionPublications.add(publication);
+            return publication;
+        }
+    }
+
+    private void completeChildPublication(CompletableFuture<Void> publication) {
+        synchronized (partitionPublications) {
+            partitionPublications.remove(publication);
+        }
+        publication.complete(null);
     }
 
     private CompletableFuture<Consumer<T>> subscribePartitionDuringUpdate(

@@ -35,6 +35,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics.RequestType;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
@@ -317,7 +318,7 @@ public class PulsarCommandSenderImpl implements PulsarCommandSender {
                             coalesced = null;
                         }
                         if (coalesced == null) {
-                            coalesced = ctx.alloc().buffer(
+                            coalesced = PulsarByteBufAllocator.DEFAULT.buffer(
                                     Math.max(frameBytes, Math.min(copiedBytesRemaining, MAX_COALESCED_BYTES)));
                         }
                         cnx.writeMessageAndIntercept(coalesced, consumerId, entry.getLedgerId(), entry.getEntryId(),

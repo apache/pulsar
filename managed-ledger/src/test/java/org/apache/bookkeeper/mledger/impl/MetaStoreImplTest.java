@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -32,17 +33,22 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
@@ -351,6 +357,122 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
             }
         });
         assertThat(result.get().getCause()).isSameAs(failure);
+    }
+
+    @Test(timeOut = 60000)
+    void testCallbackInvokedAfterSchedulerShutdown() throws Exception {
+        OrderedScheduler scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("shutdown-test").build();
+        MetaStore store = new MetaStoreImpl(metadataStore, scheduler);
+        scheduler.shutdownNow();
+
+        String ledgerName = "ml-after-shutdown";
+        Stat stat = new Stat("/managed-ledgers/" + ledgerName, 0, 0, 0, false, true);
+        ManagedLedgerInfo mlInfo = new ManagedLedgerInfo();
+        ManagedCursorInfo cursorInfo = new ManagedCursorInfo();
+        cursorInfo.setCursorsLedgerId(-1);
+
+        // The store operations complete on the metadata store thread, but the callback can't be dispatched to the
+        // shut down scheduler. The callback must still be invoked, either with a result or with a failure.
+        MetaStoreImplTest.<ManagedLedgerInfo>assertCallbackInvoked("getManagedLedgerInfo",
+                callback -> store.getManagedLedgerInfo(ledgerName, false, null, callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("asyncUpdateLedgerIds",
+                callback -> store.asyncUpdateLedgerIds(ledgerName, mlInfo, stat, callback));
+        MetaStoreImplTest.<List<String>>assertCallbackInvoked("getCursors",
+                callback -> store.getCursors(ledgerName, callback));
+        MetaStoreImplTest.<ManagedCursorInfo>assertCallbackInvoked("asyncGetCursorInfo",
+                callback -> store.asyncGetCursorInfo(ledgerName, "cursor", callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("asyncUpdateCursorInfo",
+                callback -> store.asyncUpdateCursorInfo(ledgerName, "cursor", cursorInfo, null, callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("asyncRemoveCursor",
+                callback -> store.asyncRemoveCursor(ledgerName, "non-existing-cursor", callback));
+        MetaStoreImplTest.<Void>assertCallbackInvoked("removeManagedLedger",
+                callback -> store.removeManagedLedger(ledgerName, callback));
+    }
+
+    @Test(timeOut = 20000)
+    void testClosedStoreCannotReplaceNewCursor() throws Exception {
+        MetaStoreImpl old = new MetaStoreImpl(metadataStore, executor);
+        old.close();
+        MetaStoreImpl current = new MetaStoreImpl(metadataStore, executor);
+        try {
+            Stat version = writeCursorInfo(current, new ManagedCursorInfo().setCursorsLedgerId(1), null);
+            assertThatThrownBy(() -> writeCursorInfo(old, new ManagedCursorInfo().setCursorsLedgerId(2), version))
+                    .hasCauseInstanceOf(MetaStoreException.class);
+            // A rejected callback alone would still leave a committed PUT and invalidate this version.
+            Stat updated = writeCursorInfo(current, new ManagedCursorInfo().setCursorsLedgerId(3), version);
+            assertThat(updated.getVersion()).isEqualTo(version.getVersion() + 1);
+        } finally {
+            current.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    void testQueuedCursorRemovalSurvivesCloseExactlyOnce() throws Exception {
+        assertQueuedCursorCallbackSurvivesClose((store, callback) ->
+                store.asyncRemoveCursor("ledger", "missing", callback));
+    }
+
+    @Test(timeOut = 20000)
+    void testQueuedCursorPublicationSurvivesCloseExactlyOnce() throws Exception {
+        ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(1);
+        Stat version = assertQueuedCursorCallbackSurvivesClose((store, callback) ->
+                store.asyncUpdateCursorInfo("ledger", "cursor", info, null, callback));
+        assertThat(version.getVersion()).isZero();
+    }
+
+    private Stat assertQueuedCursorCallbackSurvivesClose(BiConsumer<MetaStore, MetaStoreCallback<Void>> operation)
+            throws Exception {
+        OrderedScheduler scheduler = mock(OrderedScheduler.class);
+        CompletableFuture<Runnable> queued = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            queued.complete(invocation.getArgument(1));
+            return null;
+        }).when(scheduler).executeOrdered(eq("ledger"), any(Runnable.class));
+        MetaStoreImpl store = new MetaStoreImpl(metadataStore, scheduler);
+        CompletableFuture<Stat> result = new CompletableFuture<>();
+        AtomicInteger callbacks = new AtomicInteger();
+        operation.accept(store, new MetaStoreCallback<>() {
+            @Override
+            public void operationComplete(Void ignored, Stat version) {
+                callbacks.incrementAndGet();
+                result.complete(version);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                callbacks.incrementAndGet();
+                result.completeExceptionally(e);
+            }
+        });
+        // The scheduler accepted the result but shutdownNow may discard it before it starts.
+        Runnable accepted = queued.get(5, TimeUnit.SECONDS);
+        store.close();
+        Stat version = result.get(5, TimeUnit.SECONDS);
+        // A worker that did pick the task up during close must not complete it again.
+        accepted.run();
+        assertThat(callbacks.get()).isEqualTo(1);
+        return version;
+    }
+
+    private static <T> void assertCallbackInvoked(String operation, Consumer<MetaStoreCallback<T>> call)
+            throws Exception {
+        CompletableFuture<Void> invoked = new CompletableFuture<>();
+        call.accept(new MetaStoreCallback<T>() {
+            @Override
+            public void operationComplete(T result, Stat version) {
+                invoked.complete(null);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                invoked.complete(null);
+            }
+        });
+        try {
+            invoked.get(5, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            fail("The callback of " + operation + " was never invoked after the ordered scheduler was shut down");
+        }
     }
 
     @Test(timeOut = 20000)

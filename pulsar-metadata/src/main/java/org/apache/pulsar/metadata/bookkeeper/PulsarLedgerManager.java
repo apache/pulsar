@@ -259,7 +259,8 @@ public class PulsarLedgerManager implements LedgerManager {
                 }).exceptionally(ex -> {
                     log.error().attr("ledgerId", ledgerId).exceptionMessage(ex)
                             .log("Could not read metadata for ledger");
-                    promise.completeExceptionally(new BKException.ZKException(ex.getCause()));
+                    promise.completeExceptionally(
+                            new BKException.ZKException(FutureUtil.unwrapCompletionException(ex)));
                     return null;
                 });
         return promise;

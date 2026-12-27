@@ -21,13 +21,25 @@ package org.apache.pulsar.client.impl.v5;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.client.api.HashingScheme;
+import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageRouter;
+import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.client.impl.RoundRobinPartitionMessageRouterImpl;
+import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.util.Murmur3_32Hash;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class SegmentRouterTest {
@@ -134,29 +146,82 @@ public class SegmentRouterTest {
 
     // --- mod-N routing for synthetic layouts (all legacy segments) ---
 
-    @Test
-    public void testAllLegacySegmentsRouteModN() {
-        // Synthetic layout for a 4-partition regular topic: 4 legacy segments
-        // with segment_id == partition_index. routing must match v4 partitioned-topic
-        // routing (signSafeMod(murmurHash3_32(key), N)).
-        SegmentRouter router = new SegmentRouter();
-        int n = 4;
-        List<ActiveSegment> segments = List.of(
-                legacySeg(0, 0x0000, 0x3FFF, "persistent://t/n/x-partition-0"),
-                legacySeg(1, 0x4000, 0x7FFF, "persistent://t/n/x-partition-1"),
-                legacySeg(2, 0x8000, 0xBFFF, "persistent://t/n/x-partition-2"),
-                legacySeg(3, 0xC000, 0xFFFF, "persistent://t/n/x-partition-3"));
+    @DataProvider
+    public Object[][] legacyRoutingModes() {
+        // Partition counts: not only a power of two. For those, clearing the sign bit of the hash does
+        // not change the partition, so they cannot tell a masked hash from a raw String.hashCode()
+        return new Object[][] {
+                {3, HashingScheme.Murmur3_32Hash},
+                {4, HashingScheme.Murmur3_32Hash},
+                {3, HashingScheme.JavaStringHash},
+                {4, HashingScheme.JavaStringHash},
+        };
+    }
+
+    @Test(dataProvider = "legacyRoutingModes")
+    public void testAllLegacySegmentsRouteLikeV4Producer(int n, HashingScheme hashingScheme) {
+        // Synthetic layout for an n-partition regular topic: n legacy segments
+        // with segment_id == partition_index. Routing must match the partition a v4 producer
+        // with that hashing scheme picks for the same key.
+        SegmentRouter router = new SegmentRouter(hashingScheme);
+        List<ActiveSegment> segments = legacySegments(n);
+        ProducerConfigurationData v4Conf = new ProducerConfigurationData();
+        MessageRouter v4Router = new RoundRobinPartitionMessageRouterImpl(hashingScheme, 0,
+                v4Conf.isBatchingEnabled(),
+                TimeUnit.MICROSECONDS.toMillis(v4Conf.batchingPartitionSwitchFrequencyIntervalMicros()));
 
         // For a synthetic layout, the router must NOT use hash ranges — it must do
-        // mod-N over segment_id. Verify a handful of keys land on the expected
-        // partition computed exactly as v4 would.
-        for (String key : new String[]{"a", "customer-1", "customer-2", "order-99", ""}) {
-            int hash32 = Murmur3_32Hash.getInstance().makeHash(key.getBytes(StandardCharsets.UTF_8));
-            int mod = hash32 % n;
-            int expected = mod < 0 ? mod + n : mod;
-            assertEquals(router.route(key, segments), expected,
-                    "key=" + key + " expected v4 mod-N partition " + expected);
+        // mod-N over segment_id, exactly as v4 does. "customer-1" has a negative String.hashCode().
+        List<String> keys = new ArrayList<>(List.of("a", "customer-1", "customer-2", "order-99", "",
+                "cl\u00e9-\u00e9", "\u8ba2\u5355-1", "\uD83D\uDE00"));
+        for (int i = 0; i < 100; i++) {
+            keys.add("k-" + i);
         }
+        for (String key : keys) {
+            Message<byte[]> v4Message = MessageImpl.create(new MessageMetadata().setPartitionKey(key),
+                    ByteBuffer.allocate(0), Schema.BYTES, "persistent://t/n/x");
+            int expected = v4Router.choosePartition(v4Message, () -> n);
+            assertEquals(router.route(key, segments), expected,
+                    "key=" + key + " expected v4 partition " + expected);
+        }
+    }
+
+    @Test(dataProvider = "partitionCounts")
+    public void testLegacyRoutingDefaultsToMurmur3(int n) {
+        // A router that is not told otherwise keeps the partition that released V5 producers picked
+        // for a key: signSafeMod(murmurHash3_32(key), n)
+        SegmentRouter router = new SegmentRouter();
+        List<ActiveSegment> segments = legacySegments(n);
+        for (int i = 0; i < 100; i++) {
+            String key = "k-" + i;
+            int hash = Murmur3_32Hash.getInstance().makeHash(key.getBytes(StandardCharsets.UTF_8));
+            assertEquals(router.route(key, segments), hash % n, "key=" + key);
+        }
+    }
+
+    @DataProvider
+    public Object[][] partitionCounts() {
+        return new Object[][] {{3}, {4}};
+    }
+
+    @Test
+    public void testOptInSelectsTheDefaultHashOfV4Producers() {
+        // The two hashes disagree on the partition of "a" in a 4-partition topic: a V5 producer has to
+        // opt in to get the partition that a v4 producer with its default configuration picks.
+        assertEquals(new ProducerConfigurationData().getHashingScheme(), HashingScheme.JavaStringHash);
+        List<ActiveSegment> segments = legacySegments(4);
+        assertEquals(new SegmentRouter().route("a", segments), 2L);
+        assertEquals(new SegmentRouter(HashingScheme.Murmur3_32Hash).route("a", segments), 2L);
+        assertEquals(new SegmentRouter(HashingScheme.JavaStringHash).route("a", segments), 1L);
+    }
+
+    private static List<ActiveSegment> legacySegments(int n) {
+        List<ActiveSegment> segments = new ArrayList<>();
+        for (int partition = 0; partition < n; partition++) {
+            segments.add(legacySeg(partition, partition * 0x10000 / n, (partition + 1) * 0x10000 / n - 1,
+                    "persistent://t/n/x-partition-" + partition));
+        }
+        return segments;
     }
 
     @Test

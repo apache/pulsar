@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -121,10 +122,11 @@ public class PositionRangeSetCompatibilityTest extends BookKeeperClusterTestCase
     @Test
     public void testDowngrade_BitmapFormat() {
         PositionRangeSet source = new PositionRangeSet(PositionFactory::create, false);
-        source.addOpenClosed(0, -1, 0, 99);
-        source.addOpenClosed(1, 49, 1, 149);
+        source.addOpenClosed(0, -1, 0, 63);
+        source.addOpenClosed(1, 49, 1, 63);
 
         Map<Long, long[]> serialized = source.toRanges(Integer.MAX_VALUE);
+        assertFalse(serialized.isEmpty(), "this fixture must exercise bitmap encoding");
 
         OpenLongPairRangeSet<Position> legacy = new OpenLongPairRangeSet<>(PositionFactory::create);
         legacy.build(serialized);

@@ -60,8 +60,7 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         this.redeliveryMessageIdPartitionMap = new HashMap<>();
         this.redeliveryTimePartitions = new ArrayDeque<>();
 
-        int blankPartitions = (int) Math.ceil((double) this.ackTimeoutMillis / this.tickDurationInMs);
-        for (int i = 0; i < blankPartitions + 1; i++) {
+        for (int i = 0; i < timePartitionCount; i++) {
             redeliveryTimePartitions.add(new HashSet<>(16, 1));
         }
 
@@ -209,6 +208,10 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         try {
             UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId, redeliveryCount);
             HashSet<UnackMessageIdWrapper> partition = redeliveryTimePartitions.peekLast();
+            if (trackChunkDeliveries && messageId instanceof ChunkMessageIdImpl) {
+                ackTimeoutMessages.remove(messageId);
+                removeFromPartition(redeliveryMessageIdPartitionMap, messageIdWrapper);
+            }
             HashSet<UnackMessageIdWrapper> previousPartition = redeliveryMessageIdPartitionMap
                     .putIfAbsent(messageIdWrapper, partition);
             if (previousPartition == null) {
@@ -227,17 +230,25 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         writeLock.lock();
         UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId);
         try {
-            boolean removed = false;
-            HashSet<UnackMessageIdWrapper> exist =
-                    redeliveryMessageIdPartitionMap.remove(messageIdWrapper);
-            if (exist != null) {
-                removed = exist.remove(messageIdWrapper);
-            }
+            boolean removed = removeFromPartition(redeliveryMessageIdPartitionMap, messageIdWrapper);
             localRedeliveryCounts.remove(messageId);
             return removed || ackTimeoutMessages.remove(messageId) != null;
         } finally {
             messageIdWrapper.recycle();
             writeLock.unlock();
+        }
+    }
+
+    @Override
+    boolean contains(MessageId messageId) {
+        readLock.lock();
+        UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId);
+        try {
+            return redeliveryMessageIdPartitionMap.containsKey(messageIdWrapper)
+                    || ackTimeoutMessages.containsKey(messageId);
+        } finally {
+            messageIdWrapper.recycle();
+            readLock.unlock();
         }
     }
 

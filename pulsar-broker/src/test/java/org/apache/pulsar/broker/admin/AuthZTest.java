@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.admin;
 import static org.mockito.Mockito.doReturn;
 import io.jsonwebtoken.Jwts;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import lombok.SneakyThrows;
@@ -28,6 +29,7 @@ import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.security.MockedPulsarStandalone;
@@ -51,6 +53,15 @@ public abstract class AuthZTest extends MockedPulsarStandalone {
 
     private volatile Consumer<InvocationOnMock> allowTopicOperationAsyncHandler;
     private volatile Consumer<InvocationOnMock> allowNamespaceOperationAsyncHandler;
+    private volatile TopicOperationDenial topicOperationDenial;
+
+    private record TopicOperationDenial(TopicName topicName, String role, TopicOperation operation) {
+        boolean matches(InvocationOnMock invocationOnMock) {
+            return topicName.equals(invocationOnMock.getArgument(0))
+                    && operation == invocationOnMock.getArgument(1)
+                    && role.equals(invocationOnMock.getArgument(2));
+        }
+    }
 
     @Override
     public void close() throws Exception {
@@ -89,6 +100,16 @@ public abstract class AuthZTest extends MockedPulsarStandalone {
         };
         Mockito.doAnswer(allowTopicOperationAsyncAnswer).when(authorizationService).allowTopicOperationAsync(
                 Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+        // The answer is installed before the tests run and reads a volatile field, so a test can deny an
+        // operation without restubbing the spy while the broker is using it
+        Mockito.doAnswer(invocationOnMock -> {
+            TopicOperationDenial localTopicOperationDenial = topicOperationDenial;
+            if (localTopicOperationDenial != null && localTopicOperationDenial.matches(invocationOnMock)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            return invocationOnMock.callRealMethod();
+        }).when(authorizationService).allowTopicOperationAsync(Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.any());
         // used for operations on a subscription
         Mockito.doAnswer(allowTopicOperationAsyncAnswer).when(authorizationService).allowTopicOperationAsync(
                 Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
@@ -109,6 +130,20 @@ public abstract class AuthZTest extends MockedPulsarStandalone {
     public void after() throws IllegalAccessException {
         allowNamespaceOperationAsyncHandler = null;
         allowTopicOperationAsyncHandler = null;
+        topicOperationDenial = null;
+    }
+
+    /**
+     * Makes the authorization service deny {@code operation} on {@code topic} for {@code role}, while every other
+     * check keeps its real result. The denial lasts until {@link #clearTopicOperationDenial()} or the end of the
+     * test method.
+     */
+    protected void denyTopicOperation(String topic, String role, TopicOperation operation) {
+        topicOperationDenial = new TopicOperationDenial(TopicName.get(topic), role, operation);
+    }
+
+    protected void clearTopicOperationDenial() {
+        topicOperationDenial = null;
     }
 
     protected AtomicBoolean setAuthorizationTopicOperationChecker(String role, Object operation) {

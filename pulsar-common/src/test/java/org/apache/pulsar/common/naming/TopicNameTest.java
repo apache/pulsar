@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.common.naming;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -26,7 +28,10 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import org.apache.pulsar.common.scalable.HashRange;
+import org.apache.pulsar.common.topics.TopicsPattern;
+import org.apache.pulsar.common.topics.TopicsPatternFactory;
 import org.apache.pulsar.common.util.Codec;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class TopicNameTest {
@@ -596,5 +601,90 @@ public class TopicNameTest {
         // Partition stripping keeps the verbatim local name too.
         assertEquals(TopicName.get("persistent://tenant/ns/a b-partition-3").toScalableTopic().toString(),
                 "topic://tenant/ns/a b");
+    }
+
+    @DataProvider
+    public Object[][] topicNamesWithEmptyOrDotParts() {
+        return new Object[][] {
+                {"persistent://tenant/ns/."},
+                {"persistent://tenant/ns/.."},
+                {"non-persistent://tenant/ns/.."},
+                {"tenant/ns/.."},
+                {".."},
+                {"persistent://./ns/topic"},
+                {"persistent://../ns/topic"},
+                {"persistent://tenant/./topic"},
+                {"persistent://tenant/../topic"},
+                {"topic://tenant/ns/."},
+                {"topic://tenant/ns/.."},
+                {"topic://tenant/ns/../other"},
+                {"topic://tenant/ns/a/./b"},
+                {"topic://tenant/ns/a/../../../other-tenant/ns/b"},
+                {"topic://tenant/ns/a/.."},
+                {"topic://tenant/ns/a//b"},
+                {"topic://tenant/ns/a/"},
+                {"topic://tenant/ns//a"},
+                {"topic://../ns/a"},
+                {"segment://tenant/ns/../0000-ffff-0"},
+                {"segment://tenant/ns/a/../../../other-tenant/ns/b/0000-ffff-0"},
+                {"segment://tenant/ns/a//b/0000-ffff-0"},
+                {"segment://tenant/../a/0000-ffff-0"},
+                {"persistent://tenant/ns/.-partition-0"},
+                {"persistent://tenant/ns/..-partition-1"},
+                {"topic://tenant/ns/a/..-partition-1"},
+                {"persistent://tenant/ns/.-partition-0-partition-1"},
+                {"topic://tenant/ns/a/-partition-0"},
+                {"persistent://tenant/ns/..-partition-0-partition-1-partition-2"},
+                {"topic://tenant/ns/a/.-partition-0-partition-1"},
+                {"persistent://tenant/ns/.-partition-\u0661-partition-0"},
+        };
+    }
+
+    @Test(dataProvider = "topicNamesWithEmptyOrDotParts")
+    public void testTopicNameWithEmptyOrDotPartIsRejected(String topic) {
+        assertThatThrownBy(() -> TopicName.get(topic)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(TopicName.isValid(topic)).isFalse();
+    }
+
+    @Test
+    public void testTopicNameWithDotsInsidePartsIsAccepted() {
+        assertThat(TopicName.get("persistent://tenant/ns/...").getLocalName()).isEqualTo("...");
+        assertThat(TopicName.get("persistent://tenant/ns/.a").getLocalName()).isEqualTo(".a");
+        assertThat(TopicName.get("persistent://tenant/ns/a..").getLocalName()).isEqualTo("a..");
+        assertThat(TopicName.get("persistent://ten.ant/n.s/a.b").getNamespace()).isEqualTo("ten.ant/n.s");
+        assertThat(TopicName.get("topic://tenant/ns/a/.b/c..d/...").getLocalName()).isEqualTo("a/.b/c..d/...");
+        assertThat(TopicName.get("segment://tenant/ns/a/..b/0000-ffff-0").getLocalName()).isEqualTo("a/..b");
+        assertThat(TopicName.get("persistent://tenant/ns/...-partition-0").getPartitionedTopicName())
+                .isEqualTo("persistent://tenant/ns/...");
+        assertThat(TopicName.get("persistent://tenant/ns/-partition-0").getPartitionIndex()).isEqualTo(0);
+        assertThat(TopicName.get("persistent://tenant/ns/a-partition-0-partition-1").getPartitionedTopicName())
+                .isEqualTo("persistent://tenant/ns/a-partition-0");
+        // Suffixes that are not partition indexes are part of the name
+        assertThat(TopicName.get("persistent://tenant/ns/.-partition-01-partition-1").getPartitionedTopicName())
+                .isEqualTo("persistent://tenant/ns/.-partition-01");
+        assertThat(TopicName.get("persistent://tenant/ns/..-partition-x-partition-1").getPartitionedTopicName())
+                .isEqualTo("persistent://tenant/ns/..-partition-x");
+        assertThat(TopicName.get("persistent://tenant/ns/.-partition-+1-partition-1").getPartitionedTopicName())
+                .isEqualTo("persistent://tenant/ns/.-partition-+1");
+        assertThat(TopicName.get("persistent://tenant/ns/.-partition-9999999999-partition-1")
+                .getPartitionedTopicName()).isEqualTo("persistent://tenant/ns/.-partition-9999999999");
+    }
+
+    @Test
+    public void testTopicsPatternMatchingSingleCharacterNamesIsAccepted() {
+        // ".{1}" and ".{2}" match the same topics as the patterns "." and "..", which are rejected
+        for (TopicsPattern.RegexImplementation implementation : TopicsPattern.RegexImplementation.values()) {
+            String singleCharacterPattern = "persistent://public/default/.{1}";
+            assertThat(TopicName.get(singleCharacterPattern).getNamespace()).isEqualTo("public/default");
+            TopicsPattern singleCharacter = TopicsPatternFactory.create(singleCharacterPattern, implementation);
+            assertThat(singleCharacter.matches("public/default/a")).isTrue();
+            assertThat(singleCharacter.matches("public/default/ab")).isFalse();
+
+            String twoCharacterPattern = "non-persistent://public/default/.{2}";
+            assertThat(TopicName.get(twoCharacterPattern).getNamespace()).isEqualTo("public/default");
+            TopicsPattern twoCharacters = TopicsPatternFactory.create(twoCharacterPattern, implementation);
+            assertThat(twoCharacters.matches("public/default/ab")).isTrue();
+            assertThat(twoCharacters.matches("public/default/a")).isFalse();
+        }
     }
 }

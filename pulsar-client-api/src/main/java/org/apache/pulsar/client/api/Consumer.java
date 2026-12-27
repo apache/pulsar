@@ -358,6 +358,10 @@ public interface Consumer<T> extends Closeable, MessageAcknowledger {
     /**
      * reconsumeLater the reception of all the messages in the stream up to (and including) the provided message.
      *
+     * <p>Cumulative retries require an Exclusive or Failover subscription. Retry letter topics use Shared
+     * even when the original topic uses Exclusive or Failover. Use {@link #reconsumeLater(Message, long, TimeUnit)}
+     * for individual messages from the retry letter topic.
+     *
      * @param message
      *            The {@code message} to be cumulatively reconsumeLater
      * @param delayTime
@@ -417,7 +421,7 @@ public interface Consumer<T> extends Closeable, MessageAcknowledger {
      * Asynchronously ReconsumeLater the reception of all the messages in the stream up to (and including) the provided
      * message.
      *
-     * <p>Cumulative reconsumeLater cannot be used when the consumer type is set to ConsumerShared.
+     * <p>The subscription restrictions of {@link #reconsumeLaterCumulative(Message, long, TimeUnit)} apply.
      *
      * @param message
      *            The {@code message} to be cumulatively reconsumeLater
@@ -433,7 +437,7 @@ public interface Consumer<T> extends Closeable, MessageAcknowledger {
      * Asynchronously ReconsumeLater the reception of all the messages in the stream up to (and including) the provided
      * message.
      *
-     * <p>Cumulative reconsumeLater cannot be used when the consumer type is set to ConsumerShared.
+     * <p>The subscription restrictions of {@link #reconsumeLaterCumulative(Message, long, TimeUnit)} apply.
      *
      * @param message
      *            The {@code message} to be cumulatively reconsumeLater
@@ -560,7 +564,7 @@ public interface Consumer<T> extends Closeable, MessageAcknowledger {
      * The Function input is topic+partition. It returns only timestamp or MessageId.
      * <p>
      * The return value is the seek position/timestamp of the current partition.
-     * Exception is thrown if other object types are returned.
+     * The returned future completes exceptionally if the function throws or returns an unsupported type.
      * <p>
      * If returns null, the current partition will not do any processing.
      * Exception in a partition may affect other partitions.

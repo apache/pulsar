@@ -538,6 +538,32 @@ public class TestCmdSinks {
         testCmdSinkConfigFile(testSinkConfig, null);
     }
 
+    @Test
+    public void testSinkConfigFileMaxMessageRetriesNotOverwrittenByMissingOption() throws Exception {
+        // A sink config file that sets maxMessageRetries (the retry / dead-letter setting).
+        SinkConfig fileConfig = getSinkConfig();
+        fileConfig.setMaxMessageRetries(3);
+
+        File file = Files.createTempFile("", "").toFile();
+        new YAMLMapper().writeValue(file, fileConfig);
+
+        // Sanity check: the file really carries the value, so a later failure is the bug, not serialization.
+        Assert.assertEquals(CmdUtils.loadConfig(file.getAbsolutePath(), SinkConfig.class).getMaxMessageRetries(),
+                Integer.valueOf(3));
+
+        // `sinks create --sink-config-file <file>` without --max-redeliver-count:
+        // the CLI option maxMessageRetries stays null.
+        createSink.sinkConfigFile = file.getAbsolutePath();
+        createSink.maxMessageRetries = null;
+
+        createSink.processArguments();
+
+        // The maxMessageRetries read from the config file must survive; it must not be overwritten
+        // by the null CLI option (as CmdFunctions guards with `if (null != maxMessageRetries)`).
+        Assert.assertEquals(createSink.sinkConfig.getMaxMessageRetries(), Integer.valueOf(3),
+                "maxMessageRetries from --sink-config-file must be preserved when --max-redeliver-count is not given");
+    }
+
     private void testCmdSinkConfigFile(SinkConfig testSinkConfig, SinkConfig expectedSinkConfig) throws Exception {
 
         File file = Files.createTempFile("", "").toFile();
@@ -804,6 +830,22 @@ public class TestCmdSinks {
 
 
 
+    }
+
+    @Test
+    public void testUpdateSendsOnlyTheGivenResources() throws Exception {
+        updateSink.name = "my-sink";
+        updateSink.ram = RAM;
+
+        updateSink.processArguments();
+        updateSink.runCmd();
+
+        verify(sink).updateSink(eq(SinkConfig.builder()
+                .tenant(PUBLIC_TENANT)
+                .namespace(DEFAULT_NAMESPACE)
+                .name(updateSink.name)
+                .resources(new Resources(null, RAM, null))
+                .build()), eq(null), eq(new UpdateOptionsImpl()));
     }
 
     @Test

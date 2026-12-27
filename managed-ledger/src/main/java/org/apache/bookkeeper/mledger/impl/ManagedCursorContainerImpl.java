@@ -127,8 +127,15 @@ public class ManagedCursorContainerImpl implements ManagedCursorContainer, Activ
                         Item lastItem = heap.get(heap.size() - 1);
                         swap(item, lastItem);
                         heap.remove(item.idx);
-                        // Update the heap
-                        siftDown(lastItem);
+                        if (item != lastItem) {
+                            // The replacement can violate the heap order with its parent or its children.
+                            if (lastItem.idx > 0
+                                    && getParent(lastItem).position.compareTo(lastItem.position) > 0) {
+                                siftUp(lastItem);
+                            } else {
+                                siftDown(lastItem);
+                            }
+                        }
                     }
                 }
                 if (item.cursor.isDurable()) {
@@ -152,7 +159,7 @@ public class ManagedCursorContainerImpl implements ManagedCursorContainer, Activ
         long stamp = rwLock.writeLock();
         try {
             Item item = cursors.get(cursor.getName());
-            if (item == null || item.idx == -1) {
+            if (item == null || item.cursor != cursor || item.idx == -1) {
                 return null;
             }
 

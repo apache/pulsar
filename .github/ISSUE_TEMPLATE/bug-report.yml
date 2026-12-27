@@ -66,6 +66,20 @@ body:
     validations:
       required: true
   - type: textarea
+    id: deploymentResources
+    attributes:
+      label: Deployment and resources
+      description: |+
+        Many problems depend on how Pulsar is deployed and how much memory and CPU it has. Please describe:
+        - How Pulsar is deployed: Kubernetes (Apache Pulsar Helm chart version, an operator, or other), VMs / bare metal, Docker, or standalone
+        - Number of brokers, bookies and metadata store (ZooKeeper / etcd / Oxia) nodes, and whether the Pulsar proxy is used
+        - CPU and memory available to the affected component: on Kubernetes the resource `requests` and `limits` of the container, otherwise the cores and RAM of the machine
+        - The effective JVM memory settings of the affected component: max heap size (`-Xmx` or `-XX:MaxRAMPercentage`) and max direct memory size (`-XX:MaxDirectMemorySize`). You can check the effective values with `jcmd <pid> VM.flags` or from the `PULSAR_MEM` / `PULSAR_EXTRA_OPTS` settings
+        - Rough scale, when relevant: number of topics and partitions, subscriptions, and message rate / throughput
+      placeholder: |
+        Kubernetes, Apache Pulsar Helm chart 4.x, 3 brokers / 4 bookies / 3 ZooKeeper nodes, with proxy
+        Broker: requests cpu=2 memory=8Gi, limits memory=8Gi; -Xmx2g -XX:MaxDirectMemorySize=4g
+  - type: textarea
     id: issueDescription
     attributes:
       label: Issue Description

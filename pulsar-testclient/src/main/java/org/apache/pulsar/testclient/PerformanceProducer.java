@@ -140,7 +140,8 @@ public class PerformanceProducer extends PerformanceTopicListArguments {
     public int batchMaxBytes = 4 * 1024 * 1024;
 
     @Option(names = { "-time",
-            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep publishing")
+            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep publishing",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
 
     @Option(names = "--warmup-time", description = "Warm-up time in seconds (Default: 1 sec)")

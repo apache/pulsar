@@ -82,9 +82,11 @@ public class MetadataStoreCacheLoader implements Closeable {
     }
 
     private CompletableFuture<Void> reloadBrokers() {
+        // Update the list on the loader's own executor: getChildrenAsync completes on a metadata store thread, or on
+        // the caller's thread when the children are cached, and getAvailableBrokers is called on Netty IO threads
         return loadReportResources.getChildrenAsync(LOADBALANCE_BROKERS_ROOT)
                 .thenComposeAsync(brokerNodes -> updateBrokerList(brokerNodes).thenRun(() ->
-                        log.info().attr("info", brokerNodes).log("Successfully updated broker info")))
+                        log.info().attr("info", brokerNodes).log("Successfully updated broker info")), orderedExecutor)
                 .exceptionally(ex -> {
                     log.warn().exception(ex).log("Error updating broker info after broker list changed");
                     return null;
