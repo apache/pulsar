@@ -577,50 +577,35 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         ZooKeeper zkClient = ((ZKMetadataStore) sourceStore).getZkClient();
         assertTrue(zkClient.getClientConfig().isSaslClientEnabled());
         ExecutorService executor = sourceStore.getEventExecutor();
-        final Runnable verify = () -> {
-            String currentThreadName = Thread.currentThread().getName();
-            String errorMessage = String.format("Expect to switch to thread %s, but currently it is thread %s",
-                    metadataStoreName, currentThreadName);
-            assertTrue(Thread.currentThread().getName().startsWith(metadataStoreName), errorMessage);
-        };
+        byte[] value = "value".getBytes(StandardCharsets.UTF_8);
+        assertThat(checkCompletionThread(executor, metadataStoreName,
+                () -> store.put(prefix + "/a1/b1/c1", value, Optional.of(-1L)))).isNull();
+        assertThat(checkCompletionThread(executor, metadataStoreName,
+                () -> store.put(prefix + "/b1", value, Optional.of(-1L)))).isNull();
+        assertThat(checkCompletionThread(executor, metadataStoreName, () -> store.get(prefix + "/b1"))).isNull();
+        assertThat(checkCompletionThread(executor, metadataStoreName, () -> store.get(prefix + "/non"))).isNull();
+        assertThat(checkCompletionThread(executor, metadataStoreName,
+                () -> store.delete(prefix + "/b1", Optional.empty()))).isNull();
+        Throwable error = checkCompletionThread(executor, metadataStoreName,
+                () -> store.delete(prefix + "/non", Optional.empty()));
+        assertThat(FutureUtil.unwrapCompletionException(error)).isInstanceOf(NotFoundException.class);
+    }
 
-        // Use thenApplyAsync to ensure the callback is scheduled on the store's executor.
-        // thenApply on an already-completed future runs synchronously on the calling thread,
-        // which would cause a false failure.
-
-        // put with node which has parent(but the parent node is not exists).
-        store.put(prefix + "/a1/b1/c1", "value".getBytes(), Optional.of(-1L)).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
-        // put.
-        store.put(prefix + "/b1", "value".getBytes(), Optional.of(-1L)).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
-        // get.
-        store.get(prefix + "/b1").thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
-        // get the node which is not exists.
-        store.get(prefix + "/non").thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
-        // delete.
-        store.delete(prefix + "/b1", Optional.empty()).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
-        // delete the node which is not exists.
-        store.delete(prefix + "/non", Optional.empty()).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).exceptionally(ex -> {
-            verify.run();
-            return null;
-        }).join();
+    private static Throwable checkCompletionThread(ExecutorService executor, String metadataStoreName,
+                                                   Supplier<CompletableFuture<?>> operation) throws Exception {
+        // The single event thread cannot process the ZooKeeper response until this task returns.
+        // Attach a non-async handler here so it observes the thread that actually completes the operation.
+        CompletableFuture<Throwable> checked = executor.submit(() -> {
+            Thread eventThread = Thread.currentThread();
+            assertThat(eventThread.getName()).startsWith(metadataStoreName);
+            CompletableFuture<Throwable> result = operation.get().handle((value, error) -> {
+                assertThat(Thread.currentThread()).isSameAs(eventThread);
+                return error;
+            });
+            assertThat(result).isNotDone();
+            return result;
+        }).get(5, TimeUnit.SECONDS);
+        return checked.get(5, TimeUnit.SECONDS);
     }
 
     @Test
