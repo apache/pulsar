@@ -43,6 +43,9 @@ workloads:
       producer:
         ioThreads: 4
         listenerThreads: 4
+        # With one thread that sends for all gateways, the load could be limited by what that thread can send, which can
+        # differ between the two clients. The scenarios that extend this one have the same four.
+        sendThreads: 4
         # Each device's messages go to the partition with the index of the segment that they would go to
         keyRouting: segmentRanges
     applications:

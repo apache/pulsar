@@ -530,6 +530,25 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void sendsFromOneThreadByDefault() {
+        assertThat(scalable().gateways().producer().sendThreads()).isEqualTo(1);
+        assertThat(scalable("gateways.producer.sendThreads", 4).gateways().producer().sendThreads()).isEqualTo(4);
+    }
+
+    @DataProvider
+    public static Object[][] rejectedSendThreads() {
+        // the setting that limits the threads, its value, and the threads
+        return new Object[][] {{"gateways.count", 10, 0}, {"gateways.count", 10, 11},
+                {"gateways.producer.maxOutstanding", 3, 4}, {"devices.count", 3, 4}};
+    }
+
+    @Test(dataProvider = "rejectedSendThreads")
+    public void rejectsSendThreadsThatWouldHaveNothingToSend(String limit, int value, int sendThreads) {
+        assertThatThrownBy(() -> scalable(limit, value, "gateways.producer.sendThreads", sendThreads))
+                .hasStackTraceContaining("gateways.producer.sendThreads must be at least 1 and at most");
+    }
+
+    @Test
     public void rejectsABatchingDelayBelowOneMillisecond() {
         assertThatThrownBy(() -> new IotScenario("pulsar://localhost:6650", new IotScenario.Warmup(0, 0, 1, 0),
                 new IotScenario.Measurement(120, 1_000), 0, new IotScenario.Payload(64), new IotScenario.Devices(1_000),
