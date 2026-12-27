@@ -32,6 +32,7 @@ import java.util.Base64;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import javax.naming.AuthenticationException;
 import lombok.Cleanup;
@@ -166,6 +167,25 @@ public class AuthenticationProviderBasicTest {
                     .hasMessage("Unknown user or invalid password")
                     .isSameAs(provider.failure);
         }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testHttpAuthenticationUnwrapsDirectCompletionException() throws Exception {
+        AuthenticationException failure = new AuthenticationException("Invalid credentials");
+        @Cleanup
+        AuthenticationProvider provider = new AuthenticationProviderBasic() {
+            @Override
+            public AuthenticationState newHttpAuthState(HttpServletRequest request) {
+                // Simulate a provider calling join() while creating the HTTP authentication state.
+                throw new CompletionException(failure);
+            }
+        };
+
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        assertThatThrownBy(() -> provider.authenticateHttpRequest(request, null))
+                .as("HTTP authentication should rethrow the original AuthenticationException")
+                .isSameAs(failure);
     }
 
     private static AuthenticationDataSource httpAuthData(String authorizationHeader) {
