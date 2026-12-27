@@ -132,7 +132,8 @@ public class PersistentDispatcherSingleActiveConsumerTest extends ProducerConsum
         Mockito.doReturn(true).when(consumer).isWritable();
         Mockito.doReturn(false).when(consumer).readCompacted();
 
-        // Make the consumer as the active consumer.
+        // Make the consumer as the connected active consumer.
+        dispatcher.getConsumers().add(consumer);
         Mockito.doReturn(consumer).when(dispatcher).getActiveConsumer();
 
         // Make the count + 1 when call the scheduleReadEntriesWithDelay(...).

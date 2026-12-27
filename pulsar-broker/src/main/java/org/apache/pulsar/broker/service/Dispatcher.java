@@ -127,7 +127,7 @@ public interface Dispatcher {
         return CompletableFuture.completedFuture(null);
     }
 
-    default void cursorIsReset() {
+    default void cursorIsReset(Position position) {
         //No-op
     }
 

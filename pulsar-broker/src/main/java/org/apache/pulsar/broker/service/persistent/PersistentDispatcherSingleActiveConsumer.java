@@ -40,6 +40,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -79,6 +80,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+    private Position cursorResetPosition;
 
     protected volatile int readBatchSize;
     protected final Backoff readFailureBackoff;
@@ -165,6 +167,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
     }
 
+    @Override
+    public synchronized void cursorIsReset(Position position) {
+        // Adding the next consumer initializes the read state when the dispatcher is empty.
+        cursorResetPosition = consumers.isEmpty() ? null : position;
+    }
+
     private synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                                   long readOpEpoch) {
         if (readOpEpoch != this.readOpEpoch) {
@@ -199,13 +207,18 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         Consumer currentConsumer = getActiveConsumer();
 
-        if (currentConsumer == null || readConsumer != currentConsumer || topic.isTransferring()) {
+        if (currentConsumer == null || !consumers.contains(currentConsumer)
+                || readConsumer != currentConsumer || topic.isTransferring()) {
             readFailureBackoff.reduceToHalf();
             // Active consumer has changed since the read request has been issued, or the topic is being transferred to
             // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
             if (log.isDebugEnabled()) {
                 if (currentConsumer == null) {
                     log.debug("[{}] rewind because no available consumer found", name);
+                } else if (!consumers.contains(currentConsumer)) {
+                    if (log.isDebugEnabled()) {
+                        log.debug("[{}] rewind because consumer is no longer connected", name);
+                    }
                 } else if (readConsumer != currentConsumer) {
                     log.debug("[{}] rewind because active consumer changed", name);
                 } else {
@@ -214,7 +227,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
             entries.forEach(Entry::release);
             cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
-            if (currentConsumer != null) {
+            if (currentConsumer != null && consumers.contains(currentConsumer)) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
             }
@@ -427,6 +440,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                             activeConsumer != null ? activeConsumer.consumerName() : null);
                     return;
                 }
+                if (!consumers.contains(consumer)) {
+                    log.info("[{}] Cancel the readMoreEntries because consumer {} is no longer connected",
+                            topic.getName(), consumer.consumerName());
+                    return;
+                }
                 if (havePendingRead) {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] Skipping read for the topic, Due to we have pending read.", topic.getName());
@@ -441,6 +459,13 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 if (-1 == messagesToRead || bytesToRead == -1) {
                     // Skip read as topic/dispatcher has exceed the dispatch rate.
                     return;
+                }
+
+                if (cursorResetPosition != null) {
+                    // Apply the reset after any earlier read has finished. An explicit position at the start of
+                    // the first retained ledger can have the same mark-delete position as an earliest reset.
+                    isFirstRead = PositionFactory.EARLIEST.equals(cursorResetPosition);
+                    cursorResetPosition = null;
                 }
 
                 // Schedule read
