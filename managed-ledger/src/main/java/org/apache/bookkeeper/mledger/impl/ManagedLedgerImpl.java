@@ -5788,7 +5788,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         callback.deleteLedgerFailed(exception, ctx);
                     }
                 }
-            }, null);
+            }, ctx);
         }
     }
 

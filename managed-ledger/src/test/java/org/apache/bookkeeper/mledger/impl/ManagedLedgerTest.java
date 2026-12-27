@@ -1146,6 +1146,36 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
+    @DataProvider
+    public Object[][] asyncDeleteWithCursor() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "asyncDeleteWithCursor")
+    public void testAsyncDeletePreservesCallbackContext(boolean withCursor) throws Exception {
+        ManagedLedger ledger = factory.open("async-delete-context", initManagedLedgerConfig(defaultConfig()));
+        if (withCursor) {
+            ledger.openCursor("test-cursor");
+        }
+        ledger.addEntry("entry".getBytes(UTF_8));
+
+        Object expectedCtx = new Object();
+        CompletableFuture<Object> callbackContext = new CompletableFuture<>();
+        ledger.asyncDelete(new DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                callbackContext.complete(ctx);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                callbackContext.completeExceptionally(exception);
+            }
+        }, expectedCtx);
+
+        assertThat(callbackContext.get(5, TimeUnit.SECONDS)).isSameAs(expectedCtx);
+    }
+
     @Test(timeOut = 20000)
     public void asyncDeleteWithError() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
