@@ -2069,13 +2069,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             case SearchAllAvailableEntries ->
                     startPosition = start == null ? getFirstPosition() : start;
             case SearchActiveEntries -> {
-                if (start == null) {
-                    startPosition = ledger.getNextValidPosition(markDeletePosition);
-                } else {
-                    startPosition = start;
-                    startPosition = startPosition.compareTo(markDeletePosition) <= 0
-                            ? ledger.getNextValidPosition(startPosition) : startPosition;
-                }
+                Position mark = markDeletePosition;
+                startPosition = start == null || start.compareTo(mark) <= 0
+                        ? ledger.getNextValidPosition(mark) : start;
             }
             default -> {
                 callback.findEntryFailed(
