@@ -486,7 +486,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     log.info("[{}] Recovering managed ledger terminated at {}", name, lastConfirmedEntry);
                 }
                 for (LedgerInfo ls : mlInfo.getLedgerInfoList()) {
-                    ledgers.put(ls.getLedgerId(), ls);
+                    // A shadow managed ledger has already loaded the ledgers of its source. Keep those, because its own
+                    // stored copy can still have the entry count from before the source closed the ledger.
+                    ledgers.putIfAbsent(ls.getLedgerId(), ls);
                 }
 
                 if (mlInfo.getPropertiesCount() > 0) {
