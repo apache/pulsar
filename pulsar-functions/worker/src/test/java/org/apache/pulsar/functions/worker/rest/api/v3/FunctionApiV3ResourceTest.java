@@ -407,6 +407,61 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
     }
 
+    private void setExistingSkipToLatest(boolean skipToLatest) {
+        Function.FunctionDetails.Builder details = mockedFunctionMetadata.getFunctionDetails().toBuilder();
+        details.getSourceBuilder().setSkipToLatest(skipToLatest);
+        setExistingMetadata(mockedFunctionMetadata.toBuilder().setFunctionDetails(details).build());
+    }
+
+    @DataProvider
+    public Object[][] changedSkipToLatest() {
+        return new Object[][] {
+                // stored value, updated value, whether another field changes too
+                {false, true, false},
+                {false, true, true},
+                {true, false, false},
+                {true, false, true}
+        };
+    }
+
+    @Test(dataProvider = "changedSkipToLatest")
+    public void testUpdateFunctionStoresChangedSkipToLatest(boolean stored, boolean updated,
+                                                            boolean changeParallelism) {
+        setExistingSkipToLatest(stored);
+        FunctionConfig update = new FunctionConfig();
+        update.setSkipToLatest(updated);
+        if (changeParallelism) {
+            update.setParallelism(PARALLELISM + 1);
+        }
+
+        assertThat(updateAndGetDetails(update).getSource().getSkipToLatest()).isEqualTo(updated);
+    }
+
+    @Test
+    public void testUpdateFunctionKeepsSkipToLatestWhenOmitted() {
+        setExistingSkipToLatest(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        assertThat(updateAndGetDetails(update).getSource().getSkipToLatest()).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] skipToLatestValues() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "skipToLatestValues", expectedExceptions = RestException.class,
+            expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateFunctionWithStoredSkipToLatestIsNoChange(boolean stored) {
+        setExistingSkipToLatest(stored);
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setSkipToLatest(stored);
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+    }
+
     @DataProvider
     public Object[][] updatedParallelism() {
         return new Object[][] {{null}, {PARALLELISM + 1}};
