@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -131,6 +132,31 @@ public class MetadataTransactionBufferTest {
     }
 
     @Test
+    public void trackPosition_advancesMaxReadPosition_refreshesDispatchablePosition() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        AtomicReference<AsyncCallbacks.AddEntryCallback> txnAdd = new AtomicReference<>();
+        doAnswer(inv -> {
+            txnAdd.set(inv.getArgument(1));
+            return null;
+        }).when(ledger).asyncAddEntry(any(ByteBuf.class), any(AsyncCallbacks.AddEntryCallback.class), any());
+        CompletableFuture<Position> txnAppend = tb.appendBufferToTxn(txnId, 0, payload("txn"));
+        Awaitility.await().until(() -> txnAdd.get() != null);
+
+        // The plain publish completes while the transaction's first write is still in flight.
+        tb.syncMaxReadPositionForNormalPublish(PositionFactory.create(10, 2), false);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 0));
+
+        txnAdd.get().addComplete(PositionFactory.create(10, 3), null, null);
+        txnAppend.get();
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 2));
+        verify(topic).updateLastDispatchablePosition(null);
+    }
+
+    @Test
     public void concurrentOpenTxns_minPositionPins() throws Exception {
         TxnID t1 = new TxnID(1, 1);
         TxnID t2 = new TxnID(1, 2);
@@ -161,6 +187,7 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getOngoingTxnCount()).isZero();
             assertThat(tb.getCommittedTxnCount()).isOne();
         });
+        verify(topic, atLeastOnce()).updateLastDispatchablePosition(null);
 
         // No OPEN txns pin the read position — should now sit at LAC.
         assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
@@ -182,6 +209,7 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getAbortedTxnCount()).isOne();
             assertThat(tb.getOngoingTxnCount()).isZero();
         });
+        verify(topic, atLeastOnce()).updateLastDispatchablePosition(null);
     }
 
     @Test
