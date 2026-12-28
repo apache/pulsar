@@ -437,8 +437,8 @@ public class PersistentReplicatorDisconnectTest {
                 }
             }
             if (replicator instanceof TestShadowReplicator) {
-                // ShadowReplicator leaks one reference for each sent entry, until the backport of #25732 is merged.
-                assertThat(references).as("references to the entries").isIn(0, payloadsOfProducer);
+                // ShadowReplicator sends an empty payload, so the producer gets no reference to the entry.
+                assertThat(references).as("references to the entries").isZero();
             } else {
                 // The simulated producer does not release the payloads that it got.
                 assertThat(references).as("references to the entries").isEqualTo(payloadsOfProducer);
