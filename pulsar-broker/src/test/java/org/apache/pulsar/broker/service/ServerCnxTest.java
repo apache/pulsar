@@ -150,6 +150,7 @@ import org.apache.pulsar.broker.service.ServerCnx.State;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
+import org.apache.pulsar.broker.service.scalable.NotControllerLeaderException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
@@ -2204,6 +2205,33 @@ public class ServerCnxTest {
         Object unsubscribed = getResponse();
         assertTrue(unsubscribed instanceof CommandSuccess, String.valueOf(unsubscribed));
         verify(scalableTopicService).unregisterConsumer(any(), anyString(), anyString(), eq(7L), any());
+
+        channel.finish();
+    }
+
+    @DataProvider
+    public Object[][] notLeaderFailures() {
+        Throwable failure = new NotControllerLeaderException("not the leader");
+        return new Object[][]{{failure}, {new CompletionException(new CompletionException(failure))}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "notLeaderFailures")
+    public void testScalableTopicSubscribeAtBrokerThatDoesNotLeadAnswersNotReady(Throwable failure)
+            throws Exception {
+        ScalableTopicService scalableTopicService = mock(ScalableTopicService.class);
+        when(brokerService.getScalableTopicService()).thenReturn(scalableTopicService);
+        when(scalableTopicService.registerConsumer(any(), anyString(), anyString(), anyLong(), any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(failure));
+
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertTrue(getResponse() instanceof CommandConnected);
+
+        channel.writeInbound(Commands.newScalableTopicSubscribe(610L,
+                "topic://public/default/scalable-not-leader", "group", "c1", 7L, ScalableConsumerType.STREAM));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandScalableTopicSubscribeResponse, String.valueOf(response));
+        assertEquals(((CommandScalableTopicSubscribeResponse) response).getError(), ServerError.ServiceNotReady);
 
         channel.finish();
     }
