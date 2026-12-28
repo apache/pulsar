@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.Channel;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -93,9 +94,13 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         }
     }
 
+    private static void pauseReads(Channel channel) throws Exception {
+        // Disabling auto-read off the event loop can leave a pending epoll read that consumes a send receipt.
+        channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(2, TimeUnit.SECONDS);
+    }
+
     @Test(timeOut = 30000)
-    public void testProducerSemaphoreAcquireAndRelease()
-            throws PulsarClientException, ExecutionException, InterruptedException {
+    public void testProducerSemaphoreAcquireAndRelease() throws Exception {
 
         final int pendingQueueSize = 100;
 
@@ -108,7 +113,8 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
 
         final int messages = 10;
         final List<CompletableFuture<MessageId>> futures = new ArrayList<>(messages);
-        producer.getClientCnx().channel().config().setAutoRead(false);
+        var channel = producer.getClientCnx().channel();
+        pauseReads(channel);
         try {
             for (int i = 0; i < messages; i++) {
                 futures.add(producer.newMessage().value(("Semaphore-test-" + i).getBytes()).sendAsync());
@@ -116,7 +122,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
             Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize - messages);
             Assert.assertFalse(producer.isErrorStat());
         } finally {
-            producer.getClientCnx().channel().config().setAutoRead(true);
+            channel.config().setAutoRead(true);
         }
         FutureUtil.waitForAll(futures).get();
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
@@ -124,7 +130,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         futures.clear();
 
         // Simulate replicator, non batching message but `numMessagesInBatch` of message metadata > 1
-        producer.getClientCnx().channel().config().setAutoRead(false);
+        pauseReads(channel);
         try {
             for (int i = 0; i < messages / 2; i++) {
                 MessageMetadata metadata = new MessageMetadata()
@@ -137,7 +143,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
                     pendingQueueSize - messages / 2);
             Assert.assertFalse(producer.isErrorStat());
         } finally {
-            producer.getClientCnx().channel().config().setAutoRead(true);
+            channel.config().setAutoRead(true);
         }
         FutureUtil.waitForAll(futures).get();
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
@@ -149,7 +155,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         Assert.assertFalse(producer.isErrorStat());
 
         // Acquire 5 and not wait the send ack call back
-        producer.getClientCnx().channel().config().setAutoRead(false);
+        pauseReads(channel);
         try {
             for (int i = 0; i < messages / 2; i++) {
                 futures.add(producer.newMessage().value(("Semaphore-test-" + i).getBytes()).sendAsync());
@@ -159,7 +165,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
             Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize - messages / 2);
             Assert.assertFalse(producer.isErrorStat());
         } finally {
-            producer.getClientCnx().channel().config().setAutoRead(true);
+            channel.config().setAutoRead(true);
 
         }
         FutureUtil.waitForAll(futures).get();
@@ -190,9 +196,8 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         // (replicator itself would block)
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
         Assert.assertFalse(producer.isErrorStat());
-        // Disabling auto-read off the event loop can leave a pending epoll read that consumes a send receipt.
         var channel = producer.getClientCnx().channel();
-        channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
+        pauseReads(channel);
         try {
             for (int i = 0; i < pendingQueueSize; i++) {
                 MessageMetadata metadata = new MessageMetadata()
@@ -227,7 +232,7 @@ public class ProducerSemaphoreTest extends ProducerConsumerBase {
         // Test that when we fill the queue with normal messages, we get an error
         Assert.assertEquals(producer.getSemaphore().get().availablePermits(), pendingQueueSize);
         Assert.assertFalse(producer.isErrorStat());
-        channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
+        pauseReads(channel);
         try {
             for (int i = 0; i < pendingQueueSize; i++) {
                 futures.add(producer.newMessage().value(("Semaphore-test-" + i).getBytes()).sendAsync());
