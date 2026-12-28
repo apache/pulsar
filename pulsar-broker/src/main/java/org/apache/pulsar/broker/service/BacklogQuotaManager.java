@@ -157,15 +157,18 @@ public class BacklogQuotaManager {
             return false;
         }
         BacklogQuota sizeQuota = topic.getBacklogQuota(BacklogQuotaType.destination_storage);
-        if (sizeQuota.getPolicy() != BacklogQuota.RetentionPolicy.consumer_backlog_eviction
-                || topic.getBacklogQuota(BacklogQuotaType.message_age).getPolicy()
-                        != BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+        if (sizeQuota.getPolicy() != BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
             return false;
         }
         ManagedLedger ledger = topic.getManagedLedger();
         ManagedCursor oldest = ledger.getSlowestConsumer();
         if (oldest == null || !PersistentTopic.isCompactionSubscription(oldest.getName())) {
             return false;
+        }
+        // Producer policies do not evict messages and need not wait for size eviction to finish.
+        if (topic.getBacklogQuota(BacklogQuotaType.message_age).getPolicy()
+                != BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+            return true;
         }
         ManagedCursor evictable = slowestEvictableCursor(ledger);
         return evictable != null && ledger.getEstimatedBacklogSize(evictable.getMarkDeletedPosition())

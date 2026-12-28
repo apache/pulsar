@@ -44,6 +44,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopicMetrics;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testcontext.SpyConfig.SpyType;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -73,8 +74,18 @@ public class BrokerServiceBacklogQuotaTest {
         }
     }
 
-    @Test
-    public void testAgeQuotaRunsWhenCompactionAloneExceedsSizeLimit() throws Exception {
+    @DataProvider
+    public Object[][] agePolicies() {
+        return new Object[][] {
+                {BacklogQuota.RetentionPolicy.consumer_backlog_eviction},
+                {BacklogQuota.RetentionPolicy.producer_exception},
+                {BacklogQuota.RetentionPolicy.producer_request_hold}
+        };
+    }
+
+    @Test(dataProvider = "agePolicies")
+    public void testAgeQuotaRunsWhenCompactionAloneExceedsSizeLimit(BacklogQuota.RetentionPolicy agePolicy)
+            throws Exception {
         try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
             context.getConfig().setPreciseTimeBasedBacklogQuotaCheck(true);
             PersistentTopic topic = mock(PersistentTopic.class);
@@ -93,7 +104,11 @@ public class BrokerServiceBacklogQuotaTest {
             when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(true));
             when(topic.isSizeBacklogExceeded()).thenReturn(true);
             when(topic.getBacklogQuota(destination_storage)).thenReturn(quota);
-            when(topic.getBacklogQuota(message_age)).thenReturn(quota);
+            when(topic.getBacklogQuota(message_age)).thenReturn(BacklogQuota.builder().limitTime(60)
+                    .retentionPolicy(agePolicy).build());
+            Producer producer = mock(Producer.class);
+            when(topic.getProducers()).thenReturn(Map.of("producer", producer));
+            when(producer.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
             when(topic.getManagedLedger()).thenReturn(ledger);
             when(topic.getPersistentTopicMetrics()).thenReturn(metrics);
             when(topic.getSubscription(COMPACTION_SUBSCRIPTION)).thenReturn(compactionSubscription);
@@ -113,7 +128,11 @@ public class BrokerServiceBacklogQuotaTest {
 
             context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
 
-            verify(expiryMonitor).expireMessages(54);
+            if (agePolicy == BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+                verify(expiryMonitor).expireMessages(54);
+            } else {
+                verify(producer).disconnect();
+            }
             assertThat(metrics.getBacklogQuotaMetrics().getSizeBasedBacklogQuotaExceededEvictionCount()).isZero();
         }
     }
