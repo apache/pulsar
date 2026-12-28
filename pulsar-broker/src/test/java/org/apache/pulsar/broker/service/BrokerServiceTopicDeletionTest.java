@@ -659,7 +659,24 @@ public class BrokerServiceTopicDeletionTest {
         String refusedTopic = request == DeleteRequest.PARTITIONED_TOPIC
                 ? TopicName.get(name).getPartition(0).toString() : name;
         TopicName refusedTopicName = TopicName.get(refusedTopic);
-        try (InitializingTopicFixture fixture = new InitializingTopicFixture(new CompletableFuture<>())) {
+        AtomicReference<NamespaceBundle> bundleToRelease = new AtomicReference<>();
+        try (InitializingTopicFixture fixture = new InitializingTopicFixture(new CompletableFuture<>()) {
+                 @Override
+                 protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+                     BrokerService spied = super.customizeNewBrokerService(brokerService);
+                     // Stubbed before the broker starts: other threads call the broker service once it runs.
+                     doAnswer(invocation -> {
+                         NamespaceBundle bundle = bundleToRelease.getAndSet(null);
+                         if (bundle == null) {
+                             return invocation.callRealMethod();
+                         }
+                         // A bundle unload between the admin API's ownership check and the broker service's delete
+                         return pulsar.getNamespaceService().unloadNamespaceBundle(bundle)
+                                 .thenCompose(ignored -> callRealDelete(invocation));
+                     }).when(spied).deleteTopic(eq(refusedTopic), anyBoolean());
+                     return spied;
+                 }
+             }) {
             fixture.configure(conf -> {
                 conf.setTopicLevelPoliciesEnabled(false);
                 conf.setSystemTopicEnabled(false);
@@ -674,16 +691,7 @@ public class BrokerServiceTopicDeletionTest {
                  Producer<String> producer = client.newProducer(Schema.STRING).topic(name).create()) {
                 producer.send("stored before the delete");
             }
-            BrokerService brokerService = service.getBrokerService();
-            NamespaceService namespaceService = service.getNamespaceService();
-            NamespaceBundle bundle = namespaceService.getBundle(refusedTopicName);
-            AtomicBoolean releaseBundle = new AtomicBoolean(true);
-            // A bundle unload between the admin API's ownership check and the broker service's delete
-            doAnswer(invocation -> releaseBundle.compareAndSet(true, false)
-                    ? namespaceService.unloadNamespaceBundle(bundle)
-                            .thenCompose(ignored -> callRealDelete(invocation))
-                    : invocation.callRealMethod())
-                    .when(brokerService).deleteTopic(eq(refusedTopic), anyBoolean());
+            bundleToRelease.set(service.getNamespaceService().getBundle(refusedTopicName));
 
             assertThatThrownBy(() -> deleteThroughAdmin(fixture.admin(), request, name),
                     "the %s delete that reached the broker service after the bundle unload", request)
