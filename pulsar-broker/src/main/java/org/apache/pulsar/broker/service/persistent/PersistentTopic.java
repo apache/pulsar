@@ -1467,6 +1467,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     return FutureUtil.failedFuture(e);
                 }
 
+                // A different compacted reader must not inherit the cached cursor's previous time seek.
+                if (isReadCompacted && cursor instanceof NonDurableCursorImpl reader
+                        && !reader.wasResetFor(cnx, consumerId)) {
+                    reader.recordReset(false, null, -1);
+                }
                 subscription = new PersistentSubscription(this, subscriptionName, cursor, false);
                 subscriptions.put(subscriptionName, subscription);
 

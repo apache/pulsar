@@ -248,7 +248,7 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test(dataProvider = "compactedReconnect")
-    public void testCompactedTimeStartLegacyRollback(boolean replacement) throws Exception {
+    public void testCompactedTimeStartLegacyRollback(boolean replacement, boolean useRollback) throws Exception {
         String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/legacy-rollback");
         @Cleanup
         PulsarClient first = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
@@ -271,16 +271,21 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         // Both clients start with consumer ID 0. Only the original reader should keep the seek position.
         @Cleanup
         PulsarClient second = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        var builder = (replacement ? second : first).newReader().topic(topic).subscriptionName(subscription)
+                .readerName("reader").readCompacted(true);
+        if (useRollback) {
+            builder.startMessageFromRollbackDuration(replacement ? 6 : 2, TimeUnit.HOURS);
+        } else {
+            builder.startMessageId(MessageId.earliest);
+        }
         @Cleanup
-        Reader<byte[]> reader = (replacement ? second : first).newReader().topic(topic).subscriptionName(subscription)
-                .readerName("reader").readCompacted(true)
-                .startMessageFromRollbackDuration(replacement ? 6 : 2, TimeUnit.HOURS).create();
+        Reader<byte[]> reader = builder.create();
         assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
     }
 
     @DataProvider
     public Object[][] compactedReconnect() {
-        return new Object[][]{{false}, {true}};
+        return new Object[][]{{false, true}, {true, true}, {true, false}};
     }
 
     @Test
