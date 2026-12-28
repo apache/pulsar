@@ -87,10 +87,20 @@ public class MessageIdSerializationTest {
 
     @Test
     public void testBatchSizeNotSet() throws Exception {
+        // A batch size of -1 omits the field, as older clients did.
         MessageId id = new BatchMessageIdImpl(1L, 2L, 3, 4, -1, null);
         byte[] serialized = id.toByteArray();
-        assertEquals(MessageId.fromByteArray(serialized), id);
-        assertEquals(MessageId.fromByteArrayWithTopic(serialized, "my-topic"), id);
+
+        // Message ID equality does not compare the batch size or the acknowledgment set.
+        MessageIdAdv plain = (MessageIdAdv) MessageId.fromByteArray(serialized);
+        assertThat(plain).isEqualTo(id);
+        assertThat(plain.getBatchSize()).isZero();
+        assertThat(plain.getAckSet()).isNull();
+
+        MessageIdAdv withTopic = (MessageIdAdv) MessageId.fromByteArrayWithTopic(serialized, "my-topic");
+        assertThat(withTopic).isEqualTo(id);
+        assertThat(withTopic.getBatchSize()).isZero();
+        assertThat(withTopic.getAckSet()).isNull();
     }
 
     @Test(expectedExceptions = NullPointerException.class)
