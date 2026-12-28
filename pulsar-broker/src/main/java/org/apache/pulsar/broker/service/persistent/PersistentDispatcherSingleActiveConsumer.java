@@ -561,14 +561,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 : PositionFactory.EARLIEST.equals(cursorResetPosition);
         return firstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                 && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                || hasValidMarkDeletePosition(cursor));
+                || isInitialMarkDeletePosition(cursor));
     }
 
-    private boolean hasValidMarkDeletePosition(ManagedCursor cursor) {
-        // If `markDeletedPosition.entryID == -1L` then the md-position is an invalid position,
-        // since the initial md-position of the consumer will be set to it.
-        // See ManagedLedgerImpl#asyncOpenCursor and ManagedLedgerImpl#getFirstPosition
-        return cursor.getMarkDeletedPosition() != null && cursor.getMarkDeletedPosition().getEntryId() == -1L;
+    private boolean isInitialMarkDeletePosition(ManagedCursor cursor) {
+        Position position = cursor.getMarkDeletedPosition();
+        return position != null && position.getEntryId() == -1 && !position.isAcknowledgedLedgerBoundary();
     }
 
     @Override
@@ -741,7 +739,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         hasCompactedEntries(readPosition, compactedReadPending).thenAcceptAsync(hasEntriesToRead -> {
             synchronized (this) {
                 // Check the state again, the cursor may have been rewound in the meantime
-                if (!hasEntriesToRead && consumer == getActiveConsumer() && !cursor.hasBacklog(false)
+                if (!hasEntriesToRead && consumer == getActiveConsumer()
+                        && !PersistentSubscription.hasBacklogBeforeEndOfTopic(cursor)
                         && !hasUnackedTrimmedEntry()
                         && getNextCompactedReadPosition(consumer).compareTo(readPosition) >= 0) {
                     checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);

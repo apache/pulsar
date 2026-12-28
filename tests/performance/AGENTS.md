@@ -167,7 +167,7 @@ compare those as if they were the same measure.
 - Use a run's measurement results only when its report shows a valid run, as [Read the report](README.md#2-read-the-report)
   describes: every application received every message, without ordering violations or invalid messages. Duplicates
   are counted and allowed by at-least-once delivery; the report flags them, but they do not alone fail the run,
-  except with `applications.acknowledgmentBatch`.
+  except with `applications.acknowledgmentBatch` or `gateways.producer.transactions`.
   Report and investigate a change in duplicates rather than assuming the warning means a delivery failure.
 - Don't claim a performance change from a single run: compare revisions as
   [Comparing revisions](docs/comparing-revisions.md) describes.
