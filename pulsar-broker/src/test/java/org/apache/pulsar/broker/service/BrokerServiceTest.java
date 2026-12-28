@@ -169,6 +169,7 @@ import org.awaitility.Awaitility;
 import org.glassfish.jersey.client.JerseyClient;
 import org.glassfish.jersey.client.JerseyClientBuilder;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -180,6 +181,7 @@ import org.testng.annotations.Test;
 public class BrokerServiceTest extends BrokerTestBase {
 
     private volatile PulsarResources migrationTestResources;
+    private final Map<TopicName, Answer<?>> ownershipCheckerAnswers = new ConcurrentHashMap<>();
 
     @Test
     public void testTopicLoadTimeoutReason() {
@@ -305,9 +307,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         TopicName topicName = TopicName.get("persistent://prop/ns-abc/ownership-after-insertion-" + UUID.randomUUID());
         BrokerService brokerService = pulsar.getBrokerService();
         admin.lookups().lookupTopic(topicName.toString());
-        NamespaceService namespaceService = pulsar.getNamespaceService();
         CompletableFuture<Void> ownershipCheckStarted = new CompletableFuture<>();
-        doAnswer(invocation -> {
+        ownershipCheckerAnswers.put(topicName, invocation -> {
             Supplier<CompletableFuture<Boolean>> captured =
                     (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
             return (Supplier<CompletableFuture<Boolean>>) () -> {
@@ -318,12 +319,12 @@ public class BrokerServiceTest extends BrokerTestBase {
                 ownershipCheckStarted.complete(null);
                 return captured.get();
             };
-        }).when(namespaceService).newTopicOwnershipChecker(topicName);
+        });
         try {
             assertThat(brokerService.getTopic(topicName, true, null).get(10, TimeUnit.SECONDS)).isPresent();
             ownershipCheckStarted.get(10, TimeUnit.SECONDS);
         } finally {
-            Mockito.doCallRealMethod().when(namespaceService).newTopicOwnershipChecker(topicName);
+            ownershipCheckerAnswers.remove(topicName);
             if (brokerService.getTopicReference(topicName.toString()).isPresent()) {
                 admin.topics().delete(topicName.toString(), true);
             }
@@ -639,6 +640,20 @@ public class BrokerServiceTest extends BrokerTestBase {
     @Override
     protected void beforePulsarStart(PulsarService pulsar) throws Exception {
         super.beforePulsarStart(pulsar);
+        // Install the stub before publishing the NamespaceService spy. The broker still calls getBundleAsync
+        // to update topic stats after getTopic completes.
+        var provider = pulsar.getNamespaceServiceProvider();
+        Supplier<NamespaceService> namespaceServiceProvider = () -> {
+            NamespaceService service = provider.get();
+            doAnswer(invocation -> {
+                TopicName topic = invocation.getArgument(0);
+                Answer<?> answer = ownershipCheckerAnswers.get(topic);
+                return answer != null ? answer.answer(invocation) : invocation.callRealMethod();
+            }).when(service).newTopicOwnershipChecker(any(TopicName.class));
+            return service;
+        };
+        doReturn(namespaceServiceProvider).when(pulsar).getNamespaceServiceProvider();
+
         // Install the stubs before broker threads can call the shared PulsarService spy.
         PolicyFailureTestServices overrides = policyFailureTestServices;
         if (overrides != null) {

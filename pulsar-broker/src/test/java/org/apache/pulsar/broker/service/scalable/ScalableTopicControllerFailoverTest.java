@@ -28,8 +28,11 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -134,6 +137,16 @@ public class ScalableTopicControllerFailoverTest {
         if (broker2 != null) {
             broker2.close();
         }
+    }
+
+    @Test
+    public void testFollowerRefusesARegistrationAsNotTheLeader() throws Exception {
+        broker1.newController().initialize().get();
+        ScalableTopicController follower = broker2.newController();
+        follower.initialize().get();
+
+        assertThatThrownBy(() -> follower.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM,
+                mock(TransportCnx.class))).isInstanceOf(NotControllerLeaderException.class);
     }
 
     /**
@@ -243,6 +256,9 @@ public class ScalableTopicControllerFailoverTest {
                     broker1.takeOverControllerLock();
                     Awaitility.await().atMost(Duration.ofSeconds(5))
                             .until(() -> first.isLeader() && !second.isLeader());
+                    // The controller is the leader before it records the takeover: wait for the takeover
+                    // itself, which completes after that.
+                    first.takeOverInProgress().get(5, TimeUnit.SECONDS);
                 }
             }
             if (restoreFails) {
@@ -595,6 +611,44 @@ public class ScalableTopicControllerFailoverTest {
         ScalableTopicController recreated = broker1.newController();
         recreated.initialize().get();
         assertThat(recreated.isLeader()).as("the controller created again on broker 1").isTrue();
+    }
+
+    /** Registrations that wait for a leader to take over again reach it in their order. */
+    @Test
+    public void testRegistrationsHeldByATakeOverArriveInTheirOrder() throws Exception {
+        ScalableTopicResources heldResources = spy(broker1.resources);
+        ScalableTopicService service = new ScalableTopicService(broker1.brokerService, heldResources,
+                broker1.coordinationService);
+        CompletableFuture<List<String>> subscriptions = new CompletableFuture<>();
+        try {
+            ScalableTopicController controller = service.getOrCreateController(topic).get(5, TimeUnit.SECONDS);
+            broker2.newController().initialize().get(5, TimeUnit.SECONDS);
+            broker2.takeOverControllerLock();
+            Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> !controller.isLeader());
+            doReturn(subscriptions).when(heldResources).listSubscriptionsAsync(topic);
+            broker1.takeOverControllerLock();
+            Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> !controller.takeOverInProgress().isDone());
+
+            TransportCnx first = openCnx();
+            TransportCnx repeat = openCnx();
+            var held = List.of(
+                    service.registerConsumer(topic, "sub", "consumer", 1, ScalableConsumerType.STREAM, first),
+                    service.registerConsumer(topic, "sub", "consumer", 1, ScalableConsumerType.STREAM, repeat));
+            subscriptions.complete(List.of());
+            for (var registration : held) {
+                registration.get(5, TimeUnit.SECONDS);
+            }
+            clearInvocations(first, repeat);
+            service.registerConsumer(topic, "sub", "other", 2, ScalableConsumerType.STREAM, openCnx())
+                    .get(5, TimeUnit.SECONDS);
+
+            verify(repeat).sendScalableConsumerAssignment(eq(1L), any());
+            verify(first, never()).sendScalableConsumerAssignment(anyLong(), any());
+        } finally {
+            subscriptions.complete(List.of());
+            service.close();
+        }
     }
 
     /**

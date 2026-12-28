@@ -20,6 +20,7 @@ package org.apache.pulsar.tests.performance.tools;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongSupplier;
+import org.apache.pulsar.client.api.v5.Transaction;
 
 /** A gateway's producer of a topic, through the client that the topic needs. */
 interface GatewayProducer {
@@ -31,6 +32,22 @@ interface GatewayProducer {
      * @return completes when the broker has stored the message
      */
     CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, LongSupplier deliverAt);
+
+    /** Creates a transaction for the producer's messages. Only the producers of scalable topics have it. */
+    default Transaction newTransaction() throws Exception {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Sends a device's message with the client's blocking call, and returns when the broker has stored it. Only the
+     * producers of scalable topics have it.
+     *
+     * @param transaction the transaction to send it in, or null
+     */
+    default void sendAndWait(long deviceId, long sequenceId, byte[] payload, Transaction transaction)
+            throws Exception {
+        throw new UnsupportedOperationException();
+    }
 
     void close() throws Exception;
 }
