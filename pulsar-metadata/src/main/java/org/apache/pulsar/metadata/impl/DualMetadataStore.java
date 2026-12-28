@@ -21,12 +21,14 @@ package org.apache.pulsar.metadata.impl;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +47,7 @@ import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -81,6 +84,8 @@ public class DualMetadataStore implements MetadataStoreExtended {
     @Getter
     final MetadataStoreExtended sourceStore;
     volatile MetadataStoreExtended targetStore = null;
+    private volatile String targetStoreUrl;
+    private static final int CHECK_TIMEOUT_SECONDS = 30;
 
     private volatile MigrationState migrationState = MigrationState.NOT_STARTED;
     private final Object migrationLock = new Object();
@@ -307,6 +312,76 @@ public class DualMetadataStore implements MetadataStoreExtended {
         sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
     }
 
+    /**
+     * Checks that the store that has given an answer was the one in use, so that something can be deleted because of
+     * this answer. This store can have missed the end of a migration, for example because it was disconnected. Then it
+     * still reads from the source store, which doesn't have what was created since then.
+     *
+     * <p>An answer from the source store is right if the migration isn't completed when the state is read afterwards.
+     * The state is read from the source store itself, because the local phase can be outdated.
+     *
+     * @param fromTargetStore whether the target store gave the answer
+     * @return a future that fails if the answer can be outdated, or if that can't be found out
+     */
+    public CompletableFuture<Void> checkAnswerIsCurrent(boolean fromTargetStore) {
+        if (fromTargetStore) {
+            MigrationState state = migrationState;
+            if (state.getPhase() != MigrationPhase.COMPLETED) {
+                return FutureUtil.failedFuture(new MetadataStoreException("The metadata was read from the new metadata"
+                        + " store, but the state of the migration has changed to " + state.getPhase()));
+            }
+            // The target store of a failed migration is kept if another attempt uses a different one
+            return Objects.equals(targetStoreUrl, state.getTargetUrl())
+                    ? CompletableFuture.completedFuture(null)
+                    : FutureUtil.failedFuture(new MetadataStoreException("The metadata was migrated to "
+                    + state.getTargetUrl() + ", but this process still uses " + targetStoreUrl
+                    + ", the target of an earlier attempt. Restart it. A bookie deletes no ledgers and frees no disk"
+                    + " space until then."));
+        }
+        long sessionId = getSourceSessionId();
+        return sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH)
+                .thenCompose(ignored -> sourceStore.get(MigrationState.MIGRATION_FLAG_PATH))
+                .thenCompose(flag -> {
+                    if (getSourceSessionId() != sessionId) {
+                        // The read isn't ordered after the sync
+                        return FutureUtil.failedFuture(new MetadataStoreException(
+                                "The metadata store session was replaced while the migration state was read"));
+                    }
+                    if (flag.isEmpty()) {
+                        // The state is kept after a migration. If it was deleted, the source store may be outdated
+                        return targetStore == null ? CompletableFuture.completedFuture(null)
+                                : FutureUtil.failedFuture(new MetadataStoreException("The state of the migration was"
+                                + " deleted. A bookie deletes no ledgers and frees no disk space. If the migration had"
+                                + " completed, don't restart this process before it's configured with the new metadata"
+                                + " store: it would use the old one."));
+                    }
+                    MigrationPhase phase;
+                    try {
+                        phase = ObjectMapperFactory.getMapper().reader()
+                                .readValue(flag.get().getValue(), MigrationState.class).getPhase();
+                    } catch (IOException e) {
+                        return FutureUtil.failedFuture(new MetadataStoreException("Invalid migration state", e));
+                    }
+                    if (phase == null) {
+                        return FutureUtil.failedFuture(new MetadataStoreException("The migration state has no phase"));
+                    }
+                    if (phase == MigrationPhase.COMPLETED) {
+                        return FutureUtil.failedFuture(new MetadataStoreException(
+                                "The metadata migration has completed, but this process has read from the old metadata"
+                                        + " store. A bookie deletes no further ledgers in this pass of the garbage"
+                                        + " collection. If this is logged again, the process has missed the end of the"
+                                        + " migration: restart it, because no disk space is freed until then."));
+                    }
+                    return CompletableFuture.<Void>completedFuture(null);
+                })
+                // ZooKeeper reads are repeated without a limit while the connection is lost
+                .orTimeout(CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private long getSourceSessionId() {
+        return sourceStore instanceof ZKMetadataStore zkStore ? zkStore.getZkSessionId() : 0;
+    }
+
     private void handleMigrationFailed() {
         log.info("=== Metadata Migration Failed ===");
         sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
@@ -329,6 +404,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
                         .batchingMaxSizeKb(config.getBatchingMaxSizeKb())
                         .build()
         );
+        this.targetStoreUrl = targetUrl;
 
         log.info("Target store initialized successfully");
     }
